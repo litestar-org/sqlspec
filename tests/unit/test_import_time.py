@@ -931,6 +931,154 @@ def test_litestar_tenant_receipt_key(
     assert _litestar_tenant_receipt_key_results[key] == expected
 
 
+def test_sqlite_adapter_import_avoids_eager_cascades() -> None:
+    """Importing ``sqlspec.adapters.sqlite`` via ``-X importtime`` leaves heavy optional cascades unloaded."""
+    forbidden_modules = (
+        "sqlglot.dialects.athena",
+        "sqlglot.dialects.presto",
+        "sqlglot.dialects.postgres",
+        "sqlglot.optimizer.optimizer",
+        "sqlglot.optimizer.qualify",
+        "sqlglot.optimizer.qualify_columns",
+        "sqlglot.optimizer.pushdown_predicates",
+        "sqlglot.optimizer.pushdown_projections",
+        "sqlglot.optimizer.optimize_joins",
+        "sqlglot.optimizer.eliminate_ctes",
+        "sqlglot.optimizer.merge_subqueries",
+        "sqlglot.optimizer.simplify",
+        "uvloop",
+        "winloop",
+        "sqlspec.utils.sync_tools",
+        "sqlspec.builder._ddl",
+        "sqlspec.builder._base",
+        "sqlspec.storage._ingest",
+        "sqlspec.storage.pipeline",
+        "sqlspec.storage.registry",
+        "sqlspec.migrations.runner",
+        "sqlspec.migrations.tracker",
+        "sqlspec.migrations.base",
+        "sqlspec.data_dictionary.dialects.mssql",
+        "sqlspec.data_dictionary.dialects.postgres",
+    )
+    script = f"""
+import json
+import sys
+import sqlspec.adapters.sqlite
+
+leaked = [name for name in {forbidden_modules!r} if name in sys.modules]
+print({_RESULT_PREFIX!r} + json.dumps({{"leaked": leaked}}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "importtime", "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "sqlspec.adapters.sqlite" in result.stderr
+    payload = _parse_probe_json(result.stdout)
+    assert payload["leaked"] == [], f"import sqlspec.adapters.sqlite eagerly imported: {payload['leaked']}"
+
+
+def test_storage_registry_and_migration_commands_avoid_eager_cascades() -> None:
+    """Importing ``storage.registry`` and ``migrations.commands`` defers heavy backend, Rich, and squash deps."""
+    storage_script = f"""
+import json
+import sys
+import sqlspec.storage.registry
+
+forbidden = (
+    "sqlglot",
+    "sqlspec.storage._arrow_payload",
+    "sqlspec.storage._staging_sql",
+    "sqlspec.storage.backends.local",
+    "sqlspec.storage.backends.fsspec",
+    "sqlspec.storage.backends.obstore",
+)
+leaked = [name for name in forbidden if name in sys.modules]
+print({_RESULT_PREFIX!r} + json.dumps({{"leaked": leaked}}))
+"""
+    storage_res = _run_probe(storage_script)
+    assert storage_res.returncode == 0, storage_res.stderr
+    assert _parse_probe_json(storage_res.stdout)["leaked"] == []
+
+    commands_script = f"""
+import json
+import sys
+import sqlspec.migrations.commands
+
+forbidden = (
+    "rich",
+    "rich.console",
+    "rich.prompt",
+    "rich.table",
+    "sqlspec.migrations.squash",
+    "sqlspec.migrations.fix",
+    "sqlspec.migrations.validation",
+    "sqlspec.builder._factory",
+    "sqlglot.dialects.athena",
+    "sqlglot.dialects.presto",
+    "sqlglot.optimizer.optimizer",
+)
+leaked = [name for name in forbidden if name in sys.modules]
+print({_RESULT_PREFIX!r} + json.dumps({{"leaked": leaked}}))
+"""
+    commands_res = _run_probe(commands_script)
+    assert commands_res.returncode == 0, commands_res.stderr
+    assert _parse_probe_json(commands_res.stdout)["leaked"] == []
+
+
+def test_deferred_dependencies_load_cleanly_on_demand(tmp_path: Path) -> None:
+    """Deferred storage, migration, optimizer, and dialect-registry dependencies load cleanly on first use."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_items.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);\n", encoding="utf-8"
+    )
+    db_path = tmp_path / "test.db"
+    out_path = tmp_path / "rows.jsonl"
+    script = f"""
+import sys
+from pathlib import Path
+from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.data_dictionary import get_dialect_config, list_registered_dialects
+
+assert "sqlspec.storage.pipeline" not in sys.modules
+assert "sqlspec.migrations.runner" not in sys.modules
+assert "sqlglot.optimizer.optimizer" not in sys.modules
+assert "sqlspec.data_dictionary.dialects.postgres" not in sys.modules
+
+config = SqliteConfig(
+    connection_config={{"database": {str(db_path)!r}}},
+    migration_config={{"script_location": {str(migrations_dir)!r}}},
+)
+config.migrate_up(use_logger=True, echo=False)
+assert "sqlspec.migrations.runner" in sys.modules
+assert "sqlspec.migrations.tracker" in sys.modules
+
+with config.provide_session() as session:
+    session.execute("INSERT INTO items (id, name) VALUES (1, 'alpha')")
+    result = session.execute("SELECT id, name FROM items")
+    telemetry = result.write_to_storage_sync(Path({str(out_path)!r}), format_hint="jsonl")
+    assert telemetry["rows_processed"] == 1
+assert "sqlspec.storage.pipeline" in sys.modules
+assert Path({str(out_path)!r}).exists()
+config.close_pool()
+
+from sqlspec.builder import Select
+
+built = Select("id", "name").from_("items").where("id = 1").build(dialect="sqlite")
+assert "SELECT" in built.sql
+assert "sqlglot.optimizer.optimizer" in sys.modules
+
+pg_cfg = get_dialect_config("postgres")
+assert pg_cfg.name == "postgres"
+assert "sqlspec.data_dictionary.dialects.postgres.config" in sys.modules
+all_dialects = list_registered_dialects()
+assert "sqlite" in all_dialects
+assert "mssql" in all_dialects
+"""
+    result = _run_probe(script)
+    assert result.returncode == 0, result.stderr
+
+
 def _blocked_dialect_drivers() -> list[str]:
     return sorted(
         {name for drivers in ADAPTER_DRIVERS.values() for name in drivers}

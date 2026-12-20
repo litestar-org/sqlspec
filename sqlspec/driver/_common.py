@@ -39,9 +39,6 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.tokenizer_core import TokenType
 
-from sqlspec.builder._base import QueryBuilder
-from sqlspec.builder._ddl import compile_table_ddl_results
-from sqlspec.builder._parsing_utils import _normalize_dialect
 from sqlspec.core._pool import ObjectPool, get_processed_state_pool, get_sql_pool
 from sqlspec.core.cache import (
     CachedQuery,
@@ -56,7 +53,6 @@ from sqlspec.core.compiler import (
     OperationProfile,
     _split_leading_keyword,  # pyright: ignore[reportPrivateUsage]
 )
-from sqlspec.core.filters import find_filter as _find_filter
 from sqlspec.core.metrics import StackExecutionMetrics
 from sqlspec.core.parameters._converter import ambiguous_index_message
 from sqlspec.core.parameters._declared import ParameterDeclaration, matches_param_type
@@ -109,13 +105,6 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, redact_sql_literals, resolve_db_system
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.protocols import StatementProtocol
-from sqlspec.storage._ingest import execute_staged_load_async, execute_staged_load_sync
-from sqlspec.storage.pipeline import (
-    CAPABILITY_HINTS,
-    attach_partition_telemetry,
-    create_storage_job,
-    ingest_telemetry_from_batches,
-)
 from sqlspec.utils.arrow_helpers import (
     arrow_batch_to_rows,
     arrow_table_needs_parameter_preparation,
@@ -142,6 +131,7 @@ if TYPE_CHECKING:
     from collections import OrderedDict, abc
     from types import TracebackType
 
+    from sqlspec.builder._base import QueryBuilder
     from sqlspec.core.compiler import OperationType
     from sqlspec.core.filters import FilterTypeT, StatementFilter
     from sqlspec.core.parameters._types import ConvertedParameters
@@ -722,6 +712,8 @@ class DataDictionaryMixin:
         Returns:
             Generated table DDL result.
         """
+        from sqlspec.builder._ddl import compile_table_ddl_results
+
         resolved_source = _ddl_dialect_or_none(source_dialect or type(self).dialect)
         return compile_table_ddl_results(
             table_name,
@@ -1764,6 +1756,8 @@ class DataDictionaryMixin:
                 "is_primary": is_pk,
             })
 
+        from sqlspec.builder._ddl import compile_table_ddl_results
+
         return compile_table_ddl_results(
             target_table or table_name,
             synthesized_columns,
@@ -2288,23 +2282,22 @@ class CommonDriverAttributesMixin:
         kwargs = kwargs or {}
         filters, data_parameters = self._split_parameters(parameters)
 
-        if isinstance(statement, QueryBuilder):
-            sql_statement = self._prepare_from_builder(statement, data_parameters, statement_config, kwargs)
-        elif isinstance(statement, SQL):
+        if isinstance(statement, SQL):
             pending_filters = statement.filters
             sql_statement = self._prepare_from_sql(statement, data_parameters, statement_config, kwargs)
             sql_statement, _ = sql_statement._take_pending_filters()
             filters = [*pending_filters, *filters]
-        else:
+        elif isinstance(statement, str):
             sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
-            if (
-                use_default_cache
-                and not filters
-                and not kwargs
-                and isinstance(statement, str)
-                and self._stmt_cache_max_size > 0
-            ):
+            if use_default_cache and not filters and not kwargs and self._stmt_cache_max_size > 0:
                 self._cache_holder.set_statement(statement, sql_statement, max_size=self._stmt_cache_max_size)
+        else:
+            from sqlspec.builder._base import QueryBuilder
+
+            if isinstance(statement, QueryBuilder):
+                sql_statement = self._prepare_from_builder(statement, data_parameters, statement_config, kwargs)
+            else:
+                sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
 
         _check_declared_parameters(sql_statement)
         return self._apply_filters(sql_statement, filters)
@@ -2412,6 +2405,8 @@ class CommonDriverAttributesMixin:
         Returns:
             The match filter instance or None
         """
+        from sqlspec.core.filters import find_filter as _find_filter
+
         return _find_filter(filter_type, filters)
 
     def build_cached_select_result(
@@ -2516,6 +2511,8 @@ class CommonDriverAttributesMixin:
         capabilities = self.storage_capabilities()
         if capabilities.get(capability_flag, False):
             return
+        from sqlspec.storage.pipeline import CAPABILITY_HINTS
+
         human_label = CAPABILITY_HINTS.get(capability_flag, capability_flag)
         remediation = "Check adapter supports this capability or stage artifacts via storage pipeline."
         msg = f"{human_label} is not available for this adapter"
@@ -3706,6 +3703,8 @@ class CommonDriverAttributesMixin:
         wal_bytes: int | None = None,
     ) -> "StorageTelemetry":
         """Build telemetry dict from accumulated batch metrics."""
+        from sqlspec.storage.pipeline import ingest_telemetry_from_batches
+
         return ingest_telemetry_from_batches(
             rows_processed,
             bytes_processed,
@@ -3731,12 +3730,16 @@ class CommonDriverAttributesMixin:
         self, telemetry: "StorageTelemetry", partitioner: "dict[str, object] | None"
     ) -> None:
         """Attach partitioner info to telemetry dict."""
+        from sqlspec.storage.pipeline import attach_partition_telemetry
+
         attach_partition_telemetry(telemetry, partitioner)
 
     def _storage_job(
         self, produced: "StorageTelemetry", provided: "StorageTelemetry | None" = None, *, status: str = "completed"
     ) -> "StorageBridgeJob":
         """Create a StorageBridgeJob from telemetry data."""
+        from sqlspec.storage.pipeline import create_storage_job
+
         return create_storage_job(produced, provided, status=status)
 
     def _requires_regular_stage_table(self) -> bool:
@@ -3766,6 +3769,8 @@ class CommonDriverAttributesMixin:
         type_casts: "abc.Mapping[str, str] | None" = None,
     ) -> "StorageBridgeJob":
         """Execute a staged or index-free bulk load synchronously."""
+        from sqlspec.storage._ingest import execute_staged_load_sync
+
         return execute_staged_load_sync(
             self,
             table,
@@ -3803,6 +3808,8 @@ class CommonDriverAttributesMixin:
         type_casts: "abc.Mapping[str, str] | None" = None,
     ) -> "StorageBridgeJob":
         """Execute a staged or index-free bulk load asynchronously."""
+        from sqlspec.storage._ingest import execute_staged_load_async
+
         return await execute_staged_load_async(
             self,
             table,
@@ -4913,6 +4920,8 @@ def _ddl_dialect_or_none(dialect: str | None) -> str | None:
 
 def _sqlglot_dialect(dialect: str | None) -> str | None:
     """Map a data dictionary dialect name to the SQLGlot dialect used to parse and render it."""
+    from sqlspec.builder._parsing_utils import _normalize_dialect
+
     return _normalize_dialect(_ddl_dialect_or_none(dialect))
 
 

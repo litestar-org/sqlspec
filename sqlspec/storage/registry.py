@@ -19,9 +19,6 @@ from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyErro
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage._paths import is_file_destination, parse_file_uri_path
 from sqlspec.storage._utils import sanitize_uri_for_log
-from sqlspec.storage.backends.fsspec import FSSpecBackend
-from sqlspec.storage.backends.local import LocalStore
-from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import is_local_path
@@ -705,6 +702,8 @@ class StorageRegistry:
             TypeError: If ``backend`` is a pre-configured instance or not callable.
             ValueError: If ``backend`` is an empty or unknown backend name.
         """
+        if isinstance(backend, str):
+            return self._backend_class(backend)
         with self._lock:
             return self._resolve_backend_factory_locked(backend)
 
@@ -807,18 +806,19 @@ class StorageRegistry:
         return sorted((*_BUILTIN_BACKEND_NAMES, *self._backends.keys()))
 
     def _backend_class(self, backend_type: str) -> StorageBackendFactory:
-        """Get backend class or factory callable by type name."""
+        """Get backend class or factory callable by type name, loading built-ins lazily outside the lock."""
+        normalized = self._normalize_backend_name(backend_type)
+        builtin = _load_builtin_backend_class(normalized)
+        if builtin is not None:
+            return builtin
         with self._lock:
             return self._backend_class_locked(backend_type)
 
     def _backend_class_locked(self, backend_type: str) -> StorageBackendFactory:
         normalized = self._normalize_backend_name(backend_type)
-        if normalized == "local":
-            return cast("StorageBackendFactory", LocalStore)
-        if normalized == "obstore":
-            return cast("StorageBackendFactory", ObStoreBackend)
-        if normalized == "fsspec":
-            return cast("StorageBackendFactory", FSSpecBackend)
+        builtin = _load_builtin_backend_class(normalized)
+        if builtin is not None:
+            return builtin
         custom_backend = self._backends.get(normalized)
         if custom_backend is not None:
             return custom_backend
@@ -895,6 +895,23 @@ class StorageRegistry:
 
 
 storage_registry = StorageRegistry()
+
+
+def _load_builtin_backend_class(normalized: str) -> StorageBackendFactory | None:
+    """Import a built-in storage backend class on demand so registry import stays lightweight."""
+    if normalized == "local":
+        from sqlspec.storage.backends.local import LocalStore
+
+        return cast("StorageBackendFactory", LocalStore)
+    if normalized == "obstore":
+        from sqlspec.storage.backends.obstore import ObStoreBackend
+
+        return cast("StorageBackendFactory", ObStoreBackend)
+    if normalized == "fsspec":
+        from sqlspec.storage.backends.fsspec import FSSpecBackend
+
+        return cast("StorageBackendFactory", FSSpecBackend)
+    return None
 
 
 def _local_backend_uri(path: Path) -> str:

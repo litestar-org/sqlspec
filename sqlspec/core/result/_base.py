@@ -9,7 +9,6 @@ Classes:
     ArrowResult: Apache Arrow format results for data interchange.
 """
 
-import asyncio
 import contextlib
 from abc import abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -20,15 +19,6 @@ from typing_extensions import TypeVar
 
 from sqlspec.core.statement import SQL, ProcessedState
 from sqlspec.exceptions import MultipleResultsFoundError, with_cause
-from sqlspec.storage.pipeline import (
-    AsyncStoragePipeline,
-    StorageDestination,
-    StorageFormat,
-    StorageTelemetry,
-    SyncStoragePipeline,
-    close_async_arrow_result_resources,
-    close_sync_arrow_source,
-)
 from sqlspec.utils.arrow_helpers import (
     arrow_reader_to_return_format,
     arrow_table_column_names,
@@ -50,6 +40,13 @@ from sqlspec.utils.type_guards import has_arrow_table_stats
 if TYPE_CHECKING:
     from sqlspec.core.compiler import OperationType
     from sqlspec.core.statement import StatementConfig
+    from sqlspec.storage.pipeline import (
+        AsyncStoragePipeline,
+        StorageDestination,
+        StorageFormat,
+        StorageTelemetry,
+        SyncStoragePipeline,
+    )
     from sqlspec.typing import ArrowReturnFormat, ArrowTable, PandasDataFrame, PolarsDataFrame, SchemaT
 
 
@@ -902,7 +899,12 @@ class SQLResult(StatementResult):
         overwrite: bool = True,
         pipeline: "SyncStoragePipeline | None" = None,
     ) -> "StorageTelemetry":
-        active_pipeline = pipeline or SyncStoragePipeline()
+        if pipeline is None:
+            from sqlspec.storage.pipeline import SyncStoragePipeline
+
+            active_pipeline = SyncStoragePipeline()
+        else:
+            active_pipeline = pipeline
         rows = self.get_data()
         return active_pipeline.write_rows(
             rows, destination, format_hint=format_hint, storage_options=storage_options, overwrite=overwrite
@@ -917,7 +919,12 @@ class SQLResult(StatementResult):
         overwrite: bool = True,
         pipeline: "AsyncStoragePipeline | None" = None,
     ) -> "StorageTelemetry":
-        active_pipeline = pipeline or AsyncStoragePipeline()
+        if pipeline is None:
+            from sqlspec.storage.pipeline import AsyncStoragePipeline
+
+            active_pipeline = AsyncStoragePipeline()
+        else:
+            active_pipeline = pipeline
         rows = self.get_data()
         return await active_pipeline.write_rows(
             rows, destination, format_hint=format_hint, storage_options=storage_options, overwrite=overwrite
@@ -1258,6 +1265,8 @@ class ArrowResult(StatementResult):
         table_data = self.data if self._cached_table is None else self._cached_table
         if self._cached_table is None and self._is_single_pass():
             self._source_consumed = True
+        from sqlspec.storage.pipeline import SyncStoragePipeline, close_sync_arrow_source
+
         try:
             active_pipeline = pipeline or SyncStoragePipeline()
             table: Any = None
@@ -1327,6 +1336,10 @@ class ArrowResult(StatementResult):
         table_data = self.data if self._cached_table is None else self._cached_table
         if self._cached_table is None and self._is_single_pass():
             self._source_consumed = True
+        import asyncio
+
+        from sqlspec.storage.pipeline import AsyncStoragePipeline, close_async_arrow_result_resources
+
         try:
             active_pipeline = pipeline or AsyncStoragePipeline()
             table: Any = None
@@ -1410,6 +1423,8 @@ class ArrowResult(StatementResult):
             table = coerce_arrow_table(self.data)
         finally:
             if callable(stream_close):
+                from sqlspec.storage.pipeline import close_sync_arrow_source
+
                 close_sync_arrow_source(self.data)
                 with contextlib.suppress(Exception):
                     stream_close()
@@ -1436,9 +1451,13 @@ class ArrowResult(StatementResult):
         try:
             first = next(iterator, _PEEK_EMPTY)
         except BaseException:
+            from sqlspec.storage.pipeline import close_sync_arrow_source
+
             close_sync_arrow_source(iterator)
             raise
         if first is _PEEK_EMPTY:
+            from sqlspec.storage.pipeline import close_sync_arrow_source
+
             close_sync_arrow_source(iterator)
             return ()
         chained = _ChainedCloseableIterator(first, iterator)
@@ -1888,4 +1907,6 @@ class _ChainedCloseableIterator:
     def close(self) -> None:
         self._exhausted_first = True
         self._first = None
+        from sqlspec.storage.pipeline import close_sync_arrow_source
+
         close_sync_arrow_source(self._iterator)

@@ -6,7 +6,6 @@ and ``AsyncExceptionHandler`` stores mapped exceptions on ``pending_exception``
 rather than raising inside ``__aexit__`` across C-extension ABI boundaries.
 """
 
-import asyncio
 import logging
 import sys
 from abc import abstractmethod
@@ -65,16 +64,6 @@ from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, AsyncRowStream, _
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, StackExecutionError
 from sqlspec.observability import _runtime as observability_runtime
 from sqlspec.observability._common import redact_sql_literals
-from sqlspec.storage._ingest import execute_load_from_storage_async, execute_staged_load_async
-from sqlspec.storage.pipeline import (
-    AsyncStoragePipeline,
-    StorageBridgeJob,
-    StorageDestination,
-    StorageFormat,
-    StorageTelemetry,
-    close_async_arrow_result_resources,
-    stringify_storage_target,
-)
 from sqlspec.utils.arrow_helpers import arrow_batches_from_async_rows, convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.schema import (
@@ -84,7 +73,6 @@ from sqlspec.utils.schema import (
     try_hydrate_tuple_row,
     try_hydrate_tuple_rows,
 )
-from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.type_guards import resolve_row_format
 
 if TYPE_CHECKING:
@@ -107,6 +95,13 @@ if TYPE_CHECKING:
         SystemMetadataResult,
         TableMetadata,
         VersionInfo,
+    )
+    from sqlspec.storage.pipeline import (
+        AsyncStoragePipeline,
+        StorageBridgeJob,
+        StorageDestination,
+        StorageFormat,
+        StorageTelemetry,
     )
     from sqlspec.typing import ArrowReturnFormat, ArrowTable, SchemaT, StatementParameters
 
@@ -1700,6 +1695,8 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         if type(self).load_from_arrow is AsyncDriverAdapterBase.load_from_arrow:
             self._raise_storage_not_implemented("load_from_storage")
+        from sqlspec.storage._ingest import execute_load_from_storage_async
+
         return await execute_load_from_storage_async(
             self,
             table,
@@ -1767,6 +1764,8 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         prepared_records = self._prepare_records_for_arrow(records)
         arrow_table = self._records_to_arrow_table(prepared_records, columns)
         if stage_table or conflict_keys or drop_indexes:
+            from sqlspec.storage._ingest import execute_staged_load_async
+
             return await execute_staged_load_async(
                 self,
                 table,
@@ -2302,7 +2301,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                     raw_result = (data, column_names, resolve_row_format(data))
         except BaseException as caught:
             cursor_error = caught
-        await exit_async_context(cursor_context, cursor_error)
+        await _exit_async_context(cursor_context, cursor_error)
         return raw_result
 
     async def _execute_cached_many(
@@ -2346,7 +2345,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 result = self.build_statement_result(direct_statement, execution_result)
         except BaseException as caught:
             cursor_error = caught
-        await exit_async_context(cursor_context, cursor_error)
+        await _exit_async_context(cursor_context, cursor_error)
         assert result is not None
         return result
 
@@ -2626,7 +2625,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                         result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
             except BaseException as caught:
                 cursor_error = caught
-            await exit_async_context(cursor_context, cursor_error)
+            await _exit_async_context(cursor_context, cursor_error)
             assert result is not None
             return result
         finally:
@@ -2644,7 +2643,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             result = self.build_statement_result(statement, execution_result)
         except BaseException as caught:
             cursor_error = caught
-        await exit_async_context(cursor_context, cursor_error)
+        await _exit_async_context(cursor_context, cursor_error)
         assert result is not None
         return result
 
@@ -2693,6 +2692,8 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         factory = self.storage_pipeline_factory
         if factory is None:
+            from sqlspec.storage.pipeline import AsyncStoragePipeline
+
             return AsyncStoragePipeline()
         return cast("AsyncStoragePipeline", factory())
 
@@ -2717,6 +2718,10 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             StorageTelemetry with write metrics.
         """
+        import asyncio
+
+        from sqlspec.storage.pipeline import close_async_arrow_result_resources, stringify_storage_target
+
         runtime = self.observability
         span: Any = None
         span_started = False
@@ -2824,6 +2829,8 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             Tuple of (ArrowTable, StorageTelemetry).
         """
+        from sqlspec.storage.pipeline import stringify_storage_target
+
         runtime = self.observability
         span = runtime.start_storage_span(
             "read", destination=stringify_storage_target(source), format_label=file_format
@@ -2839,6 +2846,15 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         telemetry = runtime.annotate_storage_telemetry(telemetry)
         runtime.end_storage_span(span, telemetry=telemetry)
         return table, telemetry
+
+
+async def _exit_async_context(context: Any, error: "BaseException | None") -> None:
+    """Exit an async context manager entered via ``__aenter__`` without importing ``sync_tools``."""
+    if error is None:
+        await context.__aexit__(None, None, None)
+        return
+    if not await context.__aexit__(type(error), error, error.__traceback__):
+        raise error
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

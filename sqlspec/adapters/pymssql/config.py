@@ -17,7 +17,6 @@ from sqlspec.adapters.pymssql.core import (
     default_statement_config,
 )
 from sqlspec.adapters.pymssql.driver import PymssqlDriver, PymssqlExceptionHandler
-from sqlspec.adapters.pymssql.migrations import PymssqlSyncMigrationTracker
 from sqlspec.adapters.pymssql.pool import PymssqlConnectionPool
 from sqlspec.adapters.pymssql.tenant import PymssqlSessionContextStrategy, PymssqlTenantLease
 from sqlspec.config import ExtensionConfigs, SyncDatabaseConfig
@@ -35,6 +34,7 @@ from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
+    from sqlspec.adapters.pymssql.migrations import PymssqlSyncMigrationTracker
     from sqlspec.core import StatementConfig
     from sqlspec.observability import ObservabilityConfig
 
@@ -146,6 +146,24 @@ class _PymssqlSessionConnectionHandler(SyncPoolSessionFactory):
             raise
 
 
+class _LazyPymssqlMigrationTracker:
+    """Non-data descriptor that imports ``PymssqlSyncMigrationTracker`` on first access."""
+
+    __slots__ = ("_cached",)
+
+    def __init__(self) -> None:
+        self._cached: type[PymssqlSyncMigrationTracker] | None = None
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> "type[PymssqlSyncMigrationTracker]":
+        cached = self._cached
+        if cached is None:
+            from sqlspec.adapters.pymssql.migrations import PymssqlSyncMigrationTracker
+
+            cached = PymssqlSyncMigrationTracker
+            self._cached = cached
+        return cached
+
+
 class PymssqlConfig(SyncDatabaseConfig[PymssqlConnection, PymssqlConnectionPool, PymssqlDriver]):
     """Configuration for pymssql synchronous connections."""
 
@@ -153,7 +171,9 @@ class PymssqlConfig(SyncDatabaseConfig[PymssqlConnection, PymssqlConnectionPool,
 
     driver_type: "ClassVar[type[PymssqlDriver]]" = PymssqlDriver
     connection_type: "ClassVar[type[PymssqlConnection]]" = cast("type[PymssqlConnection]", PymssqlConnection)
-    migration_tracker_type: "ClassVar[type[PymssqlSyncMigrationTracker]]" = PymssqlSyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[PymssqlSyncMigrationTracker]]" = cast(
+        "type[PymssqlSyncMigrationTracker]", _LazyPymssqlMigrationTracker()
+    )
     supports_tenant_strategy: "ClassVar[bool]" = True
     tenant_strategy_shorthands: "ClassVar[frozenset[str]]" = frozenset({"default", "rls", "session_context"})
     tenant_strategy_type: "ClassVar[type[Any] | None]" = PymssqlSessionContextStrategy

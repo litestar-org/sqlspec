@@ -6,31 +6,14 @@ Provides abstract base classes and core functionality for SQL query builders.
 import re
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, ClassVar, Final, NoReturn, Self, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, cast, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
 from sqlglot import Dialect, exp
-from sqlglot import optimizer as sqlglot_optimizer
-from sqlglot.dialects.athena import Athena
 from sqlglot.dialects.dialect import DialectType
-from sqlglot.dialects.presto import Presto
 from sqlglot.errors import OptimizeError as SQLGlotOptimizeError
 from sqlglot.errors import ParseError as SQLGlotParseError
-from sqlglot.optimizer import RULES
-from sqlglot.optimizer.eliminate_ctes import eliminate_ctes as _eliminate_ctes_rule
-from sqlglot.optimizer.merge_subqueries import merge_subqueries as _merge_subqueries_rule
-from sqlglot.optimizer.normalize import normalized as _is_normalized_condition
-from sqlglot.optimizer.normalize_identifiers import normalize_identifiers as _normalize_identifiers_rule
-from sqlglot.optimizer.optimize_joins import optimize_joins as _optimize_joins_rule
-from sqlglot.optimizer.pushdown_predicates import pushdown_cnf as _pushdown_cnf
-from sqlglot.optimizer.pushdown_predicates import pushdown_dnf as _pushdown_dnf
-from sqlglot.optimizer.pushdown_predicates import pushdown_predicates as _pushdown_predicates_rule
-from sqlglot.optimizer.pushdown_projections import pushdown_projections as _pushdown_projections_rule
-from sqlglot.optimizer.qualify_columns import quote_identifiers as _quote_identifiers_rule
-from sqlglot.optimizer.scope import Scope, build_scope
-from sqlglot.optimizer.simplify import simplify as _simplify_rule
-from sqlglot.schema import MappingSchema
 
 from sqlspec.builder._locking import register_lock_generator
 from sqlspec.builder._parsing_utils import (
@@ -55,6 +38,10 @@ from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import has_expression_and_parameters, is_expression
 from sqlspec.utils.uuids import uuid4
 
+if TYPE_CHECKING:
+    from sqlglot.optimizer.scope import Scope
+    from sqlglot.schema import MappingSchema
+
 __all__ = (
     "SUBQUERY_PARAMETERS_META_KEY",
     "BuiltQuery",
@@ -67,6 +54,7 @@ MAX_PARAMETER_COLLISION_ATTEMPTS = 1000
 PARAMETER_INDEX_PATTERN = re.compile(r"\A(?:.+_)?param_(?P<index>\d+)\Z")
 _PARAMETER_SUFFIX_PATTERN = re.compile(r"\A(?P<base>.+)_(?P<index>\d+)\Z")
 _UPPER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2"})
+_UNNEST_CROSS_JOIN_DIALECT_CLASSES: Final[frozenset[str]] = frozenset({"Athena", "Presto"})
 _UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][\w$#]*$")
 SUBQUERY_PARAMETERS_META_KEY: Final[str] = "sqlspec_subquery_parameters"
 _SUBQUERY_FRAGMENTS_ISSUED = False
@@ -1297,6 +1285,15 @@ class QueryBuilder:
         if any(isinstance(cte.this, exp.Values) and cte.alias_column_names for cte in expression.find_all(exp.CTE)):
             return expression
 
+        from sqlglot import optimizer as sqlglot_optimizer
+        from sqlglot.optimizer import RULES
+        from sqlglot.optimizer.eliminate_ctes import eliminate_ctes as _eliminate_ctes_rule
+        from sqlglot.optimizer.merge_subqueries import merge_subqueries as _merge_subqueries_rule
+        from sqlglot.optimizer.optimize_joins import optimize_joins as _optimize_joins_rule
+        from sqlglot.optimizer.pushdown_predicates import pushdown_predicates as _pushdown_predicates_rule
+        from sqlglot.optimizer.pushdown_projections import pushdown_projections as _pushdown_projections_rule
+        from sqlglot.optimizer.simplify import simplify as _simplify_rule
+
         excluded_rules = set()
         if not self.optimize_joins:
             excluded_rules.add(_optimize_joins_rule)
@@ -1370,6 +1367,9 @@ class QueryBuilder:
             expression.set("conflict", conflict)
         if optimized is expression:
             return expression
+
+        from sqlglot.optimizer.normalize_identifiers import normalize_identifiers as _normalize_identifiers_rule
+        from sqlglot.optimizer.qualify_columns import quote_identifiers as _quote_identifiers_rule
 
         quoted_conflict = _quote_identifiers_rule(
             _normalize_identifiers_rule(conflict.copy(), dialect=dialect), dialect=dialect
@@ -1548,8 +1548,11 @@ class QueryBuilder:
         return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
 
     @staticmethod
-    def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> MappingSchema | None:
+    def _infer_single_table_schema(expression: exp.Expr, dialect: DialectType = None) -> "MappingSchema | None":
         """Synthesize a lightweight MappingSchema for single-table scopes when no schema is provided."""
+        from sqlglot.optimizer.scope import build_scope
+        from sqlglot.schema import MappingSchema
+
         try:
             root = build_scope(expression)
             if root is None:
@@ -1823,6 +1826,8 @@ class _PlaceholderReplacer:
 
 def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
     """Push down predicates into JOIN and subquery scopes without invoking ``simplify()``."""
+    from sqlglot.optimizer.scope import build_scope
+
     root = build_scope(expression)
     if not root:
         return expression
@@ -1835,7 +1840,9 @@ def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: Dialect
         resolved_dialect = dialect
     else:
         resolved_dialect = Dialect.get_or_raise(dialect)
-    unnest_requires_cross_join = isinstance(resolved_dialect, (Athena, Presto))
+    unnest_requires_cross_join = any(
+        cls.__name__ in _UNNEST_CROSS_JOIN_DIALECT_CLASSES for cls in type(resolved_dialect).__mro__
+    )
     scope_ref_count = root.ref_count()
 
     scopes = list(root.traverse())
@@ -1911,6 +1918,10 @@ def _pushdown_condition_without_simplify(
     source_positions: "Mapping[str, int] | None" = None,
 ) -> None:
     """Push down a predicate using the position map accepted by SQLGlot's CNF and DNF rules."""
+    from sqlglot.optimizer.normalize import normalized as _is_normalized_condition
+    from sqlglot.optimizer.pushdown_predicates import pushdown_cnf as _pushdown_cnf
+    from sqlglot.optimizer.pushdown_predicates import pushdown_dnf as _pushdown_dnf
+
     unwrapped = condition
     while isinstance(unwrapped, exp.Paren):
         unwrapped = unwrapped.this

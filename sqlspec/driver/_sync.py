@@ -64,16 +64,6 @@ from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, SyncRowStream, _L
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, StackExecutionError
 from sqlspec.observability import _runtime as observability_runtime
 from sqlspec.observability._common import redact_sql_literals
-from sqlspec.storage._ingest import execute_load_from_storage_sync, execute_staged_load_sync
-from sqlspec.storage.pipeline import (
-    StorageBridgeJob,
-    StorageDestination,
-    StorageFormat,
-    StorageTelemetry,
-    SyncStoragePipeline,
-    close_sync_arrow_source,
-    stringify_storage_target,
-)
 from sqlspec.utils.arrow_helpers import arrow_batches_from_rows, convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.schema import (
@@ -105,6 +95,13 @@ if TYPE_CHECKING:
         SystemMetadataResult,
         TableMetadata,
         VersionInfo,
+    )
+    from sqlspec.storage.pipeline import (
+        StorageBridgeJob,
+        StorageDestination,
+        StorageFormat,
+        StorageTelemetry,
+        SyncStoragePipeline,
     )
     from sqlspec.typing import ArrowReturnFormat, ArrowTable, SchemaT, StatementParameters
 
@@ -1644,6 +1641,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         if type(self).load_from_arrow is SyncDriverAdapterBase.load_from_arrow:
             self._raise_storage_not_implemented("load_from_storage")
+        from sqlspec.storage._ingest import execute_load_from_storage_sync
+
         return execute_load_from_storage_sync(
             self,
             table,
@@ -1711,6 +1710,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         prepared_records = self._prepare_records_for_arrow(records)
         arrow_table = self._records_to_arrow_table(prepared_records, columns)
         if stage_table or conflict_keys or drop_indexes:
+            from sqlspec.storage._ingest import execute_staged_load_sync
+
             return execute_staged_load_sync(
                 self,
                 table,
@@ -2585,6 +2586,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         factory = self.storage_pipeline_factory
         if factory is None:
+            from sqlspec.storage.pipeline import SyncStoragePipeline
+
             return SyncStoragePipeline()
         return cast("SyncStoragePipeline", factory())
 
@@ -2609,6 +2612,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             StorageTelemetry with write metrics.
         """
+        from sqlspec.storage.pipeline import close_sync_arrow_source, stringify_storage_target
+
         result_metadata = result.metadata
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         try:
@@ -2697,6 +2702,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         Returns:
             Tuple of (ArrowTable, StorageTelemetry).
         """
+        from sqlspec.storage.pipeline import stringify_storage_target
+
         runtime = self.observability
         span = runtime.start_storage_span(
             "read", destination=stringify_storage_target(source), format_label=file_format

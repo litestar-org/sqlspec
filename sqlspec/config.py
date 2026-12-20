@@ -8,8 +8,8 @@ runtime-visible and backwards coherent. Move small pure helpers into compiled
 modules only after proving the boundary with installed-wheel smoke coverage.
 """
 
-import asyncio
 import datetime as dt
+import importlib
 import sys
 import threading
 import time
@@ -60,8 +60,6 @@ from sqlspec.exceptions import (
     ReplicaUnavailableError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
-from sqlspec.migrations.utils import ExtensionMigrationMode, resolve_extension_migration_mode
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import ConnectionT, PoolT
 from sqlspec.utils.deprecation import warn_deprecation
@@ -149,6 +147,47 @@ _get_reusable_primary_session = get_reusable_primary_session
 _UNSET: Final = object()
 _SESSION_CONTEXT_DRIVER_PARAM: "dict[type[Any], str | None]" = {}
 _STATELESS_SESSION_FACTORIES: "dict[type[Any], bool]" = {}
+
+ExtensionMigrationMode: TypeAlias = Literal["versioned", "reconcile"]
+
+
+class _LazyMigrationTrackerDescriptor:
+    """Non-data descriptor resolving a default migration tracker class on first access."""
+
+    __slots__ = ("_attr_name", "_cached", "_module_path")
+
+    def __init__(self, module_path: str, attr_name: str) -> None:
+        self._module_path = module_path
+        self._attr_name = attr_name
+        self._cached: type[Any] | None = None
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> type[Any]:
+        cached = self._cached
+        if cached is None:
+            module = importlib.import_module(self._module_path)
+            cached = cast("type[Any]", getattr(module, self._attr_name))
+            self._cached = cached
+        return cached
+
+
+def resolve_extension_migration_mode(
+    explicit_mode: ExtensionMigrationMode | None, settings: "Mapping[str, Any] | None", *, extension_name: str
+) -> ExtensionMigrationMode:
+    """Resolve and validate the effective migration mode for an extension.
+
+    Args:
+        explicit_mode: Mode passed directly to ``add_extension_migrations``, or ``None``.
+        settings: Extension configuration mapping that may contain ``migration_mode``.
+        extension_name: Extension identifier used in validation error messages.
+
+    Returns:
+        Effective validated migration mode, defaulting to ``"reconcile"``.
+    """
+    if explicit_mode is None and (not isinstance(settings, Mapping) or "migration_mode" not in settings):
+        return "reconcile"
+    from sqlspec.migrations.utils import resolve_extension_migration_mode as _resolve_mode
+
+    return _resolve_mode(explicit_mode, settings, extension_name=extension_name)
 
 
 def _resolve_session_context_driver_param(context_cls: "type[Any]") -> "str | None":
@@ -2411,7 +2450,9 @@ class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, 
     __slots__ = ()
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = False
-    migration_tracker_type: "ClassVar[type[Any]]" = SyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "SyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2532,7 +2573,9 @@ class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
     __slots__ = ()
     is_async: "ClassVar[bool]" = True
     supports_connection_pooling: "ClassVar[bool]" = False
-    migration_tracker_type: "ClassVar[type[Any]]" = AsyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "AsyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2653,7 +2696,9 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
     __slots__ = ("_pool_lock",)
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = True
-    migration_tracker_type: "ClassVar[type[Any]]" = SyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "SyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2837,7 +2882,9 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
     __slots__ = ("_pool_lock",)
     is_async: "ClassVar[bool]" = True
     supports_connection_pooling: "ClassVar[bool]" = True
-    migration_tracker_type: "ClassVar[type[Any]]" = AsyncMigrationTracker
+    migration_tracker_type: "ClassVar[type[Any]]" = cast(
+        "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "AsyncMigrationTracker")
+    )
 
     def __init__(
         self,
@@ -2868,6 +2915,8 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
             is_replica=is_replica,
             default_dialect="postgres",
         )
+        import asyncio
+
         self._pool_lock = asyncio.Lock()
 
     async def create_pool(self) -> PoolT:

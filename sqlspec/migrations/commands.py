@@ -16,14 +16,6 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NamedTuple, NoReturn, ParamSpec, TypeVar, cast, overload
 
-import sqlglot
-from rich.console import Console
-from rich.prompt import Confirm, Prompt
-from rich.table import Table
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
-
-from sqlspec.builder import CreateTable, sql
 from sqlspec.exceptions import MigrationError, SQLBuilderError, SQLSpecError, SquashValidationError
 from sqlspec.migrations.base import (
     BaseMigrationCommands,
@@ -33,7 +25,6 @@ from sqlspec.migrations.base import (
 )
 from sqlspec.migrations.checksum import AuditDirection, MigrationChecksums, match_migration_checksums
 from sqlspec.migrations.context import MigrationContext
-from sqlspec.migrations.fix import MigrationFixer
 from sqlspec.migrations.runner import (
     AsyncMigrationRunner,
     BaseMigrationRunner,
@@ -41,10 +32,8 @@ from sqlspec.migrations.runner import (
     _driver_in_transaction_async,
     extract_replaces_versions,
 )
-from sqlspec.migrations.squash import MigrationSquasher, schema_ddl_statements
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 from sqlspec.migrations.utils import create_migration_file, read_git_ref_migration_files
-from sqlspec.migrations.validation import validate_migration_order, validate_squash_range
 from sqlspec.migrations.version import (
     extract_migration_version,
     generate_conversion_map,
@@ -64,7 +53,7 @@ if TYPE_CHECKING:
     from sqlspec.config import AsyncConfigT, DatabaseConfigProtocol, SyncConfigT
     from sqlspec.data_dictionary import TableMetadata
     from sqlspec.migrations.base import AppliedMigrationRecord, LoadedMigrationMetadata
-    from sqlspec.migrations.squash import SquashPlan
+    from sqlspec.migrations.squash import MigrationSquasher, SquashPlan
 
 __all__ = (
     "SUPPORTED_DATA_FILE_SUFFIXES",
@@ -77,8 +66,60 @@ __all__ = (
     "create_migration_commands",
 )
 
+
+class _LazyConsole:
+    """Lazy proxy that imports and instantiates ``rich.console.Console`` on first use."""
+
+    __slots__ = ("_console", "print")
+
+    def __init__(self) -> None:
+        self._console: Any = None
+        self.print = self._print
+
+    def _get_console(self) -> Any:
+        if self._console is None:
+            from rich.console import Console
+
+            self._console = Console()
+        return self._console
+
+    def _print(self, *args: Any, **kwargs: Any) -> None:
+        self._get_console().print(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get_console(), name)
+
+
+class _LazyConfirm:
+    """Lazy proxy deferring ``rich.prompt.Confirm`` import until interactive prompt invocation."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def ask(*args: Any, **kwargs: Any) -> bool:
+        """Forward ``Confirm.ask`` to Rich on demand."""
+        from rich.prompt import Confirm as RichConfirm
+
+        return bool(RichConfirm.ask(*args, **kwargs))
+
+
+class _LazyPrompt:
+    """Lazy proxy deferring ``rich.prompt.Prompt`` import until interactive prompt invocation."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def ask(*args: Any, **kwargs: Any) -> str:
+        """Forward ``Prompt.ask`` to Rich on demand."""
+        from rich.prompt import Prompt as RichPrompt
+
+        return str(RichPrompt.ask(*args, **kwargs))
+
+
 logger = get_logger("sqlspec.migrations.commands")
-console = Console()
+console = _LazyConsole()
+Confirm = _LazyConfirm
+Prompt = _LazyPrompt
 P = ParamSpec("P")
 R = TypeVar("R")
 CommandConfigT = TypeVar("CommandConfigT", bound="DatabaseConfigProtocol[Any, Any, Any]")
@@ -119,7 +160,6 @@ _OTHER_DATA_FILE_SUFFIXES: Final[tuple[str, ...]] = (
     ".tar",
 )
 _GENERIC_DIALECTS: Final[frozenset[str]] = frozenset({"", "generic", "unknown"})
-_AUTO_DUMP_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, SQLSpecError, SqlglotError, ValueError)
 _VERIFY_CHECKSUMS_ENV_VAR: Final[str] = "SQLSPEC_MIGRATIONS_VERIFY_CHECKSUMS"
 _SHORT_CHECKSUM_LENGTH: Final[int] = 12
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
@@ -130,6 +170,13 @@ _SECTION_LABELS: Final[dict[str, str]] = {
     "both": "upgrade and downgrade sections",
     "unknown": "unknown section",
 }
+
+
+def _auto_dump_errors() -> tuple[type[Exception], ...]:
+    """Return exception types treated as non-fatal when post-upgrade schema auto-dump fails."""
+    from sqlglot.errors import SqlglotError
+
+    return (OSError, SQLSpecError, SqlglotError, ValueError)
 
 
 MetadataBuilder = Callable[[dict[str, Any]], tuple[str | None, dict[str, Any]]]
@@ -377,6 +424,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         console.print(f"[green]Current version:[/] {current}")
         if verbose:
+            from rich.table import Table
+
             table = Table(title="Applied Migrations")
             table.add_column("Version", style="cyan")
             table.add_column("Description")
@@ -411,6 +460,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         """Render a Rich table of configured extension reconcilers for verbose current output."""
         if not self.extension_reconcilers:
             return
+        from rich.table import Table
+
         table = Table(title="Configured reconcilers (run on upgrade; drop at base downgrade)")
         table.add_column("Order", style="cyan", justify="right")
         table.add_column("Extension", style="green")
@@ -525,6 +576,11 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Raises:
             MigrationError: When the file cannot be read or no DDL can be inferred from it.
         """
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
+        from sqlspec.builder._ddl import CreateTable
+
         suffix = cast("str", self._data_file_suffix(data_path))
         table_name = target_table or data_path.name[: -len(suffix)]
         dialect = self._context_dialect()
@@ -633,6 +689,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Returns:
             The rendered schema SQL.
         """
+        from sqlspec.migrations.squash import schema_ddl_statements
+
         up_ddl, _ = schema_ddl_statements(create_res, ())
         lines: list[str] = ["-- SQLSpec Schema Dump", f"-- Dialect: {dialect_label}"]
         if schema:
@@ -952,6 +1010,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
     @staticmethod
     def _render_conversion_table(renames: "Sequence[Any]") -> None:
         """Render the timestamp-to-sequential migration conversion preview table."""
+        from rich.table import Table
+
         table = Table(title="Migration Conversions")
         table.add_column("Current Version", style="cyan")
         table.add_column("New Version", style="green")
@@ -1033,6 +1093,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         mismatches: "Sequence[dict[str, Any]]", *, title: str = "Checksum Mismatches"
     ) -> None:
         """Render a Rich summary table of checksum mismatches."""
+        from rich.table import Table
+
         table = Table(title=title)
         table.add_column("Version", style="cyan")
         table.add_column("Section", style="yellow")
@@ -1272,8 +1334,10 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                 rich_message=f"[cyan]{verb} {plan.change_count} version record(s)[/]",
             )
 
-    def _create_squasher(self, runner: SyncMigrationRunner, strategy: str) -> MigrationSquasher:
+    def _create_squasher(self, runner: SyncMigrationRunner, strategy: str) -> "MigrationSquasher":
         """Create a squasher bound to a synchronous migration runner and the configured version table."""
+        from sqlspec.migrations.squash import MigrationSquasher
+
         return MigrationSquasher(
             self.migrations_path,
             runner,
@@ -1308,6 +1372,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
     def _print_squash_plan(self, plans: "list[SquashPlan]") -> None:
         """Print the source-to-target table for a squash plan."""
+        from rich.table import Table
+
         table = Table(title="Squash Plan")
         table.add_column("Version", style="cyan")
         table.add_column("File")
@@ -1323,7 +1389,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             f"\n[yellow]{total_migrations} migrations will be squashed into {len(plans)} file(s): {target_files}[/]"
         )
 
-    def _print_squash_dry_run(self, squasher: MigrationSquasher, plans: "list[SquashPlan]") -> None:
+    def _print_squash_dry_run(self, squasher: "MigrationSquasher", plans: "list[SquashPlan]") -> None:
         """Extract and print the planned UP and DOWN SQL for each squash plan in dry-run mode."""
         for plan in plans:
             up_sql, down_sql = squasher.extract_plan_sql(plan)
@@ -1347,6 +1413,8 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         applied_migrations: "list[AppliedMigrationRecord]",
     ) -> None:
         """Ensure every migration in a ``schema`` squash range is already applied in the database."""
+        from sqlspec.migrations.validation import validate_squash_range
+
         source_migrations = validate_squash_range(all_migrations, start_version, end_version, allow_gaps=allow_gaps)
         covered_versions: set[str] = set()
         for record in applied_migrations:
@@ -1370,7 +1438,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             )
             raise SquashValidationError(msg)
 
-    def _apply_squash_files(self, squasher: MigrationSquasher, plans: "list[SquashPlan]") -> None:
+    def _apply_squash_files(self, squasher: "MigrationSquasher", plans: "list[SquashPlan]") -> None:
         """Write squashed migration files, keeping the backup until the caller commits or rolls back."""
         squasher.apply_squash(plans, cleanup_backup=False)
         for plan in plans:
@@ -1382,7 +1450,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             plan.target_path.read_text(encoding="utf-8"), suffix=plan.target_path.suffix
         )
 
-    def _finish_squash(self, squasher: MigrationSquasher) -> None:
+    def _finish_squash(self, squasher: "MigrationSquasher") -> None:
         """Remove the squash backup, drop stale migration caches, and report completion."""
         squasher.cleanup_backup()
         self.runner.clear_caches()
@@ -1707,6 +1775,10 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         Raises:
             MigrationError: When the statement cannot be parsed as CREATE TABLE.
         """
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
         try:
             parsed = sqlglot.parse_one(create_statement, read=dialect)
         except SqlglotError as exc:
@@ -1870,6 +1942,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     runtime.increment_metric("migrations.command.upgrade.pending", float(len(pending)))
 
                 if pending:
+                    from sqlspec.migrations.validation import validate_migration_order
+
                     migration_config = cast("dict[str, Any]", self.config.migration_config) or {}
                     strict_ordering = migration_config.get("strict_ordering", False) and not allow_missing
                     validate_migration_order(
@@ -1972,7 +2046,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             if auto_dump_path is not None:
                 try:
                     self.dump_schema(output_path=auto_dump_path, echo=echo_value)
-                except _AUTO_DUMP_ERRORS as exc:
+                except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
     @_with_command_span("downgrade", metadata_fn=_command_metadata)
@@ -2160,6 +2234,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         Args:
             revision: The revision to stamp.
         """
+        from sqlspec.builder import sql
+
         with self.config.provide_session() as driver, self._hold_migration_lock(driver):
             self.tracker.ensure_tracking_table(driver)
             applied = self.tracker.get_applied_migrations(driver) if self.extension_reconcilers else []
@@ -2259,6 +2335,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         up_sql: Sequence[str] | None = None
         down_sql: Sequence[str] | None = None
         if from_schema:
+            from sqlspec.migrations.squash import schema_ddl_statements
+
             excluded = self._version_table_exclusion()
             with self.config.provide_session() as driver:
                 _ensure_schema_extraction_safe_sync(driver, schema=schema, exclude_tables=excluded)
@@ -2273,6 +2351,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         elif isinstance(source, Path):
             up_sql, down_sql = self._data_file_revision_sql(source, schema=schema, target_table=target_table)
         elif isinstance(source, str):
+            from sqlglot.errors import SqlglotError
+
             source_table, source_schema = self._split_qualified_table(source, schema)
             with self.config.provide_session() as driver:
                 try:
@@ -2460,6 +2540,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     applied_migrations=self._read_applied_migrations(driver),
                 )
                 _ensure_schema_extraction_safe_sync(driver, exclude_tables=excluded)
+                from sqlspec.migrations.squash import schema_ddl_statements
+
                 schema_ddl = schema_ddl_statements(
                     driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="create"),
                     driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="drop"),
@@ -2543,6 +2625,8 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         )
 
         if conversion_map:
+            from sqlspec.migrations.fix import MigrationFixer
+
             fixer = MigrationFixer(self.migrations_path)
             try:
                 renames = fixer.plan_renames(conversion_map)
@@ -3272,6 +3356,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     runtime.increment_metric("migrations.command.upgrade.pending", float(len(pending)))
 
                 if pending:
+                    from sqlspec.migrations.validation import validate_migration_order
+
                     migration_config = cast("dict[str, Any]", self.config.migration_config) or {}
                     strict_ordering = migration_config.get("strict_ordering", False) and not allow_missing
                     validate_migration_order(
@@ -3374,7 +3460,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             if auto_dump_path is not None:
                 try:
                     await self.dump_schema(output_path=auto_dump_path, echo=echo_value)
-                except _AUTO_DUMP_ERRORS as exc:
+                except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
     @_with_command_span("downgrade", metadata_fn=_command_metadata)
@@ -3563,6 +3649,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         Args:
             revision: The revision to stamp.
         """
+        from sqlspec.builder import sql
+
         async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
             await self.tracker.ensure_tracking_table(driver)
             applied = await self.tracker.get_applied_migrations(driver) if self.extension_reconcilers else []
@@ -3664,6 +3752,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         up_sql: Sequence[str] | None = None
         down_sql: Sequence[str] | None = None
         if from_schema:
+            from sqlspec.migrations.squash import schema_ddl_statements
+
             excluded = self._version_table_exclusion()
             async with self.config.provide_session() as driver:
                 await _ensure_schema_extraction_safe_async(driver, schema=schema, exclude_tables=excluded)
@@ -3678,6 +3768,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         elif isinstance(source, Path):
             up_sql, down_sql = self._data_file_revision_sql(source, schema=schema, target_table=target_table)
         elif isinstance(source, str):
+            from sqlglot.errors import SqlglotError
+
             source_table, source_schema = self._split_qualified_table(source, schema)
             async with self.config.provide_session() as driver:
                 try:
@@ -3868,6 +3960,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     applied_migrations=await self._read_applied_migrations(driver),
                 )
                 await _ensure_schema_extraction_safe_async(driver, exclude_tables=excluded)
+                from sqlspec.migrations.squash import schema_ddl_statements
+
                 schema_ddl = schema_ddl_statements(
                     await driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="create"),
                     await driver.data_dictionary.get_schema_ddl(driver, exclude_tables=excluded, direction="drop"),
@@ -3953,6 +4047,8 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         )
 
         if conversion_map:
+            from sqlspec.migrations.fix import MigrationFixer
+
             fixer = MigrationFixer(self.migrations_path)
             try:
                 renames = fixer.plan_renames(conversion_map)
