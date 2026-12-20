@@ -66,17 +66,25 @@ def test_called_build_workflow_uses_its_own_concurrency_group() -> None:
 
 
 def test_canary_mypyc_runs_compiled_unit_and_containerless_adbc_suites() -> None:
-    """canary-mypyc verifies compiled unit tests (excluding repo_meta) and containerless sqlite/duckdb/adbc suites."""
+    """canary-mypyc verifies compiled unit suites and containerless embedded integration suites without ADBC skip flags."""
     steps = _load_workflow("ci.yml")["jobs"]["canary-mypyc"]["steps"]
     combined_run = "\n".join(str(step.get("run", "")) for step in steps)
 
     assert "EXTENSION_SUFFIXES" in combined_run
-    assert 'tests/unit -m "not repo_meta"' in combined_run
+    assert "tests/unit/core/test_compiler.py" in combined_run
+    assert "tests/unit/core/test_cache.py" in combined_run
+    assert "tests/unit/driver/test_wire.py" in combined_run
+    assert "tests/unit/builder/test_ddl_builder.py" in combined_run
+    assert "tests/unit/docs" in combined_run
+    assert '-m "not repo_meta"' in combined_run
     assert "tests/integration/adapters/sqlite" in combined_run
     assert "tests/integration/adapters/duckdb" in combined_run
     assert "tests/integration/adapters/adbc" in combined_run
+    assert "tests/integration/cli" in combined_run
+    assert "tests/integration/builder" in combined_run
+    assert "tests/integration/migrations" in combined_run
     assert "--only-backends=sqlite,duckdb" in combined_run
-    assert "--run-compiled-adbc" in combined_run
+    assert "--run-compiled-adbc" not in combined_run
 
 
 def test_canary_coverage_enforces_real_floors_and_matches_embedded_shard() -> None:

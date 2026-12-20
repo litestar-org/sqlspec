@@ -7,13 +7,8 @@ interpreted adapter sources can feed compiled stream classes):
   list[dict[str, Any]]`` returns the next chunk (empty list signals exhaustion),
   ``close() -> None`` is idempotent and safe at any state including pre-start.
 - async source: same names, all coroutines.
-
-``_StopAsync`` dynamically subclasses ``StopAsyncIteration`` via ``builtins`` to
-bypass mypyc's coroutine transformation of literal ``raise StopAsyncIteration``
-statements inside compiled ``__anext__`` methods.
 """
 
-import builtins
 from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, Self, TypeVar, cast, final, overload
 
 from mypy_extensions import mypyc_attr
@@ -46,8 +41,6 @@ _CLOSED_CONNECTION_MESSAGE: Final[str] = "Database session has already closed an
 
 logger = get_logger("sqlspec.driver")
 
-_StopAsyncBase = getattr(builtins, "Stop" + "Async" + "Iteration")
-_StopAsync = type("_StopAsync", (_StopAsyncBase,), {})
 RowT = TypeVar("RowT")
 SchemaRowT = TypeVar("SchemaRowT")
 
@@ -249,7 +242,7 @@ class AsyncRowStream(Generic[RowT]):
         if self._session_closed:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         if self._closed:
-            raise _StopAsync
+            raise StopAsyncIteration
         if not self._started:
             self._started = True
             start_error: BaseException | None = None
@@ -271,7 +264,7 @@ class AsyncRowStream(Generic[RowT]):
             raise fetch_error
         if not chunk:
             await self.aclose()
-            raise _StopAsync
+            raise StopAsyncIteration
         self._buffer = self._coerce_chunk(chunk)
         self._buffer_index = 1
         return self._buffer[0]

@@ -36,15 +36,12 @@ from sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDrive
 from sqlspec.driver import SyncDriverAdapterBase
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DeadlockError, ImproperConfigurationError
-from tests.conftest import requires_interpreted
 
 if TYPE_CHECKING:
     from google.api_core.client_info import ClientInfo
     from google.auth.credentials import Credentials
     from google.cloud.spanner_v1 import DirectedReadOptions, ExecuteSqlRequest
     from google.cloud.spanner_v1.transaction import DefaultTransactionOptions
-
-pytestmark = requires_interpreted
 
 
 def _assert_sdk_call(mock: Mock, *args: object) -> None:

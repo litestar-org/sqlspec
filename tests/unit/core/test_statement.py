@@ -25,7 +25,6 @@ from sqlspec.core._pool import get_processed_state_pool
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.parameters import ParameterProcessor
 from sqlspec.typing import Empty
-from tests.conftest import requires_interpreted
 
 DEFAULT_PARAMETER_CONFIG = ParameterStyleConfig(
     default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
@@ -355,7 +354,6 @@ def test_lazy_raw_sql_property_materializes_once() -> None:
     assert stmt.raw_sql == raw_sql
 
 
-@requires_interpreted
 def test_lazy_raw_sql_chain_defers_expression_serialization() -> None:
     """Chained expression modifiers defer SQL serialization until raw_sql access."""
     expr = exp.select("*").from_("users")

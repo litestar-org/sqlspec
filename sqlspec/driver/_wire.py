@@ -162,11 +162,15 @@ class FallbackWireColumn:
     __slots__ = ("json_encoder", "prefix_byte", "values")
 
     def __init__(
-        self, values: "list[Any]", *, json_encoder: "Callable[[Any], bytes] | None" = None, prefix_byte: int = -1
+        self,
+        values: "list[Any]",
+        *,
+        json_encoder: "Callable[[Any], bytes | bytearray | memoryview] | None" = None,
+        prefix_byte: int = -1,
     ) -> None:
         _validate_prefix_byte(prefix_byte)
         self.values: Final[list[Any]] = values
-        self.json_encoder: Final[Callable[[Any], bytes]] = (
+        self.json_encoder: Final[Callable[[Any], bytes | bytearray | memoryview]] = (
             json_encoder if json_encoder is not None else _default_json_bytes_encoder
         )
         self.prefix_byte: Final[int] = prefix_byte
@@ -212,7 +216,7 @@ class _LibrtColPlan:
         prefix_byte: i64 = -1,
         offsets_list: "list[int]" = _EMPTY_INT_LIST,
         values: "list[Any]" = _EMPTY_ANY_LIST,
-        json_encoder: "Callable[[Any], bytes] | None" = None,
+        json_encoder: "Callable[[Any], bytes | bytearray | memoryview] | None" = None,
     ) -> None:
         self.kind: Final[i64] = kind
         self.data: Final[bytes] = data
@@ -227,7 +231,7 @@ class _LibrtColPlan:
         self.offsets_i64: Final[vec[i64]] = offsets_i64
         self.offsets_list: Final[list[int]] = offsets_list
         self.values: Final[list[Any]] = values
-        self.json_encoder: Final[Callable[[Any], bytes]] = (
+        self.json_encoder: Final[Callable[[Any], bytes | bytearray | memoryview]] = (
             json_encoder if json_encoder is not None else _default_json_bytes_encoder
         )
 
@@ -262,7 +266,7 @@ class _BytearrayColPlan:
         prefix_byte: int = -1,
         offsets: "list[int]" = _EMPTY_INT_LIST,
         values: "list[Any]" = _EMPTY_ANY_LIST,
-        json_encoder: "Callable[[Any], bytes] | None" = None,
+        json_encoder: "Callable[[Any], bytes | bytearray | memoryview] | None" = None,
     ) -> None:
         self.kind: Final[int] = kind
         self.data: Final[bytes] = data
@@ -273,7 +277,7 @@ class _BytearrayColPlan:
         self.prefix_byte: Final[int] = prefix_byte
         self.offsets: Final[list[int]] = offsets
         self.values: Final[list[Any]] = values
-        self.json_encoder: Final[Callable[[Any], bytes]] = (
+        self.json_encoder: Final[Callable[[Any], bytes | bytearray | memoryview]] = (
             json_encoder if json_encoder is not None else _default_json_bytes_encoder
         )
 
@@ -423,7 +427,7 @@ def _default_json_bytes_encoder(value: Any) -> bytes:
     return encoded if type(encoded) is bytes else bytes(encoded)
 
 
-def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes]") -> bytes:
+def _encode_fallback_value(val: Any, json_encoder: "Callable[[Any], bytes | bytearray | memoryview]") -> bytes:
     if type(val) is bytes:
         return val
     if isinstance(val, (bytes, bytearray, memoryview)):

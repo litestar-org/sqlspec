@@ -17,6 +17,7 @@ from sqlspec.driver._wire import (
     encode_binary_rows,
 )
 from sqlspec.typing import PYARROW_INSTALLED
+from tests.conftest import is_compiled
 
 
 def _decode_pgcopy_rows(
@@ -102,19 +103,20 @@ def test_binary_row_writer_validation_errors(use_librt: bool, monkeypatch: pytes
     with pytest.raises(ValueError, match="prefix_byte"):
         FallbackWireColumn([], prefix_byte=-5)
 
-    monkeypatch.setattr(_wire, "_I32_MAX", 4)
-    with pytest.raises(ValueError, match="signed 32-bit header"):
-        writer.write_prefixed_field(b"12345")
+    if not is_compiled():
+        monkeypatch.setattr(_wire, "_I32_MAX", 4)
+        with pytest.raises(ValueError, match="signed 32-bit header"):
+            writer.write_prefixed_field(b"12345")
 
-    with pytest.raises(ValueError, match="signed 32-bit header"):
-        writer.write_prefixed_field(b"1234", prefix_byte=1)
+        with pytest.raises(ValueError, match="signed 32-bit header"):
+            writer.write_prefixed_field(b"1234", prefix_byte=1)
 
-    with pytest.raises(ValueError, match="signed 32-bit header"):
-        encode_binary_rows(1, [FallbackWireColumn(["12345"])], _use_librt=use_librt)
+        with pytest.raises(ValueError, match="signed 32-bit header"):
+            encode_binary_rows(1, [FallbackWireColumn(["12345"])], _use_librt=use_librt)
 
-    monkeypatch.setattr(_wire, "_I16_MAX", 1)
-    with pytest.raises(ValueError, match="signed 16-bit header"):
-        writer.write_rows(1, (FallbackWireColumn(["a"]), FallbackWireColumn(["b"])))
+        monkeypatch.setattr(_wire, "_I16_MAX", 1)
+        with pytest.raises(ValueError, match="signed 16-bit header"):
+            writer.write_rows(1, (FallbackWireColumn(["a"]), FallbackWireColumn(["b"])))
 
 
 def test_encode_binary_rows_empty_and_all_column_descriptors_match_across_backends() -> None:

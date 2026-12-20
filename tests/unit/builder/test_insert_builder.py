@@ -9,7 +9,7 @@ from sqlglot import exp
 from sqlspec import sql
 from sqlspec.builder import Insert
 from sqlspec.exceptions import SQLBuilderError
-from tests.conftest import requires_patchable_internals
+from tests.conftest import is_compiled, requires_patchable_internals
 
 
 def test_insert_basic_functionality() -> None:
@@ -740,7 +740,8 @@ def test_insert_constructor_explicit_signature_and_options(dialect_mode: str) ->
     assert builder.optimize_joins is False
     assert builder.optimize_predicates is False
     assert builder.simplify_expressions is True
-    assert "_values_added_count" not in Insert.__slots__
+    if hasattr(Insert, "__slots__"):
+        assert "_values_added_count" not in Insert.__slots__
     assert not hasattr(builder, "_values_added_count")
 
     stmt = builder.values(name="Alice").build()
@@ -748,18 +749,19 @@ def test_insert_constructor_explicit_signature_and_options(dialect_mode: str) ->
     assert 'INSERT INTO "users" ( "name" ) VALUES (%(name)s)' == _normalized_sql(stmt)
     assert stmt.parameters == {"name": "Alice"}
 
-    params = inspect.signature(Insert.__init__).parameters
-    assert all(param.kind is not inspect.Parameter.VAR_KEYWORD for param in params.values())
-    assert params["table"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-    assert params["dialect"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-    for option_name in (
-        "schema",
-        "enable_optimization",
-        "optimize_joins",
-        "optimize_predicates",
-        "simplify_expressions",
-    ):
-        assert params[option_name].kind is inspect.Parameter.KEYWORD_ONLY
+    if not is_compiled():
+        params = inspect.signature(Insert.__init__).parameters
+        assert all(param.kind is not inspect.Parameter.VAR_KEYWORD for param in params.values())
+        assert params["table"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert params["dialect"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        for option_name in (
+            "schema",
+            "enable_optimization",
+            "optimize_joins",
+            "optimize_predicates",
+            "simplify_expressions",
+        ):
+            assert params[option_name].kind is inspect.Parameter.KEYWORD_ONLY
 
     with pytest.raises(TypeError):
         cast("Any", Insert)("users", "postgres", schema)

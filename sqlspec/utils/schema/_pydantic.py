@@ -2,7 +2,7 @@
 
 import datetime as dt
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path, PurePath
@@ -180,7 +180,7 @@ class PydanticCodec:
         parsed = _parse_json_fallback(value)
         return self.convert(parsed, schema_type)
 
-    def hydrate_row(self, row: Any, column_names: "list[str]", schema_type: type[Any]) -> Any:
+    def hydrate_row(self, row: Any, column_names: "Sequence[str]", schema_type: type[Any]) -> Any:
         """Directly hydrate one tuple row into a flat Pydantic v2 model instance.
 
         Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not safe or
@@ -212,7 +212,9 @@ class PydanticCodec:
             return _TUPLE_HYDRATE_FALLBACK
         return _hydrate_single_mapped_row(row, schema_type, mapped_plan)
 
-    def hydrate_rows(self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any]) -> "list[Any] | None":
+    def hydrate_rows(
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any]
+    ) -> "list[Any] | None":
         """Directly hydrate tuple rows into flat Pydantic v2 model instances.
 
         Returns ``None`` when structural preconditions fail (unsafe model options,
@@ -262,7 +264,7 @@ class PydanticCodec:
         return result
 
     def _get_mapped_plan(
-        self, schema_type: type[Any], column_names: "list[str]", tuple_plan: "_PydanticTuplePlan"
+        self, schema_type: type[Any], column_names: "Sequence[str]", tuple_plan: "_PydanticTuplePlan"
     ) -> "_PydanticMappedPlan | None":
         cache_key = (schema_type, tuple(column_names))
         cached = self._mapped_plan_cache.get(cache_key, _CACHE_MISS)
@@ -282,7 +284,7 @@ class PydanticCodec:
         return mapped_plan
 
     def _hydrate_exact_rows(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         field_count = len(tuple_plan.field_names)
         if field_count == 1:
@@ -298,7 +300,7 @@ class PydanticCodec:
         return self._hydrate_exact_rows_many(rows, column_names, schema_type, tuple_plan, field_count)
 
     def _hydrate_exact_rows_1(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         k0 = tuple_plan.field_names[0]
         allowed0 = tuple_plan.allowed_types_seq[0]
@@ -318,7 +320,7 @@ class PydanticCodec:
         return result
 
     def _hydrate_exact_rows_2(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         k0, k1 = tuple_plan.field_names
         allowed0, allowed1 = tuple_plan.allowed_types_seq
@@ -340,7 +342,7 @@ class PydanticCodec:
         return result
 
     def _hydrate_exact_rows_3(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         k0, k1, k2 = tuple_plan.field_names
         allowed0, allowed1, allowed2 = tuple_plan.allowed_types_seq
@@ -364,7 +366,7 @@ class PydanticCodec:
         return result
 
     def _hydrate_exact_rows_4(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         k0, k1, k2, k3 = tuple_plan.field_names
         allowed0, allowed1, allowed2, allowed3 = tuple_plan.allowed_types_seq
@@ -393,7 +395,7 @@ class PydanticCodec:
         return result
 
     def _hydrate_exact_rows_5(
-        self, rows: "list[Any]", column_names: "list[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
+        self, rows: "list[Any]", column_names: "Sequence[str]", schema_type: type[Any], tuple_plan: "_PydanticTuplePlan"
     ) -> "list[Any] | None":
         k0, k1, k2, k3, k4 = tuple_plan.field_names
         allowed0, allowed1, allowed2, allowed3, allowed4 = tuple_plan.allowed_types_seq
@@ -425,7 +427,7 @@ class PydanticCodec:
     def _hydrate_exact_rows_many(
         self,
         rows: "list[Any]",
-        column_names: "list[str]",
+        column_names: "Sequence[str]",
         schema_type: type[Any],
         tuple_plan: "_PydanticTuplePlan",
         field_count: int,
@@ -860,7 +862,7 @@ def _hydrate_single_exact_row(row: "tuple[Any, ...]", schema_type: type[Any], tu
 
 
 def _build_pydantic_mapped_plan(
-    column_names: "list[str]", tuple_plan: "_PydanticTuplePlan"
+    column_names: "Sequence[str]", tuple_plan: "_PydanticTuplePlan"
 ) -> "_PydanticMappedPlan | None":
     col_index = {col: idx for idx, col in enumerate(column_names)}
     if tuple_plan.extra_forbid:

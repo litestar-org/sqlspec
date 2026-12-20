@@ -36,8 +36,15 @@ __all__ = (
     "tenant_receipt_key",
 )
 
+
+class _UnsetType:
+    """Sentinel type for omitted optional ``require_tenant`` keyword arguments."""
+
+    __slots__ = ()
+
+
 _TENANT_SCOPE_KEY: Final = "_sqlspec_tenant_context"
-_UNSET: Final[Any] = object()
+_UNSET: Final[_UnsetType] = _UnsetType()
 
 
 def tenant_receipt_key(key: str | None) -> str:
@@ -142,13 +149,13 @@ def raise_missing_tenant_http_exception(scope: Mapping[str, Any]) -> NoReturn:
 
 def require_tenant(
     *,
-    path_parameter: str | None = _UNSET,
-    header: str | None = _UNSET,
-    session_key: str | None = _UNSET,
-    user_attr: str = _UNSET,
-    memberships_attr: str = _UNSET,
-    variables_attr: str | None = _UNSET,
-    jwt_claim: str = _UNSET,
+    path_parameter: str | _UnsetType | None = _UNSET,
+    header: str | _UnsetType | None = _UNSET,
+    session_key: str | _UnsetType | None = _UNSET,
+    user_attr: str | _UnsetType = _UNSET,
+    memberships_attr: str | _UnsetType = _UNSET,
+    variables_attr: str | _UnsetType | None = _UNSET,
+    jwt_claim: str | _UnsetType = _UNSET,
     config_key: Any = None,
 ) -> "Guard":
     """Require authentication and an authorized tenant before route execution.

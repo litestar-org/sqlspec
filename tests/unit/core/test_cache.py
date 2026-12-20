@@ -1889,7 +1889,8 @@ def test_query_cache_below_capacity_clear_or_replace_during_lookup_never_leaves_
 
 def test_statement_cache_holder_execute_many_cache_slot_and_lifecycle() -> None:
     """StatementCacheHolder exposes a dedicated _execute_many_cache isolated from query_cache."""
-    assert "_execute_many_cache" in cache_module.StatementCacheHolder.__slots__
+    if hasattr(cache_module.StatementCacheHolder, "__slots__"):
+        assert "_execute_many_cache" in cache_module.StatementCacheHolder.__slots__
     holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=2)
     assert isinstance(holder._execute_many_cache, cache_module.QueryCache)
 

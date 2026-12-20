@@ -32,7 +32,6 @@ from sqlspec.driver import (
 from sqlspec.driver._session import AsyncDriverSessionContext, SyncDriverSessionContext
 from sqlspec.loader import SQLFileLoader
 from sqlspec.observability import ObservabilityConfig
-from tests.conftest import requires_interpreted
 
 if TYPE_CHECKING:
     _SyncPoolConfigBase = SyncDatabaseConfig[Any, object, "_DummySyncDriver"]
@@ -236,7 +235,6 @@ class _AsyncTemplateConfig(_AsyncPoolConfigBase):
         return None
 
 
-@requires_interpreted
 def test_sync_database_config_template_provides_connection_and_session() -> None:
     config = _SyncTemplateConfig(
         statement_config=StatementConfig(dialect="postgres"), driver_features={"enable_events": True}
@@ -253,7 +251,6 @@ def test_sync_database_config_template_provides_connection_and_session() -> None
     assert session_context.prepare_driver.__self__ is config
 
 
-@requires_interpreted
 def test_sync_database_config_template_uses_default_statement_config_when_unset() -> None:
     config = _SyncTemplateConfig(statement_config=None)
     cast(Any, config).statement_config = None
@@ -263,7 +260,6 @@ def test_sync_database_config_template_uses_default_statement_config_when_unset(
     assert session_context.statement_config.dialect == "sqlite"
 
 
-@requires_interpreted
 async def test_async_database_config_template_provides_connection_and_session() -> None:
     config = _AsyncTemplateConfig(
         statement_config=StatementConfig(dialect="postgres"), driver_features={"enable_events": True}
@@ -280,7 +276,6 @@ async def test_async_database_config_template_provides_connection_and_session() 
     assert session_context.prepare_driver.__self__ is config
 
 
-@requires_interpreted
 async def test_async_database_config_template_uses_explicit_statement_override() -> None:
     config = _AsyncTemplateConfig(statement_config=None)
     explicit_config = StatementConfig(dialect="mysql")
@@ -577,7 +572,6 @@ async def test_async_driver_session_context_skips_resolver_when_driver_class_pas
     assert resolve_calls == 1
 
 
-@requires_interpreted
 def test_stateless_session_handler_reused_per_config_instance() -> None:
     """Stateless session handlers are cached per config while stateful pool handlers stay isolated."""
     config = _SyncTemplateConfig(statement_config=StatementConfig(dialect="sqlite"))

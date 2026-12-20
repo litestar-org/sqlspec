@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 
 import asyncio
+import queue as stdlib_queue
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
@@ -466,9 +467,13 @@ class _Queue:
         self.deqoptions = _Options()
 
 
-class _Thread:
+class _Thread(threading.Thread):
     def __init__(self) -> None:
+        super().__init__()
         self.join_timeout: float | None = None
+
+    def is_alive(self) -> bool:
+        return True
 
     def join(self, timeout: float | None = None) -> None:
         self.join_timeout = timeout
@@ -922,21 +927,27 @@ def test_oracle_aq_options_round_subsecond_wait_up_to_one_second() -> None:
     assert queue.deqoptions.correlation == "alerts"
 
 
-def test_psycopg_sync_shutdown_submits_stop_before_setting_stop_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_psycopg_sync_shutdown_submits_stop_before_setting_stop_flag() -> None:
     hub = PsycopgSyncListenerHub(_PsycopgSyncConfig(_PsycopgSyncConnection()))  # type: ignore[arg-type]
     thread = _Thread()
     stop_states: list[bool] = []
+    submitted_ops: list[str] = []
 
-    def _submit(self: PsycopgSyncListenerHub, op: str, _channel: str, *, timeout: float | None = None) -> None:
-        if op == "stop":
-            stop_states.append(self._stopping.is_set())
+    class _RecordingCommandQueue(stdlib_queue.Queue[Any]):
+        def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+            op, _channel, done, _error_box = item
+            submitted_ops.append(op)
+            if op == "stop":
+                stop_states.append(hub._stopping.is_set())
+            done.set()
 
-    monkeypatch.setattr(PsycopgSyncListenerHub, "_submit", _submit)
-    hub._worker_thread = thread  # type: ignore[assignment]
+    hub._command_queue = _RecordingCommandQueue()
+    hub._worker_thread = thread
     hub._queues["alerts"] = WeakKeyDictionary()
 
     hub.shutdown()
 
+    assert submitted_ops == ["unlisten", "stop"]
     assert stop_states == [False]
     assert thread.join_timeout == 3.0
 

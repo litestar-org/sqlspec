@@ -15,11 +15,8 @@ from sqlspec.adapters.sqlite.driver import SqliteDriver
 from sqlspec.core import OffsetPagination, ParameterStyle, ParameterStyleConfig, StatementConfig, get_default_config
 from sqlspec.driver import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError
-from tests.conftest import requires_interpreted
 
 # pyright: reportPrivateUsage=false
-
-pytestmark = requires_interpreted
 
 
 class MockSyncDriver(SyncDriverAdapterBase):

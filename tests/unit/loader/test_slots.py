@@ -273,7 +273,6 @@ def test_get_sql_fills_slots_without_comment_rescans_after_load(
     assert scan_calls == 0
 
 
-@requires_patchable_internals
 def test_get_sql_with_includes_caches_resolved_slot_spans(
     loader: SQLFileLoader, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -308,7 +307,6 @@ def test_get_sql_with_includes_caches_resolved_slot_spans(
     assert "ORDER BY e.id" in _normalize(after_invalidation.sql)
 
 
-@requires_patchable_internals
 def test_parameterized_sql_slot_single_pass_handles_mixed_slots_and_collisions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

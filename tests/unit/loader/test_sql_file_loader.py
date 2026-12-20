@@ -28,7 +28,7 @@ from sqlspec.loader import (
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry
 from sqlspec.utils.correlation import CorrelationContext
-from tests.conftest import requires_interpreted, requires_patchable_internals
+from tests.conftest import requires_patchable_internals
 
 
 def test_named_statement_creation() -> None:
@@ -148,7 +148,6 @@ def test_load_single_file_reads_once_on_stale_cache(monkeypatch, tmp_path: Path)
     assert loader.get_query_text("get_user") == "SELECT id, name FROM users WHERE id = :id;"
 
 
-@requires_interpreted
 def test_named_statement_slots() -> None:
     """Test that NamedStatement uses __slots__."""
     stmt = NamedStatement("test", "SELECT 1")
@@ -204,7 +203,6 @@ def test_cached_sqlfile_creation() -> None:
     assert cached_file.statement_names == ("query1", "query2")
 
 
-@requires_interpreted
 def test_cached_sqlfile_slots() -> None:
     """Test that SQLFileCacheEntry uses __slots__."""
     sql_file = SQLFile("SELECT 1", "test.sql")
@@ -1245,7 +1243,6 @@ def test_canonical_and_normalized_lookup_parity(tmp_path: Path, lookup_name: str
     assert loader.get_fragment_text(frag_lookup) == "active = TRUE"
 
 
-@requires_patchable_internals
 def test_canonical_lookup_skips_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Canonical query and fragment names resolve via direct dict probes without calling _normalize_query_name."""
     sql_file = tmp_path / "queries.sql"
@@ -1327,7 +1324,6 @@ def test_named_statement_caches_declared_slots_and_slot_spans() -> None:
         assert sql[start:end] == f"/* slot: {name} */"
 
 
-@requires_patchable_internals
 def test_add_named_sql_caches_slot_spans_without_get_sql_rescans(monkeypatch: pytest.MonkeyPatch) -> None:
     """add_named_sql caches slot spans once so get_sql and get_query_slots never rescan comments."""
     loader = SQLFileLoader()

@@ -12,20 +12,10 @@ import io
 import re
 import tokenize
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple
 
 from sqlspec.core.splitter import Token, TokenType, tokenize_sql_script
 from sqlspec.loader import INCLUDE_MARKER_PATTERN, SLOT_MARKER_PATTERN, _section_markers
-
-if TYPE_CHECKING:
-    from librt.strings import StringWriter
-
-try:
-    from librt.strings import StringWriter
-
-    _HAS_LIBRT_STRINGS = True
-except ImportError:
-    _HAS_LIBRT_STRINGS = False
 
 __all__ = (
     "AuditDirection",
@@ -298,10 +288,9 @@ def _canonicalize_sql_fragment(fragment: str, *, dialect: str | None) -> str:
 
 
 def _canonicalize_sql_tokens(tokens: "list[Token]") -> str:
-    """Assemble canonical SQL output using ``librt.strings.StringWriter`` when available."""
-    writer = StringWriter() if _HAS_LIBRT_STRINGS else None
+    """Assemble canonical SQL output from tokenized migration fragments."""
     chunks: list[str] = []
-    emit: Callable[[str], Any] = writer.write if writer is not None else chunks.append
+    append = chunks.append
     has_output = False
     in_statement = False
     pending_space = False
@@ -320,12 +309,12 @@ def _canonicalize_sql_tokens(tokens: "list[Token]") -> str:
                 continue
             if not in_statement:
                 if has_output:
-                    emit("; ")
+                    append("; ")
                 has_output = True
                 in_statement = True
             elif not suppress_next_space:
-                emit(" ")
-            emit(kept_line)
+                append(" ")
+            append(kept_line)
             pending_space = True
             suppress_next_space = False
             continue
@@ -336,12 +325,12 @@ def _canonicalize_sql_tokens(tokens: "list[Token]") -> str:
                 continue
             if not in_statement:
                 if has_output:
-                    emit("; ")
+                    append("; ")
                 has_output = True
                 in_statement = True
             elif pending_space and not suppress_next_space:
-                emit(" ")
-            emit(kept_block)
+                append(" ")
+            append(kept_block)
             pending_space = False
             suppress_next_space = False
             continue
@@ -354,8 +343,8 @@ def _canonicalize_sql_tokens(tokens: "list[Token]") -> str:
             stripped_sep = val.strip()
             if stripped_sep:
                 if has_output:
-                    emit("; ")
-                emit(stripped_sep)
+                    append("; ")
+                append(stripped_sep)
                 has_output = True
                 in_statement = False
             pending_space = False
@@ -364,26 +353,26 @@ def _canonicalize_sql_tokens(tokens: "list[Token]") -> str:
         if tok_type not in _QUOTED_TOKEN_TYPES and val in _PUNCTUATION_NO_SPACE:
             if not in_statement:
                 if has_output:
-                    emit("; ")
+                    append("; ")
                 has_output = True
                 in_statement = True
-            emit(val)
+            append(val)
             pending_space = False
             suppress_next_space = True
             continue
 
         if not in_statement:
             if has_output:
-                emit("; ")
+                append("; ")
             has_output = True
             in_statement = True
         elif pending_space and not suppress_next_space:
-            emit(" ")
-        emit(val)
+            append(" ")
+        append(val)
         pending_space = False
         suppress_next_space = False
 
-    return writer.getvalue() if writer is not None else "".join(chunks)
+    return "".join(chunks)
 
 
 def _assemble_python_sections(
@@ -393,20 +382,11 @@ def _assemble_python_sections(
     replaces_directive: str | None,
     comment_spans: dict[int, list[tuple[int, int]]],
 ) -> tuple[str, str | None]:
-    """Assemble canonical Python migration sections using ``librt.strings.StringWriter`` when available."""
-    use_writer = _HAS_LIBRT_STRINGS
-    up_writer = StringWriter() if use_writer else None
-    down_writer = StringWriter() if use_writer else None
+    """Assemble canonical Python migration sections."""
     up_lines: list[str] = []
     down_out: list[str] = []
-    has_up = False
-    has_down = False
     if replaces_directive is not None:
-        if up_writer is not None:
-            up_writer.write(replaces_directive)
-        else:
-            up_lines.append(replaces_directive)
-        has_up = True
+        up_lines.append(replaces_directive)
 
     for lineno, raw_line in enumerate(raw_lines, start=1):
         if lineno in docstring_lines:
@@ -421,24 +401,10 @@ def _assemble_python_sections(
         if not cleaned:
             continue
         if lineno in down_lines:
-            if down_writer is not None:
-                if has_down:
-                    down_writer.write("\n")
-                down_writer.write(cleaned)
-            else:
-                down_out.append(cleaned)
-            has_down = True
+            down_out.append(cleaned)
         else:
-            if up_writer is not None:
-                if has_up:
-                    up_writer.write("\n")
-                up_writer.write(cleaned)
-            else:
-                up_lines.append(cleaned)
-            has_up = True
+            up_lines.append(cleaned)
 
-    if up_writer is not None and down_writer is not None:
-        return up_writer.getvalue(), down_writer.getvalue() if has_down else None
     return "\n".join(up_lines), "\n".join(down_out) if down_out else None
 
 

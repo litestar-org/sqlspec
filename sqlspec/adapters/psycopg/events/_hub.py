@@ -16,8 +16,6 @@ import threading
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
-from mypy_extensions import mypyc_attr
-
 from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgSQL
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
@@ -305,7 +303,6 @@ class PsycopgAsyncListenerHub:
         record_listener_queue_depth(self._config, list(self._queues.values()))
 
 
-@mypyc_attr(native_class=False)
 class PsycopgSyncListenerHub:
     """Sync psycopg persistent listener hub backed by a single worker thread.
 

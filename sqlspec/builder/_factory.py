@@ -1311,7 +1311,7 @@ class SQLFactory:
         return StringExpression(exp.Length(this=col_expr))
 
     @staticmethod
-    def round(column: ColumnLike, decimals: int = 0) -> MathExpression:
+    def round(column: ColumnLike, decimals: object = 0) -> MathExpression:
         """Create a ROUND expression.
 
         Args:
@@ -1577,7 +1577,7 @@ class SQLFactory:
     def lag(
         self,
         column: ColumnLike,
-        offset: int = 1,
+        offset: object = 1,
         default: Any = None,
         partition_by: str | list[str] | exp.Expr | None = None,
         order_by: "OrderBySpec | None" = None,
@@ -1606,7 +1606,7 @@ class SQLFactory:
     def lead(
         self,
         column: ColumnLike,
-        offset: int = 1,
+        offset: object = 1,
         default: Any = None,
         partition_by: str | list[str] | exp.Expr | None = None,
         order_by: "OrderBySpec | None" = None,

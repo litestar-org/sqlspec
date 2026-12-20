@@ -371,6 +371,10 @@ class OperationProfile:
             f"is_read_only={self.is_read_only!r})"
         )
 
+    def __reduce__(self) -> "tuple[type[OperationProfile], tuple[bool, bool, bool]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (OperationProfile, (self.returns_rows, self.modifies_rows, self.is_read_only))
+
     @classmethod
     def empty(cls) -> "OperationProfile":
         return _EMPTY_OPERATION_PROFILE
@@ -483,6 +487,25 @@ class CompiledSQL:
             f"CompiledSQL(sql={self.compiled_sql!r}, "
             f"params={self.execution_parameters!r}, "
             f"type={self.operation_type!r})"
+        )
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (
+            CompiledSQL,
+            (
+                self.compiled_sql,
+                self.execution_parameters,
+                self.operation_type,
+                self.expression,
+                self.parameter_style,
+                self.supports_many,
+                self.parameter_casts,
+                self.parameter_profile,
+                self.operation_profile,
+                self.input_named_parameters,
+                self.applied_wrap_types,
+            ),
         )
 
 

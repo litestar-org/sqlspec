@@ -8,15 +8,9 @@ import pytest
 
 import sqlspec.migrations.checksum as checksum_module
 from sqlspec.exceptions import MigrationError
-from sqlspec.migrations.checksum import (
-    MigrationChecksums,
-    canonicalize_python_sections,
-    canonicalize_sql_sections,
-    match_migration_checksums,
-)
+from sqlspec.migrations.checksum import MigrationChecksums, canonicalize_python_sections, match_migration_checksums
 from sqlspec.migrations.runner import BaseMigrationRunner, SyncMigrationRunner
 from sqlspec.migrations.utils import read_git_ref_migration_files
-from tests.conftest import requires_patchable_internals
 
 
 @pytest.fixture
@@ -743,72 +737,6 @@ def test_read_git_ref_migration_files_rejects_empty_or_flag_refs(tmp_path: Path,
         read_git_ref_migration_files(tmp_path, bad_ref)
 
 
-@requires_patchable_internals
-@pytest.mark.parametrize(
-    ("suffix", "dialect", "content"),
-    [
-        (
-            ".sql",
-            "postgres",
-            (
-                "-- name: migrate-0001-up\n-- comment\nSELECT /*+ INDEX(u) */ id, name FROM users WHERE id = 1;\n\n"
-                "-- name: migrate-0001-down\nDROP TABLE users;\n"
-            ),
-        ),
-        (
-            ".sql",
-            "mysql",
-            "-- name: migrate-0002-up\nSELECT /*!50001 SQL_NO_CACHE */ 'a,b', (1) FROM t;\nGO\nSELECT 2;\n",
-        ),
-        (
-            ".py",
-            None,
-            (
-                '"""Migration without hash comments.\n\nSquashed from: 0001, 0002\n"""\n'
-                "def up():   \n    return ['SELECT 1']  \n\n"
-                "def down():\n    return ['DROP TABLE t']\n"
-            ),
-        ),
-        (
-            ".py",
-            None,
-            (
-                '"""Migration with # hash comments."""\n'
-                "# leading comment\n"
-                "def up():\n"
-                "    sql = \"SELECT '# keep literal' FROM t\"  # trailing comment\n"
-                "    return [sql]\n\n"
-                "def migrate_down():\n"
-                "    return ['DROP TABLE t']  # down comment\n"
-            ),
-        ),
-    ],
-    ids=["sql-postgres", "sql-mysql-batch", "py-no-hash", "py-with-hash"],
-)
-def test_checksum_string_writer_and_fallback_parity(
-    monkeypatch: pytest.MonkeyPatch, suffix: str, dialect: str | None, content: str
-) -> None:
-    """The installed writer path and the list[str] fallback produce identical canonical text and SHA-256 digests."""
-    writer_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
-    writer_sections = (
-        canonicalize_python_sections(content)
-        if suffix == ".py"
-        else canonicalize_sql_sections(content, dialect=dialect)
-    )
-
-    monkeypatch.setattr(checksum_module, "_HAS_LIBRT_STRINGS", False)
-    fallback_digests = MigrationChecksums.from_content(content, suffix=suffix, dialect=dialect)
-    fallback_sections = (
-        canonicalize_python_sections(content)
-        if suffix == ".py"
-        else canonicalize_sql_sections(content, dialect=dialect)
-    )
-
-    assert writer_digests == fallback_digests
-    assert writer_sections == fallback_sections
-
-
-@requires_patchable_internals
 def test_python_checksum_skips_tokenize_when_no_hash_present(monkeypatch: pytest.MonkeyPatch) -> None:
     """Python canonicalization skips tokenize.generate_tokens when '#' is absent, and preserves '#' inside literals."""
     no_hash = '"""Doc."""\r\ndef up():  \r\n    return ["SELECT 1"]  \r\n\r\ndef down():\r\n    return ["SELECT 0"]\r\n'

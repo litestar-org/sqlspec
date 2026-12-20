@@ -181,6 +181,10 @@ class ExplainOptions:
         """Hash computation."""
         return hash(self._key())
 
+    def __reduce__(self) -> "tuple[type[ExplainOptions], tuple[Any, ...]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (ExplainOptions, self._key())
+
     def copy(
         self,
         analyze: "bool | None" = None,

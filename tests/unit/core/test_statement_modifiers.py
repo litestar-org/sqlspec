@@ -39,7 +39,7 @@ from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMet
 from sqlspec.exceptions import SQLParsingError, SQLSpecError
 from sqlspec.typing import Empty
 from sqlspec.utils.correlation import CorrelationExtractor
-from tests.conftest import is_compiled, requires_interpreted, requires_patchable_internals
+from tests.conftest import is_compiled, requires_patchable_internals
 
 DEFAULT_PARAMETER_CONFIG = ParameterStyleConfig(
     default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
@@ -119,7 +119,6 @@ def test_sql_immutable_after_creation() -> None:
     assert stmt.statement_config is original_config
 
 
-@requires_interpreted
 def test_sql_processing_state_stability() -> None:
     """Test SQL processing state remains stable after first access."""
     stmt = SQL("SELECT * FROM users")
@@ -530,7 +529,6 @@ def test_statement_config_equality_checks_all_parameter_config_fields() -> None:
     assert cfg1 != cfg2
 
 
-@requires_interpreted
 def test_shared_expression_skips_ast_copy_on_cache_hit_and_rebind() -> None:
     """Warm compiler cache hits and parameter rebinds must not deep-copy the sqlglot AST."""
     reset_statement_pipeline_cache()

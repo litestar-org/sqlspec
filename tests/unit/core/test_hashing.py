@@ -36,7 +36,7 @@ from sqlspec.core.hashing import (
     _expression_cache_fingerprint,
     _hash_value,
 )
-from tests.conftest import requires_interpreted_sqlglot, requires_patchable_internals
+from tests.conftest import requires_interpreted_sqlglot
 
 
 def test_hash_expression_none() -> None:
@@ -658,7 +658,6 @@ def test_expression_fingerprint_is_128_bit() -> None:
     assert len(key.removeprefix("opt:")) == 32
 
 
-@requires_patchable_internals
 def test_expression_fingerprint_depends_on_sql_text(monkeypatch: pytest.MonkeyPatch) -> None:
     """Statements with a colliding structural hash still receive different cache keys."""
     monkeypatch.setattr("sqlspec.core.hashing.hash_expression", lambda *_args, **_kwargs: "constant")
@@ -746,7 +745,6 @@ def test_expression_cache_fingerprint_bytes_writer_matches_chunks(case: str) -> 
     assert len(digest) == 32
 
 
-@requires_patchable_internals
 def test_expression_cache_fingerprint_fallback_flag_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Disabling librt falls back to list[bytes] and produces the exact same fingerprint."""
     expr, param_sig, dialect, schema, settings = _build_parity_case("complex_ordered_comments")
@@ -762,7 +760,6 @@ def test_expression_cache_fingerprint_fallback_flag_parity(monkeypatch: pytest.M
     assert fallback_digest == default_digest
 
 
-@requires_patchable_internals
 def test_expression_cache_fingerprint_runs_single_blake2b_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """_expression_cache_fingerprint performs a single blake2b digest over streamed AST and metadata bytes."""
     real_blake2b = hashlib.blake2b
@@ -1021,7 +1018,6 @@ def test_expression_cache_fingerprint_small_int_boundaries() -> None:
             assert _build_fingerprint_bytes_writer(expr, (), None, None, None) == chunks
 
 
-@requires_patchable_internals
 def test_hashing_header_caches_copy_on_write_and_thread_safe() -> None:
     """Module header caches use copy-on-write locking so snapshots are never mutated in place."""
     orig_arg_keys = hashing_module._ARG_KEY_CACHE

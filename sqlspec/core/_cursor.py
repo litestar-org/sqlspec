@@ -84,6 +84,9 @@ class DecodedCursor:
         self.values: Final[tuple[Any, ...]] = values
         self.backward: Final[bool] = backward
 
+    def __reduce__(self) -> "tuple[type[DecodedCursor], tuple[tuple[Any, ...], bool]]":
+        return (DecodedCursor, (self.values, self.backward))
+
 
 _ENCODERS: dict[type, tuple[str, Callable[[Any], str]]] = {
     float: ("f", repr),

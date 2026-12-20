@@ -154,7 +154,6 @@ def test_fingerprint_distinguishes_type_coercion_map_callables() -> None:
     assert registry._fingerprint_config(config_a) != registry._fingerprint_config(config_b)
 
 
-@requires_patchable_internals
 def test_pipeline_collision_fallback_isolates_configs_and_transformers() -> None:
     """Identical pipeline fingerprints with unequal configs or transformer identities must not cross-wire."""
     registry = StatementPipelineRegistry()
@@ -518,7 +517,6 @@ def test_compiled_cache_disabled_zeroes_pipeline_caches() -> None:
     assert entry["misses"] == 0
 
 
-@requires_patchable_internals
 def test_get_default_config_freezes_before_publish_under_concurrency() -> None:
     """Concurrent get_default_config() callers always observe the same frozen singleton."""
     import sqlspec.core.statement as statement_module

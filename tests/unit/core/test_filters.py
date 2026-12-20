@@ -1806,7 +1806,6 @@ def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_se
     assert plain_batched.named_parameters == sequential.named_parameters
 
 
-@requires_interpreted
 def test_public_query_builder_and_sqlite_driver_five_filter_chain_clones_once() -> None:
     """QueryBuilder.apply_filters and SqliteDriver prepare_statement clone the AST at most once without mutating base state."""
     from sqlspec.core._pipeline import reset_statement_pipeline_cache

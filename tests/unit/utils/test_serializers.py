@@ -701,7 +701,6 @@ def test_schema_serializer_cache_is_cow_partial_eviction_bounded(monkeypatch: py
     assert fifth.dump_one(_Item4(id=4)) == {"id": 4}
 
 
-@requires_patchable_internals
 def test_get_collection_serializer_hit_takes_zero_locks_when_metrics_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Warm get_collection_serializer hits must not acquire _SERIALIZER_LOCK when metrics are disabled."""
     from sqlspec.utils.serializers import _schema as schema_module
@@ -1491,7 +1490,6 @@ def test_msgspec_serializer_decimal_subclass_encoder_precedence(
     assert encoded == {"exact": expected_exact, "money": "USD 9.99", "sub": "USD 4.25"}
 
 
-@requires_patchable_internals
 def test_msgspec_serializer_encode_lines_logs_fallback_once_per_instance(caplog: pytest.LogCaptureFixture) -> None:
     """MsgspecSerializer.encode_jsonl emits at most one fallback log per serializer instance."""
     import logging

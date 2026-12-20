@@ -365,6 +365,16 @@ def run_smoke(
                     result["skip_reason"] = f"optional dependency missing: {optional_dependency}"
             else:
                 result["error"] = f"{type(exc).__name__}: {exc}"
+        except OSError as exc:
+            optional_dependency = entry.optional_dependency
+            if _optional_dependency_failed_native_load(optional_dependency, required):
+                if require_compiled and entry.require_compiled and not _has_compiled_module_file(entry.module):
+                    result["error"] = "compiled extension is missing from the installed package"
+                else:
+                    result["skipped"] = True
+                    result["skip_reason"] = f"optional native library unavailable: {optional_dependency}"
+            else:
+                result["error"] = f"{type(exc).__name__}: {exc}"
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
         results.append(result)
@@ -519,6 +529,19 @@ def _is_required_sdk(dependency: str | None, required: Sequence[str]) -> bool:
     if not dependency:
         return False
     return any(sdk == dependency or sdk.startswith(f"{dependency}.") for sdk in required)
+
+
+def _optional_dependency_failed_native_load(dependency: str | None, required: Sequence[str]) -> bool:
+    """Return True when an optional third-party SDK itself fails native shared-library loading."""
+    if not dependency or _is_required_sdk(dependency, required):
+        return False
+    try:
+        importlib.import_module(dependency)
+    except OSError:
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def _is_missing_optional_dependency(missing_name: str, optional_dependency: str | None) -> bool:
@@ -1680,6 +1703,12 @@ def _discover_adapter_config_classes(
                 raise
             skipped.append(f"{module_name}: optional dependency missing: {exc.name}")
             continue
+        except OSError:
+            adapter_name = config_path.parent.name
+            if skipped is None or not _optional_dependency_failed_native_load(adapter_name, required_sdks):
+                raise
+            skipped.append(f"{module_name}: optional native library unavailable: {adapter_name}")
+            continue
         discovered.extend(
             (f"{module_name}.{candidate.__name__}", candidate)
             for candidate in vars(module).values()
@@ -1787,6 +1816,11 @@ def _check_adapter_driver_construction(
                 ):
                     raise
                 skipped.append(f"{entry.module}: optional dependency missing: {optional_dependency}")
+                continue
+            except OSError:
+                if not _optional_dependency_failed_native_load(entry.optional_dependency, required_sdks):
+                    raise
+                skipped.append(f"{entry.module}: optional native library unavailable: {entry.optional_dependency}")
                 continue
             compiled = compiled and is_compiled_module(module)
             failures.extend(_adapter_driver_construction_failures(module, driver_bases))

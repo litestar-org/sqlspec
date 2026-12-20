@@ -92,6 +92,10 @@ class BuiltQuery:
     def __hash__(self) -> int:
         return hash((self.sql, frozenset(self.parameters.items()), self.dialect))
 
+    def __reduce__(self) -> "tuple[type[BuiltQuery], tuple[str, dict[str, Any], DialectType | None]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (BuiltQuery, (self.sql, self.parameters, self.dialect))
+
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class QueryBuilder:

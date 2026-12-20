@@ -732,7 +732,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._like_table = source_table
         return self
 
-    def tablespace(self, name: str) -> "Self":
+    def tablespace(self, name: object) -> "Self":
         """Set tablespace for the table."""
         self._tablespace = _validate_clause_identifier(name, label="tablespace")
         return self
@@ -893,7 +893,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._constraints.append(constraint)
         return self
 
-    def engine(self, engine_name: str) -> "Self":
+    def engine(self, engine_name: object) -> "Self":
         """Set storage engine (MySQL/MariaDB)."""
         self._table_options["engine"] = _validate_clause_identifier(engine_name, label="table engine")
         return self
@@ -913,7 +913,7 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
         self._table_options["comment"] = comment_text
         return self
 
-    def with_option(self, key: str, value: "Any") -> "Self":
+    def with_option(self, key: object, value: "Any") -> "Self":
         """Add custom table option."""
         self._table_options[_validate_clause_identifier(key, label="table option key")] = value
         return self
@@ -1635,7 +1635,7 @@ class CreateIndex(DDLBuilder, _IfNotExistsDDLMixin):
         self._unique = True
         return self
 
-    def using(self, method: str) -> Self:
+    def using(self, method: object) -> Self:
         self._using = _validate_clause_identifier(method, label="index method")
         return self
 
@@ -2156,15 +2156,15 @@ class CreateMaterializedView(DDLBuilder, _IfNotExistsDDLMixin):
         self._refresh_mode = mode
         return self
 
-    def storage_parameter(self, key: str, value: Any) -> Self:
+    def storage_parameter(self, key: object, value: Any) -> Self:
         self._storage_parameters[_validate_clause_identifier(key, label="storage parameter key")] = value
         return self
 
-    def tablespace(self, name: str) -> Self:
+    def tablespace(self, name: object) -> Self:
         self._tablespace = _validate_clause_identifier(name, label="tablespace")
         return self
 
-    def using_index(self, index_name: str) -> Self:
+    def using_index(self, index_name: object) -> Self:
         self._using_index = _validate_clause_identifier(index_name, label="index name")
         return self
 
@@ -2722,12 +2722,12 @@ class CreateSequence(DDLBuilder):
         sequence_name: str,
         schema: "str | None" = None,
         if_not_exists: bool = False,
-        start_with: "int | None" = None,
-        increment_by: "int | None" = None,
-        min_value: "int | None" = None,
-        max_value: "int | None" = None,
+        start_with: object = None,
+        increment_by: object = None,
+        min_value: object = None,
+        max_value: object = None,
         cycle: bool = False,
-        cache: "int | None" = None,
+        cache: object = None,
         dialect: "DialectType" = None,
     ) -> None:
         super().__init__(dialect=dialect)
@@ -2758,22 +2758,22 @@ class CreateSequence(DDLBuilder):
         self._if_not_exists = True
         return self
 
-    def start_with(self, value: int) -> Self:
+    def start_with(self, value: object) -> Self:
         """Set the START WITH value for the sequence."""
         self._start_with = self._coerce_int_argument(value, name="start_with")
         return self
 
-    def increment_by(self, value: int) -> Self:
+    def increment_by(self, value: object) -> Self:
         """Set the INCREMENT BY value for the sequence."""
         self._increment_by = self._coerce_int_argument(value, name="increment_by")
         return self
 
-    def min_value(self, value: int) -> Self:
+    def min_value(self, value: object) -> Self:
         """Set the MINVALUE for the sequence."""
         self._min_value = self._coerce_int_argument(value, name="min_value")
         return self
 
-    def max_value(self, value: int) -> Self:
+    def max_value(self, value: object) -> Self:
         """Set the MAXVALUE for the sequence."""
         self._max_value = self._coerce_int_argument(value, name="max_value")
         return self
@@ -2788,7 +2788,7 @@ class CreateSequence(DDLBuilder):
         self._cycle = False
         return self
 
-    def cache(self, value: int) -> Self:
+    def cache(self, value: object) -> Self:
         """Set the CACHE size for the sequence."""
         self._cache = self._coerce_int_argument(value, name="cache")
         return self
@@ -4467,7 +4467,12 @@ def _validate_clause_identifier(value: Any, *, label: str) -> str:
     return value
 
 
-_FORBIDDEN_CLAUSE_NODES: Final = (*_FORBIDDEN_STATEMENT_NODES, exp.Select, exp.Subquery, exp.SetOperation)
+_FORBIDDEN_CLAUSE_NODES: Final[tuple[type[exp.Expr], ...]] = (
+    *_FORBIDDEN_STATEMENT_NODES,
+    exp.Select,
+    exp.Subquery,
+    exp.SetOperation,
+)
 
 
 def _check_ddl_expression_nodes(expression: exp.Expr, *, label: str, text: Any) -> exp.Expr:

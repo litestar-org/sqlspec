@@ -27,7 +27,6 @@ DEFAULT_PARAMETER_CONFIG = ParameterStyleConfig(
 )
 
 
-@requires_interpreted
 def test_sql_parameters_property_returns_processed_parameters() -> None:
     """Test SQL.parameters property returns processed parameters."""
     stmt = SQL("SELECT * FROM users WHERE id = ?", 1)
@@ -348,7 +347,6 @@ def test_sql_add_named_parameter_creates_new_instance() -> None:
     assert updated_stmt._named_parameters["id"] == 1
 
 
-@requires_interpreted
 def test_sql_compile_method_compatibility() -> None:
     """Test SQL.compile() method returns same format as old API."""
     stmt = SQL("SELECT * FROM users WHERE id = ?", 1)
@@ -432,7 +430,6 @@ def test_sql_filters_property_compatibility() -> None:
     assert filters is not stmt._filters
 
 
-@requires_interpreted
 def test_sql_validation_errors_property_compatibility() -> None:
     """Test SQL.validation_errors property compatibility."""
     stmt = SQL("SELECT * FROM users")
@@ -602,7 +599,6 @@ def test_sql_empty_and_whitespace() -> None:
     assert whitespace_stmt._raw_sql == "   \n\t   "
 
 
-@requires_interpreted
 def test_sql_invalid_syntax_handling() -> None:
     """Test SQL handles invalid syntax gracefully."""
     invalid_stmt = SQL("INVALID SQL SYNTAX !@#$%")

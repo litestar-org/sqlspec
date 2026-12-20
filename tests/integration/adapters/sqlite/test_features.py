@@ -16,7 +16,6 @@ from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.adapters.sqlite import core as sqlite_core
 from sqlspec.exceptions import SQLBuilderError
 from sqlspec.utils.correlation import CorrelationContext
-from tests.conftest import requires_interpreted
 
 pytestmark = pytest.mark.xdist_group("sqlite")
 
@@ -184,30 +183,25 @@ async def test_without_rowid_insert_never_reuses_stale_lastrowid(
 
 
 async def test_repeated_cached_insert_reuses_rowid_eligibility_lookup(
-    sqlite_family_driver: "SQLiteFamilyDriver", monkeypatch: "pytest.MonkeyPatch"
+    sqlite_family_driver: "SQLiteFamilyDriver",
 ) -> None:
-    rowid_core = aiosqlite_core if isinstance(sqlite_family_driver, AiosqliteDriver) else sqlite_core
-
     prefix = _prefix(sqlite_family_driver)
     table = f"{prefix}_rowid_lookup"
     await _invoke(
         _method(sqlite_family_driver, "execute_script"), f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, value TEXT)"
     )
-    lookup_count = 0
-    original_lookup = rowid_core._target_supports_rowid
-
-    def counted_lookup(connection: object, target: "tuple[str | None, str]") -> bool:
-        nonlocal lookup_count
-        lookup_count += 1
-        return cast("Callable[[object, tuple[str | None, str]], bool]", original_lookup)(connection, target)
-
-    monkeypatch.setattr(rowid_core, "_target_supports_rowid", counted_lookup)
+    traced: list[str] = []
+    await _invoke(sqlite_family_driver.connection.set_trace_callback, traced.append)
     statement = f"INSERT INTO {table} (value) VALUES (?)"
-    first = await _invoke(_method(sqlite_family_driver, "execute"), statement, ("first",))
-    second = await _invoke(_method(sqlite_family_driver, "execute"), statement, ("second",))
+    try:
+        first = await _invoke(_method(sqlite_family_driver, "execute"), statement, ("first",))
+        second = await _invoke(_method(sqlite_family_driver, "execute"), statement, ("second",))
+    finally:
+        await _invoke(sqlite_family_driver.connection.set_trace_callback, None)
+    probes = [sql_text for sql_text in traced if "table_list" in sql_text.lower()]
     assert isinstance(first.last_inserted_id, int)
     assert isinstance(second.last_inserted_id, int)
-    assert lookup_count == 1
+    assert len(probes) == 1
 
 
 @pytest.mark.parametrize("adapter", ["sqlite", "aiosqlite"], ids=["sync", "async"])
@@ -309,7 +303,6 @@ async def test_native_data_types(sqlite_family_driver: "SQLiteFamilyDriver") -> 
     ]
 
 
-@requires_interpreted
 async def test_statement_stack_continue_on_error(sqlite_family_driver: "SQLiteFamilyDriver") -> None:
     prefix = _prefix(sqlite_family_driver)
     await _invoke(_method(sqlite_family_driver, "execute"), "DELETE FROM test_table")

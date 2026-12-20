@@ -313,7 +313,7 @@ class PortalProvider:
         func: "Callable[..., Coroutine[Any, Any, _R]]",
         args: "tuple[Any, ...]",
         kwargs: "dict[str, Any]",
-        timeout: float = DEFAULT_PORTAL_TIMEOUT,
+        timeout: object = DEFAULT_PORTAL_TIMEOUT,
     ) -> _R:
         """Dispatch an async callable with explicit args/kwargs via a single Future."""
         validated_timeout = _validate_timeout(timeout)
@@ -528,7 +528,7 @@ class Portal:
         func: "Callable[..., Coroutine[Any, Any, _R]]",
         args: "tuple[Any, ...]",
         kwargs: "dict[str, Any]",
-        timeout: float = DEFAULT_PORTAL_TIMEOUT,
+        timeout: object = DEFAULT_PORTAL_TIMEOUT,
     ) -> _R:
         """Delegate direct args/kwargs dispatch to the backing PortalProvider."""
         return self._provider._call_with_args(func, args, kwargs, timeout=timeout)

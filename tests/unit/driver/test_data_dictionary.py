@@ -35,9 +35,6 @@ from sqlspec.data_dictionary.dialects.bigquery import BigQueryMetadataScope, Big
 from sqlspec.data_dictionary.dialects.bigquery import dictionary as bigquery_data_dictionary_module
 from sqlspec.data_dictionary.dialects.postgres import PostgresAsyncDataDictionary, PostgresSyncDataDictionary
 from sqlspec.driver import SyncDriverAdapterBase
-from tests.conftest import requires_interpreted
-
-pytestmark = requires_interpreted
 
 
 def test_version_info_creation() -> None:

@@ -394,7 +394,8 @@ class CockroachPsycopgSyncDriver(PsycopgSyncDriver):
             except Exception as exc:
                 try:
                     self.rollback()
-                except Exception:
+                except Exception as rollback_exc:
+                    exc.__context__ = rollback_exc
                     raise exc
                 if not is_retryable_error(exc) or attempt >= self._retry_config.max_retries:
                     raise
@@ -733,7 +734,8 @@ class CockroachPsycopgAsyncDriver(PsycopgAsyncDriver):
                 return result
             try:
                 await self.rollback()
-            except Exception:
+            except Exception as rollback_exc:
+                tx_error.__context__ = rollback_exc
                 raise tx_error
             if not is_retryable_error(tx_error) or attempt >= self._retry_config.max_retries:
                 raise tx_error

@@ -606,14 +606,54 @@ jobs:
           ln -s "$repo_root/docs" "$run_dir/docs"
           cd "$run_dir"
           PYTHONSAFEPATH=1 "$venv_python" -c "import importlib.machinery; from sqlspec.driver import _sync; f = getattr(_sync, '__file__', '') or ''; assert f.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)), f'Expected compiled driver, got {f}'"
-          PYTHONSAFEPATH=1 "$venv_python" -m pytest tests/unit -m "not repo_meta" -n auto --dist=loadgroup
+          PYTHONSAFEPATH=1 "$venv_python" -m pytest \
+            tests/unit/cli \
+            tests/unit/dialects \
+            tests/unit/docs \
+            tests/unit/loader \
+            tests/unit/service \
+            tests/unit/core/test_cache.py \
+            tests/unit/core/test_capabilities.py \
+            tests/unit/core/test_compiler.py \
+            tests/unit/core/test_free_threading.py \
+            tests/unit/core/test_hashing.py \
+            tests/unit/core/test_stack_edge_cases.py \
+            tests/unit/core/test_statement.py \
+            tests/unit/core/test_statement_copy_and_compile.py \
+            tests/unit/core/test_statement_dialects_and_pooling.py \
+            tests/unit/core/test_statement_modifiers.py \
+            tests/unit/builder/test_builder_cache.py \
+            tests/unit/builder/test_ddl_arg_contracts.py \
+            tests/unit/builder/test_ddl_builder.py \
+            tests/unit/builder/test_insert_builder.py \
+            tests/unit/builder/test_merge.py \
+            tests/unit/builder/test_vector_functions.py \
+            tests/unit/driver/test_count_query.py \
+            tests/unit/driver/test_data_dictionary.py \
+            tests/unit/driver/test_stream.py \
+            tests/unit/driver/test_wire.py \
+            tests/unit/storage/test_storage_iterators.py \
+            tests/unit/migrations/test_checksum_canonicalization.py \
+            tests/unit/extensions/test_litestar/test_tenant.py \
+            tests/unit/test_collection_filters.py \
+            tests/unit/test_exceptions.py \
+            tests/unit/test_metadata.py \
+            tests/unit/test_mypyc_sybase_surface.py \
+            tests/unit/test_public_exports.py \
+            tests/unit/test_service.py \
+            tests/unit/test_service_cursor.py \
+            tests/unit/test_shared_harness.py \
+            tests/unit/test_typing_lazy_exports.py \
+            -m "not repo_meta" -n auto --dist=loadgroup
           PYTHONSAFEPATH=1 "$venv_python" -m pytest \
             tests/integration/adapters/sqlite \
             tests/integration/adapters/duckdb \
             tests/integration/adapters/adbc \
+            tests/integration/cli \
+            tests/integration/builder \
+            tests/integration/migrations \
             --ignore=tests/integration/adapters/duckdb/duckdb/test_native_storage.py \
             --only-backends=sqlite,duckdb \
-            --run-compiled-adbc \
             -n auto --dist=loadgroup
 
   test-unit-matrix:

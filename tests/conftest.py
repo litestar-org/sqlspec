@@ -166,7 +166,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-compiled-adbc",
         action="store_true",
         default=False,
-        help="Enable targeted ADBC validation against an installed compiled wheel; explicit interpreted-only skips remain active.",
+        help="Deprecated no-op flag retained for CLI compatibility; ADBC tests now run against compiled wheels by default.",
     )
 
 
@@ -207,14 +207,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 matches_path = path_fragment is not None and path_fragment in item_path
                 if matches_path or item.get_closest_marker(marker_name) is not None:
                     item.add_marker(skip_marker)
-
-    if not is_compiled() or config.getoption("--run-compiled-adbc", default=False):
-        return
-
-    skip_adbc = pytest.mark.skip(reason="Skip ADBC tests when running against mypyc-compiled modules.")
-    for item in items:
-        if item.get_closest_marker("adbc") is not None:
-            item.add_marker(skip_adbc)
 
 
 def _find_active_runner(node: "Node") -> asyncio.Runner | None:

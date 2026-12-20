@@ -508,7 +508,6 @@ def test_lifecycle_spans_emit_even_without_hooks() -> None:
     assert "sqlspec.lifecycle.connection.destroy" in span_names
 
 
-@requires_interpreted
 def test_driver_dispatch_records_query_span() -> None:
     """Driver dispatch should start and finish query spans."""
 
@@ -682,7 +681,6 @@ def test_telemetry_snapshot_includes_loader_metrics(tmp_path: "Path") -> None:
     assert snapshot["SQLFileLoader.loader.files.loaded"] >= 1
 
 
-@requires_interpreted
 def test_disabled_runtime_avoids_lifecycle_counters() -> None:
     """Drivers should skip lifecycle hooks entirely when none are registered."""
 
@@ -697,7 +695,6 @@ def test_disabled_runtime_avoids_lifecycle_counters() -> None:
     assert all(value == 0 for value in snapshot.values())
 
 
-@requires_interpreted
 def test_runtime_with_lifecycle_hooks_records_counters() -> None:
     """Lifecycle counters should increment when hooks are configured."""
 
@@ -1133,7 +1130,6 @@ class _StubAdbcConnection:
         return {}
 
 
-@requires_interpreted
 def test_adbc_shared_observability_runtime_isolates_db_system_across_sessions() -> None:
     """Shared ObservabilityRuntime across ADBC dialects emits per-session db_system without sticky state."""
     trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")

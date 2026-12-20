@@ -1211,7 +1211,6 @@ def test_compiler_cache_isolates_expression_mutations(basic_statement_config: "S
     assert res2.expression.args.get("where") is None
 
 
-@requires_interpreted
 def test_shared_expression_skips_ast_copy_on_compiler_and_parse_cache_hits(
     basic_statement_config: "StatementConfig",
 ) -> None:
@@ -1243,7 +1242,6 @@ def test_shared_expression_skips_ast_copy_on_compiler_and_parse_cache_hits(
         assert copy_calls == 0
 
 
-@requires_interpreted
 def test_cold_compile_walks_ast_once_and_copies_once_without_transformers(
     postgres_statement_config: "StatementConfig",
 ) -> None:
@@ -1273,7 +1271,6 @@ def test_cold_compile_walks_ast_once_and_copies_once_without_transformers(
     assert copy_calls == 1
 
 
-@requires_interpreted
 def test_dynamic_sqlcommenter_skips_expression_copy_on_hits() -> None:
     """Dynamic SQLCommenter appends comments without copying the cached AST."""
     config = StatementConfig(
@@ -1304,7 +1301,6 @@ def test_parameter_casts_assigns_distinct_positions_for_multiple_qmark() -> None
     assert SQLProcessor._parameter_casts(expression) == {2: "INT"}
 
 
-@requires_interpreted
 def test_expression_override_skips_reparse_on_placeholder_conversion(
     basic_statement_config: "StatementConfig", postgres_statement_config: "StatementConfig"
 ) -> None:
@@ -1421,7 +1417,8 @@ def test_statement_nesting_overflow_raises_parsing_error(basic_statement_config:
 def test_compiler_processed_state_contract_and_pickle() -> None:
     assert "ProcessedState" in compiler_module.__all__
     assert "PROCESSED_STATE_SLOTS" in compiler_module.__all__
-    assert ProcessedState.__slots__ == PROCESSED_STATE_SLOTS
+    if hasattr(ProcessedState, "__slots__"):
+        assert ProcessedState.__slots__ == PROCESSED_STATE_SLOTS
 
     shared_expr = sqlglot.parse_one("SELECT id FROM users WHERE id = 1")
     state = ProcessedState(
@@ -1615,7 +1612,6 @@ def test_exact_lru_eviction_order_in_compiled_and_parse_caches(basic_statement_c
     assert SQLProcessor._make_parse_cache_key("SELECT 4", parse_dialect) in parse_processor._parse_cache
 
 
-@requires_interpreted
 def test_compile_to_state_skips_compiled_sql_allocation_on_warm_hits(basic_statement_config: "StatementConfig") -> None:
     processor = SQLProcessor(basic_statement_config, max_cache_size=4)
     processor.compile_to_state("SELECT id FROM users WHERE id = ?", [1])
@@ -1727,7 +1723,6 @@ def test_cast_guard_and_operation_profile_flags(
     assert result.operation_profile.modifies_rows is expected_modifies_rows
 
 
-@requires_interpreted
 def test_plain_dml_skips_ast_walk_for_casts(postgres_statement_config: "StatementConfig") -> None:
     processor = SQLProcessor(postgres_statement_config)
     with patch.object(SQLProcessor, "_parameter_casts", side_effect=AssertionError("unexpected cast walk")):

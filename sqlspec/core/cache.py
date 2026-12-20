@@ -136,6 +136,10 @@ class CacheKey:
         """String representation of the cache key."""
         return f"CacheKey({self._key_data!r})"
 
+    def __reduce__(self) -> "tuple[type[CacheKey], tuple[tuple[Any, ...]]]":
+        """Reconstruct via the public constructor for pickle and copy compatibility on compiled builds."""
+        return (CacheKey, (self._key_data,))
+
     @property
     def key_data(self) -> "tuple[Any, ...]":
         """Get the key data tuple."""
@@ -297,7 +301,13 @@ class LRUCache:
                 return entry[0]
 
             with self._lock:
-                if cache.get(key) is entry and len(cache) >= self._max_size:
+                current_hit = cache.get(key)
+                if (
+                    current_hit is not None
+                    and current_hit[0] is entry[0]
+                    and current_hit[1] == entry[1]
+                    and len(cache) >= self._max_size
+                ):
                     cache.move_to_end(key)
                 stats.hits += 1
                 stats.total_operations += 1
@@ -321,7 +331,7 @@ class LRUCache:
                 if debug_enabled:
                     log_event = "cache.miss"
                     log_cache_size = len(cache)
-            elif current is entry or (_now() - current[1]) > ttl:
+            elif (current[0] is entry[0] and current[1] == entry[1]) or (_now() - current[1]) > ttl:
                 del cache[key]
                 stats.misses += 1
                 stats.total_operations += 1
@@ -579,13 +589,13 @@ class CacheConfig:
             fragment_cache_size: Maximum expression/parameter/file cache entries.
             optimized_cache_size: Maximum optimized cache entries.
         """
-        self.compiled_cache_enabled: Final[bool] = compiled_cache_enabled
-        self.sql_cache_enabled: Final[bool] = sql_cache_enabled
-        self.fragment_cache_enabled: Final[bool] = fragment_cache_enabled
-        self.optimized_cache_enabled: Final[bool] = optimized_cache_enabled
-        self.sql_cache_size: Final[int] = sql_cache_size
-        self.fragment_cache_size: Final[int] = fragment_cache_size
-        self.optimized_cache_size: Final[int] = optimized_cache_size
+        self.compiled_cache_enabled: bool = compiled_cache_enabled
+        self.sql_cache_enabled: bool = sql_cache_enabled
+        self.fragment_cache_enabled: bool = fragment_cache_enabled
+        self.optimized_cache_enabled: bool = optimized_cache_enabled
+        self.sql_cache_size: int = sql_cache_size
+        self.fragment_cache_size: int = fragment_cache_size
+        self.optimized_cache_size: int = optimized_cache_size
 
 
 def get_cache_config() -> CacheConfig:

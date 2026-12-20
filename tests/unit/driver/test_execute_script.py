@@ -571,7 +571,6 @@ async def test_script_bound_and_unbound_emit_ordinals_and_counts(tmp_path: Path,
         assert "alpha" in sub_events[0].sql
 
 
-@requires_patchable_internals
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
 async def test_driver_happy_path_skips_exception_handler_allocation(

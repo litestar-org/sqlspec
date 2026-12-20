@@ -794,7 +794,6 @@ def test_attrs_live_global_converter_mutations_immediately_trigger_fallback(
         _reset_schema_caches()
 
 
-@requires_patchable_internals
 def test_pydantic_plan_cache_separates_fail_fast_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     """PydanticCodec caches fail-fast and standard plans in separate dicts keyed directly by schema_type."""
     _reset_schema_caches()
@@ -903,7 +902,6 @@ def test_reordered_column_hydration_caches_mapped_plans_and_preserves_defaults()
     assert len(ATTRS_CODEC._mapped_plan_cache_strict) == 0
 
 
-@requires_patchable_internals
 def test_numpy_converter_short_circuits_scalar_leaves_before_ndarray_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Plain scalar primitives short-circuit convert_recursive without invoking ndarray_type."""
     converter = NumpyConverter()

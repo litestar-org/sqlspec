@@ -474,7 +474,6 @@ def _script_config(kind: str, tmp_path: Path) -> Any:
     return AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": database})
 
 
-@requires_interpreted
 @pytest.mark.parametrize("kind", ["sqlite", "aiosqlite", "duckdb", "adbc-sqlite"])
 async def test_script_parameters_bind_per_statement(kind: str, tmp_path: Path) -> None:
     """Embedded adapters bind named script parameters per statement including escaped characters and StrEnum."""
@@ -520,7 +519,6 @@ def _executed_parameters(cursor: MagicMock) -> list[Any]:
     return executed
 
 
-@requires_interpreted
 @pytest.mark.parametrize(("adapter", "class_name"), _SCRIPT_DRIVERS, ids=[name for name, _ in _SCRIPT_DRIVERS])
 def test_script_positional_parameters_slice_by_scanner(adapter: str, class_name: str) -> None:
     """Script positional parameter slicing skips placeholders inside string literals."""
@@ -534,7 +532,6 @@ def test_script_positional_parameters_slice_by_scanner(adapter: str, class_name:
     assert _executed_parameters(cursor) == [(1,), (2,)]
 
 
-@requires_interpreted
 @pytest.mark.parametrize(
     ("adapter", "class_name"),
     [

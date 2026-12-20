@@ -424,7 +424,6 @@ def test_sql_compile_direct_fast_path_matches_pipeline_and_invalidates_on_reset(
     assert config._cached_processor is not first_processor
 
 
-@requires_interpreted
 def test_sql_compile_non_pooled_skips_processed_state_pool() -> None:
     """Non-pooled SQL.compile() constructs ProcessedState directly without touching the state pool."""
     reset_statement_pipeline_cache()
@@ -538,7 +537,6 @@ def test_create_cached_direct_unpooled_preserves_sql_pool_and_initializes_all_sl
     pool.release(pooled_stmt)
 
 
-@requires_interpreted
 def test_create_cached_direct_unpooled_skips_pool_acquire() -> None:
     """Unpooled _create_cached_direct never invokes get_sql_pool."""
     config = StatementConfig(dialect="sqlite", parameter_config=DEFAULT_PARAMETER_CONFIG)
@@ -550,7 +548,6 @@ def test_create_cached_direct_unpooled_skips_pool_acquire() -> None:
     assert stmt.compile() == ("SELECT 1", [])
 
 
-@requires_interpreted
 def test_sql_apply_filters_five_filter_chain_clones_once_and_isolates_state() -> None:
     """Applying five filters clones the AST at most once and never mutates source SQL or caches."""
     from datetime import datetime

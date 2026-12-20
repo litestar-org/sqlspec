@@ -20,10 +20,6 @@ from sqlspec.driver import (
     SyncDataDictionaryBase,
     SyncDriverAdapterBase,
 )
-from tests.conftest import requires_interpreted
-
-pytestmark = requires_interpreted
-
 
 if TYPE_CHECKING:
     _NoPoolSyncConfigBase = NoPoolSyncConfig[Any, "_DummyDriver"]

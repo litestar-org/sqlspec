@@ -48,7 +48,7 @@ class PruneReport(TypedDict):
     """Target ADK persistence table name that was pruned."""
 
 
-async def prune_sessions(target: Any, *, idle_days: int = 30, app_name: str | None = None) -> PruneReport:
+async def prune_sessions(target: Any, *, idle_days: object = 30, app_name: str | None = None) -> PruneReport:
     """Prune sessions that have been idle longer than specified days.
 
     Args:
@@ -73,7 +73,7 @@ async def prune_sessions(target: Any, *, idle_days: int = 30, app_name: str | No
     return PruneReport(deleted_count=deleted, elapsed_ms=elapsed_ms, table=str(table_name))
 
 
-async def prune_events(target: Any, *, older_than_days: int = 90, app_name: str | None = None) -> PruneReport:
+async def prune_events(target: Any, *, older_than_days: object = 90, app_name: str | None = None) -> PruneReport:
     """Purge event history records older than specified days.
 
     Args:
@@ -101,7 +101,7 @@ async def prune_events(target: Any, *, older_than_days: int = 90, app_name: str 
 async def prune_memory(
     target: Any,
     *,
-    older_than_days: int = 90,
+    older_than_days: object = 90,
     app_name: str | None = None,
     scope: Literal["all", "user", "app"] = "user",
 ) -> PruneReport:
@@ -132,7 +132,7 @@ async def prune_memory(
     return PruneReport(deleted_count=deleted, elapsed_ms=elapsed_ms, table=str(table_name))
 
 
-async def prune_user_state(target: Any, *, idle_days: int = 180, app_name: str | None = None) -> PruneReport:
+async def prune_user_state(target: Any, *, idle_days: object = 180, app_name: str | None = None) -> PruneReport:
     """Prune user state entries that have been inactive longer than specified days.
 
     Args:
@@ -157,7 +157,7 @@ async def prune_user_state(target: Any, *, idle_days: int = 180, app_name: str |
     return PruneReport(deleted_count=deleted, elapsed_ms=elapsed_ms, table=str(table_name))
 
 
-async def prune_artifacts(target: Any, *, older_than_days: int = 90, app_name: str | None = None) -> PruneReport:
+async def prune_artifacts(target: Any, *, older_than_days: object = 90, app_name: str | None = None) -> PruneReport:
     """Prune artifact versions created more than the specified number of days ago.
 
     Metadata rows are deleted first, then the content objects they referenced are

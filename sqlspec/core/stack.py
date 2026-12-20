@@ -39,6 +39,9 @@ class StackOperation:
         self.arguments: Final[tuple[Any, ...]] = arguments if arguments is not None else ()
         self.keyword_arguments: Final[Mapping[str, Any] | None] = keyword_arguments
 
+    def __reduce__(self) -> "tuple[type[StackOperation], tuple[str, Any, tuple[Any, ...], Mapping[str, Any] | None]]":
+        return (StackOperation, (self.method, self.statement, self.arguments, self.keyword_arguments))
+
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -61,6 +64,9 @@ class StatementStack:
 
     def __repr__(self) -> str:
         return f"StatementStack(size={len(self._operations)})"
+
+    def __reduce__(self) -> "tuple[type[StatementStack], tuple[tuple[StackOperation, ...]]]":
+        return (StatementStack, (self._operations,))
 
     @property
     def operations(self) -> "tuple[StackOperation, ...]":
