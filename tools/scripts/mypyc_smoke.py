@@ -143,6 +143,36 @@ class SmokeImport(NamedTuple):
     optional_dependency: str | None = None
 
 
+_ADAPTER_OPTIONAL_DEPENDENCIES: dict[str, str | None] = {
+    "adbc": "adbc_driver_manager",
+    "aiomysql": "aiomysql",
+    "aiosqlite": "aiosqlite",
+    "arrow_odbc": "arrow_odbc",
+    "asyncmy": "asyncmy",
+    "asyncpg": "asyncpg",
+    "bigquery": "google",
+    "cockroach_asyncpg": "asyncpg",
+    "cockroach_psycopg": "psycopg",
+    "databricks": "databricks.sql",
+    "db2": "ibm_db",
+    "duckdb": "duckdb",
+    "mssql_python": "mssql_python",
+    "mysqlconnector": "mysql.connector",
+    "oracledb": "oracledb",
+    "pg8000": "pg8000",
+    "psqlpy": "psqlpy",
+    "psycopg": "psycopg",
+    "pydrda": "drda",
+    "pymssql": "pymssql",
+    "pymysql": "pymysql",
+    "snowflake": "snowflake.connector",
+    "spanner": "google",
+    "sqlanywhere": "sqlanydb",
+    "sqlite": None,
+    "sybase": "pymssql",
+    "teradata": "teradatasql",
+}
+
 SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("oracle_core", "sqlspec.adapters.oracledb.core", "OracleAcquireOptions", True, "oracledb"),
     SmokeImport("oracle_type_converter", "sqlspec.adapters.oracledb.type_converter", None, True, "oracledb"),
@@ -278,35 +308,7 @@ SMOKE_IMPORTS: tuple[SmokeImport, ...] = (
     SmokeImport("driver_session", "sqlspec.driver._session", "SyncDriverSessionContext", True),
     *(
         SmokeImport(f"{adapter}_driver", f"sqlspec.adapters.{adapter}.driver", None, True, dependency)
-        for adapter, dependency in (
-            ("adbc", "adbc_driver_manager"),
-            ("aiomysql", "aiomysql"),
-            ("aiosqlite", "aiosqlite"),
-            ("arrow_odbc", "arrow_odbc"),
-            ("asyncmy", "asyncmy"),
-            ("asyncpg", "asyncpg"),
-            ("bigquery", "google"),
-            ("cockroach_asyncpg", "asyncpg"),
-            ("cockroach_psycopg", "psycopg"),
-            ("databricks", "databricks.sql"),
-            ("db2", "ibm_db"),
-            ("duckdb", "duckdb"),
-            ("mssql_python", "mssql_python"),
-            ("mysqlconnector", "mysql.connector"),
-            ("oracledb", "oracledb"),
-            ("pg8000", "pg8000"),
-            ("psqlpy", "psqlpy"),
-            ("psycopg", "psycopg"),
-            ("pydrda", "drda"),
-            ("pymssql", "pymssql"),
-            ("pymysql", "pymysql"),
-            ("snowflake", "snowflake.connector"),
-            ("spanner", "google"),
-            ("sqlanywhere", "sqlanydb"),
-            ("sqlite", None),
-            ("sybase", "pymssql"),
-            ("teradata", "teradatasql"),
-        )
+        for adapter, dependency in _ADAPTER_OPTIONAL_DEPENDENCIES.items()
     ),
     SmokeImport("migration_runner", "sqlspec.migrations.runner", "SyncMigrationRunner", True),
     SmokeImport("sqlite_type_converter", "sqlspec.adapters.sqlite.type_converter", "register_type_handlers", True),
@@ -1705,9 +1707,14 @@ def _discover_adapter_config_classes(
             continue
         except OSError:
             adapter_name = config_path.parent.name
-            if skipped is None or not _optional_dependency_failed_native_load(adapter_name, required_sdks):
+            optional_dependency = _ADAPTER_OPTIONAL_DEPENDENCIES.get(adapter_name, adapter_name)
+            if (
+                skipped is None
+                or optional_dependency is None
+                or not _optional_dependency_failed_native_load(optional_dependency, required_sdks)
+            ):
                 raise
-            skipped.append(f"{module_name}: optional native library unavailable: {adapter_name}")
+            skipped.append(f"{module_name}: optional native library unavailable: {optional_dependency}")
             continue
         discovered.extend(
             (f"{module_name}.{candidate.__name__}", candidate)
