@@ -3,7 +3,7 @@
 import datetime as dt
 import struct
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -353,12 +353,14 @@ def test_encode_arrow_batch_pg_binary_fast_path_2_nullable_varlen_vectors_and_fa
     jsonb_only_batch = pa.RecordBatch.from_arrays([pa.array([1, 2], type=pa.int32())], names=["j"])
     assert _encode_pg_binary_fast_path_1(jsonb_only_batch, ["j"], frozenset({"j"})) is None
 
-    table_chunked = pa.table({"a": pa.chunked_array([[1, 2], [3]])})
-    fp1_chunked = _encode_pg_binary_fast_path_1(table_chunked, ["a"], frozenset())
+    table_chunked = pa.table([pa.chunked_array([[1, 2], [3]])], names=["a"])
+    fp1_chunked = _encode_pg_binary_fast_path_1(cast("Any", table_chunked), ["a"], frozenset())
     assert fp1_chunked is not None
     assert _decode_pgcopy_rows(fp1_chunked) == [[struct.pack(">q", 1)], [struct.pack(">q", 2)], [struct.pack(">q", 3)]]
 
-    fp2_chunked = _encode_pg_binary_fast_path_2(table_chunked, ["a"], frozenset(), frozenset(), _use_librt=False)
+    fp2_chunked = _encode_pg_binary_fast_path_2(
+        cast("Any", table_chunked), ["a"], frozenset(), frozenset(), _use_librt=False
+    )
     assert fp2_chunked == fp1_chunked
 
 

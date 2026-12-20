@@ -1,6 +1,7 @@
 """Unit tests for sqlspec.core.statement module."""
 
 import logging
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -133,7 +134,7 @@ def test_sql_slots_prevent_new_attributes() -> None:
     """Test SQL __slots__ prevent adding new attributes."""
     stmt = SQL("SELECT * FROM users")
     with pytest.raises(AttributeError):
-        stmt.new_attribute = "test"
+        cast("Any", stmt).new_attribute = "test"
 
 
 def test_sql_hash_immutability() -> None:

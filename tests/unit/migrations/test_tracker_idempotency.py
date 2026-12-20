@@ -31,8 +31,11 @@ from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCom
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
 from sqlspec.observability import ObservabilityConfig, StatementEvent
 
+_ArrowOdbcDriver: type[Any] | None
 try:
-    from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver as _ArrowOdbcDriver
+    from sqlspec.adapters.arrow_odbc.driver import ArrowOdbcDriver as _ImportedArrowOdbcDriver
+
+    _ArrowOdbcDriver = _ImportedArrowOdbcDriver
 except (ImportError, OSError):
     _ArrowOdbcDriver = None
 
@@ -658,15 +661,15 @@ async def test_tracker_schema_output_initializes_console_on_demand(
             if is_async:
                 cfg_async = AiosqliteConfig(connection_config={"database": str(db_path)})
                 try:
-                    async with cfg_async.provide_session() as driver:
-                        await cast("AsyncMigrationTracker", tracker)._migrate_schema_if_needed(driver)
+                    async with cfg_async.provide_session() as async_driver:
+                        await cast("AsyncMigrationTracker", tracker)._migrate_schema_if_needed(async_driver)
                 finally:
                     await cfg_async.close_pool()
             else:
                 cfg_sync = SqliteConfig(connection_config={"database": str(db_path)})
                 try:
-                    with cfg_sync.provide_session() as driver:
-                        cast("SyncMigrationTracker", tracker)._migrate_schema_if_needed(driver)
+                    with cfg_sync.provide_session() as sync_driver:
+                        cast("SyncMigrationTracker", tracker)._migrate_schema_if_needed(sync_driver)
                 finally:
                     cfg_sync.close_pool()
 
@@ -1726,7 +1729,7 @@ async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_pres
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction(
-    tmp_path: Path, is_async: bool
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When step savepoint rollback fails under SQLite outer lock, _hold_migration_lock rolls back the outer tx."""
     db_path = tmp_path / f"unrecovered_{is_async}.db"
@@ -1746,11 +1749,13 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
         )
         cmds_async = AsyncMigrationCommands(cfg_async)
 
-        async def _broken_savepoint_rollback_async(_driver: Any, _savepoint: str, *, schema_active: bool) -> None:
-            _ = schema_active
-            cmds_async.runner._unrecovered_step_drivers.add(id(_driver))
+        async def _broken_savepoint_rollback_async(
+            driver: AsyncDriverAdapterBase, savepoint: str, *, schema_active: bool
+        ) -> None:
+            _ = savepoint, schema_active
+            cmds_async.runner._unrecovered_step_drivers.add(id(driver))
 
-        cmds_async.runner._recover_failed_savepoint = _broken_savepoint_rollback_async
+        monkeypatch.setattr(cmds_async.runner, "_recover_failed_savepoint", _broken_savepoint_rollback_async)
         try:
             with pytest.raises(MigrationError):
                 await cmds_async.upgrade(echo=False)
@@ -1767,11 +1772,13 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
         )
         cmds_sync = SyncMigrationCommands(cfg_sync)
 
-        def _broken_savepoint_rollback_sync(_driver: Any, _savepoint: str, *, schema_active: bool) -> None:
-            _ = schema_active
-            cmds_sync.runner._unrecovered_step_drivers.add(id(_driver))
+        def _broken_savepoint_rollback_sync(
+            driver: SyncDriverAdapterBase, savepoint: str, *, schema_active: bool
+        ) -> None:
+            _ = savepoint, schema_active
+            cmds_sync.runner._unrecovered_step_drivers.add(id(driver))
 
-        cmds_sync.runner._recover_failed_savepoint = _broken_savepoint_rollback_sync
+        monkeypatch.setattr(cmds_sync.runner, "_recover_failed_savepoint", _broken_savepoint_rollback_sync)
         try:
             with pytest.raises(MigrationError):
                 cmds_sync.upgrade(echo=False)
@@ -2174,7 +2181,7 @@ async def test_tracker_update_checksum_updates_down_checksum_and_description(tmp
     ids=["oracle", "databricks", "snowflake"],
 )
 def test_explicit_column_trackers_toggle_down_checksum_in_select(
-    tmp_path: Path, tracker_cls: type[SyncMigrationTracker]
+    tmp_path: Path, tracker_cls: type[SyncMigrationTracker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Explicit-column trackers omit down_checksum on legacy tables and select it when present."""
     tracker = tracker_cls()
@@ -2221,7 +2228,7 @@ def test_explicit_column_trackers_toggle_down_checksum_in_select(
     commands = SyncMigrationCommands(config)
     commands.tracker = tracker
     executed_queries.clear()
-    config.provide_session = _session_ctx
+    monkeypatch.setattr(config, "provide_session", _session_ctx)
 
     report = commands.verify(echo=False)
 

@@ -2,12 +2,12 @@
 
 import ast
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from sqlspec.adapters.sqlite import SqliteConfig
-from sqlspec.data_dictionary import DDLResult, ObjectIdentity
+from sqlspec.data_dictionary import DDLResult, MetadataResult, ObjectIdentity
 from sqlspec.exceptions import MigrationError, SquashValidationError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner, extract_replaces_versions
@@ -667,8 +667,12 @@ def test_schema_squash_unquotes_dotted_version_table_exclusion(tmp_path: Path, m
             orig_get_schema_ddl = driver.data_dictionary.get_schema_ddl
 
             def _spy_get_schema_ddl(
-                drv: Any, *, exclude_tables: tuple[str, ...] = (), direction: str = "create", **kwargs: Any
-            ) -> list[DDLResult]:
+                drv: Any,
+                *,
+                exclude_tables: tuple[str, ...] = (),
+                direction: Literal["create", "drop"] = "create",
+                **kwargs: Any,
+            ) -> MetadataResult:
                 seen_exclusions.append(exclude_tables)
                 return orig_get_schema_ddl(drv, exclude_tables=exclude_tables, direction=direction, **kwargs)
 

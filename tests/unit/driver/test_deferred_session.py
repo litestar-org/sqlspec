@@ -1,7 +1,7 @@
 """Unit tests for DeferredAsyncSession lifecycle, attribute resolution, and call protocols."""
 
 import inspect
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -89,7 +89,7 @@ class _HelperFacadeAiosqliteDriver(AiosqliteDriver):
         return value + 10
 
     @asynccontextmanager
-    async def scoped_marker(self, label: str) -> Any:
+    async def scoped_marker(self, label: str) -> AsyncIterator[str]:
         yield f"entered:{label}"
 
 

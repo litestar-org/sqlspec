@@ -4,7 +4,7 @@ import inspect
 import subprocess
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlglot import exp
@@ -146,7 +146,7 @@ def test_native_layout_wave3_expression_wrappers_are_slotted_and_functional() ->
     assert isinstance(alias, exp.Alias)
     assert alias.alias == "total"
     with pytest.raises(AttributeError):
-        wrappers[1].dynamic_attr = "nope"
+        cast("Any", wrappers[1]).dynamic_attr = "nope"
 
 
 def test_join_builder_unknown_join_type_falls_back_to_inner_join() -> None:

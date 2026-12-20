@@ -1,6 +1,7 @@
 """Unit tests for INSERT builder functionality including ON CONFLICT operations."""
 
 import inspect
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
@@ -949,7 +950,7 @@ def test_insert_with_cte_falls_back_to_materialized_cache_key() -> None:
 @pytest.mark.parametrize("dialect", [None, "sqlite", "postgres", "mysql", "oracle", "tsql", "bigquery", "duckdb"])
 def test_insert_lazy_shape_matches_materialized_sql_across_dialects(dialect: str | None) -> None:
     """Dialect quoting, parameter numbering, and RETURNING match byte-for-byte between lazy and materialized Insert."""
-    factories = [
+    factories: list[Callable[[], Insert]] = [
         lambda: sql.insert("users", dialect=dialect).columns("id", "name").values(1, "Alice"),
         lambda: (
             sql.insert("users", dialect=dialect).columns("name", "email").values("A", "a@t.co").values("B", "b@t.co")

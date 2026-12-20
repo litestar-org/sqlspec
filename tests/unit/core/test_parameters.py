@@ -648,6 +648,7 @@ def test_repeated_named_params_expand_for_qmark_style() -> None:
     )
     assert converted_sql.count("?") == 4
     assert converted_params == ("%duckdb%", "%duckdb%", "%duckdb%", 10)
+    assert isinstance(converted_params, tuple)
     assert len(converted_params) == 4
 
 

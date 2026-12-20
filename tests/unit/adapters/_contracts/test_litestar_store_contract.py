@@ -364,6 +364,12 @@ def _assert_bound_expiry_is_past(value: Any, before: datetime, after: datetime, 
     assert before - timedelta(seconds=1) <= parsed <= after - timedelta(seconds=1)
 
 
+def _build_store_config(config_cls: Any, variant: AdapterVariantSpec, **kwargs: Any) -> Any:
+    if variant.adapter == "arrow_odbc" and "driver_features" not in kwargs:
+        kwargs["driver_features"] = {"dbms_name": "Microsoft SQL Server"}
+    return config_cls(**kwargs)
+
+
 @pytest.mark.parametrize("variant", _ALL_VARIANTS, ids=lambda v: v.id)
 def test_litestar_store_resolution_ddl_drops_and_custom_table(variant: AdapterVariantSpec) -> None:
     """Every adapter Litestar store matches the Config->Store naming convention, emits DDL/drops, and honors custom table names."""
@@ -375,7 +381,7 @@ def test_litestar_store_resolution_ddl_drops_and_custom_table(variant: AdapterVa
     assert hasattr(store_module, expected_store_name)
     store_cls = getattr(store_module, expected_store_name)
 
-    default_store = store_cls(config_cls())
+    default_store = store_cls(_build_store_config(config_cls, variant))
     assert default_store.table_name == "litestar_session"
     ddl = default_store._table_ddl()
     assert isinstance(ddl, str)
@@ -386,7 +392,9 @@ def test_litestar_store_resolution_ddl_drops_and_custom_table(variant: AdapterVa
     assert any("litestar_session" in stmt.lower() for stmt in drops)
     assert len(default_store.downgrade_drops()) >= 1
 
-    custom_store = store_cls(config_cls(extension_config={"litestar": {"session_table": "custom_sessions"}}))
+    custom_store = store_cls(
+        _build_store_config(config_cls, variant, extension_config={"litestar": {"session_table": "custom_sessions"}})
+    )
     assert custom_store.table_name == "custom_sessions"
     assert "custom_sessions" in custom_store._table_ddl().lower()
 
@@ -399,7 +407,7 @@ def test_litestar_store_rejects_invalid_table_names(variant: AdapterVariantSpec,
     store_cls = load_adapter_attr(variant.adapter, "litestar.store", variant.litestar_store_class)
 
     with pytest.raises((ValueError, ImproperConfigurationError, SQLSpecError)):
-        store_cls(config_cls(extension_config={"litestar": {"session_table": bad_name}}))
+        store_cls(_build_store_config(config_cls, variant, extension_config={"litestar": {"session_table": bad_name}}))
 
 
 @pytest.mark.parametrize("variant", [v for v in _ALL_VARIANTS if v.adapter != "teradata"], ids=lambda v: v.id)
@@ -409,7 +417,9 @@ def test_litestar_store_rejects_trailing_newline_table_names(variant: AdapterVar
     store_cls = load_adapter_attr(variant.adapter, "litestar.store", variant.litestar_store_class)
 
     with pytest.raises((ValueError, ImproperConfigurationError, SQLSpecError)):
-        store_cls(config_cls(extension_config={"litestar": {"session_table": "sessions\n"}}))
+        store_cls(
+            _build_store_config(config_cls, variant, extension_config={"litestar": {"session_table": "sessions\n"}})
+        )
 
 
 @pytest.mark.parametrize("variant", _RENEWAL_VARIANTS, ids=lambda v: v.id)

@@ -500,7 +500,12 @@ async def test_sync_and_async_commands_squash_validation_dry_run_and_prompts(
             cmds.squash(start_version="0003", end_version="0001", description="release")
 
         prompt_calls: list[str] = []
-        monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **_kw: (prompt_calls.append("ask"), "prompted")[1])
+
+        def _prompt_ask(*_args: Any, **_kwargs: Any) -> str:
+            prompt_calls.append("ask")
+            return "prompted"
+
+        monkeypatch.setattr("rich.prompt.Prompt.ask", _prompt_ask)
         cmds.squash(start_version="0001", end_version="0001", dry_run=True)
         assert len(prompt_calls) == 1
     finally:
@@ -538,9 +543,8 @@ async def test_async_squash_runner_receives_context_and_project_root(
     (migrations_dir / "0001_initial.py").write_text("def up(context):\n    return ['SELECT 1']\n", encoding="utf-8")
 
     created_runners: list[SyncMigrationRunner] = []
-    orig_runner = SyncMigrationRunner
 
-    class _TrackingRunner(orig_runner):
+    class _TrackingRunner(SyncMigrationRunner):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             created_runners.append(self)

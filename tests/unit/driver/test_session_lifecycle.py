@@ -112,12 +112,14 @@ def test_sync_session_context_body_exception_and_enter_failure_cleanup() -> None
         prepare_driver=lambda d: d,
         driver_class=SqliteDriver,
     )
+    driver1: Any = None
     with pytest.raises(ValueError, match="body boom"):
         with ctx1 as driver1:
             msg = "body boom"
             raise ValueError(msg)
 
     assert released_exc == [ValueError]
+    assert driver1 is not None
     assert driver1.connection is _CLOSED_CONNECTION
 
     enter_released: list[type[BaseException] | None] = []
@@ -152,35 +154,43 @@ def test_sync_session_context_cleanup_error_and_empty_exit() -> None:
     """SyncDriverSessionContext handles stream cleanup errors with and without prior body errors."""
     seen_exc_types: list[type[BaseException] | None] = []
 
+    def _release(connection: Any, **kwargs: Any) -> None:
+        seen_exc_types.append(kwargs["exc_type"])
+        connection.close()
+
     conn1 = sqlite3.connect(":memory:")
     ctx1 = _FailingCleanupSyncSessionContext(
         acquire_connection=lambda: conn1,
-        release_connection=lambda c, **kw: (seen_exc_types.append(kw["exc_type"]), c.close()),
+        release_connection=_release,
         statement_config=sqlite_statement_config,
         driver_features={},
         prepare_driver=lambda d: d,
         driver_class=SqliteDriver,
     )
+    driver1: Any = None
     with pytest.raises(RuntimeError, match="sync stream cleanup failed"):
         with ctx1 as driver1:
             assert driver1.select_value("SELECT 1") == 1
     assert seen_exc_types == [RuntimeError]
+    assert driver1 is not None
     assert driver1.connection is _CLOSED_CONNECTION
 
     conn2 = sqlite3.connect(":memory:")
     ctx2 = _FailingCleanupSyncSessionContext(
         acquire_connection=lambda: conn2,
-        release_connection=lambda c, **kw: (seen_exc_types.append(kw["exc_type"]), c.close()),
+        release_connection=_release,
         statement_config=sqlite_statement_config,
         driver_features={},
         prepare_driver=lambda d: d,
         driver_class=SqliteDriver,
     )
+    driver2: Any = None
     with pytest.raises(RuntimeError, match="sync stream cleanup failed"):
         with ctx2 as driver2:
             msg = "primary body failure"
             raise KeyError(msg)
     assert seen_exc_types == [RuntimeError, KeyError]
+    assert driver2 is not None
     assert driver2.connection is _CLOSED_CONNECTION
 
     empty_ctx = SyncDriverSessionContext(
@@ -299,9 +309,11 @@ async def test_async_session_context_enter_failure_body_error_close_error_and_re
         prepare_driver=lambda d: d,
         driver_class=AiosqliteDriver,
     )
+    driver_rel: Any = None
     with pytest.raises(OSError, match="release failed"):
         async with ctx_release_fail as driver_rel:
             assert await driver_rel.select_value("SELECT 1") == 1
+    assert driver_rel is not None
     assert driver_rel.connection is _CLOSED_CONNECTION
 
     class _CloseFailDriver(AiosqliteDriver):
@@ -326,10 +338,12 @@ async def test_async_session_context_enter_failure_body_error_close_error_and_re
         prepare_driver=lambda d: d,
         driver_class=_CloseFailDriver,
     )
+    driver_close: Any = None
     with pytest.raises(RuntimeError, match="close streams boom"):
         async with ctx_close_fail_normal as driver_close:
             assert await driver_close.select_value("SELECT 1") == 1
     assert close_exc_seen == [RuntimeError]
+    assert driver_close is not None
     assert driver_close.connection is _CLOSED_CONNECTION
 
     ctx_close_fail_body = AsyncDriverSessionContext(

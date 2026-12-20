@@ -5,7 +5,7 @@ import cProfile
 import pstats
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlglot import exp, parse_one
@@ -612,7 +612,7 @@ def test_warm_builder_select_one_performs_zero_ast_copies_and_preserves_isolatio
             stats = pstats.Stats(profiler)
             ast_calls = [
                 func
-                for func in stats.stats
+                for func in cast("Any", stats).stats
                 if "Expression" in str(func) or "deepcopy" in str(func) or "Generator" in str(func)
             ]
             assert ast_calls == []
@@ -630,6 +630,7 @@ def test_warm_builder_select_one_performs_zero_ast_copies_and_preserves_isolatio
             assert mutated is not entry.expression
             mutated.set("limit", exp.Limit(expression=exp.Literal.number(1)))
 
+            assert entry.expression is not None
             assert entry.expression.args.get("limit") is None
             second = sql.select("id", "name").from_("users").where_eq("id", 1).to_statement(session.statement_config)
             assert second.raw_expression is not None
@@ -667,7 +668,7 @@ def test_read_only_shared_expression_checks_skip_ast_copy_in_helpers_oracle_and_
     assert builder_stmt._raw_expression_is_shared is True
 
     bq_driver = BigQueryDriver(
-        connection=SimpleNamespace(project="test-project", query_and_wait=lambda *_args, **_kwargs: None)
+        connection=cast("Any", SimpleNamespace(project="test-project", query_and_wait=lambda *_args, **_kwargs: None))
     )
     bq_select = sql.select("id", dialect="bigquery").from_("users").where_eq("id", 1).to_statement()
     bq_shared = bq_select._raw_expression

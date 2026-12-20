@@ -584,7 +584,11 @@ def test_stateless_session_handler_reused_per_config_instance() -> None:
     try:
         outer_ctx = sqlite_config.provide_session()
         inner_ctx = sqlite_config.provide_session()
-        assert outer_ctx._acquire_connection.__self__ is not inner_ctx._acquire_connection.__self__
+        assert isinstance(outer_ctx, SqliteSessionContext)
+        assert isinstance(inner_ctx, SqliteSessionContext)
+        assert getattr(outer_ctx._acquire_connection, "__self__") is not getattr(
+            inner_ctx._acquire_connection, "__self__"
+        )
         with outer_ctx as outer_session, inner_ctx as inner_session:
             assert outer_session.select_value("SELECT 1") == 1
             assert inner_session.select_value("SELECT 2") == 2

@@ -1,5 +1,6 @@
 """Tests for SQL query caching functionality."""
 
+from collections.abc import Awaitable
 from typing import Any
 
 import pytest
@@ -259,31 +260,29 @@ async def test_aiosqlite_raw_select_and_many_executors_live(
 
     cached_select = aiosqlite_async_driver._stmt_cache.get(select_one_sql)
     assert cached_select is not None
-    assert (
-        await aiosqlite_many_hit(
-            aiosqlite_async_driver.connection,
-            select_one_sql,
-            [(1,)],
-            cached_select,
-            aiosqlite_async_driver.statement_config,
-            aiosqlite_async_driver._rowid_target_cache,
-        )
-        is None
+    many_declined = aiosqlite_many_hit(
+        aiosqlite_async_driver.connection,
+        select_one_sql,
+        [(1,)],
+        cached_select,
+        aiosqlite_async_driver.statement_config,
+        aiosqlite_async_driver._rowid_target_cache,
     )
+    assert isinstance(many_declined, Awaitable)
+    assert await many_declined is None
     assert aiosqlite_async_driver._execute_many_cache is not None
     cached_many = aiosqlite_async_driver._execute_many_cache.get(insert_sql)
     assert cached_many is not None
-    assert (
-        await aiosqlite_raw_hit(
-            aiosqlite_async_driver.connection,
-            insert_sql,
-            (1, "x"),
-            cached_many,
-            aiosqlite_async_driver.statement_config,
-            aiosqlite_async_driver._rowid_target_cache,
-        )
-        is None
+    raw_declined = aiosqlite_raw_hit(
+        aiosqlite_async_driver.connection,
+        insert_sql,
+        (1, "x"),
+        cached_many,
+        aiosqlite_async_driver.statement_config,
+        aiosqlite_async_driver._rowid_target_cache,
     )
+    assert isinstance(raw_declined, Awaitable)
+    assert await raw_declined is None
 
 
 @pytest.mark.parametrize(
@@ -333,11 +332,11 @@ async def test_high_traffic_adapter_raw_select_and_many_executor_registration_an
     assert driver._raw_select_executor is raw_fn
     assert driver._execute_many_hit_executor is many_fn
 
-    class _HookedSubclass(driver_cls):
-        def resolve_rowcount(self, cursor: Any) -> int:
-            return super().resolve_rowcount(cursor)
+    def _resolve_rowcount(self: Any, cursor: Any) -> int:
+        return int(driver_cls.resolve_rowcount(self, cursor))
 
-    hooked = _HookedSubclass(object())
+    hooked_cls = type("_HookedSubclass", (driver_cls,), {"resolve_rowcount": _resolve_rowcount})
+    hooked = hooked_cls(object())
     assert hooked._cache_hit_executor is None
     assert hooked._raw_select_executor is None
     assert hooked._execute_many_hit_executor is None

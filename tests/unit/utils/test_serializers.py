@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -28,6 +28,13 @@ from sqlspec.utils.serializers import (
 from sqlspec.utils.serializers._numpy import numpy_array_predicate
 from sqlspec.utils.serializers._schema import reset_serializer_cache
 from tests.conftest import requires_patchable_internals
+
+if TYPE_CHECKING:
+    import msgspec
+
+    class _RecursiveCompliantNode(msgspec.Struct):
+        node_id: int
+        child: "_RecursiveCompliantNode | None" = None
 
 
 def test_to_json_basic_types() -> None:
@@ -1215,7 +1222,7 @@ def test_json_serializers_decode_buffer_types_and_decode_bytes_parity(serializer
     else:
         serializer = StandardLibSerializer()
 
-    raw_bytes = b'{"a": 1, "text": "caf\xc3\xa9"}'
+    raw_bytes = '{"a": 1, "text": "café"}'.encode()
     raw_bytearray = bytearray(raw_bytes)
     raw_memoryview = memoryview(raw_bytes)
     sliced_memoryview = memoryview(b"xx" + raw_bytes + b"yy")[2:-2]
@@ -1304,7 +1311,8 @@ def test_numpy_and_attrs_caches_respect_dependency_cache_generation() -> None:
     from sqlspec.utils.serializers import _numpy as numpy_module
 
     np = pytest.importorskip("numpy")
-    attrs = pytest.importorskip("attrs")
+    pytest.importorskip("attrs")
+    import attrs
 
     @attrs.define
     class _Point:
@@ -2058,7 +2066,7 @@ def test_partial_evict_dict_consolidated_and_nested_struct_helper_renamed() -> N
 @pytest.mark.parametrize("wire_format", [False, True])
 @pytest.mark.parametrize("rename_mode", [None, "camel"])
 def test_msgspec_dumper_flat_arities_exclude_unset_and_wire_format(
-    field_count: int, exclude_unset: bool, wire_format: bool, rename_mode: str | None
+    field_count: int, exclude_unset: bool, wire_format: bool, rename_mode: Literal["camel"] | None
 ) -> None:
     """MsgspecDumper unrolls 1-5 flat fields and preserves exact outputs for 0..6 fields across modes."""
     import msgspec
@@ -2111,19 +2119,20 @@ def test_msgspec_dumper_flat_arities_exclude_unset_and_wire_format(
     ) == [expected_first, expected_second]
 
 
-def _make_recursive_node_struct() -> type[Any]:
+def _make_recursive_node_struct() -> "type[_RecursiveCompliantNode]":
     import msgspec
 
     existing = globals().get("_RecursiveCompliantNode")
-    if isinstance(existing, type):
-        return existing
+    if not isinstance(existing, type):
 
-    class _RecursiveCompliantNode(msgspec.Struct):
-        node_id: int
-        child: "_RecursiveCompliantNode | None" = None
+        class _RecursiveCompliantNode(msgspec.Struct):
+            node_id: int
+            child: "_RecursiveCompliantNode | None" = None
 
-    globals()["_RecursiveCompliantNode"] = _RecursiveCompliantNode
-    return _RecursiveCompliantNode
+        globals()["_RecursiveCompliantNode"] = _RecursiveCompliantNode
+        existing = _RecursiveCompliantNode
+
+    return cast("type[_RecursiveCompliantNode]", existing)
 
 
 @pytest.mark.parametrize(("exclude_unset", "wire_format"), [(False, False), (False, True), (True, False), (True, True)])
@@ -2162,7 +2171,7 @@ def test_msgspec_dumper_to_builtins_fast_path_exact_type_parity(exclude_unset: b
         tup: tuple[int, str]
         leaves: list[_Leaf]
         mapping: dict[str, _Leaf]
-        tree: _Node
+        tree: "_RecursiveCompliantNode"
         unset_opt: str | msgspec.UnsetType = msgspec.UNSET
 
     uid = UUID("12345678-1234-5678-1234-567812345678")

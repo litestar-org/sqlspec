@@ -51,6 +51,10 @@ async def _create_aiosqlite_queue_table(config: AiosqliteConfig) -> None:
             await driver.execute_script(statement)
 
 
+def _noop_event_handler(message: EventMessage) -> None:
+    _ = message
+
+
 def _sample_event(event_id: str = "evt-1", channel: str = "orders") -> EventMessage:
     """Build a valid EventMessage instance."""
     return EventMessage(
@@ -123,6 +127,7 @@ def test_sync_event_channel_real_sqlite_publish_many_iter_listen_nack_and_shutdo
         second = next(it)
         assert second.event_id == ids[1]
         channel.ack(second.event_id)
+        assert isinstance(it, _SyncEventIterator)
         it.close()
         with pytest.raises(StopIteration):
             next(it)
@@ -131,13 +136,13 @@ def test_sync_event_channel_real_sqlite_publish_many_iter_listen_nack_and_shutdo
         handled = threading.Event()
         failed_once = False
 
-        def handler(event: EventMessage) -> None:
+        def handler(message: EventMessage) -> None:
             nonlocal failed_once
             if not failed_once:
                 failed_once = True
                 msg = "transient handler failure"
                 raise RuntimeError(msg)
-            received.append(event.event_id)
+            received.append(message.event_id)
             handled.set()
 
         listener = channel.listen("alerts", handler, poll_interval=0.01, auto_ack=True)
@@ -149,8 +154,8 @@ def test_sync_event_channel_real_sqlite_publish_many_iter_listen_nack_and_shutdo
         manual_received: list[str] = []
         manual_done = threading.Event()
 
-        def manual_handler(event: EventMessage) -> None:
-            manual_received.append(event.event_id)
+        def manual_handler(message: EventMessage) -> None:
+            manual_received.append(message.event_id)
             manual_done.set()
 
         listener2 = channel.listen("manual", manual_handler, poll_interval=0.01, auto_ack=False)
@@ -195,6 +200,7 @@ async def test_async_event_channel_real_aiosqlite_publish_subscribe_iter_listen_
         second = await anext(ait)
         assert second.event_id == ids[1]
         await channel.ack(second.event_id)
+        assert isinstance(ait, _AsyncEventIterator)
         await ait.aclose()
         with pytest.raises(StopAsyncIteration):
             await anext(ait)
@@ -203,13 +209,13 @@ async def test_async_event_channel_real_aiosqlite_publish_subscribe_iter_listen_
         seen_async: list[str] = []
         errored = False
 
-        async def async_handler(event: EventMessage) -> None:
+        async def async_handler(message: EventMessage) -> None:
             nonlocal errored
             if not errored:
                 errored = True
                 msg = "async handler boom"
                 raise RuntimeError(msg)
-            seen_async.append(event.event_id)
+            seen_async.append(message.event_id)
             async_done.set()
 
         listener1 = channel.listen("async_ch", async_handler, poll_interval=0.01, auto_ack=True)
@@ -223,8 +229,8 @@ async def test_async_event_channel_real_aiosqlite_publish_subscribe_iter_listen_
         sync_done = asyncio.Event()
         seen_sync: list[str] = []
 
-        def sync_handler(event: EventMessage) -> None:
-            seen_sync.append(event.event_id)
+        def sync_handler(message: EventMessage) -> None:
+            seen_sync.append(message.event_id)
             sync_done.set()
 
         listener2 = channel.listen("sync_cb_ch", sync_handler, poll_interval=0.01, auto_ack=False)
@@ -259,7 +265,7 @@ def test_sync_channel_unsupported_backend_errors_and_fallback_paths(tmp_path: Pa
         with pytest.raises(ImproperConfigurationError, match="sync consumption"):
             channel.iter_events("ch")
         with pytest.raises(ImproperConfigurationError, match="sync listeners"):
-            channel.listen("ch", lambda _e: None)
+            channel.listen("ch", _noop_event_handler)
         with pytest.raises(ImproperConfigurationError, match="sync ack"):
             channel.ack("e1")
         with pytest.raises(ImproperConfigurationError, match="sync nack"):
@@ -310,7 +316,11 @@ def test_sync_channel_unsupported_backend_errors_and_fallback_paths(tmp_path: Pa
         batch_ids = channel.publish_many([("ch", {"v": 1}, None), ("ch", {"v": 2}, None)])
         assert batch_ids == ["id-0", "id-1"]
 
-        listener = channel.listen("ch", lambda _e: delivered.set(), poll_interval=0.005, auto_ack=True)
+        def _mark_sync_delivered(message: EventMessage) -> None:
+            _ = message
+            delivered.set()
+
+        listener = channel.listen("ch", _mark_sync_delivered, poll_interval=0.005, auto_ack=True)
         assert delivered.wait(timeout=3.0)
         assert listener.id in channel._listeners or True
         with pytest.raises(RuntimeError, match="sync shutdown failed"):
@@ -343,7 +353,7 @@ async def test_async_channel_unsupported_backend_errors_subscribe_and_dequeue_er
         with pytest.raises(ImproperConfigurationError, match="async consumption"):
             channel.iter_events("ch")
         with pytest.raises(ImproperConfigurationError, match="async listeners"):
-            channel.listen("ch", lambda _e: None)
+            channel.listen("ch", _noop_event_handler)
         with pytest.raises(ImproperConfigurationError, match="async ack"):
             await channel.ack("e1")
         with pytest.raises(ImproperConfigurationError, match="async nack"):
@@ -402,7 +412,11 @@ async def test_async_channel_unsupported_backend_errors_subscribe_and_dequeue_er
         await channel.subscribe("ch2")
         assert "sync:ch2" in subscribed
 
-        channel.listen("ch", lambda _e: delivered.set(), poll_interval=0.005, auto_ack=True)
+        def _mark_async_delivered(message: EventMessage) -> None:
+            _ = message
+            delivered.set()
+
+        channel.listen("ch", _mark_async_delivered, poll_interval=0.005, auto_ack=True)
         await asyncio.wait_for(delivered.wait(), timeout=3.0)
         with pytest.raises(RuntimeError, match="async shutdown failed"):
             await channel.shutdown()

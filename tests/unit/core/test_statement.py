@@ -485,12 +485,13 @@ def test_sql_single_pass_processing_triggered_by_operation_type_property() -> No
     assert stmt.operation_type == "COMMAND"
     assert stmt._processed_state is Empty
     stmt.compile()
-    assert stmt.operation_type == "INSERT"
+    compiled_op: str = stmt.operation_type
+    assert compiled_op == "INSERT"
     assert stmt._processed_state is not Empty
 
 
 def test_sql_processing_fallback_on_error() -> None:
-    """Test SQL processing falls back safely to raw SQL on unparseable syntax."""
+    """Test SQL processing falls back safely to raw SQL on unparsable syntax."""
     raw = "SELECT FROM WHERE ((("
     stmt = SQL(raw)
     assert stmt.raw_sql == raw

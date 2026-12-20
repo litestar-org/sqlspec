@@ -1,5 +1,7 @@
 """Registry-driven Events queue store contracts across all 27 adapters."""
 
+from typing import Any
+
 import pytest
 
 from sqlspec.exceptions import EventChannelError, ImproperConfigurationError
@@ -17,13 +19,19 @@ _MYSQL_EVENTS_VARIANTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _build_store_config(config_cls: Any, variant: AdapterVariantSpec, **kwargs: Any) -> Any:
+    if variant.adapter == "arrow_odbc" and "driver_features" not in kwargs:
+        kwargs["driver_features"] = {"dbms_name": "Microsoft SQL Server"}
+    return config_cls(**kwargs)
+
+
 @pytest.mark.parametrize("variant", _ALL_VARIANTS, ids=lambda v: v.id)
 def test_events_store_default_and_custom_table_ddl_and_drops(variant: AdapterVariantSpec) -> None:
     """Every adapter EventQueueStore emits create/drop DDL, column types, and honors queue_table overrides."""
     config_cls = load_adapter_attr(variant.adapter, "config", variant.config_class)
     store_cls = load_adapter_attr(variant.adapter, "events.store", variant.events_store_class)
 
-    store = store_cls(config_cls())
+    store = store_cls(_build_store_config(config_cls, variant))
     assert store.table_name == "sqlspec_event_queue"
 
     col_types = store._column_types()
@@ -41,7 +49,9 @@ def test_events_store_default_and_custom_table_ddl_and_drops(variant: AdapterVar
     assert len(drop_stmts) >= 1
     assert any("sqlspec_event_queue" in stmt.lower() for stmt in drop_stmts)
 
-    custom_store = store_cls(config_cls(extension_config={"events": {"queue_table": "custom_events_q"}}))
+    custom_store = store_cls(
+        _build_store_config(config_cls, variant, extension_config={"events": {"queue_table": "custom_events_q"}})
+    )
     assert custom_store.table_name == "custom_events_q"
     assert any("custom_events_q" in stmt.lower() for stmt in custom_store.create_statements())
     assert any("custom_events_q" in stmt.lower() for stmt in custom_store.drop_statements())
@@ -55,7 +65,7 @@ def test_events_store_rejects_invalid_queue_table_names(variant: AdapterVariantS
     store_cls = load_adapter_attr(variant.adapter, "events.store", variant.events_store_class)
 
     with pytest.raises((EventChannelError, ValueError, ImproperConfigurationError)):
-        store_cls(config_cls(extension_config={"events": {"queue_table": bad_name}}))
+        store_cls(_build_store_config(config_cls, variant, extension_config={"events": {"queue_table": bad_name}}))
 
 
 @pytest.mark.parametrize(

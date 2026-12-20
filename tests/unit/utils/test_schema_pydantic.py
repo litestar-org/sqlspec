@@ -1,7 +1,7 @@
 """Unit tests for Pydantic v2 validation, plan caching, and tuple hydration (sqlspec.utils.schema._pydantic)."""
 
 from enum import Enum
-from types import SimpleNamespace
+from types import GenericAlias, SimpleNamespace
 from typing import Annotated, Any, Literal
 
 import pytest
@@ -127,7 +127,6 @@ def _make_models() -> dict[str, type[Any]]:
         a: int
 
         @computed_field
-        @property
         def doubled(self) -> int:
             return self.a * 2
 
@@ -337,8 +336,8 @@ def test_pydantic_codec_fail_fast_fallback_and_stale_adapter_cache(monkeypatch: 
     deferred = models["DeferredModel"]
 
     monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", False)
-    _ = sqlspec_typing.get_type_adapter(list[two])
-    _ = sqlspec_typing.get_type_adapter(list[deferred])
+    _ = sqlspec_typing.get_type_adapter(GenericAlias(list, (two,)))
+    _ = sqlspec_typing.get_type_adapter(GenericAlias(list, (deferred,)))
 
     monkeypatch.setattr(sqlspec_typing, "PYDANTIC_USE_FAILFAST", True)
     plan = codec.get_plan(two)
@@ -425,11 +424,11 @@ def test_pydantic_tuple_plan_safety_guards_and_flat_annotation_helpers() -> None
     assert _is_flat_pydantic_model(_FakeRoot) is False
     assert _is_flat_pydantic_model(_FakeNoFields) is False
 
-    class _FakeMockValSer:
-        __pydantic_complete__ = True
-
     class MockValSer:
         pass
 
-    _FakeMockValSer.__pydantic_validator__ = MockValSer()
+    class _FakeMockValSer:
+        __pydantic_complete__ = True
+        __pydantic_validator__ = MockValSer()
+
     assert codec.get_plan(_FakeMockValSer) is None

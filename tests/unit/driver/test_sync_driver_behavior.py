@@ -89,7 +89,8 @@ class _RichSyncDataDictionary(_PlainSyncDataDictionary):
             return super().get_types(driver, schema=schema)
         cap = MetadataCapability("types", MetadataSupport.SUPPORTED)
         return MetadataResult(
-            cap,
+            "types",
+            capability=cap,
             items=(
                 {
                     "type_name": "status_enum",
@@ -104,7 +105,9 @@ class _RichSyncDataDictionary(_PlainSyncDataDictionary):
         if not self._support_domains:
             return super().get_sequences(driver, schema=schema)
         cap = MetadataCapability("sequences", MetadataSupport.SUPPORTED)
-        return MetadataResult(cap, items=({"sequence_name": "item_seq", "schema_name": "main", "start_value": 1},))
+        return MetadataResult(
+            "sequences", capability=cap, items=({"sequence_name": "item_seq", "schema_name": "main", "start_value": 1},)
+        )
 
     def get_views(self, driver: Any, schema: str | None = None) -> MetadataResult:
         _ = driver, schema
@@ -112,7 +115,8 @@ class _RichSyncDataDictionary(_PlainSyncDataDictionary):
             return super().get_views(driver, schema=schema)
         cap = MetadataCapability("views", MetadataSupport.SUPPORTED)
         return MetadataResult(
-            cap,
+            "views",
+            capability=cap,
             items=(
                 {"view_name": "active_items", "schema_name": "main", "view_definition": "SELECT id, name FROM items"},
                 {"view_name": "broken_view", "schema_name": "main"},
@@ -125,8 +129,10 @@ class _RichSyncDataDictionary(_PlainSyncDataDictionary):
             return super().get_constraints(driver, table=table, schema=schema)
         cap = MetadataCapability("constraints", MetadataSupport.SUPPORTED)
         if table is None and self._omit_table_name:
-            return MetadataResult(cap, items=({"constraint_name": "c_noname", "constraint_type": "CHECK"},))
-        return MetadataResult(cap, items=())
+            return MetadataResult(
+                "constraints", capability=cap, items=({"constraint_name": "c_noname", "constraint_type": "CHECK"},)
+            )
+        return MetadataResult("constraints", capability=cap, items=())
 
     def get_dependencies(
         self, driver: Any, object_name: str | None = None, schema: str | None = None
@@ -135,7 +141,7 @@ class _RichSyncDataDictionary(_PlainSyncDataDictionary):
         if not self._support_domains:
             return super().get_dependencies(driver, object_name=object_name, schema=schema)
         cap = MetadataCapability("dependencies", MetadataSupport.SUPPORTED)
-        return MetadataResult(cap, items=())
+        return MetadataResult("dependencies", capability=cap, items=())
 
     def get_columns(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[Any]:
         rows = super().get_columns(driver, table=table, schema=schema)
@@ -388,7 +394,7 @@ def test_sync_driver_select_fetch_window_arrow_stack_and_transactions(tmp_path: 
             assert SyncDriverAdapterBase._raw_row_to_dict(
                 (1, 2, 3, 4, 5, 6), ["a", "b", "c", "d", "e", "f"], "tuple"
             ) == {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
-            assert SyncDriverAdapterBase._raw_row_to_dict([("k", 9)], ["k"], "mapping") == {"k": 9}
+            assert SyncDriverAdapterBase._raw_row_to_dict([("k", 9)], ["k"], cast("Any", "mapping")) == {"k": 9}
             assert SyncDriverAdapterBase._extract_raw_rows([(1, 2, 3)], ["a", "b", "c"], "tuple") == [
                 {"a": 1, "b": 2, "c": 3}
             ]
@@ -402,7 +408,7 @@ def test_sync_driver_select_fetch_window_arrow_stack_and_transactions(tmp_path: 
                 [(1, 2, 3, 4, 5, 6)], ["a", "b", "c", "d", "e", "f"], "tuple"
             ) == [{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}]
             assert SyncDriverAdapterBase._extract_raw_rows([(1,)], [], "tuple") == []
-            assert SyncDriverAdapterBase._extract_raw_rows([[("k", 1)]], ["k"], "mapping") == [{"k": 1}]
+            assert SyncDriverAdapterBase._extract_raw_rows([[("k", 1)]], ["k"], cast("Any", "mapping")) == [{"k": 1}]
             assert driver._hydrate_raw_rows([{"id": 1, "name": "a"}], ["id", "name"], "dict", _ItemRow) == [
                 _ItemRow(1, "a")
             ]
@@ -441,23 +447,23 @@ def test_sync_driver_fetch_override_delegation_and_storage_bridge(tmp_path: Path
                     )
                     self.calls: list[str] = []
 
-                def select(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                def select(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select")
                     return super().select(statement, *params, **kwargs)
 
-                def select_one(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                def select_one(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_one")
                     return super().select_one(statement, *params, **kwargs)
 
-                def select_one_or_none(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                def select_one_or_none(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_one_or_none")
                     return super().select_one_or_none(statement, *params, **kwargs)
 
-                def select_value(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                def select_value(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_value")
                     return super().select_value(statement, *params, **kwargs)
 
-                def select_value_or_none(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                def select_value_or_none(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_value_or_none")
                     return super().select_value_or_none(statement, *params, **kwargs)
 
@@ -481,7 +487,7 @@ def test_sync_driver_fetch_override_delegation_and_storage_bridge(tmp_path: Path
                 SyncDriverAdapterBase.load_from_arrow(base_driver, "t", [])
 
             class _NoStorageSyncDriver(SqliteDriver):
-                load_from_arrow = SyncDriverAdapterBase.load_from_arrow
+                load_from_arrow = cast("Any", SyncDriverAdapterBase.load_from_arrow)
 
             no_storage = _NoStorageSyncDriver(
                 connection=base_driver.connection,
@@ -565,6 +571,7 @@ def test_sync_data_dictionary_base_ddl_synthesis_native_replacement_and_profilin
 
             synth_obj = plain.get_ddl(driver, "items", prefer_native=False)
             assert synth_obj.status == MetadataSupport.SUPPORTED
+            assert synth_obj.ddl is not None
             assert "CREATE TABLE" in synth_obj.ddl
 
             transpiled_obj = plain.get_object_ddl(driver, "items", target_dialect="postgres")
@@ -582,7 +589,10 @@ def test_sync_data_dictionary_base_ddl_synthesis_native_replacement_and_profilin
             schema_drop = plain.get_schema_ddl(
                 driver, direction="drop", prefer_native=False, exclude_tables=["parents"]
             )
-            assert any("DROP TABLE" in item.ddl for item in schema_drop.items)
+            assert any(
+                isinstance(item, DDLResult) and item.ddl is not None and "DROP TABLE" in item.ddl
+                for item in schema_drop.items
+            )
 
             profiles = plain.get_table_profile(driver, "items")
             assert len(profiles) == 3
@@ -629,11 +639,13 @@ def test_sync_data_dictionary_base_ddl_synthesis_native_replacement_and_profilin
 
             per_table_fallback = _RichSyncDataDictionary(omit_table_name_in_schema_queries=True)
             fallback_schema = per_table_fallback.get_schema_ddl(driver, prefer_native=False)
-            assert any(item.identity.name == "items" for item in fallback_schema.items)
+            assert any(isinstance(item, DDLResult) and item.identity.name == "items" for item in fallback_schema.items)
 
             native_schema_dd = _RichSyncDataDictionary(native_schema=[native_parent, unfaithful_items])
             replaced = native_schema_dd.get_schema_ddl(driver, prefer_native=True)
-            assert all(item.status == MetadataSupport.SUPPORTED for item in replaced.items)
+            assert all(
+                isinstance(item, DDLResult) and item.status == MetadataSupport.SUPPORTED for item in replaced.items
+            )
 
             native_drop = native_schema_dd.get_schema_ddl(driver, direction="drop", prefer_native=True)
             assert native_drop.items

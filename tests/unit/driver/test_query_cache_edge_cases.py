@@ -89,16 +89,17 @@ async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_d
         operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
     )
 
-    pg_sync = PsycopgSyncDriver(object())
-    pg_async = PsycopgAsyncDriver(object())
+    dummy_conn: Any = object()
+    pg_sync = PsycopgSyncDriver(dummy_conn)
+    pg_async = PsycopgAsyncDriver(dummy_conn)
     assert psycopg_raw(object(), "SELECT", (1,), percent_select, pg_sync.statement_config, None) is None
     assert await psycopg_raw_async(object(), "SELECT", (1,), percent_select, pg_async.statement_config, None) is None
     assert psycopg_many(object(), "INSERT", [(1,)], percent_insert, pg_sync.statement_config, None) is None
     assert await psycopg_many_async(object(), "INSERT", [(1,)], percent_insert, pg_async.statement_config, None) is None
 
-    pymysql_drv = PyMysqlDriver(object())
-    asyncmy_drv = AsyncmyDriver(object())
-    aiomysql_drv = AiomysqlDriver(object())
+    pymysql_drv = PyMysqlDriver(dummy_conn)
+    asyncmy_drv = AsyncmyDriver(dummy_conn)
+    aiomysql_drv = AiomysqlDriver(dummy_conn)
     assert (
         pymysql_raw(
             object(), "SELECT", (1,), percent_select, pymysql_drv.statement_config, pymysql_drv._cache_hit_state
@@ -136,7 +137,7 @@ async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_d
         is None
     )
 
-    psqlpy_drv = PsqlpyDriver(object(), driver_features={"enable_cast_detection": False})
+    psqlpy_drv = PsqlpyDriver(dummy_conn, driver_features={"enable_cast_detection": False})
     clean_select = _make_cached(
         compiled_sql="SELECT $1 AS val",
         param_count=1,
@@ -162,8 +163,8 @@ async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_d
         is None
     )
 
-    oracle_sync = OracleSyncDriver(object())
-    oracle_async = OracleAsyncDriver(object())
+    oracle_sync = OracleSyncDriver(dummy_conn)
+    oracle_async = OracleAsyncDriver(dummy_conn)
     suspend_cfg = oracle_sync.statement_config.replace(execution_args={"oracle_suspend_on_success": True})
     batch_err_cfg = oracle_sync.statement_config.replace(execution_args={"oracle_batch_errors": True})
     assert oracle_raw(object(), "SELECT :1", (1,), clean_select, suspend_cfg, oracle_sync._cache_hit_state) is None
@@ -177,16 +178,16 @@ async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_d
         is None
     )
 
-    adbc_drv = AdbcDriver(object(), dialect="duckdb", driver_features={"enable_statement_profiling": True})
+    adbc_drv = AdbcDriver(dummy_conn, dialect="duckdb", driver_features={"enable_statement_profiling": True})
     assert (
         adbc_raw(object(), "SELECT 1", (), clean_select, adbc_drv.statement_config, adbc_drv._cache_hit_state) is None
     )
-    adbc_pg = AdbcDriver(object(), dialect="postgres")
+    adbc_pg = AdbcDriver(dummy_conn, dialect="postgres")
     assert (
         adbc_many(object(), "INSERT", [(1,)], clean_insert, adbc_pg.statement_config, adbc_pg._cache_hit_state) is None
     )
 
-    asyncpg_drv = AsyncpgDriver(object())
+    asyncpg_drv = AsyncpgDriver(dummy_conn)
     copy_cached = _make_cached(
         compiled_sql="COPY items FROM STDIN",
         param_count=0,
@@ -198,8 +199,8 @@ async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_d
         is None
     )
 
-    mysqlc_sync = MysqlConnectorSyncDriver(object())
-    mysqlc_async = MysqlConnectorAsyncDriver(object())
+    mysqlc_sync = MysqlConnectorSyncDriver(dummy_conn)
+    mysqlc_async = MysqlConnectorAsyncDriver(dummy_conn)
     assert (
         mysqlc_raw(object(), "INSERT", (), copy_cached, mysqlc_sync.statement_config, mysqlc_sync._cache_hit_state)
         is None
@@ -397,18 +398,19 @@ async def test_pyformat_adapter_cache_hit_literal_percent_preserves_sqlcommenter
             async def close(self) -> None:
                 return None
 
-        class _AsyncConn:
-            if async_cursor_factory:
+        if async_cursor_factory:
 
+            class _AsyncFactoryConn:
                 async def cursor(self, *_args: Any, **_kwargs: Any) -> _AsyncCursor:
                     return _AsyncCursor()
 
-            else:
+            return _AsyncFactoryConn()
 
-                def cursor(self, *_args: Any, **_kwargs: Any) -> _AsyncCursor:
-                    return _AsyncCursor()
+        class _SyncFactoryConn:
+            def cursor(self, *_args: Any, **_kwargs: Any) -> _AsyncCursor:
+                return _AsyncCursor()
 
-        return _AsyncConn()
+        return _SyncFactoryConn()
 
     percent_sql = "SELECT '100%' AS v"
     cached = _make_cached(

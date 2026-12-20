@@ -151,6 +151,7 @@ def test_register_alias_evicts_stale_cache(tmp_path: Path) -> None:
     registry.register_alias("test_store", f"file://{second_root}", backend="local")
     backend_b = registry.get("test_store")
     assert backend_b is not backend_a
+    assert isinstance(backend_b, LocalStore)
     assert str(backend_b.base_path) == str(second_root.resolve())
 
 
@@ -164,6 +165,7 @@ def test_register_alias_evicts_stale_cache_with_kwargs(tmp_path: Path) -> None:
     registry.register_alias("test_store", f"file://{second_root}", backend="local")
     backend_b = registry.get("test_store", cache_label="stable")
     assert backend_b is not backend_a
+    assert isinstance(backend_b, LocalStore)
     assert str(backend_b.base_path) == str(second_root.resolve())
 
 
@@ -260,6 +262,7 @@ def test_alias_named_like_a_scheme_does_not_capture_scheme_uris(tmp_path: Path) 
 
     assert by_alias.protocol == "file"
     assert by_scheme.protocol == "memory"
+    assert isinstance(by_scheme, ObStoreBackend)
     assert by_scheme.store_uri == "memory://bucket/key"
 
 
@@ -984,6 +987,7 @@ def test_register_alias_reregistration_swaps_kind_and_evicts_cache(tmp_path: Pat
     cfg_b = registry.get("swap")
     assert cfg_b is not cfg_a
     assert cfg_b is not inst_one
+    assert isinstance(cfg_b, LocalStore)
     assert str(cfg_b.base_path) == str(root_b.resolve())
     assert registry.get("swap", cache_tag="extra") is not cfg_a_tagged
 
@@ -1284,6 +1288,7 @@ def test_fast_alias_cache_repeated_hits_and_reregistration(tmp_path: Path, alias
         second = registry.get("hot")
         assert second is not first
         assert registry._fast_alias_cache.get("hot") is second
+        assert isinstance(second, LocalStore)
         assert str(second.base_path) == str(root_b.resolve())
     else:
         inst_a = cast("ObjectStoreProtocol", _CustomStoreStub("custom://a"))

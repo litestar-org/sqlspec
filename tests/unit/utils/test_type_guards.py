@@ -1511,7 +1511,7 @@ def test_msgspec_field_and_rename_guards_use_c_struct_fields_without_eval(monkey
 def test_msgspec_union_and_annotated_guard_boundaries_and_schema_conversion() -> None:
     """is_msgspec_struct returns False for Unions and Annotated while to_schema converts them cleanly."""
     union_pipe = _TaggedStructA | _TaggedStructB
-    union_typing = Union.__getitem__((_TaggedStructA, _TaggedStructB))
+    union_typing: Any = Union[_TaggedStructA, _TaggedStructB]  # noqa: UP007
     annotated_target = Annotated[_TaggedStructA, msgspec.Meta(title="A")]
 
     assert is_msgspec_struct(union_pipe) is False

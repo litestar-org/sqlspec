@@ -6,6 +6,7 @@ from unittest.mock import patch
 from sqlglot import exp, parse_one
 
 from sqlspec.core import SQL
+from sqlspec.core.compiler import ProcessedState
 from sqlspec.driver._sql_helpers import convert_to_dialect
 
 
@@ -56,12 +57,10 @@ def test_convert_to_dialect_sql_object_uses_shared_expression_without_copy() -> 
     statement = SQL("SELECT 1")
     statement.compile()
 
-    with patch.object(
-        SQL, "_get_shared_expression", wraps=statement._get_shared_expression
-    ) as mock_shared_expression:
+    with patch.object(SQL, "_get_shared_expression", wraps=statement._get_shared_expression) as mock_shared_expression:
         result = convert_to_dialect(statement, source_dialect="sqlite")
 
     assert "SELECT" in result.upper()
     mock_shared_expression.assert_called_once()
-    assert statement._processed_state is not None
+    assert isinstance(statement._processed_state, ProcessedState)
     assert statement._processed_state.expression_is_shared is True

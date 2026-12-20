@@ -1,5 +1,6 @@
 """Unit tests for SQLSpec registry lifecycle, async sessions, replicas, pools, and coercion."""
 
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -302,14 +303,15 @@ async def test_runtime_sync_and_async_context_error_cleanup_paths() -> None:
                 pass
 
         rt_async_exit_fail = _ErrorRuntime(fail_sess_end=True, fail_conn_destroy=True)
+        exit_fail_ctx: _RuntimeAsyncContext[Any] = _RuntimeAsyncContext(
+            async_cfg.provide_session(), cast("Any", rt_async_exit_fail), async_cfg
+        )
         with pytest.raises(RuntimeError, match="conn destroy boom"):
-            async with _RuntimeAsyncContext(
-                async_cfg.provide_session(), cast("Any", rt_async_exit_fail), async_cfg
-            ) as driver:
+            async with exit_fail_ctx as driver:
                 assert await driver.select_value("SELECT 1") == 1
 
         @contextmanager
-        def _missing_receipt_sync() -> Any:
+        def _missing_receipt_sync() -> Iterator[object]:
             yield object()
 
         with pytest.raises(ImproperConfigurationError, match="selected configuration"):
@@ -317,7 +319,7 @@ async def test_runtime_sync_and_async_context_error_cleanup_paths() -> None:
                 pass
 
         @asynccontextmanager
-        async def _missing_receipt_async() -> Any:
+        async def _missing_receipt_async() -> AsyncIterator[object]:
             yield object()
 
         with pytest.raises(ImproperConfigurationError, match="selected configuration"):
@@ -367,10 +369,11 @@ async def test_runtime_sync_and_async_context_error_cleanup_paths() -> None:
                 pass
 
         rt_read_async_exit = _ErrorRuntime(fail_sess_end=True, fail_conn_destroy=True)
+        read_exit_ctx: _RuntimeReadAsyncContext[Any] = _RuntimeReadAsyncContext(
+            _ReceiptAsyncCtx(async_cfg.provide_session(), rt_read_async_exit), session=True
+        )
         with pytest.raises(RuntimeError, match="conn destroy boom"):
-            async with _RuntimeReadAsyncContext(
-                _ReceiptAsyncCtx(async_cfg.provide_session(), rt_read_async_exit), session=True
-            ) as rdriver:
+            async with read_exit_ctx as rdriver:
                 assert await rdriver.select_value("SELECT 5") == 5
     finally:
         sync_cfg.close_pool()

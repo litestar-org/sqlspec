@@ -1035,7 +1035,8 @@ def test_msgspec_decode_json_rename_defaulted_mixed_and_nested_fields_no_silent_
     assert to_value_type(
         '{"itemName": "Encoded", "item_name": "Python", "item_count": 4}', _CamelMsgspec
     ) == _CamelMsgspec(item_name="Encoded", item_count=4)
-    assert to_value_type('{"itemName": "Widget", "item_count": 4}', Annotated[_CamelMsgspec, "meta"]) == _CamelMsgspec(
+    annotated_camel: Any = Annotated[_CamelMsgspec, "meta"]
+    assert to_value_type('{"itemName": "Widget", "item_count": 4}', annotated_camel) == _CamelMsgspec(
         item_name="Widget", item_count=4
     )
     assert to_value_type('{"itemValue": 7, "item_label": "custom"}', _CamelGenericBox[int]) == _CamelGenericBox(
@@ -1070,11 +1071,13 @@ def test_msgspec_decode_json_array_generic_annotated_union_and_invalid_json() ->
         UserMsgspec(name="Alice", email="alice@example.com")
     ]
     assert to_value_type(b'{"value": 99}', _BoxMsgspec[int]) == _BoxMsgspec(value=99)
-    assert to_value_type(b'{"name": "Ada", "email": "ada@example.com"}', Annotated[UserMsgspec, "meta"]) == UserMsgspec(
+    annotated_user: Any = Annotated[UserMsgspec, "meta"]
+    tag_union: Any = _TagCreated | _TagDeleted
+    assert to_value_type(b'{"name": "Ada", "email": "ada@example.com"}', annotated_user) == UserMsgspec(
         name="Ada", email="ada@example.com"
     )
-    assert to_value_type(b'{"type": "created", "id": 1}', _TagCreated | _TagDeleted) == _TagCreated(id=1)
-    assert to_value_type(b'{"type": "deleted", "id": 2, "reason": "done"}', _TagCreated | _TagDeleted) == _TagDeleted(
+    assert to_value_type(b'{"type": "created", "id": 1}', tag_union) == _TagCreated(id=1)
+    assert to_value_type(b'{"type": "deleted", "id": 2, "reason": "done"}', tag_union) == _TagDeleted(
         id=2, reason="done"
     )
 

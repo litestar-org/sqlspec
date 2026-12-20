@@ -511,7 +511,8 @@ def test_iter_streamed_arrow_batches_jsonl_flushes_across_chunk_boundaries(
     from sqlspec.storage import _arrow_stream
 
     monkeypatch.setattr(_arrow_stream, "_JSONL_CHUNK_TARGET_BYTES", 20)
-    schema = pa.schema([("id", pa.int64()), ("score", pa.float32())])
+    fields: list[tuple[str, pa.DataType]] = [("id", pa.int64()), ("score", pa.float32())]
+    schema = pa.schema(fields)
     chunks = [
         b"",
         b"                       \n",
@@ -553,7 +554,8 @@ def test_iter_streamed_arrow_batches_csv_with_and_without_schema() -> None:
     assert [batch.num_rows for batch in untyped] == [2, 1]
     assert [v for batch in untyped for v in batch.column("id").to_pylist()] == [1, 2, 3]
 
-    schema = pa.schema([("id", pa.int32()), ("score", pa.float32())])
+    fields: list[tuple[str, pa.DataType]] = [("id", pa.int32()), ("score", pa.float32())]
+    schema = pa.schema(fields)
     typed = list(iter_streamed_arrow_batches(csv_payload, file_format="csv", batch_size=2, arrow_schema=schema))
     assert all(batch.schema == schema for batch in typed)
     assert [v for batch in typed for v in batch.column("id").to_pylist()] == [1, 2, 3]

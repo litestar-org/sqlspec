@@ -87,7 +87,8 @@ class _RichAsyncDataDictionary(_PlainAsyncDataDictionary):
             return await super().get_types(driver, schema=schema)
         cap = MetadataCapability("types", MetadataSupport.SUPPORTED)
         return MetadataResult(
-            cap,
+            "types",
+            capability=cap,
             items=(
                 {
                     "type_name": "status_enum",
@@ -102,7 +103,9 @@ class _RichAsyncDataDictionary(_PlainAsyncDataDictionary):
         if not self._support_domains:
             return await super().get_sequences(driver, schema=schema)
         cap = MetadataCapability("sequences", MetadataSupport.SUPPORTED)
-        return MetadataResult(cap, items=({"sequence_name": "item_seq", "schema_name": "main", "start_value": 1},))
+        return MetadataResult(
+            "sequences", capability=cap, items=({"sequence_name": "item_seq", "schema_name": "main", "start_value": 1},)
+        )
 
     async def get_views(self, driver: Any, schema: str | None = None) -> MetadataResult:
         _ = driver, schema
@@ -110,7 +113,8 @@ class _RichAsyncDataDictionary(_PlainAsyncDataDictionary):
             return await super().get_views(driver, schema=schema)
         cap = MetadataCapability("views", MetadataSupport.SUPPORTED)
         return MetadataResult(
-            cap,
+            "views",
+            capability=cap,
             items=(
                 {"view_name": "active_items", "schema_name": "main", "view_definition": "SELECT id, name FROM items"},
                 {"view_name": "broken_view", "schema_name": "main"},
@@ -123,8 +127,10 @@ class _RichAsyncDataDictionary(_PlainAsyncDataDictionary):
             return await super().get_constraints(driver, table=table, schema=schema)
         cap = MetadataCapability("constraints", MetadataSupport.SUPPORTED)
         if table is None and self._omit_table_name:
-            return MetadataResult(cap, items=({"constraint_name": "c_noname", "constraint_type": "CHECK"},))
-        return MetadataResult(cap, items=())
+            return MetadataResult(
+                "constraints", capability=cap, items=({"constraint_name": "c_noname", "constraint_type": "CHECK"},)
+            )
+        return MetadataResult("constraints", capability=cap, items=())
 
     async def get_dependencies(
         self, driver: Any, object_name: str | None = None, schema: str | None = None
@@ -133,7 +139,7 @@ class _RichAsyncDataDictionary(_PlainAsyncDataDictionary):
         if not self._support_domains:
             return await super().get_dependencies(driver, object_name=object_name, schema=schema)
         cap = MetadataCapability("dependencies", MetadataSupport.SUPPORTED)
-        return MetadataResult(cap, items=())
+        return MetadataResult("dependencies", capability=cap, items=())
 
     async def get_columns(self, driver: Any, table: str | None = None, schema: str | None = None) -> list[Any]:
         rows = await super().get_columns(driver, table=table, schema=schema)
@@ -404,7 +410,7 @@ async def test_async_driver_select_fetch_window_arrow_stack_and_transactions(tmp
             assert AsyncDriverAdapterBase._raw_row_to_dict(
                 (1, 2, 3, 4, 5, 6), ["a", "b", "c", "d", "e", "f"], "tuple"
             ) == {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
-            assert AsyncDriverAdapterBase._raw_row_to_dict([("k", 9)], ["k"], "mapping") == {"k": 9}
+            assert AsyncDriverAdapterBase._raw_row_to_dict([("k", 9)], ["k"], cast("Any", "mapping")) == {"k": 9}
             assert AsyncDriverAdapterBase._extract_raw_rows([(1, 2, 3)], ["a", "b", "c"], "tuple") == [
                 {"a": 1, "b": 2, "c": 3}
             ]
@@ -418,7 +424,7 @@ async def test_async_driver_select_fetch_window_arrow_stack_and_transactions(tmp
                 [(1, 2, 3, 4, 5, 6)], ["a", "b", "c", "d", "e", "f"], "tuple"
             ) == [{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}]
             assert AsyncDriverAdapterBase._extract_raw_rows([(1,)], [], "tuple") == []
-            assert AsyncDriverAdapterBase._extract_raw_rows([[("k", 1)]], ["k"], "mapping") == [{"k": 1}]
+            assert AsyncDriverAdapterBase._extract_raw_rows([[("k", 1)]], ["k"], cast("Any", "mapping")) == [{"k": 1}]
             assert driver._hydrate_raw_rows([{"id": 1, "name": "a"}], ["id", "name"], "dict", _AsyncItemRow) == [
                 _AsyncItemRow(1, "a")
             ]
@@ -457,23 +463,23 @@ async def test_async_driver_fetch_override_delegation_and_storage_bridge(tmp_pat
                     )
                     self.calls: list[str] = []
 
-                async def select(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                async def select(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select")
                     return await super().select(statement, *params, **kwargs)
 
-                async def select_one(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                async def select_one(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_one")
                     return await super().select_one(statement, *params, **kwargs)
 
-                async def select_one_or_none(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                async def select_one_or_none(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_one_or_none")
                     return await super().select_one_or_none(statement, *params, **kwargs)
 
-                async def select_value(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                async def select_value(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_value")
                     return await super().select_value(statement, *params, **kwargs)
 
-                async def select_value_or_none(self, statement: Any, *params: Any, **kwargs: Any) -> Any:
+                async def select_value_or_none(self, statement: Any, /, *params: Any, **kwargs: Any) -> Any:
                     self.calls.append("select_value_or_none")
                     return await super().select_value_or_none(statement, *params, **kwargs)
 
@@ -497,7 +503,7 @@ async def test_async_driver_fetch_override_delegation_and_storage_bridge(tmp_pat
                 await AsyncDriverAdapterBase.load_from_arrow(base_driver, "t", [])
 
             class _NoStorageAsyncDriver(AiosqliteDriver):
-                load_from_arrow = AsyncDriverAdapterBase.load_from_arrow
+                load_from_arrow = cast("Any", AsyncDriverAdapterBase.load_from_arrow)
 
             no_storage = _NoStorageAsyncDriver(
                 connection=base_driver.connection,
@@ -570,6 +576,7 @@ async def test_async_data_dictionary_base_ddl_synthesis_native_replacement_and_p
 
             synth_obj = await plain.get_ddl(driver, "items", prefer_native=False)
             assert synth_obj.status == MetadataSupport.SUPPORTED
+            assert synth_obj.ddl is not None
             assert "CREATE TABLE" in synth_obj.ddl
 
             transpiled_obj = await plain.get_object_ddl(driver, "items", target_dialect="postgres")
@@ -587,7 +594,10 @@ async def test_async_data_dictionary_base_ddl_synthesis_native_replacement_and_p
             schema_drop = await plain.get_schema_ddl(
                 driver, direction="drop", prefer_native=False, exclude_tables=["parents"]
             )
-            assert any("DROP TABLE" in item.ddl for item in schema_drop.items)
+            assert any(
+                isinstance(item, DDLResult) and item.ddl is not None and "DROP TABLE" in item.ddl
+                for item in schema_drop.items
+            )
 
             profiles = await plain.get_table_profile(driver, "items")
             assert len(profiles) == 3
@@ -636,11 +646,13 @@ async def test_async_data_dictionary_base_ddl_synthesis_native_replacement_and_p
 
             per_table_fallback = _RichAsyncDataDictionary(omit_table_name_in_schema_queries=True)
             fallback_schema = await per_table_fallback.get_schema_ddl(driver, prefer_native=False)
-            assert any(item.identity.name == "items" for item in fallback_schema.items)
+            assert any(isinstance(item, DDLResult) and item.identity.name == "items" for item in fallback_schema.items)
 
             native_schema_dd = _RichAsyncDataDictionary(native_schema=[native_parent, unfaithful_items])
             replaced = await native_schema_dd.get_schema_ddl(driver, prefer_native=True)
-            assert all(item.status == MetadataSupport.SUPPORTED for item in replaced.items)
+            assert all(
+                isinstance(item, DDLResult) and item.status == MetadataSupport.SUPPORTED for item in replaced.items
+            )
 
             native_drop = await native_schema_dd.get_schema_ddl(driver, direction="drop", prefer_native=True)
             assert native_drop.items

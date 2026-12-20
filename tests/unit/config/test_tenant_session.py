@@ -34,10 +34,13 @@ from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.loader import SQLFileLoader
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 
+_ArrowOdbcConfig: type[Any] | None = None
 try:
-    from sqlspec.adapters.arrow_odbc import ArrowOdbcConfig as _ArrowOdbcConfig
+    from sqlspec.adapters.arrow_odbc import ArrowOdbcConfig
+
+    _ArrowOdbcConfig = ArrowOdbcConfig
 except (ImportError, OSError):
-    _ArrowOdbcConfig = None
+    pass
 
 _NON_TENANT_CONFIG_TYPES: list[Any] = [
     SqliteConfig,

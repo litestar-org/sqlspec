@@ -979,7 +979,8 @@ def test_uuid_utils_deserialization_and_lazy_resolution(monkeypatch: pytest.Monk
     if saved_mod is not None:
         monkeypatch.setitem(sys.modules, "uuid_utils", saved_mod)
 
-    uuid_utils = pytest.importorskip("uuid_utils")
+    pytest.importorskip("uuid_utils")
+    import uuid_utils
 
     class _FastUuidModel(msgspec.Struct):
         id: uuid_utils.UUID
