@@ -33,6 +33,8 @@ def _config(mode: str, service: OracleService) -> Any:
             "password": service.password,
             "min": 1,
             "max": 1,
+            "retry_count": 8,
+            "retry_delay": 1,
         }
     )
 

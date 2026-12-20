@@ -173,9 +173,9 @@ def _oracle_pool_params(oracle_service: OracleService) -> "OraclePoolParams":
             "service_name": oracle_service.service_name,
             "user": oracle_service.user,
             "password": oracle_service.password,
-            "min": 1,
-            "max": 5,
-            "retry_count": 5,
+            "min": 0,
+            "max": 4,
+            "retry_count": 8,
             "retry_delay": 1,
         },
     )

@@ -277,6 +277,9 @@ def test_memory_search_statement(
     """Memory search SQL uses LOCATE + LOWER + CAST(? AS VARCHAR(4000)) and FETCH FIRST."""
     sql, params = _sql.memory_search_statement("adk_memory", "hello", "app", "u1", scope_filter, 10)
     assert expected_where in sql
+    assert "CAST(content_json AS VARCHAR(32672)) AS content_json" in sql
+    assert "CAST(content_text AS VARCHAR(32672)) AS content_text" in sql
+    assert "CAST(metadata_json AS VARCHAR(32672)) AS metadata_json" in sql
     assert "LOCATE(LOWER(CAST(? AS VARCHAR(4000))), LOWER(content_text)) > 0" in sql
     assert "FETCH FIRST 10 ROWS ONLY" in sql
     assert params == expected_params
@@ -296,6 +299,7 @@ def test_session_list_query(
     """session_list_query applies optional user filter and OFFSET/FETCH NEXT pagination."""
     sql, params = _sql.session_list_query("adk_sessions", "app1", user_id, "update_time", "DESC", limit, offset)
     assert params == expected_params
+    assert "CAST(state AS VARCHAR(32672)) AS state" in sql
     assert ("OFFSET ? ROWS FETCH NEXT ? ROWS ONLY" in sql) is expect_page
     assert ("AND user_id = ?" in sql) is (user_id is not None)
 
@@ -310,6 +314,7 @@ def test_session_list_query(
 def test_events_query(after_ts: dt.datetime | None, limit: int | None, expected_order: str, expect_fetch: bool) -> None:
     """events_query joins sessions, converts aware timestamps to naive UTC, and applies FETCH FIRST."""
     sql, params = _sql.events_query("adk_events", "adk_sessions", "app1", "u1", "s1", after_ts, limit)
+    assert "CAST(e.event_data AS VARCHAR(32672)) AS event_data" in sql
     assert expected_order in sql
     assert ("FETCH FIRST 5 ROWS ONLY" in sql) is expect_fetch
     if after_ts is None:
@@ -326,11 +331,16 @@ def test_state_metadata_session_and_retention_sql_builders() -> None:
     assert "target.app_name = source.app_name AND target.user_id = source.user_id" in merge_sql
 
     for_update = _sql.select_state_for_update_sql("adk_app_state", ("app_name",))
-    assert for_update == "SELECT state FROM adk_app_state WHERE app_name = ? FETCH FIRST 1 ROWS ONLY FOR UPDATE WITH RS"
+    assert (
+        for_update
+        == "SELECT CAST(state AS VARCHAR(32672)) AS state FROM adk_app_state WHERE app_name = ? FETCH FIRST 1 ROWS ONLY WITH RS USE AND KEEP UPDATE LOCKS"
+    )
 
     assert "CAST(? AS CLOB(1M))" in _sql.insert_state_sql("adk_app_state", ("app_name",))
     assert "CAST(? AS CLOB(1M))" in _sql.update_state_sql("adk_app_state", ("app_name",))
+    assert "CAST(state AS VARCHAR(32672)) AS state" in _sql.select_app_state_sql("adk_app_state")
     assert "FETCH FIRST 1 ROWS ONLY" in _sql.select_app_state_sql("adk_app_state")
+    assert "CAST(state AS VARCHAR(32672)) AS state" in _sql.select_user_state_sql("adk_user_state")
     assert "FETCH FIRST 1 ROWS ONLY" in _sql.select_user_state_sql("adk_user_state")
     assert 'ON (target."KEY" = source."KEY")' in _sql.upsert_metadata_sql("adk_meta")
     assert _sql.metadata_select_sql("adk_meta") == 'SELECT value FROM adk_meta WHERE "KEY" = ? FETCH FIRST 1 ROWS ONLY'
@@ -339,6 +349,7 @@ def test_state_metadata_session_and_retention_sql_builders() -> None:
     assert "tenant_id" not in _sql.insert_session_sql("adk_sessions", None)
     assert len(_sql.session_insert_params("s1", "app1", "u1", {"k": 1}, True, "t1")) == 7
     assert len(_sql.session_insert_params("s1", "app1", "u1", {"k": 1}, False, None)) == 6
+    assert "CAST(state AS VARCHAR(32672)) AS state" in _sql.session_select_sql("adk_sessions")
     assert "FETCH FIRST 1 ROWS ONLY" in _sql.session_select_sql("adk_sessions")
     assert "SET update_time = ?" in _sql.touch_session_sql("adk_sessions")
     assert "SET state = ?, update_time = ?" in _sql.update_session_state_sql("adk_sessions")

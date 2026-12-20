@@ -13,8 +13,6 @@ from sqlspec.adapters.cockroach_psycopg import CockroachPsycopgSyncConfig
 from sqlspec.adapters.oracledb import OracleSyncConfig
 from sqlspec.migrations.commands import SyncMigrationCommands
 
-pytestmark = pytest.mark.xdist_group("lease_lock")
-
 MIGRATION = '''"""Create a table once."""
 
 
@@ -52,6 +50,7 @@ def _upgrade_concurrently(make_config: Any, migrations_dir: Path, version_table:
 
 
 @pytest.mark.cockroach
+@pytest.mark.xdist_group("cockroach")
 def test_cockroach_concurrent_upgrades_apply_once(tmp_path: Path, cockroachdb_service: CockroachDBService) -> None:
     suffix = uuid4().hex[:8]
     table, version_table = f"lease_items_{suffix}", f"lease_versions_{suffix}"
@@ -77,6 +76,7 @@ def test_cockroach_concurrent_upgrades_apply_once(tmp_path: Path, cockroachdb_se
 
 
 @pytest.mark.oracle
+@pytest.mark.xdist_group("oracle")
 def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_26ai_service: OracleService) -> None:
     suffix = uuid4().hex[:8]
     table, version_table = f"LEASE_ITEMS_{suffix}", f"lease_versions_{suffix}"
@@ -90,6 +90,10 @@ def test_oracle_concurrent_upgrades_apply_once(tmp_path: Path, oracle_26ai_servi
                 "service_name": oracle_26ai_service.service_name,
                 "user": oracle_26ai_service.user,
                 "password": oracle_26ai_service.password,
+                "min": 0,
+                "max": 2,
+                "retry_count": 8,
+                "retry_delay": 1,
             },
             migration_config=migration_config,
         )

@@ -46,8 +46,11 @@ def session_index_ddl(table: str) -> str:
 
 
 def select_session_sql(table: str) -> str:
-    """Return the query reading an unexpired session."""
-    return f"SELECT data, expires_at FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > ?)"
+    """Return the query reading an unexpired session with inline VARBINARY projection for pyDRDA."""
+    return (
+        f"SELECT CAST(data AS VARBINARY(32672)) AS data, expires_at "
+        f"FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > ?)"
+    )
 
 
 def renew_session_sql(table: str) -> str:

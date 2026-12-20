@@ -261,9 +261,9 @@ def test_create_session_with_scoped_deltas_and_retry(
     assert conn.commits == 1
     assert len(conn.executed) == 9
     assert session["state"] == {"step": 1, "app:existing_app": True, "app:theme": "dark", "user:lang": "en"}
-    assert "FOR UPDATE WITH RS" in conn.executed[5][0]
+    assert "WITH RS USE AND KEEP UPDATE LOCKS" in conn.executed[5][0]
     assert "UPDATE adk_app_state" in conn.executed[6][0]
-    assert "FOR UPDATE WITH RS" in conn.executed[7][0]
+    assert "WITH RS USE AND KEEP UPDATE LOCKS" in conn.executed[7][0]
     assert "INSERT INTO adk_user_state" in conn.executed[8][0]
 
 

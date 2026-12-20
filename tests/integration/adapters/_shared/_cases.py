@@ -199,6 +199,8 @@ def _pydrda_case(mode: Literal["sync", "async"], marks: tuple[Mark | MarkDecorat
         supports_connection_hook=True,
         supports_lowercase_columns=True,
         config_factory_fixture=f"lifecycle_config_pydrda_{mode}",
+        execute_rowcount_policy="unavailable",
+        execute_many_rowcount_policy="unavailable",
         invalid_sql_error_policy="database",
     )
 

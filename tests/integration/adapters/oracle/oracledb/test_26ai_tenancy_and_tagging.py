@@ -44,6 +44,8 @@ def _config(mode: str, service: OracleService, **features: Any) -> Any:
             "password": service.password,
             "min": 1,
             "max": 1,
+            "retry_count": 8,
+            "retry_delay": 1,
         },
         driver_features=features,
     )
@@ -60,7 +62,7 @@ async def _session(config: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
 
 
 async def _raw_values(config: Any, statement: str) -> tuple[Any, ...]:
-    pool = await _invoke(config.create_pool)
+    pool = await _invoke(config.provide_pool)
     connection = await _invoke(pool.acquire)
     try:
         with connection.cursor() as cursor:
