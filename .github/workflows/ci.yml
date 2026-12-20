@@ -589,7 +589,7 @@ jobs:
           uv python install 3.14
           uv sync --python 3.14 --no-install-project --all-extras --no-default-groups --group test --group extras
           expected_version="$(grep -m1 '^version = ' pyproject.toml | sed -E 's/version = "(.*)"/\1/')"
-          uv pip install --no-config --python .venv --no-deps --no-index --find-links wheelhouse/ "sqlspec==${expected_version}"
+          uv pip install --no-config --no-cache --python .venv --no-deps --no-index --find-links wheelhouse/ "sqlspec==${expected_version}"
 
       - name: Run compiled unit and containerless integration suites
         run: |

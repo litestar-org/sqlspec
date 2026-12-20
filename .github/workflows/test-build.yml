@@ -203,7 +203,7 @@ jobs:
         shell: bash
         run: |
           uv venv test-standard --python 3.12
-          uv pip install --no-config --python test-standard --no-index --no-deps --find-links dist/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
+          uv pip install --no-config --no-cache --python test-standard --no-index --no-deps --find-links dist/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
           uv pip install --no-config --python test-standard --require-hashes -r .build-requirements/runtime.txt
           uv run --no-project --python test-standard python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
           uv run --no-project --python test-standard python -I -c "import sqlspec; print('Standard wheel OK')"
@@ -336,7 +336,7 @@ jobs:
           set -euo pipefail
           uv python install "$PYTHON_VERSION"
           uv venv test-mypyc --python "$PYTHON_VERSION"
-          uv pip install --no-config --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
+          uv pip install --no-config --no-cache --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
           uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt -r .build-requirements/runtime-mypyc.txt
           uv run --no-project --python test-mypyc python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
           grep -v '^[[:space:]]*--hash=' .build-requirements/smoke.txt | sed -e 's/[[:space:]]*\\$//' > .build-requirements/smoke-specs.txt
@@ -504,7 +504,7 @@ jobs:
           set -euo pipefail
           uv python install "$PYTHON_VERSION"
           uv venv test-mypyc --python "$PYTHON_VERSION"
-          uv pip install --no-config --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
+          uv pip install --no-config --no-cache --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
           uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt -r .build-requirements/runtime-mypyc.txt
           uv run --no-project --python test-mypyc python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
           grep -v '^[[:space:]]*--hash=' .build-requirements/smoke.txt | sed -e 's/[[:space:]]*\\$//' > .build-requirements/smoke-specs.txt
@@ -644,7 +644,7 @@ jobs:
           set -euo pipefail
           uv python install "$PYTHON_VERSION"
           uv venv test-mypyc --python "$PYTHON_VERSION"
-          uv pip install --no-config --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
+          uv pip install --no-config --no-cache --python test-mypyc --no-index --no-deps --find-links wheelhouse/ "sqlspec==${SQLSPEC_EXPECTED_VERSION}"
           uv pip install --no-config --python test-mypyc --require-hashes -r .build-requirements/runtime.txt -r .build-requirements/runtime-mypyc.txt
           uv run --no-project --python test-mypyc python -I -c "import sqlspec, os, sys; v=sqlspec.__version__; e=os.environ['SQLSPEC_EXPECTED_VERSION']; sys.exit(0 if v == e else (sys.stderr.write(f'version mismatch: got {v}, expected {e}\n') or 1))"
           grep -v '^[[:space:]]*--hash=' .build-requirements/smoke.txt | sed -e 's/[[:space:]]*\\$//' > .build-requirements/smoke-specs.txt
