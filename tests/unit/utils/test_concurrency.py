@@ -114,11 +114,11 @@ def test_resolve_loop_backend_explicit_asyncio_and_env(monkeypatch: pytest.Monke
     monkeypatch.setenv(LOOP_BACKEND_ENV, "asyncio")
     resolved_env = resolve_loop_backend()
     assert resolved_env.name == "asyncio"
-    assert resolved_env.factory is asyncio.new_event_loop
+    assert resolved_env.factory is loops_mod._new_stdlib_event_loop
 
     resolved_enum = resolve_loop_backend(LoopBackend.ASYNCIO)
     assert resolved_enum.name == "asyncio"
-    assert resolved_enum.factory is asyncio.new_event_loop
+    assert resolved_enum.factory is loops_mod._new_stdlib_event_loop
 
 
 def test_resolve_loop_backend_rejects_unknown_or_malformed_specs() -> None:
@@ -163,7 +163,7 @@ def test_resolve_loop_backend_module_factory_and_missing_fallback(monkeypatch: p
         monkeypatch.setenv(LOOP_BACKEND_ENV, "_sqlspec_missing_loop_mod:make_loop")
         fallback = resolve_loop_backend()
         assert fallback.name == "asyncio"
-        assert fallback.factory is asyncio.new_event_loop
+        assert fallback.factory is loops_mod._new_stdlib_event_loop
     finally:
         module_loader.reset_dependency_cache(fake_mod_name)
 
@@ -939,3 +939,50 @@ async def test_shield_cleanup_propagates_contextvar_resets_and_accepts_futures()
         assert await shield_cleanup(fut) == "future-val"
     finally:
         var.reset(token)
+
+
+def test_asyncio_backend_bypasses_mutated_event_loop_policy() -> None:
+    """Explicit asyncio backend returns a stdlib BaseEventLoop even if global policy is overridden."""
+
+    class _CustomPolicy(asyncio.DefaultEventLoopPolicy):
+        def new_event_loop(self) -> asyncio.AbstractEventLoop:
+            msg = "mutated global event loop policy should not be called by stdlib asyncio backend"
+            raise AssertionError(msg)
+
+    original_policy = asyncio.get_event_loop_policy()
+    asyncio.set_event_loop_policy(_CustomPolicy())
+    try:
+        loop = create_event_loop("asyncio")
+        try:
+            assert isinstance(loop, asyncio.BaseEventLoop)
+            if sys.version_info >= (3, 12):
+                assert should_start_eagerly(loop) is True
+        finally:
+            loop.close()
+    finally:
+        asyncio.set_event_loop_policy(original_policy)
+
+
+@pytest.fixture(scope="module")
+async def _ch08_module_async_loop() -> asyncio.AbstractEventLoop:
+    """Module-scoped async fixture verifying shared runner loop with session fixtures."""
+    return asyncio.get_running_loop()
+
+
+@pytest.fixture(scope="session")
+async def _ch08_session_async_loop() -> asyncio.AbstractEventLoop:
+    """Session-scoped async fixture requested after a module-scoped async fixture."""
+    return asyncio.get_running_loop()
+
+
+async def test_module_async_fixture_sets_up_first(_ch08_module_async_loop: asyncio.AbstractEventLoop) -> None:
+    """First test requests only the module-scoped async fixture."""
+    assert asyncio.get_running_loop() is _ch08_module_async_loop
+
+
+async def test_session_async_fixture_shares_loop_after_module_fixture(
+    _ch08_module_async_loop: asyncio.AbstractEventLoop, _ch08_session_async_loop: asyncio.AbstractEventLoop
+) -> None:
+    """Subsequent test requesting a session async fixture shares the exact same event loop."""
+    assert _ch08_session_async_loop is _ch08_module_async_loop
+    assert asyncio.get_running_loop() is _ch08_session_async_loop

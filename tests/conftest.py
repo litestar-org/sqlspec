@@ -229,8 +229,12 @@ def _find_active_runner(node: "Node") -> asyncio.Runner | None:
 
 
 def _acquire_scope_runner(request: pytest.FixtureRequest) -> asyncio.Runner:
-    """Reuse an enclosing scope's runner or create and bind one to ``request.node``."""
-    node: Node = request.node
+    """Reuse an enclosing scope's runner or create and bind one to the owning scope node.
+
+    Non-function async fixtures (session, package, module, class) share a single session-bound
+    runner so narrower collector fixtures created before a session fixture never split event loops.
+    """
+    node: Node = request.session if request.scope != "function" else request.node
     existing = _find_active_runner(node)
     if existing is not None:
         return existing

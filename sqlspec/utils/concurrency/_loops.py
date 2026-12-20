@@ -110,11 +110,20 @@ class LoopBackendSpec:
             raise ValueError(msg)
 
 
+def _new_stdlib_event_loop() -> asyncio.AbstractEventLoop:
+    """Create a stdlib asyncio event loop directly, bypassing mutated global policies."""
+    if sys.platform == "win32":
+        proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
+        if proactor_cls is not None:
+            return cast("asyncio.AbstractEventLoop", proactor_cls())
+    return asyncio.SelectorEventLoop()
+
+
 _ASYNCIO_SPEC: Final[LoopBackendSpec] = LoopBackendSpec(
     name=LoopBackend.ASYNCIO.value,
     module="asyncio",
     factory_attr="new_event_loop",
-    factory=asyncio.new_event_loop,
+    factory=_new_stdlib_event_loop,
     platforms=(),
     min_python=_MIN_PYTHON_311,
     supports_free_threading=True,

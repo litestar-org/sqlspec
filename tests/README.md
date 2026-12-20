@@ -31,7 +31,7 @@ Runtime and test concurrency primitives live in `sqlspec.utils.concurrency` (`cr
 
 ## Use integration resources and shards correctly
 
-Integration tests require `pytest-databases>=0.22.0` with path- and backend-scoped plugin registration in `tests/integration/conftest.py`. Keep pool configs session-scoped and give each test a fresh driver session. Use the existing `xdist_group` for shared services such as Oracle, MySQL, BigQuery, and Spanner.
+Integration tests require `pytest-databases>=0.22.0` with path- and backend-scoped plugin registration in `tests/integration/conftest.py`. Keep pool configs session-scoped and give each test a fresh driver session. Worker-isolated families (`postgres`, `cockroach`, `mysql`, `oracle`, `mssql`, `sqlite`, `duckdb`, `adbc`) scale across xdist workers without a family `xdist_group`; shared non-isolated families (`db2`/`pydrda`, `bigquery`, `spanner`, `snowflake`, `gizmosql`, `databricks`, `sqlanywhere`, `sybase`, `teradata`) and opt-in container variants (`mariadb`, `oracle_18c`, `oracle_adb`, `pgvector`, `paradedb`, `alloydb`) remain pinned via `xdist_group`.
 
 PostgreSQL tests support `--postgres-backend=embedded` for containerless local runs and use xdist template database cloning (`xdist_postgres_isolation_level = "template"`) to isolate parallel workers.
 

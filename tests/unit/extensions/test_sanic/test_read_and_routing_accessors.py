@@ -21,6 +21,16 @@ from sqlspec.utils.routing import RoutingContext, RoutingEntry
 from tests.unit.driver.test_sync_routing_session import seed_routing_databases
 
 
+@pytest.fixture(autouse=True)
+def _restore_event_loop_policy() -> Any:
+    """Restore the process event loop policy so Sanic uvloop setup does not leak across tests."""
+    original_policy = asyncio.get_event_loop_policy()
+    try:
+        yield
+    finally:
+        asyncio.set_event_loop_policy(original_policy)
+
+
 @pytest.mark.parametrize("async_config", [False, True])
 def test_sanic_read_routing_and_request_scope_reset(tmp_path: Path, async_config: bool) -> None:
     primary, replica = seed_routing_databases(tmp_path)
