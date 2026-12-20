@@ -20,7 +20,6 @@ __all__ = (
     "FakePydrdaDisconnectByPeer",
     "FakePydrdaError",
     "FakeSocket",
-    "FakeStreamWriter",
     "db2_description",
     "pydrda_error",
 )
@@ -58,101 +57,69 @@ class DiagnosticAttributeError(Exception):
 
 
 def pydrda_error(sqlcode: int, sqlstate: str, message: str, *, reason: int | None = None) -> FakePydrdaError:
-    """Build a structured ``FakePydrdaError`` matching ``drda.Error`` diagnostics.
-
-    Args:
-        sqlcode: Negative Db2 SQLCODE such as ``-803``.
-        sqlstate: Five-character SQLSTATE such as ``"23505"``.
-        message: Human-readable Db2 diagnostic text.
-        reason: Optional Db2 reason code appended as ``Reason code "<n>".``.
-
-    Returns:
-        FakePydrdaError: Ready-to-raise driver error instance.
-    """
+    """Build a structured ``FakePydrdaError`` matching ``drda.Error`` diagnostics."""
     reason_part = f' Reason code "{reason}".' if reason is not None else ""
     return FakePydrdaError(sqlcode, sqlstate, f"{message}{reason_part}")
 
 
 def db2_description(*names: str) -> list[tuple[Any, ...]]:
-    """Build DB-API 7-tuples matching Db2 column-name folding rules.
-
-    Unquoted names fold to uppercase while double-quoted names retain their exact case.
-
-    Args:
-        *names: Column names as written in the SELECT list.
-
-    Returns:
-        list[tuple[Any, ...]]: Seven-item cursor description tuples.
-    """
+    """Build DB-API 7-tuples matching Db2 column-name folding rules."""
     folded = [name[1:-1] if len(name) > 1 and name[0] == name[-1] == '"' else name.upper() for name in names]
     return [(name, None, None, None, None, None, True) for name in folded]
 
 
 class FakeSocket:
-    """Fake sync socket reproducing pydrda 0.6.4 ``Connection.is_connect()`` behavior.
-
-    After ``close()``, ``fileno()`` returns ``-1`` while ``bool(sock)`` stays ``True`` because
-    ``drda.connection.Connection.close()`` closes the socket without clearing ``self.sock``.
-    """
+    """Fake sync socket reproducing pydrda 0.6.4 ``Connection.is_connect()`` behavior."""
 
     def __init__(self, *, fd: int = 10) -> None:
         self._fd = fd
         self.closed = False
 
     def fileno(self) -> int:
-        """Return ``-1`` after close and the fake file descriptor while open."""
         return -1 if self.closed else self._fd
 
     def close(self) -> None:
-        """Mark the fake socket closed."""
         self.closed = True
 
     def __bool__(self) -> bool:
-        """Remain truthy after close to mirror ``socket.socket`` truthiness in pydrda 0.6.4."""
         return True
 
 
-class FakeStreamWriter:
+class _FakeStreamWriter:
     """Fake ``asyncio.StreamWriter`` whose ``is_closing()`` flips to ``True`` on close."""
 
     def __init__(self) -> None:
         self._closing = False
-        self.wait_closed_calls = 0
 
     def is_closing(self) -> bool:
-        """Return whether ``close()`` has been called."""
         return self._closing
 
     def close(self) -> None:
-        """Transition the writer into the closing state."""
         self._closing = True
 
     async def wait_closed(self) -> None:
-        """Record awaiting writer shutdown."""
-        self.wait_closed_calls += 1
+        return None
 
 
 class FakeAsyncSocketStream:
-    """Stand-in for ``drda.aio.stream.AsyncSocketStream`` wrapping a ``FakeStreamWriter``."""
+    """Stand-in for ``drda.aio.stream.AsyncSocketStream`` wrapping a ``_FakeStreamWriter``."""
 
     def __init__(self) -> None:
-        self._writer: FakeStreamWriter | None = FakeStreamWriter()
+        self._writer: _FakeStreamWriter | None = _FakeStreamWriter()
         self.closed = False
 
     async def close(self) -> None:
-        """Close the wrapped writer and mark the stream closed."""
         self.closed = True
         if self._writer is not None:
             self._writer.close()
             await self._writer.wait_closed()
 
     def __bool__(self) -> bool:
-        """Mirror ``AsyncSocketStream.__bool__`` checking writer presence and ``is_closing()``."""
         return self._writer is not None and not self._writer.is_closing()
 
 
-class FakePydrdaCursor:
-    """Scripted synchronous cursor reproducing pydrda 0.6.4 query routing and rowcount quirks."""
+class _PydrdaCursorBase:
+    """Shared scripted cursor state and query-routing logic for sync and async pydrda cursors."""
 
     def __init__(
         self,
@@ -168,16 +135,14 @@ class FakePydrdaCursor:
         self.rowcount = rowcount
         self.error = error
         self._responder = responder
-        self.arraysize = 1
         self.query: str | None = None
         self.executed: list[tuple[str, Any]] = []
         self.query_flags: list[bool] = []
         self.closed = False
-        self.connection: FakePydrdaConnection | None = None
+        self.connection: Any = None
         self._pending_rows: deque[Any] = deque(self.rows)
 
-    def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
-        """Record the statement, route query vs non-query, and update manual-UOW tracking."""
+    def _execute_impl(self, query: str, args: "Sequence[Any] | None" = None) -> None:
         self.query = query
         self.executed.append((query, args))
         is_query = _is_query(query)
@@ -202,44 +167,79 @@ class FakePydrdaCursor:
             self._pending_rows = deque()
             self.description = None
 
-    def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
-        """Loop over parameter rows and sum ``rowcount`` per call, reproducing pydrda ``-N`` totals."""
-        total = 0
-        for params in seq_of_params:
-            self.execute(query, params)
-            total += self.rowcount
-        self.rowcount = total
+    def _fetchone_impl(self) -> Any:
+        return self._pending_rows.popleft() if self._pending_rows else None
 
-    def fetchone(self) -> Any:
-        """Pop and return the next pending row or ``None``."""
-        if self._pending_rows:
-            return self._pending_rows.popleft()
-        return None
-
-    def fetchmany(self, size: int | None = None) -> list[Any]:
-        """Return up to ``size`` pending rows (defaulting to ``arraysize``)."""
-        limit = self.arraysize if size is None else size
+    def _fetchmany_impl(self, size: int | None = None) -> list[Any]:
+        limit = 1 if size is None else size
         result: list[Any] = []
         for _ in range(limit):
-            row = self.fetchone()
+            row = self._fetchone_impl()
             if row is None:
                 break
             result.append(row)
         return result
 
-    def fetchall(self) -> list[Any]:
-        """Drain and return all remaining pending rows."""
+    def _fetchall_impl(self) -> list[Any]:
         result = list(self._pending_rows)
         self._pending_rows.clear()
         return result
 
+
+class FakePydrdaCursor(_PydrdaCursorBase):
+    """Scripted synchronous cursor reproducing pydrda 0.6.4 query routing and rowcount quirks."""
+
+    def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
+        self._execute_impl(query, args)
+
+    def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
+        total = 0
+        for params in seq_of_params:
+            self._execute_impl(query, params)
+            total += self.rowcount
+        self.rowcount = total
+
+    def fetchone(self) -> Any:
+        return self._fetchone_impl()
+
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        return self._fetchmany_impl(size)
+
+    def fetchall(self) -> list[Any]:
+        return self._fetchall_impl()
+
     def close(self) -> None:
-        """Mark the cursor closed."""
         self.closed = True
 
 
-class FakePydrdaConnection:
-    """Fake synchronous ``drda.connection.Connection`` with manual-UOW and quirk F6 behavior."""
+class FakePydrdaAsyncCursor(_PydrdaCursorBase):
+    """Scripted asynchronous cursor reproducing pydrda 0.6.4 ``AsyncCursor`` behavior."""
+
+    async def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
+        self._execute_impl(query, args)
+
+    async def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
+        total = 0
+        for params in seq_of_params:
+            self._execute_impl(query, params)
+            total += self.rowcount
+        self.rowcount = total
+
+    async def fetchone(self) -> Any:
+        return self._fetchone_impl()
+
+    async def fetchmany(self, size: int | None = None) -> list[Any]:
+        return self._fetchmany_impl(size)
+
+    async def fetchall(self) -> list[Any]:
+        return self._fetchall_impl()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _PydrdaConnectionBase:
+    """Shared connection attributes and manual-UOW state for sync and async pydrda connections."""
 
     def __init__(
         self,
@@ -252,7 +252,7 @@ class FakePydrdaConnection:
         use_ssl: bool = False,
         ssl_client_cert_path: str | None = None,
         timeout: float | None = None,
-        cursors: "Sequence[FakePydrdaCursor] | None" = None,
+        cursors: "Sequence[Any] | None" = None,
         commit_error: BaseException | None = None,
         rollback_error: BaseException | None = None,
         close_error: BaseException | None = None,
@@ -265,220 +265,92 @@ class FakePydrdaConnection:
         self.use_ssl = use_ssl
         self.ssl_client_cert_path = ssl_client_cert_path
         self.timeout = timeout
-        self.sock = FakeSocket()
+        self.sock: Any = None
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
         self.in_transaction = False
         self.uncommitted_writes = 0
         self.executed: list[tuple[str, Any]] = []
-        self.cursors: list[FakePydrdaCursor] = []
-        self._scripted_cursors: deque[FakePydrdaCursor] = deque(cursors or ())
+        self.cursors: list[Any] = []
+        self._scripted_cursors: deque[Any] = deque(cursors or ())
         self.commit_error = commit_error
         self.rollback_error = rollback_error
         self.close_error = close_error
 
+    def is_connect(self) -> bool:
+        return bool(self.sock)
+
+    def _commit_impl(self) -> None:
+        if self.commit_error is not None:
+            raise self.commit_error
+        self.commits += 1
+        self.in_transaction = False
+        self.uncommitted_writes = 0
+
+    def _rollback_impl(self) -> None:
+        if self.rollback_error is not None:
+            raise self.rollback_error
+        self.rollbacks += 1
+        self.in_transaction = False
+        self.uncommitted_writes = 0
+
+    def _finish_close(self) -> None:
+        self.closed = True
+        self.in_transaction = False
+        self.uncommitted_writes = 0
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class FakePydrdaConnection(_PydrdaConnectionBase):
+    """Fake synchronous ``drda.connection.Connection`` with manual-UOW and closed-socket behavior."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.sock = FakeSocket()
+
     def cursor(self, factory: Any = None, cursor_factory: Any = None) -> FakePydrdaCursor:
-        """Return the next scripted cursor or a fresh ``FakePydrdaCursor``."""
         del factory, cursor_factory
         cursor = self._scripted_cursors.popleft() if self._scripted_cursors else FakePydrdaCursor()
         cursor.connection = self
         self.cursors.append(cursor)
         return cursor
 
-    def is_connect(self) -> bool:
-        """Reproduce pydrda 0.6.4 ``bool(self.sock)`` remaining ``True`` even after ``close()``."""
-        return bool(self.sock)
-
     def commit(self) -> None:
-        """Commit the open unit of work and clear uncommitted write state."""
-        if self.commit_error is not None:
-            raise self.commit_error
-        self.commits += 1
-        self.in_transaction = False
-        self.uncommitted_writes = 0
+        self._commit_impl()
 
     def rollback(self) -> None:
-        """Roll back the open unit of work and clear uncommitted write state."""
-        if self.rollback_error is not None:
-            raise self.rollback_error
-        self.rollbacks += 1
-        self.in_transaction = False
-        self.uncommitted_writes = 0
+        self._rollback_impl()
 
     def close(self) -> None:
-        """Close the socket without clearing ``self.sock`` and reset transaction state."""
         self.sock.close()
-        self.closed = True
-        self.in_transaction = False
-        self.uncommitted_writes = 0
-        if self.close_error is not None:
-            raise self.close_error
+        self._finish_close()
 
 
-class FakePydrdaAsyncCursor:
-    """Scripted asynchronous cursor reproducing pydrda 0.6.4 ``AsyncCursor`` behavior."""
-
-    def __init__(
-        self,
-        rows: "Sequence[Any] | None" = None,
-        description: "Sequence[tuple[Any, ...]] | None" = None,
-        rowcount: int = -1,
-        error: BaseException | None = None,
-        responder: "Callable[[str, Any], tuple[Sequence[Any], Sequence[tuple[Any, ...]] | None, int]] | None" = None,
-    ) -> None:
-        self.rows: list[Any] = list(rows) if rows is not None else []
-        self.description: list[tuple[Any, ...]] | None = list(description) if description is not None else None
-        self._base_rowcount = rowcount
-        self.rowcount = rowcount
-        self.error = error
-        self._responder = responder
-        self.arraysize = 1
-        self.query: str | None = None
-        self.executed: list[tuple[str, Any]] = []
-        self.query_flags: list[bool] = []
-        self.closed = False
-        self.connection: FakePydrdaAsyncConnection | None = None
-        self._pending_rows: deque[Any] = deque(self.rows)
-
-    async def execute(self, query: str, args: "Sequence[Any] | None" = None) -> None:
-        """Record the statement, route query vs non-query, and update manual-UOW tracking."""
-        self.query = query
-        self.executed.append((query, args))
-        is_query = _is_query(query)
-        self.query_flags.append(is_query)
-        if self.connection is not None:
-            self.connection.executed.append((query, args))
-            self.connection.in_transaction = True
-            if _is_write_sql(query):
-                self.connection.uncommitted_writes += 1
-        if self.error is not None:
-            raise self.error
-        if self._responder is not None:
-            rows, description, rowcount = self._responder(query, args)
-            self._pending_rows = deque(rows) if is_query else deque()
-            self.description = list(description) if (is_query and description is not None) else None
-            self.rowcount = rowcount
-            return
-        self.rowcount = self._base_rowcount
-        if is_query:
-            self._pending_rows = deque(self.rows)
-        else:
-            self._pending_rows = deque()
-            self.description = None
-
-    async def executemany(self, query: str, seq_of_params: "Sequence[Sequence[Any]]") -> None:
-        """Loop over parameter rows and sum ``rowcount`` per call, reproducing pydrda ``-N`` totals."""
-        total = 0
-        for params in seq_of_params:
-            await self.execute(query, params)
-            total += self.rowcount
-        self.rowcount = total
-
-    async def fetchone(self) -> Any:
-        """Pop and return the next pending row or ``None``."""
-        if self._pending_rows:
-            return self._pending_rows.popleft()
-        return None
-
-    async def fetchmany(self, size: int | None = None) -> list[Any]:
-        """Return up to ``size`` pending rows (defaulting to ``arraysize``)."""
-        limit = self.arraysize if size is None else size
-        result: list[Any] = []
-        for _ in range(limit):
-            row = await self.fetchone()
-            if row is None:
-                break
-            result.append(row)
-        return result
-
-    async def fetchall(self) -> list[Any]:
-        """Drain and return all remaining pending rows."""
-        result = list(self._pending_rows)
-        self._pending_rows.clear()
-        return result
-
-    async def close(self) -> None:
-        """Mark the async cursor closed."""
-        self.closed = True
-
-
-class FakePydrdaAsyncConnection:
+class FakePydrdaAsyncConnection(_PydrdaConnectionBase):
     """Fake ``drda.aio.connection.AsyncConnection`` with sync ``cursor()`` and async lifecycle."""
 
-    def __init__(
-        self,
-        *,
-        host: str = "localhost",
-        database: str = "TESTDB",
-        port: int = 50000,
-        user: str | None = None,
-        password: str | None = None,
-        use_ssl: bool = False,
-        ssl_client_cert_path: str | None = None,
-        timeout: float | None = None,
-        cursors: "Sequence[FakePydrdaAsyncCursor] | None" = None,
-        commit_error: BaseException | None = None,
-        rollback_error: BaseException | None = None,
-        close_error: BaseException | None = None,
-    ) -> None:
-        self.host = host
-        self.database = database
-        self.port = port
-        self.user = user
-        self.password = password
-        self.use_ssl = use_ssl
-        self.ssl_client_cert_path = ssl_client_cert_path
-        self.timeout = timeout
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self.sock = FakeAsyncSocketStream()
-        self.commits = 0
-        self.rollbacks = 0
-        self.closed = False
-        self.in_transaction = False
-        self.uncommitted_writes = 0
-        self.executed: list[tuple[str, Any]] = []
-        self.cursors: list[FakePydrdaAsyncCursor] = []
-        self._scripted_cursors: deque[FakePydrdaAsyncCursor] = deque(cursors or ())
-        self.commit_error = commit_error
-        self.rollback_error = rollback_error
-        self.close_error = close_error
 
     def cursor(self, factory: Any = None, cursor_factory: Any = None) -> FakePydrdaAsyncCursor:
-        """Synchronously return a ``FakePydrdaAsyncCursor`` matching ``AsyncConnection.cursor()``."""
         del factory, cursor_factory
         cursor = self._scripted_cursors.popleft() if self._scripted_cursors else FakePydrdaAsyncCursor()
         cursor.connection = self
         self.cursors.append(cursor)
         return cursor
 
-    def is_connect(self) -> bool:
-        """Return ``bool(self.sock)``, reflecting writer ``is_closing()`` state."""
-        return bool(self.sock)
-
     async def commit(self) -> None:
-        """Asynchronously commit the open unit of work."""
-        if self.commit_error is not None:
-            raise self.commit_error
-        self.commits += 1
-        self.in_transaction = False
-        self.uncommitted_writes = 0
+        self._commit_impl()
 
     async def rollback(self) -> None:
-        """Asynchronously roll back the open unit of work."""
-        if self.rollback_error is not None:
-            raise self.rollback_error
-        self.rollbacks += 1
-        self.in_transaction = False
-        self.uncommitted_writes = 0
+        self._rollback_impl()
 
     async def close(self) -> None:
-        """Asynchronously close the underlying stream writer and reset transaction state."""
         await self.sock.close()
-        self.closed = True
-        self.in_transaction = False
-        self.uncommitted_writes = 0
-        if self.close_error is not None:
-            raise self.close_error
+        self._finish_close()
 
 
 class FakeDrdaAioModule:
@@ -498,7 +370,6 @@ class FakeDrdaAioModule:
         self.connections: list[FakePydrdaAsyncConnection] = []
 
     async def connect(self, **kwargs: Any) -> FakePydrdaAsyncConnection:
-        """Record connect kwargs and return a scripted or newly constructed async connection."""
         self.connect_calls.append(dict(kwargs))
         if self.connect_error is not None:
             raise self.connect_error
@@ -528,7 +399,6 @@ class FakeDrdaModule:
         self.aio = aio_module if aio_module is not None else FakeDrdaAioModule()
 
     def connect(self, **kwargs: Any) -> FakePydrdaConnection:
-        """Record connect kwargs and return a scripted or newly constructed sync connection."""
         self.connect_calls.append(dict(kwargs))
         if self.connect_error is not None:
             raise self.connect_error
@@ -538,7 +408,6 @@ class FakeDrdaModule:
 
 
 def _strip_leading_comments(sql: str) -> str:
-    """Strip leading whitespace, block comments, and line comments like ``drda.cursor._is_query``."""
     text = sql.strip()
     while True:
         if text.startswith("/*"):
@@ -557,19 +426,13 @@ def _strip_leading_comments(sql: str) -> str:
 
 
 def _is_query(sql: str) -> bool:
-    """Match ``drda.cursor._is_query`` routing for ``SELECT``, ``WITH``, and ``VALUES``."""
-    stripped = _strip_leading_comments(sql)
-    parts = stripped.split()
-    first_word = parts[0].upper() if parts else ""
-    return first_word in _QUERY_KEYWORDS
+    parts = _strip_leading_comments(sql).split()
+    return bool(parts) and parts[0].upper() in _QUERY_KEYWORDS
 
 
 def _is_write_sql(sql: str) -> bool:
-    """Identify statements that modify database state in manual-UOW tracking."""
-    stripped = _strip_leading_comments(sql)
-    upper = stripped.upper()
+    upper = _strip_leading_comments(sql).upper()
     if any(marker in upper for marker in _DATA_CHANGE_MARKERS):
         return True
     parts = upper.split()
-    first_word = parts[0] if parts else ""
-    return bool(first_word) and first_word not in _READ_ONLY_KEYWORDS
+    return bool(parts) and parts[0] not in _READ_ONLY_KEYWORDS

@@ -1,5 +1,6 @@
 """Tests for adapter configuration capability flags."""
 
+import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +45,13 @@ CONFIG_CLASSES: tuple[tuple[str, str], ...] = (
 UNRELIABLE_ROWCOUNT_CONFIGS: frozenset[str] = frozenset({"ArrowOdbcConfig", "AdbcConfig"})
 
 
+def _import_adapter_module(module_path: str) -> Any:
+    try:
+        return importlib.import_module(module_path)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"optional adapter dependency unavailable ({module_path}): {exc}")
+
+
 def test_reliable_rowcount_defaults() -> None:
     """Verify the reliable rowcount default on the base configuration."""
     from sqlspec.config import DatabaseConfigProtocol
@@ -54,7 +62,7 @@ def test_reliable_rowcount_defaults() -> None:
 @pytest.mark.parametrize(("module_path", "class_name"), CONFIG_CLASSES)
 def test_each_adapter_reliable_rowcount_flag(module_path: str, class_name: str) -> None:
     """Verify supports_reliable_rowcount value for each individual adapter config."""
-    module = pytest.importorskip(module_path)
+    module = _import_adapter_module(module_path)
     config_cls = getattr(module, class_name)
     expected = class_name not in UNRELIABLE_ROWCOUNT_CONFIGS
     assert config_cls.supports_reliable_rowcount is expected
@@ -181,7 +189,7 @@ def test_base_default_is_false() -> None:
     ],
 )
 def test_streaming_adapters_opt_in(module_path: str, class_name: str) -> None:
-    module = pytest.importorskip(module_path)
+    module = _import_adapter_module(module_path)
     assert getattr(module, class_name).supports_arrow_streaming is True
 
 

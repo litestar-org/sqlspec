@@ -525,6 +525,13 @@ def test_shared_dialect_base_class_instantiation(dialect: str, class_name: str, 
         assert getattr(instance, "mode", None) == "googlesql"
 
 
+def _require_driver_dep(driver_dep: str) -> None:
+    try:
+        importlib.import_module(driver_dep)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"optional driver dependency unavailable ({driver_dep}): {exc}")
+
+
 @pytest.mark.parametrize(
     ("adapter_name", "adapter_class", "base_dialect", "base_class", "expected_dialect", "driver_dep"),
     ADAPTER_DICTIONARY_SUBCLASSES,
@@ -539,7 +546,7 @@ def test_adapter_dictionary_subclass_linkage(
 ) -> None:
     """Adapter data dictionaries subclass their shared dialect base without aliasing it."""
     if driver_dep is not None:
-        pytest.importorskip(driver_dep)
+        _require_driver_dep(driver_dep)
 
     adapter_module = importlib.import_module(f"sqlspec.adapters.{adapter_name}.data_dictionary")
     base_module = importlib.import_module(f"sqlspec.data_dictionary.dialects.{base_dialect}.dictionary")
@@ -559,7 +566,7 @@ def test_multi_dialect_adapter_dictionaries_stay_independent(
     adapter_name: str, adapter_class: str, driver_dep: str
 ) -> None:
     """Multi-dialect dispatchers inherit directly from SyncDataDictionaryBase without single-dialect bases."""
-    pytest.importorskip(driver_dep)
+    _require_driver_dep(driver_dep)
 
     adapter_module = importlib.import_module(f"sqlspec.adapters.{adapter_name}.data_dictionary")
     adapter_cls = getattr(adapter_module, adapter_class)
@@ -577,7 +584,7 @@ def test_multi_dialect_adapter_dictionaries_stay_independent(
 def test_adapter_dictionary_exports(adapter_name: str, expected_all: tuple[str, ...], driver_dep: str | None) -> None:
     """Adapter data_dictionary modules preserve their exact public __all__ exports."""
     if driver_dep is not None:
-        pytest.importorskip(driver_dep)
+        _require_driver_dep(driver_dep)
 
     adapter_module = importlib.import_module(f"sqlspec.adapters.{adapter_name}.data_dictionary")
 

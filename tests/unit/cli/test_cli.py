@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from sqlspec.cli import add_migration_commands
+from sqlspec.utils.module_loader import import_optional
 
 
 def test_squash_cli_forwards_single_file_and_split_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -743,6 +744,8 @@ def test_adk_memory_verify_dialect_and_schema_quoting(
 ) -> None:
     """sqlspec adk memory verify resolves runtime dialects, folds case, and qualifies 1-part default schemas."""
     pytest.importorskip("google.adk")
+    if "arrow_odbc" in config_body and import_optional("arrow_odbc") is None:
+        pytest.skip("arrow_odbc native library unavailable")
     monkeypatch.chdir(tmp_path)
     module_name = f"verify_{case_id}"
     (tmp_path / f"{module_name}.py").write_text(config_body, encoding="utf-8")

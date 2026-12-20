@@ -39,7 +39,7 @@ from sqlspec.adapters.pymysql.pool import PyMysqlConnectionPool
 from sqlspec.adapters.spanner.driver import SpannerAsyncDriver
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.core import StatementConfig, StatementStack
-from sqlspec.driver._common import _CLOSED_CONNECTION
+from sqlspec.driver._common import _CLOSED_CONNECTION, _DEFAULT_DML_METADATA
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError
 
@@ -1434,6 +1434,9 @@ async def test_asyncpg_stack_transaction_and_savepoint_suspending_exits(outcome:
     if outcome == "succeeds":
         results = await task
         assert [result.rows_affected for result in results] == [1]
+        assert results[0].metadata is not None
+        assert results[0].metadata.get("prepared_statement") is True
+        assert "prepared_statement" not in _DEFAULT_DML_METADATA
         assert transaction.exits == [(None, None)]
     elif outcome == "raises":
         with pytest.raises(StackExecutionError) as caught:
@@ -1452,6 +1455,9 @@ async def test_asyncpg_stack_transaction_and_savepoint_suspending_exits(outcome:
     if outcome == "succeeds":
         results = await sp_task
         assert [result.rows_affected for result in results] == [1]
+        assert results[0].metadata is not None
+        assert results[0].metadata.get("prepared_statement") is True
+        assert "prepared_statement" not in _DEFAULT_DML_METADATA
         assert sp_conn.commands == ["SAVEPOINT", "UPDATE", "RELEASE"]
         return
     if outcome == "raises":
@@ -1461,4 +1467,5 @@ async def test_asyncpg_stack_transaction_and_savepoint_suspending_exits(outcome:
         assert error.original_error is body2.error
     else:
         await _cancel_once_started(sp_task, body2)
+    assert "prepared_statement" not in _DEFAULT_DML_METADATA
     assert sp_conn.commands == ["SAVEPOINT", "UPDATE", "ROLLBACK", "RELEASE"]

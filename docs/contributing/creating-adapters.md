@@ -48,7 +48,7 @@ Every SQLSpec database adapter is verified by automated repository gates that en
 | Invariant | Enforcing Gate or Test | Requirement |
 | --- | --- | --- |
 | **MyPyC Compilation Boundary** | `python3 tools/scripts/mypyc_inventory.py --check` | `<adapter>/core.py` and `<adapter>/driver.py` are MyPyC-compiled across all adapters; `<adapter>/config.py`, `<adapter>/_typing.py`, `<adapter>/data_dictionary.py`, and `sqlspec/data_dictionary/dialects/**/dictionary.py` remain interpreted. |
-| **Self-Contained Core Module** | AST parity suites (`mysql_four_way`, `test_mssql_store_parity.py`) | Duplicate adapter-family helpers directly inside `<adapter>/core.py`; never create cross-adapter shared helper modules (`mysql_common.py`, etc.). |
+| **Self-Contained Core Module** | AST parity suites (`mysql_four_way`, `tests/unit/adapters/test_mssql_python/test_store_parity.py`) | Duplicate adapter-family helpers directly inside `<adapter>/core.py`; never create cross-adapter shared helper modules (`mysql_common.py`, etc.). |
 | **Adapter Import Contract** | `tests/unit/test_import_time.py` (`ADAPTER_DRIVERS`) | Import only the adapter's own primary driver eagerly in `_typing.py`; never import optional secondary packages at module import time. |
 | **ClassVar and MRO Store Resolution** | `sqlspec/utils/adapters.py` (`resolve_adapter_name`, `resolve_extension_store_class`) | Resolve adapter names and extension stores via `adapter_name` and `*_store_class` `ClassVar` attributes or MRO, never by slicing `__module__.split(".")[2]`. |
 | **Inline Field Docstrings and Feature Key Parity** | `python -m tools.docs.scan_public_docstrings --check-leaks --check-overloads --check-typeddicts sqlspec` & `test_driver_feature_keys_read_by_adapter_are_declared` | Every `TypedDict` and `msgspec.Struct` field must have an inline PEP 257 triple-quoted docstring, and every key read from `driver_features` must be declared on `<Name>DriverFeatures`. |
@@ -63,7 +63,7 @@ SQLSpec compiles performance-critical modules across its core pipeline and adapt
 
 ### Self-Contained Adapter Core Module
 
-Each SQLSpec adapter is completely self-contained. Adapter families that share wire conventions or SQL dialects (such as `asyncmy`, `aiomysql`, `pymysql`, and `mysqlconnector`, or `mssql_python` and `pymssql`) duplicate family-level helper functions directly inside each adapter's own MyPyC-compiled `<adapter>/core.py`. Never introduce cross-adapter shared helper modules (such as `sqlspec/adapters/mysql_common.py`). AST parity test suites (`mysql_four_way`, `test_mssql_store_parity.py`) verify structural equivalence across sibling adapters.
+Each SQLSpec adapter is completely self-contained. Adapter families that share wire conventions or SQL dialects (such as `asyncmy`, `aiomysql`, `pymysql`, and `mysqlconnector`, or `mssql_python` and `pymssql`) duplicate family-level helper functions directly inside each adapter's own MyPyC-compiled `<adapter>/core.py`. Never introduce cross-adapter shared helper modules (such as `sqlspec/adapters/mysql_common.py`). AST parity test suites (`mysql_four_way`, `tests/unit/adapters/test_mssql_python/test_store_parity.py`) verify structural equivalence across sibling adapters.
 
 ### Adapter Import Contract
 

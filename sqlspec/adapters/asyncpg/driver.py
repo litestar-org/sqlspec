@@ -825,7 +825,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
     async def _execute_stack_operation_prepared(self, normalized: "NormalizedStackOperation") -> StackResult:
         result = await self._execute_cached_statement(normalized.statement)
         if not self._is_transaction_pooler_mode():
-            result.metadata["prepared_statement"] = True
+            result.metadata = {**result.metadata, "prepared_statement": True}
         return StackResult.from_sql_result(result)
 
     def _is_transaction_pooler_mode(self) -> bool:

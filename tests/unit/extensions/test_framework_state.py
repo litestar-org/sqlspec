@@ -382,7 +382,10 @@ def test_all_adapters_lazy_begin_arming_across_commit_modes(
     from sqlspec.extensions.starlette._utils import _get_connected_db_session as starlette_get_session
 
     _ = is_client_tx_exception
-    cfg_cls = getattr(importlib.import_module(f"sqlspec.adapters.{adapter}.config"), cfg_name)
+    try:
+        cfg_cls = getattr(importlib.import_module(f"sqlspec.adapters.{adapter}.config"), cfg_name)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"optional driver dependency unavailable for {adapter}: {exc}")
     monkeypatch.setattr(cfg_cls, "_prepare_driver", lambda _self, drv: drv)
     config = cfg_cls(**cfg_kwargs)
 
@@ -464,7 +467,10 @@ async def test_all_adapters_manual_mode_rollback_and_explicit_commit_contract(
     from sqlspec.extensions.starlette._utils import set_state_value
     from sqlspec.extensions.starlette.middleware import _finalize_request_transaction
 
-    cfg_cls = getattr(importlib.import_module(f"sqlspec.adapters.{adapter}.config"), cfg_name)
+    try:
+        cfg_cls = getattr(importlib.import_module(f"sqlspec.adapters.{adapter}.config"), cfg_name)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"optional driver dependency unavailable for {adapter}: {exc}")
     monkeypatch.setattr(cfg_cls, "_prepare_driver", lambda _self, drv: drv)
     config = cfg_cls(**cfg_kwargs)
 
