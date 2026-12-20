@@ -13,7 +13,7 @@ from sqlglot import exp
 from sqlglot.dialects.postgres import Postgres
 from sqlglot.generators.postgres import PostgresGenerator
 
-from sqlspec.builder._generation import invalidate_generator_dispatch
+from sqlspec.builder._generation import GENERATOR_TRANSFORMS_LOCK, invalidate_generator_dispatch
 from sqlspec.builder._vector_distance import (
     is_vector_distance_expression,
     render_vector_distance_bigquery,
@@ -30,10 +30,7 @@ __all__ = ("PGTextSearchGenerator", "PGVectorGenerator", "ParadeDBGenerator")
 
 _GENERATOR_TRANSFORMS_REGISTERED_ATTR: Final[str] = "_sqlspec_postgres_generator_transforms"
 _ORIGINAL_OPERATOR_TRANSFORM_ATTR: Final[str] = "_sqlspec_postgres_original_operator_transform"
-
-if not hasattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR):
-    setattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR, Postgres.Generator.TRANSFORMS[exp.Operator])
-_BASE_OPERATOR_TRANSFORM: Any = getattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR)
+_BASE_OPERATOR_TRANSFORM: Any = None
 
 
 def _postgres_extension_operator_sql(generator: PostgresGenerator, expression: exp.Operator) -> str:
@@ -65,11 +62,26 @@ def _postgres_extension_operator_sql(generator: PostgresGenerator, expression: e
 
 
 def _register_postgres_generator_transforms() -> None:
-    if getattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, False):
+    """Register Postgres extension Operator rendering idempotently under the shared generator lock."""
+    global _BASE_OPERATOR_TRANSFORM
+    if (
+        getattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, False)
+        and _BASE_OPERATOR_TRANSFORM is not None
+    ):
         return
-    PostgresGenerator.TRANSFORMS[exp.Operator] = _postgres_extension_operator_sql
-    setattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, True)
-    invalidate_generator_dispatch(PostgresGenerator)
+    with GENERATOR_TRANSFORMS_LOCK:
+        if getattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, False):
+            if _BASE_OPERATOR_TRANSFORM is None:
+                _BASE_OPERATOR_TRANSFORM = getattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR, None)
+            return
+        if not hasattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR):
+            current = Postgres.Generator.TRANSFORMS[exp.Operator]
+            if current is not _postgres_extension_operator_sql:
+                setattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR, current)
+        _BASE_OPERATOR_TRANSFORM = getattr(PostgresGenerator, _ORIGINAL_OPERATOR_TRANSFORM_ATTR)
+        PostgresGenerator.TRANSFORMS[exp.Operator] = _postgres_extension_operator_sql
+        invalidate_generator_dispatch(PostgresGenerator)
+        setattr(PostgresGenerator, _GENERATOR_TRANSFORMS_REGISTERED_ATTR, True)
 
 
 _register_postgres_generator_transforms()

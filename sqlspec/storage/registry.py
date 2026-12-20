@@ -26,6 +26,11 @@ from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import is_local_path
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("StorageBackendFactory", "StorageRegistry", "storage_registry")
 
 logger = get_logger(__name__)
@@ -65,9 +70,19 @@ class StorageRegistry:
     unless explicitly overridden.
     """
 
-    __slots__ = ("_alias_configs", "_alias_instances", "_backends", "_fast_alias_cache", "_instances")
+    __slots__ = (
+        "_alias_configs",
+        "_alias_instances",
+        "_backends",
+        "_fast_alias_cache",
+        "_instances",
+        "_lock",
+        "_mutation_generation",
+    )
 
     def __init__(self) -> None:
+        self._lock = _Lock()
+        self._mutation_generation: int = 0
         self._alias_configs: dict[str, tuple[StorageBackendFactory, str, dict[str, Any]]] = {}
         self._alias_instances: dict[str, ObjectStoreProtocol] = {}
         self._backends: dict[str, StorageBackendFactory] = {}
@@ -114,14 +129,16 @@ class StorageRegistry:
             msg = f"Backend factory must be a callable or class, got {type(backend_factory).__name__}."
             raise TypeError(msg)
 
-        existed = normalized in self._backends
-        if existed and not overwrite:
-            msg = f"Storage backend '{normalized}' is already registered. Pass overwrite=True to replace it."
-            raise ValueError(msg)
+        with self._lock:
+            existed = normalized in self._backends
+            if existed and not overwrite:
+                msg = f"Storage backend '{normalized}' is already registered. Pass overwrite=True to replace it."
+                raise ValueError(msg)
 
-        self._backends[normalized] = cast("StorageBackendFactory", backend_factory)
-        if existed:
-            self._evict_backend_instances({normalized})
+            self._backends[normalized] = cast("StorageBackendFactory", backend_factory)
+            if existed:
+                self._evict_backend_instances_locked({normalized})
+            self._mutation_generation += 1
 
         log_with_context(
             logger,
@@ -158,10 +175,12 @@ class StorageRegistry:
         if normalized in _BUILTIN_BACKEND_NAMES:
             msg = f"Cannot unregister built-in storage backend: '{normalized}'."
             raise ValueError(msg)
-        removed = self._backends.pop(normalized, None)
-        if removed is None:
-            return False
-        self._evict_backend_instances({normalized})
+        with self._lock:
+            removed = self._backends.pop(normalized, None)
+            if removed is None:
+                return False
+            self._evict_backend_instances_locked({normalized})
+            self._mutation_generation += 1
         log_with_context(logger, logging.DEBUG, "storage.backend.unregister", backend=normalized)
         return True
 
@@ -181,11 +200,17 @@ class StorageRegistry:
             msg = f"Backend name must be a string, got {type(name).__name__}."
             raise TypeError(msg)
         normalized = name.strip().lower()
-        return bool(normalized) and (normalized in _BUILTIN_BACKEND_NAMES or normalized in self._backends)
+        if not normalized:
+            return False
+        if normalized in _BUILTIN_BACKEND_NAMES:
+            return True
+        with self._lock:
+            return normalized in self._backends
 
     def list_backends(self) -> list[str]:
         """List all available backend names (built-in and custom), sorted."""
-        return sorted((*_BUILTIN_BACKEND_NAMES, *self._backends.keys()))
+        with self._lock:
+            return self._list_backends_locked()
 
     @overload
     def register_alias(
@@ -252,11 +277,16 @@ class StorageRegistry:
             msg = "base_path must be a string."
             raise TypeError(msg)
 
-        if backend is None or isinstance(backend, str):
+        if backend is None:
             if uri is None or not uri.strip():
                 msg = "Storage URI must be a non-empty string unless registering a pre-configured backend instance."
                 raise ImproperConfigurationError(msg)
-            backend_factory = self._determine_backend_class(uri) if backend is None else self._backend_class(backend)
+            backend_factory = self._determine_backend_class(uri)
+        elif isinstance(backend, str):
+            if uri is None or not uri.strip():
+                msg = "Storage URI must be a non-empty string unless registering a pre-configured backend instance."
+                raise ImproperConfigurationError(msg)
+            backend_factory = self._backend_class(backend)
         elif self._is_backend_instance(backend):
             if base_path or kwargs:
                 msg = (
@@ -265,10 +295,12 @@ class StorageRegistry:
                 )
                 raise ImproperConfigurationError(msg)
             inst = cast("ObjectStoreProtocol", backend)
-            self._alias_instances[alias] = inst
-            self._alias_configs.pop(alias, None)
-            self.clear_cache(alias)
-            self._fast_alias_cache[alias] = inst
+            with self._lock:
+                self._alias_instances[alias] = inst
+                self._alias_configs.pop(alias, None)
+                self._clear_cache_locked(alias)
+                self._publish_fast_alias_locked(alias, inst)
+                self._mutation_generation += 1
             log_with_context(
                 logger,
                 logging.DEBUG,
@@ -294,9 +326,11 @@ class StorageRegistry:
         backend_config = dict(kwargs)
         if base_path:
             backend_config["base_path"] = base_path
-        self._alias_instances.pop(alias, None)
-        self._alias_configs[alias] = (backend_factory, uri, backend_config)
-        self.clear_cache(alias)
+        with self._lock:
+            self._alias_instances.pop(alias, None)
+            self._alias_configs[alias] = (backend_factory, uri, backend_config)
+            self._clear_cache_locked(alias)
+            self._mutation_generation += 1
         log_with_context(
             logger,
             logging.DEBUG,
@@ -325,12 +359,13 @@ class StorageRegistry:
         if not isinstance(alias, str):
             msg = "Storage alias must be a string."
             raise TypeError(msg)
-        removed_config = self._alias_configs.pop(alias, None) is not None
-        removed_instance = self._alias_instances.pop(alias, None) is not None
-        if removed_config or removed_instance:
-            self._fast_alias_cache.pop(alias, None)
-            self.clear_cache(alias)
-            return True
+        with self._lock:
+            removed_config = self._alias_configs.pop(alias, None) is not None
+            removed_instance = self._alias_instances.pop(alias, None) is not None
+            if removed_config or removed_instance:
+                self._clear_cache_locked(alias)
+                self._mutation_generation += 1
+                return True
         return False
 
     def get(
@@ -375,7 +410,23 @@ class StorageRegistry:
         scheme = self._scheme(path_str)
         potential_alias = path_str.split("/", 1)[0]
 
-        if scheme is None and potential_alias in self._alias_instances:
+        base_uri = path_str
+        is_alias = False
+        alias_entry: tuple[StorageBackendFactory, str, dict[str, Any]] | None = None
+        resolved_factory: StorageBackendFactory | None = None
+        alias_instance: ObjectStoreProtocol | None = None
+
+        with self._lock:
+            generation = self._mutation_generation
+            if scheme is None:
+                alias_instance = self._alias_instances.get(potential_alias)
+                if alias_instance is None:
+                    alias_entry = self._alias_configs.get(potential_alias)
+                    if alias_entry is not None:
+                        base_uri = potential_alias
+                        is_alias = True
+
+        if alias_instance is not None:
             if backend is not None or kwargs:
                 msg = (
                     f"Storage alias {potential_alias!r} is registered as a pre-configured instance "
@@ -383,37 +434,80 @@ class StorageRegistry:
                 )
                 raise ImproperConfigurationError(msg)
             self._log_storage_resolve(path_str, cached=True)
-            return self._alias_instances[potential_alias]
+            return alias_instance
 
-        base_uri = path_str
-        is_alias = False
+        if not is_alias:
+            base_uri = self._resolve_non_alias_uri(path_str, scheme)
 
-        if scheme is None and potential_alias in self._alias_configs:
-            base_uri = potential_alias
-            is_alias = True
-        elif scheme:
+        if backend is not None:
+            resolved_factory = self._resolve_backend_factory(backend)
+
+        cacheable, cache_params, cache_key = self._build_cache_key_info(base_uri, backend, kwargs)
+        if cacheable:
+            cached_result, generation, alias_entry = self._lookup_cached_instance(
+                cache_key, base_uri, is_alias=is_alias, has_cache_params=cache_params is not None
+            )
+            if cached_result is not None:
+                self._log_storage_resolve(path_str, cached=True)
+                return cached_result
+
+        if not is_alias:
+            instance = self._backend_from_uri(base_uri, backend_override=backend, **kwargs)
+        else:
+            if alias_entry is None:
+                sanitized_input = sanitize_uri_for_log(path_str)
+                msg = f"Unknown storage alias or invalid URI: '{sanitized_input}'"
+                raise ImproperConfigurationError(msg)
+            backend_cls, stored_uri, config = alias_entry
+            factory = resolved_factory if resolved_factory is not None else backend_cls
+            instance = factory(stored_uri, **{**config, **kwargs})
+
+        if cacheable:
+            instance = self._store_cached_instance(
+                cache_key,
+                base_uri,
+                instance,
+                generation=generation,
+                is_alias=is_alias,
+                has_cache_params=cache_params is not None,
+            )
+        self._log_storage_resolve(path_str, cached=False)
+        return instance
+
+    def _publish_fast_alias_locked(self, alias: str, instance: ObjectStoreProtocol) -> None:
+        if self._fast_alias_cache.get(alias) is instance:
+            return
+        updated_fast = dict(self._fast_alias_cache)
+        updated_fast[alias] = instance
+        self._fast_alias_cache = updated_fast
+
+    def _resolve_non_alias_uri(self, path_str: str, scheme: str | None) -> str:
+        if scheme:
             if scheme == "file":
                 file_path = parse_file_uri_path(path_str)
                 path_obj = Path(file_path).expanduser().resolve()
-                base_uri = _local_backend_uri(path_obj)
-            elif scheme in _CLOUD_OBJECT_STORE_SCHEMES:
+                return _local_backend_uri(path_obj)
+            if scheme in _CLOUD_OBJECT_STORE_SCHEMES:
                 parsed = urlparse(path_str)
                 if parsed.netloc:
-                    base_uri = f"{scheme}://{parsed.netloc}"
-        elif is_local_path(path_str):
-            scheme = "file"
+                    return f"{scheme}://{parsed.netloc}"
+            return path_str
+        if is_local_path(path_str):
             path_obj = Path(path_str).expanduser().resolve()
-            base_uri = _local_backend_uri(path_obj)
-        else:
-            sanitized_input = sanitize_uri_for_log(path_str)
-            msg = f"Unknown storage alias or invalid URI: '{sanitized_input}'"
-            raise ImproperConfigurationError(msg)
+            return _local_backend_uri(path_obj)
+        sanitized_input = sanitize_uri_for_log(path_str)
+        msg = f"Unknown storage alias or invalid URI: '{sanitized_input}'"
+        raise ImproperConfigurationError(msg)
 
+    def _build_cache_key_info(
+        self,
+        base_uri: str,
+        backend: str | type[ObjectStoreProtocol] | StorageBackendFactory | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any] | None, str | tuple[str, tuple[tuple[str, Any], ...]]]:
         cache_params: dict[str, Any] | None = dict(kwargs) if kwargs else None
-        resolved_factory: StorageBackendFactory | None = None
         cacheable = True
         if backend is not None:
-            resolved_factory = self._resolve_backend_factory(backend)
             if isinstance(backend, str):
                 cache_params = {} if cache_params is None else cache_params
                 cache_params["__backend__"] = self._normalize_backend_name(backend)
@@ -422,30 +516,49 @@ class StorageRegistry:
                 cache_params["__backend__"] = backend
             else:
                 cacheable = False
+        cache_key: str | tuple[str, tuple[tuple[str, Any], ...]] = (
+            (base_uri, self._make_hashable(cache_params)) if cacheable and cache_params else base_uri
+        )
+        return cacheable, cache_params, cache_key
 
-        cache_key: str | tuple[str, tuple[tuple[str, Any], ...]] = base_uri
-        if cacheable:
-            cache_key = (base_uri, self._make_hashable(cache_params)) if cache_params else base_uri
+    def _lookup_cached_instance(
+        self,
+        cache_key: str | tuple[str, tuple[tuple[str, Any], ...]],
+        base_uri: str,
+        *,
+        is_alias: bool,
+        has_cache_params: bool,
+    ) -> tuple[ObjectStoreProtocol | None, int, tuple[StorageBackendFactory, str, dict[str, Any]] | None]:
+        with self._lock:
             existing = self._instances.get(cache_key)
             if existing is not None:
-                if is_alias and cache_params is None:
-                    self._fast_alias_cache[base_uri] = existing
-                self._log_storage_resolve(path_str, cached=True)
-                return existing
+                if is_alias and not has_cache_params and base_uri in self._alias_configs:
+                    self._publish_fast_alias_locked(base_uri, existing)
+                return existing, self._mutation_generation, None
+            alias_entry = self._alias_configs.get(base_uri) if is_alias else None
+            return None, self._mutation_generation, alias_entry
 
-        if not is_alias:
-            instance = self._backend_from_uri(base_uri, backend_override=backend, **kwargs)
-        else:
-            backend_cls, stored_uri, config = self._alias_configs[base_uri]
-            factory = resolved_factory if resolved_factory is not None else backend_cls
-            instance = factory(stored_uri, **{**config, **kwargs})
-
-        if cacheable:
-            self._instances[cache_key] = instance
-            if is_alias and cache_params is None:
-                self._fast_alias_cache[base_uri] = instance
-        self._log_storage_resolve(path_str, cached=False)
-        return instance
+    def _store_cached_instance(
+        self,
+        cache_key: str | tuple[str, tuple[tuple[str, Any], ...]],
+        base_uri: str,
+        instance: ObjectStoreProtocol,
+        *,
+        generation: int,
+        is_alias: bool,
+        has_cache_params: bool,
+    ) -> ObjectStoreProtocol:
+        with self._lock:
+            if self._mutation_generation != generation:
+                return instance
+            existing = self._instances.get(cache_key)
+            if existing is not None:
+                instance = existing
+            else:
+                self._instances[cache_key] = instance
+            if is_alias and not has_cache_params:
+                self._publish_fast_alias_locked(base_uri, instance)
+            return instance
 
     def is_alias_registered(self, alias: str) -> bool:
         """Check if a named alias is registered.
@@ -462,14 +575,54 @@ class StorageRegistry:
         if not isinstance(alias, str):
             msg = "Storage alias must be a string."
             raise TypeError(msg)
-        return alias in self._alias_configs or alias in self._alias_instances
+        with self._lock:
+            return alias in self._alias_configs or alias in self._alias_instances
 
     def list_aliases(self) -> list[str]:
         """List all registered aliases (sorted and deduplicated)."""
-        return sorted({*self._alias_configs, *self._alias_instances})
+        with self._lock:
+            return sorted({*self._alias_configs, *self._alias_instances})
 
     def clear_cache(self, uri_or_alias: str | None = None) -> None:
         """Clear resolved backend cache without removing registered aliases."""
+        with self._lock:
+            self._clear_cache_locked(uri_or_alias)
+            self._mutation_generation += 1
+
+    def clear(self) -> None:
+        """Clear all aliases, instance aliases, custom backends, and cached instances."""
+        with self._lock:
+            self._alias_configs.clear()
+            self._alias_instances.clear()
+            self._backends.clear()
+            self._fast_alias_cache = {}
+            self._instances.clear()
+            self._mutation_generation += 1
+
+    def clear_instances(self) -> None:
+        """Clear only cached transient instances, keeping aliases and custom backends."""
+        with self._lock:
+            self._instances.clear()
+            self._fast_alias_cache = dict(self._alias_instances)
+            self._mutation_generation += 1
+
+    def clear_aliases(self) -> None:
+        """Clear only aliases (both config and instance), keeping cached instances and custom backends."""
+        with self._lock:
+            self._alias_configs.clear()
+            self._alias_instances.clear()
+            self._fast_alias_cache = {}
+            self._mutation_generation += 1
+
+    def clear_backends(self) -> None:
+        """Clear all custom backends and evict instances cached for those backend names."""
+        with self._lock:
+            removed = set(self._backends)
+            self._backends.clear()
+            self._evict_backend_instances_locked(removed)
+            self._mutation_generation += 1
+
+    def _clear_cache_locked(self, uri_or_alias: str | None = None) -> None:
         if uri_or_alias:
             keys_to_remove: list[str | tuple[str, tuple[tuple[str, Any], ...]]] = []
             for key in list(self._instances):
@@ -481,43 +634,21 @@ class StorageRegistry:
                     keys_to_remove.append(key)
             for key in keys_to_remove:
                 self._instances.pop(key, None)
-            if uri_or_alias not in self._alias_instances:
-                self._fast_alias_cache.pop(uri_or_alias, None)
+            if uri_or_alias not in self._alias_instances and uri_or_alias in self._fast_alias_cache:
+                updated_fast = dict(self._fast_alias_cache)
+                updated_fast.pop(uri_or_alias, None)
+                self._fast_alias_cache = updated_fast
             return
         self._instances.clear()
-        self._fast_alias_cache.clear()
-        if self._alias_instances:
-            self._fast_alias_cache.update(self._alias_instances)
-
-    def clear(self) -> None:
-        """Clear all aliases, instance aliases, custom backends, and cached instances."""
-        self._alias_configs.clear()
-        self._alias_instances.clear()
-        self._backends.clear()
-        self._fast_alias_cache.clear()
-        self._instances.clear()
-
-    def clear_instances(self) -> None:
-        """Clear only cached transient instances, keeping aliases and custom backends."""
-        self._instances.clear()
-        self._fast_alias_cache.clear()
-        if self._alias_instances:
-            self._fast_alias_cache.update(self._alias_instances)
-
-    def clear_aliases(self) -> None:
-        """Clear only aliases (both config and instance), keeping cached instances and custom backends."""
-        self._alias_configs.clear()
-        self._alias_instances.clear()
-        self._fast_alias_cache.clear()
-
-    def clear_backends(self) -> None:
-        """Clear all custom backends and evict instances cached for those backend names."""
-        removed = set(self._backends)
-        self._backends.clear()
-        self._evict_backend_instances(removed)
+        self._fast_alias_cache = dict(self._alias_instances)
 
     def _evict_backend_instances(self, backend_names: set[str] | frozenset[str]) -> None:
         """Evict cached instances constructed with any of the given backend override names."""
+        with self._lock:
+            self._evict_backend_instances_locked(backend_names)
+            self._mutation_generation += 1
+
+    def _evict_backend_instances_locked(self, backend_names: set[str] | frozenset[str]) -> None:
         keys_to_remove: list[str | tuple[str, tuple[tuple[str, Any], ...]]] = []
         for key in list(self._instances):
             if isinstance(key, str):
@@ -527,10 +658,21 @@ class StorageRegistry:
                 if param_key == "__backend__" and isinstance(param_value, str) and param_value in backend_names:
                     keys_to_remove.append(key)
                     break
+        fast_evictions: list[str] = []
         for key in keys_to_remove:
             self._instances.pop(key, None)
-            if isinstance(key, tuple) and key and key[0] not in self._alias_instances:
-                self._fast_alias_cache.pop(key[0], None)
+            if (
+                isinstance(key, tuple)
+                and key
+                and key[0] not in self._alias_instances
+                and key[0] in self._fast_alias_cache
+            ):
+                fast_evictions.append(key[0])
+        if fast_evictions:
+            updated_fast = dict(self._fast_alias_cache)
+            for alias_key in fast_evictions:
+                updated_fast.pop(alias_key, None)
+            self._fast_alias_cache = updated_fast
 
     def _make_hashable(self, obj: Any) -> Any:
         """Convert nested dict/list structures to hashable tuples."""
@@ -563,8 +705,14 @@ class StorageRegistry:
             TypeError: If ``backend`` is a pre-configured instance or not callable.
             ValueError: If ``backend`` is an empty or unknown backend name.
         """
+        with self._lock:
+            return self._resolve_backend_factory_locked(backend)
+
+    def _resolve_backend_factory_locked(
+        self, backend: str | type[ObjectStoreProtocol] | StorageBackendFactory
+    ) -> StorageBackendFactory:
         if isinstance(backend, str):
-            return self._backend_class(backend)
+            return self._backend_class_locked(backend)
         if self._is_backend_instance(backend):
             msg = (
                 "Backend overrides expect a backend name, class, or factory callable, "
@@ -655,8 +803,15 @@ class StorageRegistry:
         msg = f"No backend available for URI scheme '{scheme}'. Install obstore or fsspec for cloud storage support."
         raise MissingDependencyError(msg)
 
+    def _list_backends_locked(self) -> list[str]:
+        return sorted((*_BUILTIN_BACKEND_NAMES, *self._backends.keys()))
+
     def _backend_class(self, backend_type: str) -> StorageBackendFactory:
         """Get backend class or factory callable by type name."""
+        with self._lock:
+            return self._backend_class_locked(backend_type)
+
+    def _backend_class_locked(self, backend_type: str) -> StorageBackendFactory:
         normalized = self._normalize_backend_name(backend_type)
         if normalized == "local":
             return cast("StorageBackendFactory", LocalStore)
@@ -667,7 +822,7 @@ class StorageRegistry:
         custom_backend = self._backends.get(normalized)
         if custom_backend is not None:
             return custom_backend
-        supported = ", ".join(f"'{name}'" for name in self.list_backends())
+        supported = ", ".join(f"'{name}'" for name in self._list_backends_locked())
         msg = f"Unknown backend type: {backend_type}. Supported types: {supported}"
         raise ValueError(msg)
 

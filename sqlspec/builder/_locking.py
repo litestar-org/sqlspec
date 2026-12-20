@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 from sqlglot import Dialect, exp
 from sqlglot.generator import Generator
 
-from sqlspec.builder._generation import generator_class_for_dialect, invalidate_generator_dispatch
+from sqlspec.builder._generation import (
+    GENERATOR_TRANSFORMS_LOCK,
+    generator_class_for_dialect,
+    invalidate_generator_dispatch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -20,26 +24,36 @@ class _GeneratorClass(Protocol):
     TRANSFORMS: ClassVar[MutableMapping[type[exp.Lock], Callable[[Generator, exp.Lock], str]]]
 
 
-_REGISTERED_LOCK_GENERATORS: set[type[_GeneratorClass]] = set()
-_REGISTERED_LOCK_DIALECTS: set[str | None] = set()
+_REGISTERED_LOCK_GENERATORS: frozenset[type[_GeneratorClass]] = frozenset()
+_REGISTERED_LOCK_DIALECTS: frozenset[str | None] = frozenset()
 
 
 def register_lock_generator(dialect: "DialectType | str | None") -> None:
-    """Register lock-clause rendering for the dialect being rendered."""
+    """Register lock-clause rendering for the dialect being rendered.
+
+    Checks copy-on-write frozenset caches without locking on the steady-state
+    path and resolves dialect imports before acquiring the shared generator
+    transforms lock.
+    """
+    global _REGISTERED_LOCK_DIALECTS, _REGISTERED_LOCK_GENERATORS
+
     if (dialect is None or isinstance(dialect, str)) and dialect in _REGISTERED_LOCK_DIALECTS:
         return
     generator_class = cast("type[_GeneratorClass]", generator_class_for_dialect(dialect))
     if generator_class in _REGISTERED_LOCK_GENERATORS:
         if dialect is None or isinstance(dialect, str):
-            _REGISTERED_LOCK_DIALECTS.add(dialect)
+            with GENERATOR_TRANSFORMS_LOCK:
+                if dialect not in _REGISTERED_LOCK_DIALECTS:
+                    _REGISTERED_LOCK_DIALECTS = _REGISTERED_LOCK_DIALECTS | {dialect}
         return
 
-    generator_class.TRANSFORMS[exp.Lock] = _lock_sql
-    invalidate_generator_dispatch(generator_class)
-
-    _REGISTERED_LOCK_GENERATORS.add(generator_class)
-    if dialect is None or isinstance(dialect, str):
-        _REGISTERED_LOCK_DIALECTS.add(dialect)
+    with GENERATOR_TRANSFORMS_LOCK:
+        if generator_class not in _REGISTERED_LOCK_GENERATORS:
+            generator_class.TRANSFORMS[exp.Lock] = _lock_sql
+            invalidate_generator_dispatch(generator_class)
+            _REGISTERED_LOCK_GENERATORS = _REGISTERED_LOCK_GENERATORS | {generator_class}
+        if (dialect is None or isinstance(dialect, str)) and dialect not in _REGISTERED_LOCK_DIALECTS:
+            _REGISTERED_LOCK_DIALECTS = _REGISTERED_LOCK_DIALECTS | {dialect}
 
 
 def _render_lock_target(generator: "Generator", expression: exp.Expr) -> str:

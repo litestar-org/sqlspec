@@ -11,6 +11,11 @@ from sqlspec.observability._observer import StatementEvent
 from sqlspec.typing import Counter, Histogram
 from sqlspec.utils.module_loader import ensure_prometheus
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("PrometheusStatementObserver", "enable_metrics")
 
 
@@ -36,7 +41,7 @@ _DEFAULT_LABEL_NAMES: Final[tuple[str, str]] = ("db_system", "operation")
 class PrometheusStatementObserver:
     """Statement observer that records Prometheus metrics."""
 
-    __slots__ = ("_children", "_counters", "_duration", "_label_names", "_rows")
+    __slots__ = ("_children", "_counters", "_duration", "_label_names", "_lock", "_rows")
 
     def __init__(
         self,
@@ -54,6 +59,7 @@ class PrometheusStatementObserver:
             msg = f"High-cardinality Prometheus label names are not allowed: {disallowed_names}"
             raise ValueError(msg)
         self._label_names = resolved_labels
+        self._lock = _Lock()
         self._children: dict[tuple[str, ...], tuple[Any, Any, Any]] = {}
         self._counters = Counter(
             "query_total",
@@ -94,8 +100,14 @@ class PrometheusStatementObserver:
                 self._duration.labels(*label_values),
                 self._rows.labels(*label_values) if event.rows_affected is not None else None,
             )
-            if len(self._children) < _MAX_CACHED_LABEL_SETS:
-                self._children[label_values] = children
+            with self._lock:
+                existing = self._children.get(label_values)
+                if existing is not None:
+                    children = existing
+                elif len(self._children) < _MAX_CACHED_LABEL_SETS:
+                    updated = dict(self._children)
+                    updated[label_values] = children
+                    self._children = updated
         children[0].inc()
         duration = event.duration_s
         children[1].observe(max(0.0, duration))
@@ -103,8 +115,15 @@ class PrometheusStatementObserver:
             rows = children[2]
             if rows is None:
                 rows = self._rows.labels(*label_values)
-                if label_values in self._children:
-                    self._children[label_values] = (children[0], children[1], rows)
+                with self._lock:
+                    current = self._children.get(label_values)
+                    if current is not None:
+                        if current[2] is None:
+                            updated = dict(self._children)
+                            updated[label_values] = (current[0], current[1], rows)
+                            self._children = updated
+                        else:
+                            rows = current[2]
             rows.observe(float(event.rows_affected))
 
     def _label_values(self, event: StatementEvent) -> tuple[str, ...]:

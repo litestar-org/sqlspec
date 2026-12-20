@@ -31,6 +31,11 @@ if TYPE_CHECKING:
     from sqlspec.extensions.events._protocols import AsyncEventHandler, SyncEventHandler
     from sqlspec.observability._runtime import ObservabilityRuntime
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "AsyncEventChannel",
     "AsyncEventListener",
@@ -236,6 +241,7 @@ class SyncEventChannel:
         "_config",
         "_event_poll_interval",
         "_listeners",
+        "_listeners_lock",
         "_poll_interval_default",
         "_runtime",
     )
@@ -272,6 +278,7 @@ class SyncEventChannel:
             event_poll_interval=self._event_poll_interval,
         )
         self._listeners: dict[str, SyncEventListener] = {}
+        self._listeners_lock = _Lock()
 
     @property
     def backend_name(self) -> str:
@@ -389,7 +396,8 @@ class SyncEventChannel:
             target=self._run_listener, args=(listener_id, channel, handler, stop_event, interval, auto_ack), daemon=True
         )
         listener = SyncEventListener(listener_id, channel, thread, stop_event, interval)
-        self._listeners[listener_id] = listener
+        with self._listeners_lock:
+            self._listeners[listener_id] = listener
         self._runtime.increment_metric("events.listener.start")
         log_with_context(
             logger,
@@ -407,7 +415,8 @@ class SyncEventChannel:
 
     def stop_listener(self, listener_id: str) -> None:
         """Stop a running listener."""
-        listener = self._listeners.pop(listener_id, None)
+        with self._listeners_lock:
+            listener = self._listeners.pop(listener_id, None)
         if listener is None:
             return
         listener.stop()
@@ -444,8 +453,9 @@ class SyncEventChannel:
         """Shutdown the event channel and release backend resources."""
         started_at = perf_counter()
         span = _start_event_span(self._runtime, "shutdown", self._backend_name, self._adapter_name, mode="sync")
-        listeners = list(self._listeners.values())
-        self._listeners.clear()
+        with self._listeners_lock:
+            listeners = list(self._listeners.values())
+            self._listeners.clear()
         for listener in listeners:
             listener.stop_event.set()
         try:
@@ -532,7 +542,8 @@ class SyncEventChannel:
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
         finally:
-            self._listeners.pop(listener_id, None)
+            with self._listeners_lock:
+                self._listeners.pop(listener_id, None)
 
 
 class AsyncEventChannel:
@@ -545,6 +556,7 @@ class AsyncEventChannel:
         "_config",
         "_event_poll_interval",
         "_listeners",
+        "_listeners_lock",
         "_poll_interval_default",
         "_runtime",
     )
@@ -581,6 +593,7 @@ class AsyncEventChannel:
             event_poll_interval=self._event_poll_interval,
         )
         self._listeners: dict[str, AsyncEventListener] = {}
+        self._listeners_lock = _Lock()
 
     @property
     def backend_name(self) -> str:
@@ -709,7 +722,8 @@ class AsyncEventChannel:
         listener_id = uuid4().hex
         task = loop.create_task(self._run_listener(listener_id, channel, handler, stop_event, interval, auto_ack))
         listener = AsyncEventListener(listener_id, channel, task, stop_event, interval)
-        self._listeners[listener_id] = listener
+        with self._listeners_lock:
+            self._listeners[listener_id] = listener
         self._runtime.increment_metric("events.listener.start")
         log_with_context(
             logger,
@@ -726,7 +740,8 @@ class AsyncEventChannel:
 
     async def stop_listener(self, listener_id: str) -> None:
         """Stop a running listener."""
-        listener = self._listeners.pop(listener_id, None)
+        with self._listeners_lock:
+            listener = self._listeners.pop(listener_id, None)
         if listener is None:
             return
         await listener.stop()
@@ -763,8 +778,9 @@ class AsyncEventChannel:
         """Shutdown the event channel and release backend resources."""
         started_at = perf_counter()
         span = _start_event_span(self._runtime, "shutdown", self._backend_name, self._adapter_name, mode="async")
-        listeners = list(self._listeners.values())
-        self._listeners.clear()
+        with self._listeners_lock:
+            listeners = list(self._listeners.values())
+            self._listeners.clear()
         try:
             await asyncio.gather(*(listener.stop() for listener in listeners))
             await self._backend.shutdown()
@@ -849,7 +865,8 @@ class AsyncEventChannel:
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
         finally:
-            self._listeners.pop(listener_id, None)
+            with self._listeners_lock:
+                self._listeners.pop(listener_id, None)
 
 
 def _resolve_event_type(payload: "dict[str, Any]", metadata: "dict[str, Any] | None") -> "str | None":

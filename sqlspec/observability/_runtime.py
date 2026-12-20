@@ -24,6 +24,11 @@ if TYPE_CHECKING:
 
     from sqlspec.storage.pipeline import StorageTelemetry
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("ObservabilityRuntime", "compute_sql_hash")
 
 
@@ -43,6 +48,7 @@ class ObservabilityRuntime:
         "_db_system_cache",
         "_has_session_lifecycle_cached",
         "_is_idle_cached",
+        "_lock",
         "_metrics",
         "_native_span_manager",
         "_redaction",
@@ -74,6 +80,7 @@ class ObservabilityRuntime:
             observers.append(create_statement_observer(config.logging, cloud_formatter=config.cloud_formatter))
         self._statement_observers = tuple(observers)
         self._redaction = config.redaction.copy() if config.redaction else None
+        self._lock = _Lock()
         self._metrics: dict[str, float] = {}
         self._db_system_cache: dict[tuple[str, str | None], str] = {}
         self._has_session_lifecycle_cached = False
@@ -84,17 +91,19 @@ class ObservabilityRuntime:
     @property
     def span_manager(self) -> Any:
         """Return the active span manager instance."""
-        return self._native_span_manager if self._custom_span_manager is None else self._custom_span_manager
+        custom = self._custom_span_manager
+        return self._native_span_manager if custom is None else custom
 
     @span_manager.setter
     def span_manager(self, value: Any) -> None:
-        if isinstance(value, SpanManager):
-            self._native_span_manager = value
-            self._custom_span_manager = None
-        else:
-            self._native_span_manager = None
-            self._custom_span_manager = value
-        self.hook_generation += 1
+        with self._lock:
+            if isinstance(value, SpanManager):
+                self._native_span_manager = value
+                self._custom_span_manager = None
+            else:
+                self._custom_span_manager = value
+                self._native_span_manager = None
+            self.hook_generation += 1
 
     @property
     def has_session_lifecycle(self) -> bool:
@@ -143,21 +152,22 @@ class ObservabilityRuntime:
 
     def metrics_snapshot(self) -> dict[str, float]:
         """Return accumulated custom metrics with diagnostics prefix."""
-
-        if not self._metrics:
-            return {}
+        with self._lock:
+            if not self._metrics:
+                return {}
+            items = tuple(self._metrics.items())
         prefix = self.diagnostics_key
-        return {f"{prefix}.{name}": value for name, value in self._metrics.items()}
+        return {f"{prefix}.{name}": value for name, value in items}
 
     def increment_metric(self, name: str, amount: float = 1.0) -> None:
         """Increment a custom metric counter."""
-
-        self._metrics[name] = self._metrics.get(name, 0.0) + amount
+        with self._lock:
+            self._metrics[name] = self._metrics.get(name, 0.0) + amount
 
     def record_metric(self, name: str, value: float) -> None:
         """Set a custom metric to an explicit value."""
-
-        self._metrics[name] = value
+        with self._lock:
+            self._metrics[name] = value
 
     def start_migration_span(
         self, event: str, *, version: "str | None" = None, metadata: "dict[str, Any] | None" = None
@@ -267,9 +277,10 @@ class ObservabilityRuntime:
             event: Lifecycle event name.
             callback: Callable receiving the lifecycle context.
         """
-        self.lifecycle.register_hook(event, callback)  # type: ignore[arg-type]
-        self._refresh_cached_flags()
-        self.hook_generation += 1
+        with self._lock:
+            self.lifecycle.register_hook(event, callback)  # type: ignore[arg-type]
+            self._refresh_cached_flags()
+            self.hook_generation += 1
 
     def emit_connection_create_sync(self, connection: Any) -> None:
         span = self._start_lifecycle_span("connection.create", subject=connection)
@@ -629,11 +640,13 @@ class ObservabilityRuntime:
         return annotated
 
     def _spans_enabled(self) -> bool:
-        if self._native_span_manager is not None:
-            return self._native_span_manager._is_enabled
-        if self._custom_span_manager is None:
+        native = self._native_span_manager
+        if native is not None:
+            return native._is_enabled
+        custom = self._custom_span_manager
+        if custom is None:
             return False
-        return bool(self._custom_span_manager.is_enabled)
+        return bool(custom.is_enabled)
 
     def _refresh_cached_flags(self) -> None:
         """Recompute the cached lifecycle and idle flags from the dispatcher and observers."""
@@ -652,7 +665,13 @@ class ObservabilityRuntime:
         if cached is not None:
             return cached
         resolved = resolve_effective_db_system(self.config_name, driver, db_system)
-        self._db_system_cache[key] = resolved
+        with self._lock:
+            cached = self._db_system_cache.get(key)
+            if cached is not None:
+                return cached
+            updated = dict(self._db_system_cache)
+            updated[key] = resolved
+            self._db_system_cache = updated
         return resolved
 
     def _build_context(self, **extras: Any) -> dict[str, Any]:

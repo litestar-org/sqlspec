@@ -8,6 +8,11 @@ from mypy_extensions import mypyc_attr
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils.module_loader import import_optional_attr
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "NUMPY_CONVERTER",
     "NumpyConverter",
@@ -25,9 +30,10 @@ _PLAIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset({int, str, float, b
 class NumpyConverter:
     """Lazy NumPy ndarray detection and recursive list conversion codec."""
 
-    __slots__ = ("_ndarray_type",)
+    __slots__ = ("_lock", "_ndarray_type")
 
     def __init__(self) -> None:
+        self._lock = _Lock()
         self._ndarray_type: type[Any] | None = None
 
     def ndarray_type(self) -> "type[Any] | None":
@@ -39,7 +45,11 @@ class NumpyConverter:
             return None
         ndarray = cast("type[Any] | None", import_optional_attr("numpy", "ndarray"))
         if ndarray is not None:
-            self._ndarray_type = ndarray
+            with self._lock:
+                cached = self._ndarray_type
+                if cached is not None:
+                    return cached
+                self._ndarray_type = ndarray
         return ndarray
 
     def contains_ndarray(self, obj: Any, ndarray_type: "type[Any]") -> bool:

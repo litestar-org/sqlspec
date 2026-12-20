@@ -1,10 +1,15 @@
 """Registry for data dictionary dialect configurations."""
 
 import importlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary._types import DialectConfig
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "ADAPTER_DIALECT_ALIASES",
@@ -17,6 +22,8 @@ __all__ = (
 )
 
 
+_DIALECT_CONFIGS_LOCK: Final = _Lock()
+_DIALECT_LOAD_LOCK: Final = _Lock()
 _DIALECT_CONFIGS: dict[str, "DialectConfig"] = {}
 _DIALECTS_LOADED: bool = False
 
@@ -107,12 +114,16 @@ def normalize_dialect_mode(dialect: str, mode: str | None) -> str | None:
 
 
 def register_dialect(config: "DialectConfig") -> None:
-    """Register a dialect configuration.
+    """Register a dialect configuration using copy-on-write snapshot publication.
 
     Args:
         config: Dialect configuration to register.
     """
-    _DIALECT_CONFIGS[config.name] = config
+    global _DIALECT_CONFIGS
+    with _DIALECT_CONFIGS_LOCK:
+        updated = dict(_DIALECT_CONFIGS)
+        updated[config.name] = config
+        _DIALECT_CONFIGS = updated
 
 
 def get_dialect_config(dialect: str) -> "DialectConfig":
@@ -129,10 +140,12 @@ def get_dialect_config(dialect: str) -> "DialectConfig":
     """
     _load_default_dialects()
     normalized = normalize_dialect_name(dialect)
-    if normalized not in _DIALECT_CONFIGS:
-        msg = f"Unknown dialect: {dialect}. Available: {', '.join(sorted(_DIALECT_CONFIGS.keys()))}"
+    configs = _DIALECT_CONFIGS
+    config = configs.get(normalized)
+    if config is None:
+        msg = f"Unknown dialect: {dialect}. Available: {', '.join(sorted(configs.keys()))}"
         raise ValueError(msg)
-    return _DIALECT_CONFIGS[normalized]
+    return config
 
 
 def list_registered_dialects() -> "list[str]":
@@ -146,9 +159,12 @@ def list_registered_dialects() -> "list[str]":
 
 
 def _load_default_dialects() -> None:
-    """Load built-in dialect configurations."""
+    """Load built-in dialect configurations once under a dedicated load lock."""
     global _DIALECTS_LOADED
     if _DIALECTS_LOADED:
         return
-    importlib.import_module("sqlspec.data_dictionary.dialects")
-    _DIALECTS_LOADED = True
+    with _DIALECT_LOAD_LOCK:
+        if _DIALECTS_LOADED:
+            return
+        importlib.import_module("sqlspec.data_dictionary.dialects")
+        _DIALECTS_LOADED = True

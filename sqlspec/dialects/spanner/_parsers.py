@@ -34,6 +34,11 @@ from sqlspec.dialects.spanner._generators import (
     _normalize_interval_expression,
 )
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "SpangresParser",
     "SpannerParser",
@@ -45,6 +50,8 @@ __all__ = (
 )
 
 _PROPERTY_PARSERS_REGISTERED_ATTR: Final[str] = "_sqlspec_spanner_property_parsers"
+_SPANNER_PARSERS_LOCK: Final = _Lock()
+_SPANNER_PARSERS_REGISTERED: bool = False
 _WITH_ACTION_SENTINEL: Final[str] = "__sqlspec_then_return_with_action__"
 _DML_STATEMENT_TOKENS: Final[frozenset[TokenType]] = frozenset({TokenType.INSERT, TokenType.UPDATE, TokenType.DELETE})
 _SPANNER_DIALECT_NAMES: Final[frozenset[str]] = frozenset({"Spangres", "Spanner"})
@@ -196,35 +203,52 @@ _original_pg_statement_drop: Any = PostgresParser.STATEMENT_PARSERS.get(TokenTyp
 
 
 def register_spanner_property_parsers() -> None:
-    """Install Spanner parser extensions on the BigQuery and Postgres parser classes."""
-    for parser_class in (BigQueryParser, PostgresParser):
-        if getattr(parser_class, _PROPERTY_PARSERS_REGISTERED_ATTR, False):
-            continue
-        property_parsers: dict[str, Any] = dict(parser_class.PROPERTY_PARSERS)
-        for key, handler in (
-            ("INTERLEAVE", _parse_interleave),
-            ("PRIMARY KEY", _parse_primary_key_property),
-            ("ROW", _parse_row_deletion_policy),
-            ("TTL", _parse_ttl),
-        ):
-            property_parsers[key] = _build_property_entry(handler, property_parsers.get(key))
-        setattr(parser_class, "PROPERTY_PARSERS", property_parsers)
-        parser_class.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
-        parser_class.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
-        parser_class.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
-        parser_class.FUNCTIONS["SEARCH"] = _build_search
-        parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = cast("Any", _parse_get_next_sequence_value)
-        parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = cast("Any", _parse_graph_table)
-        if parser_class is BigQueryParser:
-            BigQueryParser.CONSTRAINT_PARSERS["HIDDEN"] = _parse_hidden_column_constraint
-            BigQueryParser.STATEMENT_PARSERS[TokenType.CREATE] = _bq_parse_create
-            BigQueryParser.STATEMENT_PARSERS[TokenType.ALTER] = _bq_parse_alter
-            BigQueryParser.STATEMENT_PARSERS[TokenType.DROP] = _bq_parse_drop
-        elif parser_class is PostgresParser:
-            PostgresParser.STATEMENT_PARSERS[TokenType.CREATE] = _pg_parse_create
-            PostgresParser.STATEMENT_PARSERS[TokenType.ALTER] = _pg_parse_alter
-            PostgresParser.STATEMENT_PARSERS[TokenType.DROP] = _pg_parse_drop
-        setattr(parser_class, _PROPERTY_PARSERS_REGISTERED_ATTR, True)
+    """Install Spanner parser extensions on the BigQuery and Postgres parser classes.
+
+    Serializes registration under a module-level lock with double-checked sentinel
+    and wrapper-identity guards so concurrent first-use threads never wrap the
+    same property parser twice.
+    """
+    global _SPANNER_PARSERS_REGISTERED
+    if (
+        _SPANNER_PARSERS_REGISTERED
+        and getattr(BigQueryParser, _PROPERTY_PARSERS_REGISTERED_ATTR, False)
+        and getattr(PostgresParser, _PROPERTY_PARSERS_REGISTERED_ATTR, False)
+    ):
+        return
+    with _SPANNER_PARSERS_LOCK:
+        for parser_class in (BigQueryParser, PostgresParser):
+            if getattr(parser_class, _PROPERTY_PARSERS_REGISTERED_ATTR, False):
+                continue
+            property_parsers: dict[str, Any] = dict(parser_class.PROPERTY_PARSERS)
+            for key, handler in (
+                ("INTERLEAVE", _parse_interleave),
+                ("PRIMARY KEY", _parse_primary_key_property),
+                ("ROW", _parse_row_deletion_policy),
+                ("TTL", _parse_ttl),
+            ):
+                existing = property_parsers.get(key)
+                if getattr(existing, _PROPERTY_PARSERS_REGISTERED_ATTR, False):
+                    continue
+                property_parsers[key] = _build_property_entry(handler, existing)
+            setattr(parser_class, "PROPERTY_PARSERS", property_parsers)
+            parser_class.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
+            parser_class.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
+            parser_class.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
+            parser_class.FUNCTIONS["SEARCH"] = _build_search
+            parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = cast("Any", _parse_get_next_sequence_value)
+            parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = cast("Any", _parse_graph_table)
+            if parser_class is BigQueryParser:
+                BigQueryParser.CONSTRAINT_PARSERS["HIDDEN"] = _parse_hidden_column_constraint
+                BigQueryParser.STATEMENT_PARSERS[TokenType.CREATE] = _bq_parse_create
+                BigQueryParser.STATEMENT_PARSERS[TokenType.ALTER] = _bq_parse_alter
+                BigQueryParser.STATEMENT_PARSERS[TokenType.DROP] = _bq_parse_drop
+            elif parser_class is PostgresParser:
+                PostgresParser.STATEMENT_PARSERS[TokenType.CREATE] = _pg_parse_create
+                PostgresParser.STATEMENT_PARSERS[TokenType.ALTER] = _pg_parse_alter
+                PostgresParser.STATEMENT_PARSERS[TokenType.DROP] = _pg_parse_drop
+            setattr(parser_class, _PROPERTY_PARSERS_REGISTERED_ATTR, True)
+        _SPANNER_PARSERS_REGISTERED = True
 
 
 def _normalize_on_delete_value(on_delete: str) -> str:
@@ -320,6 +344,7 @@ def _build_property_entry(handler: Any, original: Any) -> Any:
         parser._retreat(parser._index - 1)
         return None
 
+    setattr(_entry, _PROPERTY_PARSERS_REGISTERED_ATTR, True)
     return _entry
 
 
