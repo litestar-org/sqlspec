@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 
     from sqlspec.core.statement import StatementConfig
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "StatementPipelineRegistry",
     "compile_with_pipeline",
@@ -50,6 +55,7 @@ _METRIC_KEYS: Final[tuple[str, ...]] = (
 
 
 _NEXT_PIPELINE_EPOCH: int = 1
+_PIPELINE_EPOCH_LOCK: Final = _Lock()
 
 
 @final
@@ -58,6 +64,7 @@ class StatementPipelineRegistry:
     __slots__ = (
         "_cache_enabled",
         "_epoch",
+        "_lock",
         "_max_pipelines",
         "_pipeline_cache_size",
         "_pipeline_parse_cache_size",
@@ -72,6 +79,7 @@ class StatementPipelineRegistry:
         cache_enabled: bool = True,
     ) -> None:
         self._pipelines: OrderedDict[str, _StatementPipeline] = OrderedDict()
+        self._lock: Final = _Lock()
         self._max_pipelines = max_pipelines
         self._pipeline_cache_size = cache_size
         self._pipeline_parse_cache_size = parse_cache_size
@@ -103,8 +111,6 @@ class StatementPipelineRegistry:
             config.freeze()
         base_key = self._fingerprint_config(config)
         pipeline = self._resolve_pipeline(base_key, config, record_metrics)
-        config._cached_pipeline = pipeline
-        config._cached_pipeline_epoch = self._epoch
 
         return pipeline.compile(
             sql, parameters, is_many, record_metrics, expression=expression, param_fingerprint=param_fingerprint
@@ -133,31 +139,28 @@ class StatementPipelineRegistry:
             config.freeze()
         base_key = self._fingerprint_config(config)
         pipeline = self._resolve_pipeline(base_key, config, False)
-        config._cached_pipeline = pipeline
-        config._cached_pipeline_epoch = self._epoch
         return pipeline._processor
 
     def reset(self) -> None:
-        for pipeline in self._pipelines.values():
-            pipeline._evicted = True
-            pipeline.config._cached_pipeline = None
-            pipeline.config._cached_pipeline_epoch = 0
-            pipeline.reset()
-        self._pipelines.clear()
-        self._epoch = _allocate_pipeline_epoch()
+        with self._lock:
+            self._reset_locked()
 
     def configure_cache(self, cache_size: int, parse_cache_size: int, cache_enabled: bool) -> None:
-        self._pipeline_cache_size = max(cache_size, 0)
-        self._pipeline_parse_cache_size = max(parse_cache_size, 0)
-        self._cache_enabled = cache_enabled
-        self.reset()
+        with self._lock:
+            self._pipeline_cache_size = max(cache_size, 0)
+            self._pipeline_parse_cache_size = max(parse_cache_size, 0)
+            self._cache_enabled = cache_enabled
+            self._reset_locked()
 
     def metrics(self) -> "list[dict[str, Any]]":
         if not _RECORD_PIPELINE_METRICS:
             return []
 
+        with self._lock:
+            items = list(self._pipelines.items())
+
         snapshots: list[dict[str, Any]] = []
-        for key, pipeline in self._pipelines.items():
+        for key, pipeline in items:
             metrics = pipeline.metrics()
             if metrics is None:
                 continue
@@ -170,28 +173,42 @@ class StatementPipelineRegistry:
             snapshots.append(entry)
         return snapshots
 
+    def _reset_locked(self) -> None:
+        for pipeline in self._pipelines.values():
+            pipeline._evicted = True
+            pipeline.config._cached_pipeline = None
+            pipeline.config._cached_pipeline_epoch = 0
+            pipeline.reset()
+        self._pipelines.clear()
+        self._epoch = _allocate_pipeline_epoch()
+
     def _resolve_pipeline(self, base_key: str, config: "StatementConfig", record_metrics: bool) -> "_StatementPipeline":
-        slot_key = base_key
-        collision_index = 0
-        while True:
-            existing = self._pipelines.get(slot_key)
-            if existing is None:
-                break
-            if self._matches_pipeline_config(existing.config, config):
-                self._pipelines.move_to_end(slot_key)
-                return existing
-            collision_index += 1
-            slot_key = f"{base_key}#{collision_index}"
-        pipeline = _StatementPipeline(
-            config, self._pipeline_cache_size, self._pipeline_parse_cache_size, self._cache_enabled, record_metrics
-        )
-        if len(self._pipelines) >= self._max_pipelines:
-            _, evicted = self._pipelines.popitem(last=False)
-            evicted._evicted = True
-            evicted.config._cached_pipeline = None
-            evicted.config._cached_pipeline_epoch = 0
-        self._pipelines[slot_key] = pipeline
-        return pipeline
+        with self._lock:
+            slot_key = base_key
+            collision_index = 0
+            while True:
+                existing = self._pipelines.get(slot_key)
+                if existing is None:
+                    break
+                if self._matches_pipeline_config(existing.config, config):
+                    self._pipelines.move_to_end(slot_key)
+                    config._cached_pipeline = existing
+                    config._cached_pipeline_epoch = self._epoch
+                    return existing
+                collision_index += 1
+                slot_key = f"{base_key}#{collision_index}"
+            pipeline = _StatementPipeline(
+                config, self._pipeline_cache_size, self._pipeline_parse_cache_size, self._cache_enabled, record_metrics
+            )
+            if len(self._pipelines) >= self._max_pipelines:
+                _, evicted = self._pipelines.popitem(last=False)
+                evicted._evicted = True
+                evicted.config._cached_pipeline = None
+                evicted.config._cached_pipeline_epoch = 0
+            self._pipelines[slot_key] = pipeline
+            config._cached_pipeline = pipeline
+            config._cached_pipeline_epoch = self._epoch
+            return pipeline
 
     @staticmethod
     def _fingerprint_config(config: "StatementConfig") -> str:
@@ -317,9 +334,10 @@ class _StatementPipeline:
 
 def _allocate_pipeline_epoch() -> int:
     global _NEXT_PIPELINE_EPOCH
-    epoch = _NEXT_PIPELINE_EPOCH
-    _NEXT_PIPELINE_EPOCH += 1
-    return epoch
+    with _PIPELINE_EPOCH_LOCK:
+        epoch = _NEXT_PIPELINE_EPOCH
+        _NEXT_PIPELINE_EPOCH += 1
+        return epoch
 
 
 def _is_truthy(value: "str | None") -> bool:

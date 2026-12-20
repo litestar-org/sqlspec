@@ -341,7 +341,7 @@ class CapacityLimiter:
             if loop is not None and entry.loop_ref() is loop:
                 await entry.semaphore.acquire()
                 return
-        await self._resolve_semaphore().acquire()
+        await self._semaphore.acquire()
 
     async def __aexit__(
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
@@ -356,7 +356,7 @@ class CapacityLimiter:
             if loop is not None and entry.loop_ref() is loop:
                 entry.semaphore.release()
                 return
-        self._resolve_semaphore().release()
+        self._semaphore.release()
 
     @property
     def total_tokens(self) -> int:
@@ -385,36 +385,6 @@ class CapacityLimiter:
         repeated same-loop calls avoid locking while concurrent event loops
         never share a semaphore across loops or processes.
         """
-        return self._resolve_semaphore()
-
-    async def acquire(self) -> None:
-        """Acquire a token from the semaphore."""
-        entry = self._last
-        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
-            try:
-                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
-            except RuntimeError:
-                loop = None
-            if loop is not None and entry.loop_ref() is loop:
-                await entry.semaphore.acquire()
-                return
-        await self._resolve_semaphore().acquire()
-
-    def release(self) -> None:
-        """Release a token back to the semaphore."""
-        entry = self._last
-        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
-            try:
-                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
-            except RuntimeError:
-                loop = None
-            if loop is not None and entry.loop_ref() is loop:
-                entry.semaphore.release()
-                return
-        self._resolve_semaphore().release()
-
-    def _resolve_semaphore(self) -> asyncio.Semaphore:
-        """Resolve the semaphore for the active event loop and process."""
         current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         try:
             loop = _GET_RUNNING_LOOP()
@@ -442,6 +412,32 @@ class CapacityLimiter:
                 self._semaphores[loop] = semaphore
             self._last = _LimiterLoopEntry(current_pid, weakref_ref(loop), semaphore)
             return semaphore
+
+    async def acquire(self) -> None:
+        """Acquire a token from the semaphore."""
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                await entry.semaphore.acquire()
+                return
+        await self._semaphore.acquire()
+
+    def release(self) -> None:
+        """Release a token back to the semaphore."""
+        entry = self._last
+        if entry is not None and os.getpid is _STDLIB_GETPID and entry.pid == _fork_state.pid:
+            try:
+                loop: asyncio.AbstractEventLoop | None = _GET_RUNNING_LOOP()
+            except RuntimeError:
+                loop = None
+            if loop is not None and entry.loop_ref() is loop:
+                entry.semaphore.release()
+                return
+        self._semaphore.release()
 
 
 def set_default_async_executor(executor: "concurrent.futures.ThreadPoolExecutor | None") -> None:

@@ -280,6 +280,7 @@ class LRUCache:
         stats = self._stats
         cache = self._cache
         ttl = self._ttl
+        expired_entry: tuple[Any, float] | None = None
 
         if not self._at_capacity:
             entry = cache.get(key)
@@ -301,26 +302,25 @@ class LRUCache:
                     )
                 return entry[0]
 
-            return self._expire_or_get_locked(key, entry, ttl)
+            expired_entry = entry
 
         log_event = "cache.hit"
         log_reason: str | None = None
         log_cache_size = 0
         result: Any | None = None
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
 
         with self._lock:
-            entry = cache.get(key)
-            if entry is None:
+            current = cache.get(key)
+            if current is None:
                 stats.misses += 1
                 stats.total_operations += 1
                 log_event = "cache.miss"
-            elif ttl is None or (_now() - entry[1]) <= ttl:
-                if self._at_capacity:
-                    cache.move_to_end(key)
-                stats.hits += 1
-                stats.total_operations += 1
-                result = entry[0]
-            else:
+                if debug_enabled:
+                    log_cache_size = len(cache)
+            elif (expired_entry is not None and current[0] is expired_entry[0] and current[1] == expired_entry[1]) or (
+                ttl is not None and (_now() - current[1]) > ttl
+            ):
                 del cache[key]
                 log_cache_size = len(cache)
                 self._at_capacity = log_cache_size >= self._max_size
@@ -329,8 +329,16 @@ class LRUCache:
                 stats.evictions += 1
                 log_event = "cache.evict"
                 log_reason = "expired"
+            else:
+                if self._at_capacity:
+                    cache.move_to_end(key)
+                stats.hits += 1
+                stats.total_operations += 1
+                result = current[0]
+                if debug_enabled:
+                    log_cache_size = len(cache)
 
-        if logger.isEnabledFor(logging.DEBUG):
+        if debug_enabled:
             if log_reason is not None:
                 log_with_context(
                     logger,
@@ -342,7 +350,7 @@ class LRUCache:
                 )
             else:
                 log_with_context(
-                    logger, logging.DEBUG, log_event, cache_namespace=self._namespace, cache_size=len(cache)
+                    logger, logging.DEBUG, log_event, cache_namespace=self._namespace, cache_size=log_cache_size
                 )
         return result
 
@@ -437,61 +445,6 @@ class LRUCache:
     def get_stats(self) -> CacheStats:
         """Get cache statistics."""
         return self._stats
-
-    def _expire_or_get_locked(self, key: Any, entry: "tuple[Any, float]", ttl: int) -> Any | None:
-        """Re-check and evict an expired entry observed on the lock-free read path."""
-        stats = self._stats
-        cache = self._cache
-        log_event: str | None = None
-        log_reason: str | None = None
-        log_cache_size = 0
-        result: Any | None = None
-        debug_enabled = logger.isEnabledFor(logging.DEBUG)
-
-        with self._lock:
-            current = cache.get(key)
-            if current is None:
-                stats.misses += 1
-                stats.total_operations += 1
-                if debug_enabled:
-                    log_event = "cache.miss"
-                    log_cache_size = len(cache)
-            elif (current[0] is entry[0] and current[1] == entry[1]) or (_now() - current[1]) > ttl:
-                del cache[key]
-                cache_len = len(cache)
-                self._at_capacity = cache_len >= self._max_size
-                stats.misses += 1
-                stats.total_operations += 1
-                stats.evictions += 1
-                if debug_enabled:
-                    log_event = "cache.evict"
-                    log_reason = "expired"
-                    log_cache_size = cache_len
-            else:
-                if self._at_capacity:
-                    cache.move_to_end(key)
-                stats.hits += 1
-                stats.total_operations += 1
-                result = current[0]
-                if debug_enabled:
-                    log_event = "cache.hit"
-                    log_cache_size = len(cache)
-
-        if log_event is not None:
-            if log_reason is not None:
-                log_with_context(
-                    logger,
-                    logging.DEBUG,
-                    log_event,
-                    cache_namespace=self._namespace,
-                    cache_size=log_cache_size,
-                    reason=log_reason,
-                )
-            else:
-                log_with_context(
-                    logger, logging.DEBUG, log_event, cache_namespace=self._namespace, cache_size=log_cache_size
-                )
-        return result
 
 
 _default_cache: LRUCache | None = None
@@ -1393,16 +1346,12 @@ class QueryCache:
         hits = prev_hits + 1
         self._hits = hits
         if not self._at_capacity:
-            if self._prev_sql == sql and self._prev_hit == prev_hits:
-                self._prev_sql = None
-                self._prev_hit = -1
-                with self._lock:
-                    if cache.get(sql) is entry:
-                        self._last_item = (sql, entry)
-            else:
+            if self._prev_sql != sql or self._prev_hit != prev_hits:
                 self._prev_sql = sql
                 self._prev_hit = hits
-            return entry
+                return entry
+            self._prev_sql = None
+            self._prev_hit = -1
         with self._lock:
             if cache.get(sql) is entry:
                 if self._at_capacity:

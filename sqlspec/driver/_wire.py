@@ -900,11 +900,17 @@ def _append_varlen_lanes(
 ) -> None:
     """Append header, optional prefix, and payload lanes for one ``VarlenWireColumn``."""
     offsets = col.offsets
-    offsets_list = offsets if isinstance(offsets, list) else [int(v) for v in offsets]
-    if len(offsets_list) <= row_end:
-        _ = offsets_list[row_end]
-    starts = offsets_list if row_start == 0 and len(offsets_list) == row_end + 1 else offsets_list[row_start:row_end]
-    ends = offsets_list[row_start + 1 : row_end + 1]
+    if isinstance(offsets, list):
+        if len(offsets) <= row_end:
+            _ = offsets[row_end]
+        starts = offsets if row_start == 0 and len(offsets) == row_end + 1 else offsets[row_start:row_end]
+        ends = offsets[row_start + 1 : row_end + 1]
+    else:
+        if len(offsets) <= row_end:
+            _ = offsets[row_end]
+        chunk_offsets = [int(offsets[i]) for i in range(row_start, row_end + 1)]
+        starts = chunk_offsets[:-1]
+        ends = chunk_offsets[1:]
     data = col.data
     null_mask = col.null_mask
     prefix_byte = col.prefix_byte

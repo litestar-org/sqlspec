@@ -23,6 +23,7 @@ from sqlspec.builder._generation import generator_class_for_dialect
 from sqlspec.builder._locking import register_lock_generator
 from sqlspec.builder._temporal import create_temporal_table, register_version_generators
 from sqlspec.builder._vector_distance import VectorDistance, register_vector_distance_generator
+from sqlspec.core._pipeline import StatementPipelineRegistry
 from sqlspec.core.cache import CachedQuery, CacheKey, LRUCache, QueryCache
 from sqlspec.core.compiler import SQLProcessor
 from sqlspec.core.hashing import hash_sql_statement
@@ -212,6 +213,35 @@ def test_concurrent_sql_compilation_and_cache_eviction() -> None:
 
     counts = _run_with_barrier(worker)
     assert counts == [60] * _WORKERS
+
+
+def test_concurrent_pipeline_registry_eviction_and_reset() -> None:
+    """8 threads evicting, resetting, and reconfiguring StatementPipelineRegistry do not corrupt OrderedDict state."""
+    registry = StatementPipelineRegistry(max_pipelines=4, cache_size=16, parse_cache_size=32)
+    dialects = ("postgres", "sqlite", "mysql", "oracle", "duckdb", "bigquery", "snowflake", "spanner")
+    configs = [StatementConfig(dialect=dialect) for dialect in dialects]
+    for cfg in configs:
+        cfg.freeze()
+
+    def worker(worker_id: int) -> int:
+        completed = 0
+        for idx in range(40):
+            cfg = configs[(worker_id + idx) % len(configs)]
+            compiled = registry.compile(cfg, f"SELECT {idx} AS v WHERE id = :id", {"id": worker_id})
+            assert str(idx) in compiled.compiled_sql
+            processor = registry.resolve_processor(cfg)
+            assert processor is not None or registry.metrics() is not None
+            if idx % 13 == 0:
+                registry.reset()
+            elif idx % 17 == 0:
+                registry.configure_cache(16, 32, True)
+            _ = registry.metrics()
+            completed += 1
+        return completed
+
+    counts = _run_with_barrier(worker)
+    assert counts == [40] * _WORKERS
+    assert len(registry._pipelines) <= 4  # pyright: ignore[reportPrivateUsage]
 
 
 def test_concurrent_sqlglot_dialect_and_generator_resolution() -> None:

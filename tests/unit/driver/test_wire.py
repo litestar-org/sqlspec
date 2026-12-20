@@ -220,6 +220,31 @@ def test_wire_native_guard_and_colwise_edge_cases(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(_wire, "_COLWISE_CHUNK_ROWS", 2)
     assert encode_binary_rows(5, cols, _use_librt=False) == default_bytes
 
+    varlen_tuple_offsets = VarlenWireColumn(
+        headers=b"",
+        header_stride=0,
+        offsets=cast("Any", (0, 1, 3, 6, 6, 8)),
+        data=b"abcdefgh",
+        null_mask=b"\x00\x00\x01\x00\x00",
+        prefix_byte=1,
+    )
+    assert encode_binary_rows(5, (fixed, varlen_tuple_offsets, fallback), _use_librt=False) == default_bytes
+
+    if _wire._HAS_LIBRT_VECS:
+        from librt.vecs import vec
+        from mypy_extensions import i32
+
+        vec_offsets: Any = vec[i32]([0, 1, 3, 6, 6, 8])
+        varlen_vec_offsets = VarlenWireColumn(
+            headers=b"",
+            header_stride=0,
+            offsets=vec_offsets,
+            data=b"abcdefgh",
+            null_mask=b"\x00\x00\x01\x00\x00",
+            prefix_byte=1,
+        )
+        assert encode_binary_rows(5, (fixed, varlen_vec_offsets, fallback), _use_librt=False) == default_bytes
+
     if _wire._HAS_LIBRT_STRINGS and _wire._HAS_LIBRT_VECS:
         monkeypatch.setattr(_wire, "_USE_NATIVE_WIRE", True)
         assert encode_binary_rows(5, cols, _use_librt=True) == default_bytes

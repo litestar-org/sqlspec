@@ -301,7 +301,6 @@ class MsgspecSerializer(BaseJSONSerializer):
         "_encoder_cls",
         "_encoder_local",
         "_msgspec_enc_hook",
-        "_per_thread_encoder",
         "_supports_decimal_format",
         "_use_decode_lines",
         "_use_encode_lines",
@@ -327,9 +326,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         self._encoder: Any = encoder
         self._creator_encoder: Any = encoder
         is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
-        per_thread = callable(is_gil_enabled) and not bool(is_gil_enabled())
-        self._per_thread_encoder: bool = per_thread
-        if per_thread:
+        if callable(is_gil_enabled) and not bool(is_gil_enabled()):
             encoder_local = threading.local()
             encoder_local.encoder = encoder
             self._encoder_local: threading.local | None = encoder_local
@@ -344,7 +341,7 @@ class MsgspecSerializer(BaseJSONSerializer):
 
     def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
         try:
-            encoded: bytes = (self._get_encoder() if self._per_thread_encoder else self._encoder).encode(data)
+            encoded: bytes = (self._get_encoder() if self._encoder_local is not None else self._encoder).encode(data)
         except (TypeError, ValueError) as exc:
             if isinstance(exc, TypeError) and self._is_explicit_unsupported_error(exc):
                 raise
@@ -357,7 +354,7 @@ class MsgspecSerializer(BaseJSONSerializer):
     def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
         """Encode rows into newline-delimited UTF-8 JSON bytes using ``encode_lines`` or ``encode_into``."""
         logged_encode_lines_fallback = False
-        encoder = self._get_encoder() if self._per_thread_encoder else self._encoder
+        encoder = self._get_encoder() if self._encoder_local is not None else self._encoder
         if self._use_encode_lines and isinstance(rows, Sequence):
             encode_lines_exc: Exception | None = None
             try:

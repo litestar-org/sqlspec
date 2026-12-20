@@ -9,6 +9,7 @@ import math
 import sys
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -1274,17 +1275,23 @@ def test_from_json_and_from_jsonl_accept_bytearray_and_memoryview(monkeypatch: p
 @pytest.mark.parametrize("gil_enabled", [True, False], ids=["gil_enabled", "free_threaded"])
 def test_msgspec_serializer_uses_thread_local_encoders(monkeypatch: pytest.MonkeyPatch, gil_enabled: bool) -> None:
     """MsgspecSerializer shares one encoder under the GIL and caches one per thread when free-threaded."""
-    from concurrent.futures import ThreadPoolExecutor
-
     if not MSGSPEC_INSTALLED:
         pytest.skip("msgspec not installed")
 
+    real_is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    host_gil_disabled = callable(real_is_gil_enabled) and not bool(real_is_gil_enabled())
+
     monkeypatch.setattr(sys, "_is_gil_enabled", lambda: gil_enabled, raising=False)
     serializer = MsgspecSerializer()
-    assert serializer._per_thread_encoder is (not gil_enabled)
     assert (serializer._encoder_local is None) is gil_enabled
     creator_encoder = serializer._get_encoder()
     assert serializer._get_encoder() is creator_encoder
+
+    if gil_enabled and host_gil_disabled:
+        encoded = serializer.encode({"worker": 0})
+        assert isinstance(encoded, str)
+        assert json.loads(encoded) == {"worker": 0}
+        return
 
     barrier = threading.Barrier(4)
 

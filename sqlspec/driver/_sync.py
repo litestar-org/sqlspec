@@ -532,9 +532,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 if self._auto_begin_on_write:
                     cached = self._ensure_transaction_for_cached_sql(statement, fast_params)
                     fast_result = (
-                        run_cached_execution(self, statement, fast_params, cached=cached)
-                        if cached is not None
-                        else None
+                        run_cached_execution(self, statement, fast_params, cached) if cached is not None else None
                     )
                 else:
                     fast_result = run_cached_execution(self, statement, fast_params)

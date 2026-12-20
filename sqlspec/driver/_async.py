@@ -561,11 +561,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 cached: CachedQuery | None = None
                 if self._auto_begin_on_write:
                     cached = await self._ensure_transaction_for_cached_sql(statement, fast_params)
-                    outcome = (
-                        run_cached_execution(self, statement, fast_params, cached=cached)
-                        if cached is not None
-                        else None
-                    )
+                    outcome = run_cached_execution(self, statement, fast_params, cached) if cached is not None else None
                 else:
                     outcome = run_cached_execution(self, statement, fast_params)
                 if outcome is not None:

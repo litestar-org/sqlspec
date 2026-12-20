@@ -21,6 +21,7 @@ import logging
 import threading
 import weakref
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -1278,21 +1279,8 @@ def test_lru_cache_get_raw_lock_free_below_capacity_and_gates_debug_logging(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """LRUCache.get_raw skips locking below capacity, locks at capacity, and gates DEBUG logging."""
-
-    class CountingLock:
-        def __init__(self) -> None:
-            self._inner = threading.Lock()
-            self.acquires = 0
-
-        def __enter__(self) -> bool:
-            self.acquires += 1
-            return self._inner.__enter__()
-
-        def __exit__(self, *args: Any) -> None:
-            self._inner.__exit__(*args)
-
     cache = LRUCache(max_size=3, ttl_seconds=None, namespace="statement")
-    counting_lock = CountingLock()
+    counting_lock = _CountingLock()
     object.__setattr__(cache, "_lock", counting_lock)
 
     log_calls = 0
@@ -1842,21 +1830,8 @@ def test_clear_all_caches_clears_rebind_and_type_coercion_caches() -> None:
 @requires_patchable_internals
 def test_query_cache_alternating_queries_lock_free_below_capacity_and_lru_at_capacity() -> None:
     """Alternating 2-query hits skip locking and _last_item mutation below capacity, then preserve LRU at capacity."""
-
-    class CountingLock:
-        def __init__(self) -> None:
-            self._inner = threading.Lock()
-            self.acquires = 0
-
-        def __enter__(self) -> bool:
-            self.acquires += 1
-            return self._inner.__enter__()
-
-        def __exit__(self, *args: Any) -> None:
-            self._inner.__exit__(*args)
-
     qcache = cache_module.QueryCache(max_size=4)
-    counting_lock = CountingLock()
+    counting_lock = _CountingLock()
     object.__setattr__(qcache, "_lock", counting_lock)
 
     e1 = _make_cached_query("SELECT 1")
@@ -1936,41 +1911,14 @@ def test_query_cache_below_capacity_clear_or_replace_during_lookup_never_leaves_
 @pytest.mark.parametrize("interleave_action", ["none", "replace", "clear"])
 def test_query_cache_below_capacity_promotes_on_second_consecutive_hit(interleave_action: str) -> None:
     """Two consecutive below-capacity hits promote into _last_item under the lock without storing stale entries."""
-
-    class CountingLock:
-        def __init__(self) -> None:
-            self._inner = threading.Lock()
-            self.acquires = 0
-
-        def __enter__(self) -> bool:
-            self.acquires += 1
-            return self._inner.__enter__()
-
-        def __exit__(self, *args: Any) -> None:
-            self._inner.__exit__(*args)
-
     qcache = cache_module.QueryCache(max_size=8)
-    counting_lock = CountingLock()
+    counting_lock = _CountingLock()
     object.__setattr__(qcache, "_lock", counting_lock)
 
     original = _make_cached_query("SELECT 1")
     replacement = _make_cached_query("SELECT 1 /* v2 */")
     other = _make_cached_query("SELECT 2")
-    lookups = 0
 
-    class SecondHitInterleavingCache(OrderedDict[str, cache_module.CachedQuery]):
-        def get(self, key: str, default: Any = None) -> Any:
-            nonlocal lookups
-            entry = super().get(key, default)
-            if entry is original:
-                lookups += 1
-                if lookups == 2 and interleave_action == "replace":
-                    qcache.set(key, replacement)
-                elif lookups == 2 and interleave_action == "clear":
-                    qcache.clear()
-            return entry
-
-    qcache._cache = SecondHitInterleavingCache()
     qcache.set("SELECT 1", original)
     qcache.set("SELECT 2", other)
     initial_last = qcache._last_item
@@ -1980,7 +1928,12 @@ def test_query_cache_below_capacity_promotes_on_second_consecutive_hit(interleav
     assert counting_lock.acquires == 0
     assert qcache._last_item is initial_last
 
-    qcache.get("SELECT 1")
+    if interleave_action == "replace":
+        counting_lock.on_next_enter = lambda: qcache.set("SELECT 1", replacement)
+    elif interleave_action == "clear":
+        counting_lock.on_next_enter = qcache.clear
+
+    assert qcache.get("SELECT 1") is original
     if interleave_action == "none":
         assert counting_lock.acquires == 1
         assert qcache._last_item == ("SELECT 1", original)
@@ -1994,9 +1947,11 @@ def test_query_cache_below_capacity_promotes_on_second_consecutive_hit(interleav
         assert counting_lock.acquires == 0
         assert qcache._last_item == ("SELECT 1", original)
     elif interleave_action == "replace":
+        assert counting_lock.acquires == 2
         assert qcache._last_item == ("SELECT 1", replacement)
         assert qcache.get("SELECT 1") is replacement
     else:
+        assert counting_lock.acquires == 2
         assert qcache._last_item is None
         assert len(qcache) == 0
 
@@ -2040,20 +1995,8 @@ def test_statement_cache_holder_lru_helpers_lock_only_at_capacity() -> None:
     """StatementCacheHolder unified LRU helpers skip locking below capacity and lock move_to_end at capacity."""
     from sqlspec.core.statement import SQL
 
-    class CountingLock:
-        def __init__(self) -> None:
-            self._inner = threading.Lock()
-            self.acquires = 0
-
-        def __enter__(self) -> bool:
-            self.acquires += 1
-            return self._inner.__enter__()
-
-        def __exit__(self, *args: Any) -> None:
-            self._inner.__exit__(*args)
-
     holder = cache_module.StatementCacheHolder(StatementConfig(), max_size=2)
-    counting_lock = CountingLock()
+    counting_lock = _CountingLock()
     object.__setattr__(holder, "_lock", counting_lock)
 
     s1, s2, s3 = SQL("SELECT 1"), SQL("SELECT 2"), SQL("SELECT 3")
@@ -2148,3 +2091,23 @@ def test_statement_cache_holder_multithreaded_at_capacity_no_corruption() -> Non
         assert len(forward) == len(backward) == len(internal_cache)
         assert forward == list(reversed(backward))
     assert len(holder._execute_many_cache) <= 4
+
+
+class _CountingLock:
+    """Lock wrapper counting acquisitions with an optional one-shot pre-acquire hook."""
+
+    def __init__(self) -> None:
+        self._inner = threading.Lock()
+        self.acquires = 0
+        self.on_next_enter: Callable[[], None] | None = None
+
+    def __enter__(self) -> bool:
+        self.acquires += 1
+        hook = self.on_next_enter
+        if hook is not None:
+            self.on_next_enter = None
+            hook()
+        return self._inner.__enter__()
+
+    def __exit__(self, *args: Any) -> None:
+        self._inner.__exit__(*args)

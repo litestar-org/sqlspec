@@ -132,6 +132,7 @@ jobs:
           uv venv --python 3.14t .venv
           uv pip install --python .venv --only-binary :all: \
             hatchling \
+            editables \
             typing-extensions \
             "sqlglot>=30.38.0" \
             "mypy-extensions>=1.0.0" \

@@ -131,6 +131,7 @@ def test_full_ci_includes_non_blocking_free_threaded_314t_job() -> None:
     gil_envs = [step.get("env", {}).get("PYTHON_GIL") for step in steps if isinstance(step.get("env"), dict)]
 
     assert "3.14t" in combined_run
+    assert "editables" in combined_run
     assert "--only-binary :all:" in combined_run
     assert "tests/unit/core/test_free_threading.py" in combined_run
     assert "0" in gil_envs
