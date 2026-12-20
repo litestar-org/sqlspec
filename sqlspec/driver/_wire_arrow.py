@@ -14,8 +14,24 @@ from sqlspec.utils.arrow_helpers import coerce_arrow_batches
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
+    from librt.vecs import vec
+    from mypy_extensions import i32, i64
+
     from sqlspec.core.result import ArrowResult
     from sqlspec.typing import ArrowRecordBatch
+
+try:
+    from librt.vecs import vec as _librt_vec
+    from mypy_extensions import i32 as _i32
+    from mypy_extensions import i64 as _i64
+
+    _VEC_I32: Any = _librt_vec[_i32]
+    _VEC_I64: Any = _librt_vec[_i64]
+    _HAS_LIBRT_VECS = True
+except ImportError:
+    _VEC_I32 = None
+    _VEC_I64 = None
+    _HAS_LIBRT_VECS = False
 
 __all__ = (
     "PG_BINARY_COPY_HEADER",
@@ -333,6 +349,24 @@ def _resolve_json_bytes_encoder() -> "Callable[[Any], bytes]":
     return _encode_with_serializer
 
 
+def _materialize_varlen_offsets(offsets: Any) -> "vec[i32] | vec[i64] | list[int]":
+    """Materialize a NumPy offset buffer into a width-matched ``librt.vecs.vec`` or ``list[int]``.
+
+    Inspects ``offsets.dtype`` so ``int32`` offsets from ``pa.string()`` and
+    ``pa.binary()`` build ``vec[i32]`` directly while ``int64`` offsets from
+    ``pa.large_string()``, ``pa.large_binary()``, and scaled vector byte offsets
+    build ``vec[i64]`` without widening regressions.
+    """
+    import numpy as np
+
+    if _HAS_LIBRT_VECS:
+        if offsets.dtype == np.int32 and _VEC_I32 is not None:
+            return cast("vec[i32]", _VEC_I32(offsets))
+        if offsets.dtype == np.int64 and _VEC_I64 is not None:
+            return cast("vec[i64]", _VEC_I64(offsets))
+    return cast("list[int]", offsets.tolist())
+
+
 def _build_pg_column_spec(
     col: Any,
     col_name: str,
@@ -369,13 +403,11 @@ def _build_pg_column_spec(
         data_buf = col.buffers()[2]
         data_bytes = bytes(data_buf) if data_buf is not None else b""
         is_jsonb = col_name in jsonb_columns
-        diffs = np.diff(offsets)
-        lengths_bytes = (diffs + (1 if is_jsonb else 0)).astype(">i4").tobytes()
         return (
             VarlenWireColumn(
-                headers=lengths_bytes,
-                header_stride=4,
-                offsets=offsets.tolist(),
+                headers=b"",
+                header_stride=0,
+                offsets=_materialize_varlen_offsets(offsets),
                 data=data_bytes,
                 null_mask=null_mask,
                 prefix_byte=_PG_JSONB_VERSION_BYTE if is_jsonb else -1,
@@ -397,7 +429,7 @@ def _build_pg_column_spec(
         headers["len"] = 4 + elem_size * dims
         headers["dim"] = dims
         headers["unused"] = 0
-        byte_offsets = (offsets.astype(np.int64, copy=False) * elem_size).tolist()
+        byte_offsets = _materialize_varlen_offsets(offsets.astype(np.int64, copy=False) * elem_size)
         return (
             VarlenWireColumn(
                 headers=headers.tobytes(),

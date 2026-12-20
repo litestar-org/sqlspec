@@ -21,7 +21,7 @@ from sqlspec.adapters.psqlpy import default_statement_config as psqlpy_statement
 from sqlspec.adapters.psycopg import PsycopgAsyncDriver, PsycopgSyncDriver
 from sqlspec.adapters.psycopg import default_statement_config as psycopg_statement_config
 from sqlspec.adapters.psycopg.core import build_copy_from_command as pg_build_copy_from_command
-from sqlspec.driver import _wire
+from sqlspec.driver import _wire, _wire_arrow
 from sqlspec.driver._wire import (
     BINARY_NULL_MARKER,
     BinaryRowWriter,
@@ -33,6 +33,7 @@ from sqlspec.driver._wire import (
 from sqlspec.driver._wire_arrow import (
     PG_BINARY_COPY_HEADER,
     PG_BINARY_COPY_TRAILER,
+    _build_pg_column_spec,
     _encode_pg_binary_fast_path_2,
     encode_arrow_batch_pg_binary,
     iter_pgcopy_binary_chunks,
@@ -741,3 +742,305 @@ def test_encode_binary_rows_direct_parity_and_empty_inputs() -> None:
 
     rows = _decode_pgcopy_rows(librt_payload)
     assert rows == [[struct.pack(">q", 11), b"\x01abc", b"mv"], [None, b"\x01", b"ba"]]
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "values", "expected_vec_attr"),
+    [
+        (pa.string(), ["alpha", "", None, "omega"], "_VEC_I32"),
+        (pa.binary(), [b"\x00\x01", b"", None, b"\xfe\xff"], "_VEC_I32"),
+        (pa.large_string(), ["alpha", "", None, "omega"], "_VEC_I64"),
+        (pa.large_binary(), [b"\x00\x01", b"", None, b"\xfe\xff"], "_VEC_I64"),
+    ],
+    ids=["string", "binary", "large_string", "large_binary"],
+)
+def test_build_pg_column_spec_materializes_width_matched_vecs_and_inline_headers(
+    arrow_type: pa.DataType, values: list[Any], expected_vec_attr: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_build_pg_column_spec produces width-matched vec[i32]/vec[i64] offsets and inline 4B headers."""
+    arr = pa.array(values, type=arrow_type)
+    spec, _ = _build_pg_column_spec(arr, "col", len(arr), frozenset(), frozenset(), None)
+    assert isinstance(spec, VarlenWireColumn)
+    assert spec.headers == b""
+    assert spec.header_stride == 0
+    if _wire_arrow._HAS_LIBRT_VECS:
+        expected_type = getattr(_wire_arrow, expected_vec_attr)
+        other_attr = "_VEC_I64" if expected_vec_attr == "_VEC_I32" else "_VEC_I32"
+        other_type = getattr(_wire_arrow, other_attr)
+        assert type(spec.offsets) is expected_type
+        assert type(spec.offsets) is not other_type
+    else:
+        assert type(spec.offsets) is list
+
+    monkeypatch.setattr(_wire_arrow, "_HAS_LIBRT_VECS", False)
+    fallback_spec, _ = _build_pg_column_spec(arr, "col", len(arr), frozenset(), frozenset(), None)
+    assert isinstance(fallback_spec, VarlenWireColumn)
+    assert type(fallback_spec.offsets) is list
+    assert list(spec.offsets) == fallback_spec.offsets
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "raw_values", "slice_offset", "slice_len"),
+    [
+        (pa.string(), ["drop", "", None, "exact8ch", "thirteenbytes", "x" * 160], 1, 5),
+        (pa.large_string(), ["drop", "", None, "exact8ch", "thirteenbytes", "x" * 160], 1, 5),
+        (pa.binary(), [b"drop", b"", None, b"01234567", b"\x00\xff" * 6 + b"\xab", b"\x7f" * 160], 1, 5),
+        (pa.large_binary(), [b"drop", b"", None, b"01234567", b"\x00\xff" * 6 + b"\xab", b"\x7f" * 160], 1, 5),
+        (pa.string(), ["a", "b", "c"], 2, 0),
+        (pa.large_string(), ["a", "b", "c"], 2, 0),
+        (pa.binary(), [b"a", b"b", b"c"], 2, 0),
+        (pa.large_binary(), [b"a", b"b", b"c"], 2, 0),
+    ],
+    ids=[
+        "string_sliced",
+        "large_string_sliced",
+        "binary_sliced",
+        "large_binary_sliced",
+        "string_empty_slice",
+        "large_string_empty_slice",
+        "binary_empty_slice",
+        "large_binary_empty_slice",
+    ],
+)
+@pytest.mark.parametrize("is_jsonb", [False, True], ids=["plain", "jsonb"])
+def test_pgcopy_binary_varlen_widths_slices_empty_and_nulls_byte_identical(
+    arrow_type: pa.DataType,
+    raw_values: list[Any],
+    slice_offset: int,
+    slice_len: int,
+    is_jsonb: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All Arrow varlen widths, non-zero slices, empty strings/batches, NULLs, and librt fallbacks match byte-for-byte."""
+    if is_jsonb and (pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)):
+        return
+
+    full_ids = pa.array([100 + idx for idx in range(len(raw_values))], type=pa.int64())
+    full_vals = pa.array(raw_values, type=arrow_type)
+    batch = pa.RecordBatch.from_arrays([full_ids, full_vals], names=["id", "val"]).slice(slice_offset, slice_len)
+    jsonb_cols = frozenset({"val"}) if is_jsonb else frozenset()
+
+    expected_parts: list[bytes] = []
+    for idx in range(slice_offset, slice_offset + slice_len):
+        expected_parts.append(struct.pack(">h", 2))
+        expected_parts.append(struct.pack(">iq", 8, 100 + idx))
+        cell = raw_values[idx]
+        if cell is None:
+            expected_parts.append(BINARY_NULL_MARKER)
+        else:
+            raw_bytes = cell.encode("utf-8") if isinstance(cell, str) else bytes(cell)
+            if is_jsonb:
+                expected_parts.append(struct.pack(">iB", len(raw_bytes) + 1, PG_JSONB_VERSION_BYTE))
+            else:
+                expected_parts.append(struct.pack(">i", len(raw_bytes)))
+            expected_parts.append(raw_bytes)
+    expected = b"".join(expected_parts)
+
+    librt_bytes = _encode_pg_binary_fast_path_2(batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True)
+    bytearray_bytes = _encode_pg_binary_fast_path_2(batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=False)
+    public_bytes = encode_arrow_batch_pg_binary(batch, jsonb_columns=jsonb_cols)
+
+    assert librt_bytes == expected
+    assert bytearray_bytes == expected
+    assert public_bytes == expected
+
+    monkeypatch.setattr(_wire_arrow, "_HAS_LIBRT_VECS", False)
+    no_vec_bytes = _encode_pg_binary_fast_path_2(batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True)
+    assert no_vec_bytes == expected
+
+    if not is_compiled():
+        monkeypatch.setattr(_wire, "_HAS_LIBRT_VECS", False)
+        no_wire_vec_bytes = _encode_pg_binary_fast_path_2(
+            batch, ["id", "val"], frozenset(), jsonb_cols, _use_librt=True
+        )
+        assert no_wire_vec_bytes == expected
+
+
+@pytest.mark.parametrize("varlen_type", [pa.string(), pa.large_string()], ids=["string_i32", "large_string_i64"])
+def test_pgcopy_binary_fixed_4b_8b_int_timestamp_float_and_null_bitmaps(varlen_type: pa.DataType) -> None:
+    """Fixed 4B/8B integer, timestamp, and float columns with NULL bitmaps and slices match byte-for-byte."""
+    ts0 = dt.datetime(2000, 1, 1, 0, 0, 0, tzinfo=dt.UTC)
+    ts1 = dt.datetime(2000, 1, 1, 0, 0, 5, tzinfo=dt.UTC)
+    ts2 = dt.datetime(2000, 1, 1, 0, 0, 10, tzinfo=dt.UTC)
+
+    full_batch = pa.RecordBatch.from_arrays(
+        [
+            pa.array([10, 20, None, -40], type=pa.int32()),
+            pa.array([100, None, 300, -400], type=pa.int64()),
+            pa.array([1.25, -2.5, None, 4.75], type=pa.float32()),
+            pa.array([None, 8.5, -16.25, 32.0], type=pa.float64()),
+            pa.array([ts0, ts1, None, ts2], type=pa.timestamp("us", tz="UTC")),
+            pa.array([ts0, None, ts1, ts2], type=pa.timestamp("ms", tz="UTC")),
+            pa.array(["drop", "four", "", None], type=varlen_type),
+        ],
+        names=["i32", "i64", "f32", "f64", "ts_us", "ts_ms", "txt"],
+    )
+    batch = full_batch.slice(1, 3)
+
+    expected = b"".join([
+        struct.pack(">h", 7),
+        struct.pack(">ii", 4, 20),
+        BINARY_NULL_MARKER,
+        struct.pack(">if", 4, -2.5),
+        struct.pack(">id", 8, 8.5),
+        struct.pack(">iq", 8, 5_000_000),
+        BINARY_NULL_MARKER,
+        struct.pack(">i4s", 4, b"four"),
+        struct.pack(">h", 7),
+        BINARY_NULL_MARKER,
+        struct.pack(">iq", 8, 300),
+        BINARY_NULL_MARKER,
+        struct.pack(">id", 8, -16.25),
+        BINARY_NULL_MARKER,
+        struct.pack(">iq", 8, 5_000_000),
+        struct.pack(">i", 0),
+        struct.pack(">h", 7),
+        struct.pack(">ii", 4, -40),
+        struct.pack(">iq", 8, -400),
+        struct.pack(">if", 4, 4.75),
+        struct.pack(">id", 8, 32.0),
+        struct.pack(">iq", 8, 10_000_000),
+        struct.pack(">iq", 8, 10_000_000),
+        BINARY_NULL_MARKER,
+    ])
+
+    cols = list(batch.schema.names)
+    librt_bytes = _encode_pg_binary_fast_path_2(batch, cols, frozenset(), frozenset(), _use_librt=True)
+    bytearray_bytes = _encode_pg_binary_fast_path_2(batch, cols, frozenset(), frozenset(), _use_librt=False)
+    assert librt_bytes == expected
+    assert bytearray_bytes == expected
+
+
+@pytest.mark.parametrize(
+    ("fixed_type", "fixed_vals", "fixed_fmt", "fixed_width"),
+    [
+        (pa.int32(), [1, None, -3], ">ii", 4),
+        (pa.float32(), [1.5, None, -2.5], ">if", 4),
+        (pa.int64(), [10_000_000_000, None, -20], ">iq", 8),
+        (pa.float64(), [3.125, None, -6.25], ">id", 8),
+        (
+            pa.timestamp("us", tz="UTC"),
+            [dt.datetime(2000, 1, 1, 0, 0, 1, tzinfo=dt.UTC), None, dt.datetime(2000, 1, 1, 0, 0, 3, tzinfo=dt.UTC)],
+            ">iq",
+            8,
+        ),
+    ],
+    ids=["int32", "float32", "int64", "float64", "timestamp_us"],
+)
+@pytest.mark.parametrize("varlen_type", [pa.string(), pa.large_string()], ids=["vec_i32", "vec_i64"])
+def test_pgcopy_binary_hoisted_two_column_fixed_and_varlen_parity(
+    fixed_type: pa.DataType, fixed_vals: list[Any], fixed_fmt: str, fixed_width: int, varlen_type: pa.DataType
+) -> None:
+    """Two-column hoisted (Fixed 4B/8B + Varlen vec[i32]/vec[i64]) path matches bytearray and exact wire framing."""
+    str_vals = ["abcdefgh", "", None]
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array(fixed_vals, type=fixed_type), pa.array(str_vals, type=varlen_type)], names=["fixed", "text"]
+    )
+    librt_bytes = _encode_pg_binary_fast_path_2(batch, ["fixed", "text"], frozenset(), frozenset(), _use_librt=True)
+    bytearray_bytes = _encode_pg_binary_fast_path_2(
+        batch, ["fixed", "text"], frozenset(), frozenset(), _use_librt=False
+    )
+    assert librt_bytes == bytearray_bytes
+
+    expected_fixed_0 = (
+        struct.pack(fixed_fmt, fixed_width, 1_000_000)
+        if pa.types.is_timestamp(fixed_type)
+        else struct.pack(fixed_fmt, fixed_width, fixed_vals[0])
+    )
+    expected_fixed_2 = (
+        struct.pack(fixed_fmt, fixed_width, 3_000_000)
+        if pa.types.is_timestamp(fixed_type)
+        else struct.pack(fixed_fmt, fixed_width, fixed_vals[2])
+    )
+    expected = b"".join([
+        struct.pack(">h", 2),
+        expected_fixed_0,
+        struct.pack(">i8s", 8, b"abcdefgh"),
+        struct.pack(">h", 2),
+        BINARY_NULL_MARKER,
+        struct.pack(">i", 0),
+        struct.pack(">h", 2),
+        expected_fixed_2,
+        BINARY_NULL_MARKER,
+    ])
+    assert librt_bytes == expected
+
+
+@pytest.mark.parametrize(
+    "payload_lengths",
+    [[0, 1, 2, 3, 4, 5, 6, 7, 8], [9, 13, 15, 16, 32, 64, 127, 128, 129, 300]],
+    ids=["small_0_to_8", "medium_9_to_300"],
+)
+def test_pgcopy_binary_varlen_le_copy_length_boundaries_and_list_int_compat(payload_lengths: list[int]) -> None:
+    """LE chunked copy boundaries and pure-Python list[int] VarlenWireColumn inputs emit byte-identical frames."""
+    raw_cells = [bytes((idx + offset) % 256 for offset in range(length)) for idx, length in enumerate(payload_lengths)]
+    data_blob = b"".join(raw_cells)
+    offsets_list = [0]
+    for cell in raw_cells:
+        offsets_list.append(offsets_list[-1] + len(cell))
+    num_rows = len(raw_cells)
+    headers_4b = b"".join(struct.pack(">i", len(cell)) for cell in raw_cells)
+
+    col_list_inline = VarlenWireColumn(headers=b"", header_stride=0, offsets=offsets_list, data=data_blob)
+    col_list_headers = VarlenWireColumn(headers=headers_4b, header_stride=4, offsets=offsets_list, data=data_blob)
+    fixed_stride4 = FixedWireColumn(data=b"".join(struct.pack(">i", i) for i in range(num_rows)), stride=4)
+
+    expected = b"".join(
+        struct.pack(">h", 2) + struct.pack(">i", i) + struct.pack(">i", len(cell)) + cell
+        for i, cell in enumerate(raw_cells)
+    )
+
+    for var_col in (col_list_inline, col_list_headers):
+        for use_librt in (True, False):
+            encoded = encode_binary_rows(num_rows, [fixed_stride4, var_col], _use_librt=use_librt)
+            assert encoded == expected
+
+    if _wire_arrow._HAS_LIBRT_VECS and _wire_arrow._VEC_I32 is not None and _wire_arrow._VEC_I64 is not None:
+        v32 = _wire_arrow._VEC_I32(np.array(offsets_list, dtype=np.int32))
+        v64 = _wire_arrow._VEC_I64(np.array(offsets_list, dtype=np.int64))
+        for vec_offsets in (v32, v64):
+            col_vec_inline = VarlenWireColumn(headers=b"", header_stride=0, offsets=vec_offsets, data=data_blob)
+            col_vec_hdr = VarlenWireColumn(headers=headers_4b, header_stride=4, offsets=vec_offsets, data=data_blob)
+            for var_col in (col_vec_inline, col_vec_hdr):
+                for use_librt in (True, False):
+                    encoded = encode_binary_rows(num_rows, [fixed_stride4, var_col], _use_librt=use_librt)
+                    assert encoded == expected
+
+
+def test_varlen_wire_column_pure_python_list_offsets_with_jsonb_nulls_and_8b_headers() -> None:
+    """Pure-Python list[int] VarlenWireColumn works with inline headers, pre-packed 8B headers, JSONB prefix, and NULLs."""
+    inline_jsonb = VarlenWireColumn(
+        headers=b"",
+        header_stride=0,
+        offsets=[2, 9, 9, 9],
+        data=b'XX{"k":1}',
+        null_mask=b"\x00\x00\x01",
+        prefix_byte=PG_JSONB_VERSION_BYTE,
+    )
+    vec_headers = b"".join([struct.pack(">iHH", 12, 2, 0), struct.pack(">iHH", 4, 0, 0), struct.pack(">iHH", 8, 1, 0)])
+    vec_data = struct.pack(">3f", 1.5, 2.5, 3.5)
+    prepacked_8b = VarlenWireColumn(
+        headers=vec_headers,
+        header_stride=8,
+        offsets=[0, 8, 8, 12],
+        data=vec_data,
+        null_mask=b"\x00\x01\x00",
+        prefix_byte=-1,
+    )
+
+    librt_bytes = encode_binary_rows(3, [inline_jsonb, prepacked_8b], _use_librt=True)
+    bytearray_bytes = encode_binary_rows(3, [inline_jsonb, prepacked_8b], _use_librt=False)
+    assert librt_bytes == bytearray_bytes
+
+    expected = b"".join([
+        struct.pack(">h", 2),
+        struct.pack(">iB7s", 8, PG_JSONB_VERSION_BYTE, b'{"k":1}'),
+        struct.pack(">iHH2f", 12, 2, 0, 1.5, 2.5),
+        struct.pack(">h", 2),
+        struct.pack(">iB", 1, PG_JSONB_VERSION_BYTE),
+        BINARY_NULL_MARKER,
+        struct.pack(">h", 2),
+        BINARY_NULL_MARKER,
+        struct.pack(">iHH1f", 8, 1, 0, 3.5),
+    ])
+    assert librt_bytes == expected
