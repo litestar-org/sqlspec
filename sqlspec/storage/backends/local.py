@@ -295,9 +295,9 @@ class LocalStore:
                 if not search_path.exists():
                     return []
                 if search_path.is_file():
-                    return [str(search_path.relative_to(base_path))]
-                rel_path = search_path.relative_to(base_path)
-                rel_prefix = "" if str(rel_path) == "." else str(rel_path)
+                    return [search_path.relative_to(base_path).as_posix()]
+                rel_path = search_path.relative_to(base_path).as_posix()
+                rel_prefix = "" if rel_path == "." else rel_path
             else:
                 search_path = base_path
         else:
@@ -313,7 +313,7 @@ class LocalStore:
                     relative = path.relative_to(base_path)
                 except (ValueError, OSError):
                     continue
-                relative_str = str(relative)
+                relative_str = relative.as_posix()
                 if not rel_prefix or relative_str.startswith(rel_prefix):
                     files.append(relative_str)
 
@@ -396,7 +396,7 @@ class LocalStore:
                     relative = match.relative_to(base_path)
                 except (ValueError, OSError):
                     continue
-                results.append(str(relative))
+                results.append(relative.as_posix())
 
         return sorted(results)
 

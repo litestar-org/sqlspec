@@ -7,6 +7,16 @@ important operational fixes.
 
 ## Recent Updates
 
+### v0.77.1 - Backend-relative storage listing and glob keys
+
+**Changed:**
+
+* `FSSpecBackend` and `ObStoreBackend` now return sorted POSIX keys relative to the backend root and `base_path` from `list_objects_sync()`, `list_objects_async()`, and `glob_sync()`, matching `LocalStore` and local `ObStoreBackend`. Returned keys omit `base_path`, bucket prefixes, local roots, exact-root markers, out-of-base entries, and leading slashes (on `FSSpecBackend` with an empty `base_path`, leading slashes are stripped only when the filesystem declares `root_marker == "/"`). Remove any caller-side workaround that strips those prefixes before passing listed or globbed keys back into reads or `resolve_uri()`. ([#1043](https://github.com/litestar-org/sqlspec/issues/1043), [#1044](https://github.com/litestar-org/sqlspec/pull/1044))
+
+**Fixed:**
+
+* Resolved each relative key returned by `glob_sync()` in `FSSpecBackend.stream_arrow_sync()` and `ObStoreBackend.stream_arrow_sync()` before opening the object, and documented the backend-relative key contract on `ObjectStoreProtocol` and `ObjectStoreBase`. Fixed `ObStoreBackend.glob_sync()` when `base_path` starts with `/` or contains glob characters and when non-local patterns start with `/`, fixed the depth filter in the `ObStoreBackend.list_objects_async()` non-recursive fallback for stores without `list_with_delimiter_async`, returned `[]` early from `FSSpecBackend.glob_sync("")`, and formatted `LocalStore` listing and glob keys with POSIX separators on Windows. ([#1043](https://github.com/litestar-org/sqlspec/issues/1043), [#1044](https://github.com/litestar-org/sqlspec/pull/1044))
+
 ### v0.77.0 - Runtime performance, native asyncio concurrency, ADK deprecation, mypy 2.5.0, and CI canary funnel
 
 **Breaking changes:**

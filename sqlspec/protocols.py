@@ -561,6 +561,9 @@ class ObjectStoreProtocol(Protocol):
     """Protocol for object storage operations.
 
     All synchronous methods use the `*_sync` suffix for consistency with async methods.
+    Listing and glob methods return sorted POSIX keys relative to the backend root and
+    configured `base_path`. Pass returned keys directly to read, write, and `resolve_uri()`
+    calls.
     """
 
     protocol: str
@@ -618,11 +621,19 @@ class ObjectStoreProtocol(Protocol):
         return
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
-        """List objects with optional prefix synchronously."""
+        """List objects with optional prefix synchronously.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`,
+        ready to pass to read, write, and `resolve_uri()` calls.
+        """
         return []
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> list[str]:
-        """Find objects matching a glob pattern synchronously."""
+        """Find objects matching a glob pattern synchronously.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`,
+        ready to pass to read, write, and `resolve_uri()` calls.
+        """
         return []
 
     def is_object_sync(self, path: "str | Path") -> bool:
@@ -701,7 +712,11 @@ class ObjectStoreProtocol(Protocol):
         raise NotImplementedError(msg)
 
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
-        """Async list objects with optional prefix."""
+        """Async list objects with optional prefix.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`,
+        ready to pass to read, write, and `resolve_uri()` calls.
+        """
         msg = "Async operations not implemented"
         raise NotImplementedError(msg)
 

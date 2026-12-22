@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from sqlspec.storage._paths import extract_glob_static_prefix
+from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.typing import OBSTORE_INSTALLED
 
 pytestmark = pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -36,29 +37,18 @@ def test_extract_glob_static_prefix(pattern: str, expected: str) -> None:
     assert "//" not in result
 
 
-def _populated(uri: str, base_path: str = "") -> Any:
-    from sqlspec.storage.backends.obstore import ObStoreBackend
-
+def _populated(uri: str, base_path: str = "") -> ObStoreBackend:
     store = ObStoreBackend(uri, base_path=base_path)
     for key in _FIXTURE_KEYS:
         store.write_bytes_sync(key, b"1")
     return store
 
 
-def _stores(tmp_path: Path) -> list[Any]:
-    return [
-        _populated(f"file://{tmp_path / 'plain'}"),
-        _populated(f"file://{tmp_path / 'based'}", base_path="tenant"),
-        _populated("memory://"),
-        _populated("memory://", base_path="tenant"),
-    ]
-
-
-def _strip(store: Any, keys: list[str]) -> list[str]:
-    prefix = store.base_path.rstrip("/") + "/" if store.base_path and not store._is_local_store else ""
-    return [key.removeprefix(prefix) for key in keys]
-
-
+@pytest.mark.parametrize(
+    ("store_kind", "base_path"),
+    [("file", ""), ("file", "tenant"), ("memory", ""), ("memory", "tenant")],
+    ids=["file-plain", "file-based", "memory-plain", "memory-based"],
+)
 @pytest.mark.parametrize(
     ("pattern", "expected"),
     [
@@ -71,9 +61,13 @@ def _strip(store: Any, keys: list[str]) -> list[str]:
         ("*.parquet", ["top.parquet"]),
     ],
 )
-def test_glob_results_with_prefix_pushdown(tmp_path: Path, pattern: str, expected: list[str]) -> None:
-    for store in _stores(tmp_path):
-        assert _strip(store, store.glob_sync(pattern)) == expected, store.store_uri
+def test_glob_results_with_prefix_pushdown(
+    tmp_path: Path, store_kind: str, base_path: str, pattern: str, expected: list[str]
+) -> None:
+    uri = f"file://{tmp_path / 'store'}" if store_kind == "file" else "memory://"
+    store = _populated(uri, base_path=base_path)
+
+    assert store.glob_sync(pattern) == expected
 
 
 class _RecordingListStore:
@@ -82,17 +76,16 @@ class _RecordingListStore:
 
     def list(self, path: str) -> Any:
         self.list_paths.append(path)
-        return iter([[{"path": "data/a.parquet"}, {"path": "data_other/c.parquet"}]])
+        return iter([
+            [{"path": "tenant/data/a.parquet"}, {"path": "tenant/data_other/c.parquet"}, {"path": "other/x.parquet"}]
+        ])
 
 
 def test_glob_passes_static_prefix_to_store_list() -> None:
-    from sqlspec.storage.backends.obstore import ObStoreBackend
-
     store = ObStoreBackend("memory://", base_path="tenant")
     recorder = _RecordingListStore()
     store.store = recorder
 
-    store.glob_sync("data/*.parquet")
-    store.glob_sync("*.parquet")
-
+    assert store.glob_sync("data/*.parquet") == ["data/a.parquet"]
+    assert store.glob_sync("*.parquet") == []
     assert recorder.list_paths == ["tenant/data/", "tenant/"]

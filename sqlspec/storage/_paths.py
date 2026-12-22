@@ -1,6 +1,7 @@
 """Pure storage path helpers safe for mypyc compilation."""
 
 import re
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Final
@@ -19,6 +20,7 @@ __all__ = (
     "parse_file_uri_path",
     "reject_parent_traversal",
     "resolve_storage_path",
+    "strip_storage_base_paths",
     "strip_windows_drive_prefix",
 )
 
@@ -303,6 +305,44 @@ def resolve_storage_path(
     clean_base = base_path.rstrip("/")
     clean_path = path_str.lstrip("/")
     return f"{clean_base}/{clean_path}"
+
+
+def strip_storage_base_paths(
+    paths: Iterable[str], base_path: str = "", *, strip_leading_slash: bool = True
+) -> list[str]:
+    """Return sorted keys relative to a non-local ``base_path``.
+
+    Matches ``base_path`` on a whole segment boundary and strips it once. Entries
+    equal to the root or outside ``base_path`` are omitted.
+
+    Args:
+        paths: Raw keys returned by a non-local storage backend.
+        base_path: Configured backend base path prefix, possibly empty.
+        strip_leading_slash: Whether to drop leading slashes when ``base_path`` is empty.
+
+    Returns:
+        Sorted, non-empty backend-relative keys.
+    """
+    clean_base = base_path.strip("/")
+    results: list[str] = []
+    if not clean_base:
+        for item in paths:
+            cleaned = item.lstrip("/") if strip_leading_slash else item
+            if cleaned:
+                results.append(cleaned)
+        results.sort()
+        return results
+    prefix = f"{clean_base}/"
+    prefix_len = len(prefix)
+    for item in paths:
+        clean_item = item.lstrip("/")
+        if not clean_item.startswith(prefix):
+            continue
+        relative = clean_item[prefix_len:].lstrip("/")
+        if relative:
+            results.append(relative)
+    results.sort()
+    return results
 
 
 def _is_windows_drive_path(path_str: str) -> bool:

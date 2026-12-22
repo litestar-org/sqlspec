@@ -24,7 +24,7 @@ from sqlspec.storage import StorageFormat as PublicStorageFormat
 from sqlspec.storage import resolve_storage_path
 from sqlspec.storage._arrow_payload import StorageFormat as ArrowPayloadStorageFormat
 from sqlspec.storage._arrow_payload import decode_arrow_payload, encode_arrow_payload
-from sqlspec.storage._paths import parse_file_uri_path, strip_windows_drive_prefix
+from sqlspec.storage._paths import parse_file_uri_path, strip_storage_base_paths, strip_windows_drive_prefix
 from sqlspec.storage._paths import resolve_storage_path as resolve_compiled_storage_path
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_csv, import_pyarrow_parquet
 from sqlspec.storage.backends.base import (
@@ -170,6 +170,63 @@ def test_resolve_storage_path_rejects_escape_from_base_path() -> None:
     with pytest.raises(StoragePathTraversalError):
         resolve_storage_path("D:/secret/file.txt", base_path="C:/data", protocol="file")
     assert resolve_storage_path("C:/data/sub/file.txt", base_path="C:/data", protocol="file") == "C:/data/sub/file.txt"
+
+
+@pytest.mark.parametrize(
+    ("paths", "base_path", "strip_leading_slash", "expected"),
+    [
+        (["/b.json", "/dir/a.json", "", "/"], "", True, ["b.json", "dir/a.json"]),
+        (
+            ["/srv/data/b.txt", "/srv/data/a.txt", "sub/c.txt", ""],
+            "",
+            False,
+            ["/srv/data/a.txt", "/srv/data/b.txt", "sub/c.txt"],
+        ),
+        (["/dir/a.json", "/top.json"], "/", True, ["dir/a.json", "top.json"]),
+        (["/srv/data/a.txt"], "/", False, ["/srv/data/a.txt"]),
+        (["/my-bucket/dir/b.json", "/my-bucket/a.json"], "my-bucket", True, ["a.json", "dir/b.json"]),
+        (["/my-bucket/dir/a.json"], "/my-bucket", False, ["dir/a.json"]),
+        (["my-bucket/dir/a.json"], "my-bucket/", True, ["dir/a.json"]),
+        (["my-bucket/sub/dir/a.json", "my-bucket/other.json"], "my-bucket/sub", True, ["dir/a.json"]),
+        (["my-bucket/my-bucket/a.json"], "my-bucket", True, ["my-bucket/a.json"]),
+        (
+            ["my-bucket-other/a.json", "my-bucket2/a.json", "other/a.json", "my-bucket/ok.json"],
+            "my-bucket",
+            True,
+            ["ok.json"],
+        ),
+        (["my-bucket", "my-bucket/", "my-bucket//", "/my-bucket", "/my-bucket/"], "my-bucket", True, []),
+        (["my-bucket/dir/", "my-bucket//nested.json"], "my-bucket", True, ["dir/", "nested.json"]),
+        (
+            ["https://example.com/dir/a.json", "https://example.com/dir-2/b.json"],
+            "https://example.com/dir",
+            False,
+            ["a.json"],
+        ),
+        (["https://example.com/dir/a.json"], "", False, ["https://example.com/dir/a.json"]),
+        ({"my-bucket/z.json": {"size": 1}, "my-bucket/a.json": {"size": 2}}, "my-bucket", True, ["a.json", "z.json"]),
+    ],
+    ids=[
+        "empty-base-strip",
+        "empty-base-preserve-slash",
+        "slash-base-strip",
+        "slash-base-preserve-slash",
+        "bare-base-leading-slash-items",
+        "leading-slash-base-always-strips",
+        "trailing-slash-base",
+        "nested-base",
+        "repeated-segment-stripped-once",
+        "sibling-prefix-excluded",
+        "root-markers-omitted",
+        "nested-dir-marker-and-double-slash",
+        "url-base",
+        "url-empty-base",
+        "dict-keys-sorted",
+    ],
+)
+def test_strip_storage_base_paths(paths: Any, base_path: str, strip_leading_slash: bool, expected: list[str]) -> None:
+    """strip_storage_base_paths strips whole-segment base_path prefixes once and sorts results."""
+    assert strip_storage_base_paths(paths, base_path, strip_leading_slash=strip_leading_slash) == expected
 
 
 def test_local_store_glob_and_list_reject_escape_outside_base_path(tmp_path: Path) -> None:

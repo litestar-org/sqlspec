@@ -46,6 +46,7 @@ from sqlspec.storage._paths import (
     parse_file_uri_path,
     reject_parent_traversal,
     resolve_storage_path,
+    strip_storage_base_paths,
 )
 from sqlspec.storage._utils import (
     import_obstore,
@@ -305,7 +306,7 @@ class ObStoreBackend:
         self.write_bytes_sync(path, data.encode(encoding), overwrite=overwrite, **kwargs)
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects using obstore synchronously."""
+        """List objects using obstore synchronously as sorted backend-relative POSIX keys."""
         _ = kwargs
         resolved_prefix = self._resolve_list_prefix(prefix)
         paths = self._list_resolved_sync(resolved_prefix, recursive)
@@ -378,14 +379,6 @@ class ObStoreBackend:
             path=resolved_path,
         )
 
-    def _local_delete_directory(self, resolved_path: str, *, recursive: bool) -> "Path | None":
-        """Validate a delete on a local ``file://`` store and return the directory to remove, if any."""
-        if not self._is_local_store:
-            return None
-        target = Path(self._local_store_root) / resolved_path
-        check_local_delete_target(target, self._local_store_root, recursive=recursive)
-        return target if target.is_dir() else None
-
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Copy object using obstore synchronously."""
         _ = kwargs
@@ -429,12 +422,11 @@ class ObStoreBackend:
         )
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> "list[str]":
-        """Find objects matching pattern synchronously.
+        """Find objects matching pattern synchronously as sorted backend-relative POSIX keys.
 
         Lists objects under the pattern's static directory prefix and filters
-        them client-side. ``*`` and ``?`` match
-        within one path segment and ``**`` spans zero or more segments, matching
-        the local and fsspec backends.
+        them client-side. ``*`` and ``?`` match within one path segment and
+        ``**`` spans zero or more segments, matching the local and fsspec backends.
         """
         _ = kwargs
         if not pattern:
@@ -444,15 +436,21 @@ class ObStoreBackend:
             pattern_path = Path(pattern)
             if pattern_path.is_absolute() and self._local_store_root:
                 try:
-                    resolved_pattern = pattern_path.relative_to(Path(self._local_store_root)).as_posix()
+                    rel_pattern = pattern_path.relative_to(Path(self._local_store_root)).as_posix()
                 except ValueError as exc:
                     raise with_cause(StoragePathTraversalError(pattern, self._local_store_root), exc) from exc
             else:
-                resolved_pattern = pattern
+                rel_pattern = pattern
+            resolved_pattern = rel_pattern
+            list_prefix = extract_glob_static_prefix(rel_pattern)
         else:
-            resolved_pattern = resolve_storage_path(pattern, self.base_path, self.protocol, strip_file_scheme=True)
-        all_objects = self._list_resolved_sync(extract_glob_static_prefix(resolved_pattern), recursive=True)
-        matcher = glob_to_regex(resolved_pattern)
+            rel_pattern = resolve_storage_path(pattern, "", self.protocol, strip_file_scheme=True).lstrip("/")
+            clean_base = self.base_path.strip("/")
+            resolved_pattern = f"{self.base_path.rstrip('/')}/{rel_pattern}" if clean_base else rel_pattern
+            static_prefix = extract_glob_static_prefix(rel_pattern)
+            list_prefix = f"{clean_base}/{static_prefix}" if clean_base else static_prefix
+        all_objects = self._list_resolved_sync(list_prefix, recursive=True)
+        matcher = glob_to_regex(rel_pattern)
         results = [obj for obj in all_objects if matcher.match(obj)]
         log_storage_event(
             "storage.list",
@@ -735,20 +733,19 @@ class ObStoreBackend:
         read_buffer_bytes = kwargs.pop("read_buffer_bytes", 16_777_216)
         arrow_schema = kwargs.pop("arrow_schema", None)
         for obj_path in self.glob_sync(pattern):
-            if getattr(self, "_is_local_store", False) and self._local_store_root:
-                ensure_path_within_root(Path(self._local_store_root) / obj_path, self._local_store_root)
+            resolved_path = self._resolve_path(obj_path)
             reader = execute_sync_storage_operation(
-                partial(_open_obstore_reader, obs, self.store, obj_path, read_buffer_bytes),
+                partial(_open_obstore_reader, obs, self.store, resolved_path, read_buffer_bytes),
                 backend=self.backend_type,
                 operation="stream_open",
-                path=obj_path,
+                path=resolved_path,
             )
             with _ObStoreFileProxy(reader) as stream:
                 parquet_file = execute_sync_storage_operation(
                     partial(open_parquet_file, stream, pq_module=pq),
                     backend=self.backend_type,
                     operation="stream_arrow",
-                    path=obj_path,
+                    path=resolved_path,
                 )
                 yield from iter_parquet_row_groups(
                     parquet_file, batch_size=batch_size, arrow_schema=arrow_schema, **kwargs
@@ -850,7 +847,7 @@ class ObStoreBackend:
         return AsyncObStoreStreamIterator(stream, effective_chunk_size)
 
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects in storage asynchronously."""
+        """List objects in storage asynchronously as sorted backend-relative POSIX keys."""
         _ = kwargs
         resolved_prefix = self._resolve_list_prefix(prefix)
 
@@ -1253,6 +1250,14 @@ class ObStoreBackend:
             return self._local_store_path(prefix)
         return resolve_storage_path(prefix, self.base_path, self.protocol, strip_file_scheme=True)
 
+    def _local_delete_directory(self, resolved_path: str, *, recursive: bool) -> "Path | None":
+        """Validate a delete on a local ``file://`` store and return the directory to remove, if any."""
+        if not self._is_local_store:
+            return None
+        target = Path(self._local_store_root) / resolved_path
+        check_local_delete_target(target, self._local_store_root, recursive=recursive)
+        return target if target.is_dir() else None
+
     def _local_store_path(self, path: "str | Path") -> str:
         """Resolve path for LocalStore, which expects relative paths from its root.
 
@@ -1280,7 +1285,7 @@ class ObStoreBackend:
             recursive: Whether to descend into nested prefixes.
 
         Returns:
-            Sorted object keys.
+            Sorted backend-relative POSIX object keys.
         """
         if not recursive:
             result = execute_sync_storage_operation(
@@ -1298,9 +1303,7 @@ class ObStoreBackend:
                 path=resolved_prefix,
             )
             objects = [item["path"] for batch in batches for item in batch]
-        if getattr(self, "_is_local_store", False) and self._local_store_root:
-            objects = _filter_local_obstore_keys(objects, self._local_store_root)
-        return sorted(objects)
+        return self._normalize_listed_keys(objects)
 
     async def _list_resolved_async(self, resolved_prefix: str, recursive: bool) -> "list[str]":
         if not recursive and hasattr(self.store, "list_with_delimiter_async"):
@@ -1311,11 +1314,18 @@ class ObStoreBackend:
             async for batch in self.store.list_async(resolved_prefix):  # pyright: ignore[reportAttributeAccessIssue]
                 objects.extend(item["path"] for item in batch)
             if not recursive:
-                base_depth = resolved_prefix.rstrip("/").count("/") + (1 if resolved_prefix.strip("/") else 0)
-                objects = [obj for obj in objects if obj.count("/") < base_depth]
-        if getattr(self, "_is_local_store", False) and self._local_store_root:
-            objects = _filter_local_obstore_keys(objects, self._local_store_root)
-        return sorted(objects)
+                clean_prefix = resolved_prefix.strip("/")
+                base_depth = clean_prefix.count("/") + 1 if clean_prefix else 0
+                objects = [obj for obj in objects if obj.lstrip("/").count("/") <= base_depth]
+        return self._normalize_listed_keys(objects)
+
+    def _normalize_listed_keys(self, objects: list[str]) -> list[str]:
+        """Confine local keys or strip non-local ``base_path`` and return sorted relative keys."""
+        if getattr(self, "_is_local_store", False):
+            if self._local_store_root:
+                objects = _filter_local_obstore_keys(objects, self._local_store_root)
+            return sorted(objects)
+        return strip_storage_base_paths(objects, self.base_path)
 
     def _prepare_sign_request(
         self, paths: "str | list[str]", expires_in: int, for_upload: bool

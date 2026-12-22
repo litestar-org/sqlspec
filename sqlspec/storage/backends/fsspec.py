@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from functools import partial
 from pathlib import Path
@@ -29,6 +29,7 @@ from sqlspec.storage._paths import (
     parse_file_uri_path,
     reject_parent_traversal,
     resolve_storage_path,
+    strip_storage_base_paths,
 )
 from sqlspec.storage._utils import import_fsspec, import_pyarrow_parquet, log_storage_event
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator, AsyncThreadedBytesIterator
@@ -443,7 +444,11 @@ class FSSpecBackend:
         )
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects with optional prefix synchronously."""
+        """List objects with optional prefix synchronously as sorted backend-relative POSIX keys.
+
+        With an empty ``base_path`` on non-local protocols, leading slashes are stripped
+        only when the underlying filesystem declares ``root_marker == "/"``.
+        """
         resolved_prefix = (
             (self._resolve_path(prefix) if prefix else self.base_path)
             if self.protocol in _LOCAL_PROTOCOLS
@@ -463,9 +468,7 @@ class FSSpecBackend:
                 operation="list_objects",
                 path=resolved_prefix,
             )
-        if self.protocol in _LOCAL_PROTOCOLS:
-            raw_results = [item for item in raw_results if _is_within_local_root(item, self.base_path)]
-        results = sorted(raw_results)
+        results = self._normalize_listed_keys(raw_results)
         log_storage_event(
             "storage.list",
             backend_type=self.backend_type,
@@ -477,7 +480,13 @@ class FSSpecBackend:
         return results
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> "list[str]":
-        """Find objects matching a glob pattern synchronously."""
+        """Find objects matching a glob pattern synchronously as sorted backend-relative POSIX keys.
+
+        With an empty ``base_path`` on non-local protocols, leading slashes are stripped
+        only when the underlying filesystem declares ``root_marker == "/"``.
+        """
+        if not pattern:
+            return []
         resolved_pattern = resolve_storage_path(pattern, self.base_path, self.protocol, strip_file_scheme=False)
         raw_results = execute_sync_storage_operation(
             partial(self.fs.glob, resolved_pattern, **kwargs),
@@ -485,9 +494,7 @@ class FSSpecBackend:
             operation="glob",
             path=resolved_pattern,
         )
-        if self.protocol in _LOCAL_PROTOCOLS:
-            raw_results = [item for item in raw_results if _is_within_local_root(item, self.base_path)]
-        results = cast("list[str]", sorted(raw_results))
+        results = self._normalize_listed_keys(raw_results)
         log_storage_event(
             "storage.list",
             backend_type=self.backend_type,
@@ -592,20 +599,19 @@ class FSSpecBackend:
         arrow_schema = kwargs.pop("arrow_schema", None)
         kwargs.pop("read_buffer_bytes", None)
         for obj_path in self.glob_sync(pattern):
-            if self.protocol in _LOCAL_PROTOCOLS:
-                ensure_path_within_root(obj_path, self.base_path)
+            resolved_path = self._resolve_path(obj_path)
             file_handle = execute_sync_storage_operation(
-                partial(self.fs.open, obj_path, mode="rb"),
+                partial(self.fs.open, resolved_path, mode="rb"),
                 backend=self.backend_type,
                 operation="stream_open",
-                path=str(obj_path),
+                path=resolved_path,
             )
             with file_handle as stream:
                 parquet_file = execute_sync_storage_operation(
                     partial(open_parquet_file, stream, pq_module=pq),
                     backend=self.backend_type,
                     operation="stream_arrow",
-                    path=str(obj_path),
+                    path=resolved_path,
                 )
                 yield from iter_parquet_row_groups(
                     parquet_file, batch_size=batch_size, arrow_schema=arrow_schema, **kwargs
@@ -679,7 +685,7 @@ class FSSpecBackend:
         await async_(self.write_text_sync)(path, data, encoding, overwrite=overwrite, **kwargs)
 
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects in storage asynchronously."""
+        """List objects in storage asynchronously as sorted backend-relative POSIX keys."""
         return await async_(self.list_objects_sync)(prefix, recursive, **kwargs)
 
     async def exists_async(self, path: str | Path, **kwargs: Any) -> bool:
@@ -788,19 +794,37 @@ class FSSpecBackend:
             return self.base_path if not rel else f"{self.base_path}/{rel}"
         return resolve_storage_path(path, self.base_path, self.protocol, strip_file_scheme=False)
 
+    def _normalize_listed_keys(self, raw_results: Iterable[str]) -> list[str]:
+        """Confine and convert raw listing results to sorted backend-relative POSIX keys."""
+        if self.protocol not in _LOCAL_PROTOCOLS:
+            strip_leading = getattr(self.fs, "root_marker", "") == "/"
+            return strip_storage_base_paths(raw_results, self.base_path, strip_leading_slash=strip_leading)
+        try:
+            root_obj = Path(self.base_path).resolve()
+        except OSError:
+            return []
+        results: list[str] = []
+        for item in raw_results:
+            candidate = Path(item)
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved != root_obj and root_obj not in resolved.parents:
+                continue
+            try:
+                relative = candidate.relative_to(root_obj)
+            except ValueError:
+                relative = resolved.relative_to(root_obj)
+            relative_str = relative.as_posix()
+            if relative_str and relative_str != ".":
+                results.append(relative_str)
+        results.sort()
+        return results
+
     def _read_parquet_table(self, resolved_path: str, pq: Any, options: "dict[str, Any]") -> Any:
         with self.fs.open(resolved_path, mode="rb", **options) as file_obj:
             return read_parquet_table(file_obj, pq_module=pq)
-
-
-def _is_within_local_root(candidate: str | Path, root: str | Path) -> bool:
-    """Return True when ``candidate`` resolves within ``root``."""
-    try:
-        root_obj = Path(str(root)).resolve()
-        resolved = Path(str(candidate)).resolve()
-    except OSError:
-        return False
-    return resolved == root_obj or root_obj in resolved.parents
 
 
 def _delete_fsspec_object(fs: Any, path: str, options: "dict[str, Any]") -> None:

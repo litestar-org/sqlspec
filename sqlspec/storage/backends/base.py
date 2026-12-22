@@ -155,7 +155,9 @@ class ObjectStoreBase:
     """Base class for storage backends.
 
     All synchronous methods follow the *_sync naming convention for consistency
-    with their async counterparts.
+    with their async counterparts. Listing and glob methods return sorted POSIX
+    keys relative to the backend root and configured `base_path`. Pass returned
+    keys directly to read, write, and `resolve_uri()` calls.
     """
 
     __slots__ = ()
@@ -200,7 +202,10 @@ class ObjectStoreBase:
 
     @abstractmethod
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects in storage synchronously."""
+        """List objects in storage synchronously.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -225,7 +230,10 @@ class ObjectStoreBase:
 
     @abstractmethod
     def glob_sync(self, pattern: str, **kwargs: Any) -> "list[str]":
-        """Find objects matching pattern synchronously."""
+        """Find objects matching pattern synchronously.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -304,7 +312,10 @@ class ObjectStoreBase:
 
     @abstractmethod
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
-        """List objects in storage asynchronously."""
+        """List objects in storage asynchronously.
+
+        Returns sorted POSIX keys relative to the backend root and `base_path`.
+        """
         raise NotImplementedError
 
     @abstractmethod

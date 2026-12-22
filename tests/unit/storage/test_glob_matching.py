@@ -43,17 +43,12 @@ def populated_root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _normalize(root: Path, results: "list[str]") -> "list[str]":
-    prefix = f"{root}/"
-    return sorted(item.removeprefix(prefix) for item in results)
-
-
 @pytest.mark.parametrize("pattern", sorted(EXPECTED))
 def test_local_store_glob_is_the_reference(populated_root: Path, pattern: str) -> None:
     """Pin the reference semantics so a change to them is visible."""
     store = LocalStore(str(populated_root))
 
-    assert _normalize(populated_root, store.glob_sync(pattern)) == EXPECTED[pattern]
+    assert store.glob_sync(pattern) == EXPECTED[pattern]
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -64,7 +59,7 @@ def test_obstore_glob_matches_the_reference(populated_root: Path, pattern: str) 
 
     store = ObStoreBackend(f"file://{populated_root}")
 
-    assert _normalize(populated_root, store.glob_sync(pattern)) == EXPECTED[pattern]
+    assert store.glob_sync(pattern) == EXPECTED[pattern]
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -75,7 +70,7 @@ def test_fsspec_glob_matches_the_reference(populated_root: Path, pattern: str) -
 
     store = FSSpecBackend(f"file://{populated_root}")
 
-    assert _normalize(populated_root, store.glob_sync(pattern)) == EXPECTED[pattern]
+    assert store.glob_sync(pattern) == EXPECTED[pattern]
 
 
 @pytest.mark.parametrize(
