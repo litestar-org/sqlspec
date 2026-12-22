@@ -1,5 +1,6 @@
 """Unit tests for FSSpecBackend."""
 
+import contextlib
 import gzip
 from pathlib import Path
 from typing import Any, Self
@@ -7,10 +8,12 @@ from typing import Any, Self
 import pytest
 
 from sqlspec.exceptions import FileExistsInStorageError, MissingDependencyError, StorageOperationFailedError
+from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.typing import FSSPEC_INSTALLED, PYARROW_INSTALLED
+from sqlspec.utils.module_loader import import_optional
+from sqlspec.utils.uuids import uuid4
 
-if FSSPEC_INSTALLED:
-    from sqlspec.storage.backends.fsspec import FSSpecBackend
+fsspec_module: Any = import_optional("fsspec")
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -135,16 +138,11 @@ def test_list_objects(tmp_path: Path) -> None:
 
     store = FSSpecBackend("file", base_path=str(tmp_path))
 
-    # Create test files
     store.write_text_sync("file1.txt", "content1")
     store.write_text_sync("file2.txt", "content2")
     store.write_text_sync("subdir/file3.txt", "content3")
 
-    # List all objects
-    all_objects = store.list_objects_sync()
-    assert any("file1.txt" in obj for obj in all_objects)
-    assert any("file2.txt" in obj for obj in all_objects)
-    assert any("file3.txt" in obj for obj in all_objects)
+    assert store.list_objects_sync() == ["file1.txt", "file2.txt", "subdir/file3.txt"]
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -154,16 +152,11 @@ def test_glob(tmp_path: Path) -> None:
 
     store = FSSpecBackend("file", base_path=str(tmp_path))
 
-    # Create test files
     store.write_text_sync("test1.sql", "SELECT 1")
     store.write_text_sync("test2.sql", "SELECT 2")
     store.write_text_sync("config.json", "{}")
 
-    # Test glob patterns
-    sql_files = store.glob_sync("*.sql")
-    assert any("test1.sql" in obj for obj in sql_files)
-    assert any("test2.sql" in obj for obj in sql_files)
-    assert not any("config.json" in obj for obj in sql_files)
+    assert store.glob_sync("*.sql") == ["test1.sql", "test2.sql"]
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -364,16 +357,11 @@ async def test_async_list_objects(tmp_path: Path) -> None:
 
     store = FSSpecBackend("file", base_path=str(tmp_path))
 
-    # Create test files
     await store.write_text_async("async_file1.txt", "content1")
     await store.write_text_async("async_file2.txt", "content2")
     await store.write_text_async("async_subdir/file3.txt", "content3")
 
-    # List all objects
-    all_objects = await store.list_objects_async()
-    assert any("file1.txt" in obj for obj in all_objects)
-    assert any("file2.txt" in obj for obj in all_objects)
-    assert any("file3.txt" in obj for obj in all_objects)
+    assert await store.list_objects_async() == ["async_file1.txt", "async_file2.txt", "async_subdir/file3.txt"]
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -1400,3 +1388,220 @@ def test_fsspec_staged_stream_publishes_under_prefix_with_glob_characters(tmp_pa
     assert store.read_bytes_sync("part/[ab]/out.bin") == b"payload"
     assert store.read_bytes_sync("part/a/keep.bin") == b"keep"
     assert _fsspec_stage_entries(store) == []
+
+
+class _StubRemoteListingFS:
+    """Minimal fsspec-like filesystem returning raw prefixed keys for listing tests."""
+
+    def __init__(
+        self,
+        protocol: str,
+        objects: dict[str, bytes],
+        *,
+        find_results: list[str],
+        ls_results: list[str] | None = None,
+        glob_results: list[str] | None = None,
+        root_marker: str = "",
+    ) -> None:
+        self.protocol = protocol
+        self.root_marker = root_marker
+        self._objects = objects
+        self._find_results = find_results
+        self._ls_results = find_results if ls_results is None else ls_results
+        self._glob_results = find_results if glob_results is None else glob_results
+        self.read_paths: list[str] = []
+        self.glob_calls: list[str] = []
+
+    def find(self, path: str, **kwargs: Any) -> list[str]:
+        _ = (path, kwargs)
+        return list(self._find_results)
+
+    def ls(self, path: str, detail: bool = False, **kwargs: Any) -> list[str]:
+        _ = (path, detail, kwargs)
+        return list(self._ls_results)
+
+    def glob(self, pattern: str, **kwargs: Any) -> list[str]:
+        _ = kwargs
+        self.glob_calls.append(pattern)
+        return list(self._glob_results)
+
+    def cat_file(self, path: str, **kwargs: Any) -> bytes:
+        _ = kwargs
+        self.read_paths.append(path)
+        if path not in self._objects:
+            raise FileNotFoundError(path)
+        return self._objects[path]
+
+    def unstrip_protocol(self, name: str) -> str:
+        return f"{self.protocol}://{name}"
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize(
+    "base_template",
+    ["{root}", "/{root}", "{root}/", "{root}/sub"],
+    ids=["bare", "leading-slash", "trailing-slash", "nested"],
+)
+async def test_fsspec_memory_listing_and_glob_round_trip_with_base_path(base_template: str) -> None:
+    """Memory FSSpecBackend strips base_path and leading slashes across sync/async listing and glob."""
+    root = f"rel_{uuid4().hex}"
+    base_path = base_template.format(root=root)
+    store = FSSpecBackend("memory", base_path=base_path)
+    clean_base = base_path.strip("/")
+    sibling_key = f"{clean_base}-other/x.json"
+    repeated_key = f"{clean_base}/repeat.json"
+    try:
+        store.write_text_sync("dir/a.json", "alpha")
+        store.write_text_sync("top.json", "top")
+        store.write_text_sync(repeated_key, "repeat")
+        store.fs.pipe(sibling_key, b"sibling")
+
+        expected_all = sorted(["dir/a.json", "top.json", repeated_key])
+        assert store.list_objects_sync() == expected_all
+        assert await store.list_objects_async() == expected_all
+        assert store.list_objects_sync(recursive=False) == sorted(["dir", root, "top.json"])
+        assert store.list_objects_sync("dir/") == ["dir/a.json"]
+        assert await store.list_objects_async("dir/") == ["dir/a.json"]
+        assert store.glob_sync("*.json") == ["top.json"]
+        assert store.glob_sync("dir/*.json") == ["dir/a.json"]
+        assert store.glob_sync("**/*.json") == expected_all
+        assert "" not in store.list_objects_sync(withdirs=True)
+        assert "" not in store.glob_sync("**")
+
+        listed_key = store.list_objects_sync("dir/")[0]
+        assert store.read_text_sync(listed_key) == "alpha"
+        assert await store.read_text_async(listed_key) == "alpha"
+        assert store.read_text_sync(repeated_key) == "repeat"
+        assert store.resolve_uri(listed_key) == f"memory://{store.base_path}/dir/a.json"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            store.fs.rm(root, recursive=True)
+        with contextlib.suppress(FileNotFoundError):
+            store.fs.rm(f"{clean_base}-other", recursive=True)
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("base_path", ["", "/"], ids=["empty", "slash"])
+async def test_fsspec_memory_listing_and_glob_round_trip_without_base_path(base_path: str) -> None:
+    """Memory FSSpecBackend with empty or slash base_path strips the leading root-marker slash."""
+    prefix = f"rel_empty_{uuid4().hex}"
+    store = FSSpecBackend("memory", base_path=base_path)
+    key = f"{prefix}/a.json"
+    nested_key = f"{prefix}/sub/b.json"
+    try:
+        store.write_text_sync(key, "alpha")
+        store.write_text_sync(nested_key, "beta")
+
+        assert store.list_objects_sync(f"{prefix}/") == [key, nested_key]
+        assert await store.list_objects_async(f"{prefix}/") == [key, nested_key]
+        assert store.list_objects_sync(f"{prefix}/", recursive=False) == [key, f"{prefix}/sub"]
+        assert store.glob_sync(f"{prefix}/*.json") == [key]
+
+        assert store.read_text_sync(key) == "alpha"
+        assert await store.read_text_async(nested_key) == "beta"
+        assert store.resolve_uri(key) == f"memory://{key}"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            store.fs.rm(prefix, recursive=True)
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize(
+    ("uri", "explicit_base", "expected_base"),
+    [
+        ("s3://my-bucket", "", "my-bucket"),
+        ("gs://my-bucket", "", "my-bucket"),
+        ("gcs://my-bucket/prefix", "", "my-bucket/prefix"),
+        ("az://my-container", "tenant", "my-container/tenant"),
+        ("gs://my-bucket/prefix/", "tenant/", "my-bucket/prefix/tenant"),
+    ],
+    ids=["s3-bucket", "gs-bucket", "gcs-uri-prefix", "az-base-path", "gs-uri-and-base"],
+)
+async def test_fsspec_cloud_listing_and_glob_strip_bucket_and_base_path(
+    monkeypatch: pytest.MonkeyPatch, uri: str, explicit_base: str, expected_base: str
+) -> None:
+    """Cloud FSSpecBackend strips derived bucket and base_path prefixes once and omits root or sibling entries."""
+    protocol = uri.split("://", maxsplit=1)[0]
+    repeated_rel = f"{expected_base}/repeat.json"
+    objects = {f"{expected_base}/dir/a.json": b'{"ok": true}', f"{expected_base}/{repeated_rel}": b'{"repeat": true}'}
+    raw_entries = [
+        expected_base,
+        f"{expected_base}/",
+        f"{expected_base}-other/skip.json",
+        f"{expected_base}/dir/a.json",
+        f"{expected_base}/{repeated_rel}",
+    ]
+    stub = _StubRemoteListingFS(protocol, objects, find_results=raw_entries, glob_results=raw_entries)
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+
+    kwargs = {"base_path": explicit_base} if explicit_base else {}
+    store = FSSpecBackend(uri, **kwargs)
+
+    expected_keys = sorted(["dir/a.json", repeated_rel])
+    assert store.list_objects_sync() == expected_keys
+    assert await store.list_objects_async() == expected_keys
+    assert store.list_objects_sync(recursive=False) == expected_keys
+    assert store.glob_sync("**/*.json") == expected_keys
+
+    assert store.read_bytes_sync("dir/a.json") == b'{"ok": true}'
+    assert store.read_bytes_sync(repeated_rel) == b'{"repeat": true}'
+    assert store.resolve_uri("dir/a.json") == f"{protocol}://{expected_base}/dir/a.json"
+    assert stub.read_paths == [f"{expected_base}/dir/a.json", f"{expected_base}/{repeated_rel}"]
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("scheme", ["file", "local"])
+def test_fsspec_local_listing_preserves_in_root_symlink_and_omits_root(tmp_path: Path, scheme: str) -> None:
+    """Local FSSpecBackend returns relative POSIX keys, preserves in-root symlink names, and omits the root."""
+    real_root = tmp_path / "real"
+    (real_root / "dir").mkdir(parents=True)
+    (real_root / "dir" / "a.json").write_text("ok", encoding="utf-8")
+    (real_root / "top.json").write_text("top", encoding="utf-8")
+    (real_root / "link.json").symlink_to(real_root / "top.json")
+    linked_root = tmp_path / "linked"
+    linked_root.symlink_to(real_root)
+
+    store = FSSpecBackend(f"{scheme}://{linked_root}")
+
+    assert store.list_objects_sync() == ["dir/a.json", "link.json", "top.json"]
+    assert store.list_objects_sync(withdirs=True) == ["dir", "dir/a.json", "link.json", "top.json"]
+    assert store.glob_sync("**") == ["dir", "dir/a.json", "link.json", "top.json"]
+    assert store.glob_sync("*.json") == ["link.json", "top.json"]
+    assert store.read_text_sync("link.json") == "top"
+    assert store.read_text_sync("dir/a.json") == "ok"
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+def test_fsspec_glob_empty_pattern_returns_empty_without_calling_fs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FSSpecBackend.glob_sync returns [] on an empty pattern without invoking the filesystem."""
+    stub = _StubRemoteListingFS("gs", {}, find_results=["my-bucket"])
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+
+    store = FSSpecBackend("gs://my-bucket")
+
+    assert store.glob_sync("") == []
+    assert stub.glob_calls == []
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize(
+    ("base_path", "expected_key"),
+    [("", "/srv/data/a.txt"), ("/srv/data", "a.txt")],
+    ids=["empty-base-keeps-absolute", "configured-base-strips"],
+)
+def test_fsspec_empty_root_marker_preserves_leading_slash_without_base_path(
+    monkeypatch: pytest.MonkeyPatch, base_path: str, expected_key: str
+) -> None:
+    """Filesystems with an empty root_marker keep leading slashes only when base_path is empty."""
+    stub = _StubRemoteListingFS(
+        "sftp", {"/srv/data/a.txt": b"payload"}, find_results=["/srv/data/a.txt"], root_marker=""
+    )
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+
+    store = FSSpecBackend("sftp", base_path=base_path)
+    listed = store.list_objects_sync("/srv/data" if not base_path else "")
+
+    assert listed == [expected_key]
+    assert store.glob_sync("/srv/data/*.txt" if not base_path else "*.txt") == [expected_key]
+    assert store.read_bytes_sync(listed[0]) == b"payload"
+    assert stub.read_paths == ["/srv/data/a.txt"]

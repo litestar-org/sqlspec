@@ -210,12 +210,11 @@ def test_local_backends_confine_symlinks_outside_root(tmp_path: Path, backend_ki
         typed_store.read_bytes_sync("escape.txt")  # type: ignore[attr-defined]
 
     listed = typed_store.list_objects_sync()  # type: ignore[attr-defined]
-    assert not any("escape.txt" in item for item in listed)
-    assert any("inside.txt" in item for item in listed)
+    assert "escape.txt" not in listed
+    assert "inside.txt" in listed
 
     globbed = typed_store.glob_sync("*.txt")  # type: ignore[attr-defined]
-    assert not any("escape.txt" in item for item in globbed)
-    assert any("inside.txt" in item for item in globbed)
+    assert globbed == ["inside.txt"]
 
     if PYARROW_INSTALLED:
         batches = list(typed_store.stream_arrow_sync("*.parquet"))  # type: ignore[attr-defined]

@@ -1,5 +1,6 @@
 """Cross-backend tests for bounded Parquet streaming."""
 
+import contextlib
 import io
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,8 +10,14 @@ import pytest
 
 from sqlspec.exceptions import StorageCapabilityError
 from sqlspec.storage._arrow_stream import iter_parquet_row_groups, iter_streamed_arrow_batches
+from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.storage.backends.local import LocalStore
+from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED, PYARROW_INSTALLED
+from sqlspec.utils.module_loader import import_optional
+from sqlspec.utils.uuids import uuid4
+
+pyarrow_module: Any = import_optional("pyarrow")
 
 
 class _TrackedParquetFile:
@@ -167,7 +174,7 @@ def test_obstore_stream_closes_reader_on_early_generator_close(monkeypatch: pyte
 
     monkeypatch.setattr(obstore, "open_reader", open_reader)
     monkeypatch.setattr(backend_module, "import_pyarrow_parquet", lambda: type("PQ", (), {"ParquetFile": ParquetFile}))
-    monkeypatch.setattr(ObStoreBackend, "glob_sync", lambda *_args, **_kwargs: ["mybase/data.parquet"])
+    monkeypatch.setattr(ObStoreBackend, "glob_sync", lambda *_args, **_kwargs: ["data.parquet"])
     store = ObStoreBackend("memory://", base_path="mybase")
 
     batches = store.stream_arrow_sync("*.parquet")
@@ -310,6 +317,51 @@ async def test_backend_matrix_multi_file_row_group_sync_async_parity(tmp_path: P
     assert [value for batch in sync_batches for value in batch[0].to_pylist()] == list(range(6))
     assert [value for batch in async_batches for value in batch[0].to_pylist()] == list(range(6))
     assert [batch.num_rows for batch in sync_batches] == [1] * 6
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="PyArrow missing")
+@pytest.mark.parametrize(
+    ("backend_name", "base_template"),
+    [
+        ("fsspec", "{root}"),
+        ("fsspec", "/{root}"),
+        ("obstore", "mybase"),
+        ("obstore", "/mybase"),
+        ("obstore", "tenant[1]"),
+    ],
+    ids=["fsspec-bare", "fsspec-leading-slash", "obstore-bare", "obstore-leading-slash", "obstore-bracketed"],
+)
+async def test_non_local_stream_arrow_resolves_relative_glob_keys(backend_name: str, base_template: str) -> None:
+    """Non-local stream_arrow_sync and stream_arrow_async resolve relative glob keys against base_path."""
+    root = f"arrow_stream_{uuid4().hex}"
+    base_path = base_template.format(root=root)
+    if backend_name == "fsspec":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        store: Any = FSSpecBackend("memory", base_path=base_path)
+    else:
+        if not OBSTORE_INSTALLED:
+            pytest.skip("obstore missing")
+        store = ObStoreBackend("memory://", base_path=base_path)
+
+    try:
+        store.write_arrow_sync("dir/a.parquet", pyarrow_module.table({"value": [0, 1]}))
+        store.write_arrow_sync("dir/b.parquet", pyarrow_module.table({"value": [2, 3]}))
+
+        sync_values = [
+            value for batch in store.stream_arrow_sync("dir/*.parquet", batch_size=1) for value in batch[0].to_pylist()
+        ]
+        async_values = [
+            value
+            async for batch in store.stream_arrow_async("dir/*.parquet", batch_size=1)
+            for value in batch[0].to_pylist()
+        ]
+        assert sync_values == [0, 1, 2, 3]
+        assert async_values == [0, 1, 2, 3]
+    finally:
+        if backend_name == "fsspec":
+            with contextlib.suppress(FileNotFoundError):
+                store.fs.rm(root, recursive=True)
 
 
 @pytest.mark.parametrize("backend_name", ["local", "fsspec", "obstore"])

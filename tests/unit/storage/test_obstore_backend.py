@@ -2,7 +2,7 @@
 """Unit tests for ObStoreBackend."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -292,16 +292,11 @@ def test_list_objects(tmp_path: Path) -> None:
 
     store = ObStoreBackend(f"file://{tmp_path}")
 
-    # Create test files
     store.write_text_sync("file1.txt", "content1")
     store.write_text_sync("file2.txt", "content2")
     store.write_text_sync("subdir/file3.txt", "content3")
 
-    # List all objects
-    all_objects = store.list_objects_sync()
-    assert any("file1.txt" in obj for obj in all_objects)
-    assert any("file2.txt" in obj for obj in all_objects)
-    assert any("file3.txt" in obj for obj in all_objects)
+    assert store.list_objects_sync() == ["file1.txt", "file2.txt", "subdir/file3.txt"]
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -343,16 +338,11 @@ def test_glob(tmp_path: Path) -> None:
 
     store = ObStoreBackend(f"file://{tmp_path}")
 
-    # Create test files
     store.write_text_sync("test1.sql", "SELECT 1")
     store.write_text_sync("test2.sql", "SELECT 2")
     store.write_text_sync("config.json", "{}")
 
-    # Test glob patterns
-    sql_files = store.glob_sync("*.sql")
-    assert any("test1.sql" in obj for obj in sql_files)
-    assert any("test2.sql" in obj for obj in sql_files)
-    assert not any("config.json" in obj for obj in sql_files)
+    assert store.glob_sync("*.sql") == ["test1.sql", "test2.sql"]
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -481,7 +471,9 @@ def test_write_arrow_sync_resolves_cloud_base_path_once() -> None:
 
     store.write_arrow_sync("key", table)
 
-    assert store.list_objects_sync() == ["mybase/key"]
+    raw_keys = [item["path"] for batch in store.store.list("") for item in batch]
+    assert raw_keys == ["mybase/key"]
+    assert store.list_objects_sync() == ["key"]
     assert store.read_arrow_sync("key").equals(table)
 
 
@@ -630,16 +622,11 @@ async def test_async_list_objects(tmp_path: Path) -> None:
 
     store = ObStoreBackend(f"file://{tmp_path}")
 
-    # Create test files
     await store.write_text_async("async_file1.txt", "content1")
     await store.write_text_async("async_file2.txt", "content2")
     await store.write_text_async("async_subdir/file3.txt", "content3")
 
-    # List all objects
-    all_objects = await store.list_objects_async()
-    assert any("file1.txt" in obj for obj in all_objects)
-    assert any("file2.txt" in obj for obj in all_objects)
-    assert any("file3.txt" in obj for obj in all_objects)
+    assert await store.list_objects_async() == ["async_file1.txt", "async_file2.txt", "async_subdir/file3.txt"]
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -769,7 +756,9 @@ async def test_write_arrow_async_resolves_cloud_base_path_once() -> None:
 
     await store.write_arrow_async("key", table)
 
-    assert store.list_objects_sync() == ["mybase/key"]
+    raw_keys = [item["path"] for batch in store.store.list("") for item in batch]
+    assert raw_keys == ["mybase/key"]
+    assert store.list_objects_sync() == ["key"]
     assert store.read_arrow_sync("key").equals(table)
 
 
@@ -950,10 +939,8 @@ async def test_full_workflow_with_base_path(tmp_path: Path) -> None:
     await store.write_bytes_async("file1.txt", b"content1")
     await store.write_bytes_async("subdir/file2.txt", b"content2")
 
-    # List files
     files = await store.list_objects_async()
-    assert any("file1.txt" in f for f in files)
-    assert any("file2.txt" in f for f in files)
+    assert files == ["file1.txt", "subdir/file2.txt"]
 
     # Read files
     assert await store.read_bytes_async("file1.txt") == b"content1"
@@ -1746,3 +1733,81 @@ def test_obstore_init_error_hides_uri_secrets(monkeypatch: pytest.MonkeyPatch) -
 
     assert "secret" not in str(exc_info.value)
     assert "token=x" not in str(exc_info.value)
+
+
+class _FakeAsyncListOnlyStore:
+    """Store double exposing only ``list_async`` to exercise the non-recursive fallback."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self._paths = paths
+        self.list_paths: list[str] = []
+
+    async def list_async(self, prefix: str) -> AsyncIterator[list[dict[str, str]]]:
+        self.list_paths.append(prefix)
+        clean = prefix.strip("/")
+        matched = (
+            [item for item in self._paths if item.lstrip("/").startswith(f"{clean}/")] if clean else list(self._paths)
+        )
+        yield [{"path": item} for item in matched]
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize(
+    "base_path",
+    ["", "/", "mybase", "/mybase", "mybase/", "mybase/sub", "tenant[1]"],
+    ids=["empty", "slash", "bare", "leading-slash", "trailing-slash", "nested", "bracketed"],
+)
+async def test_obstore_memory_listing_and_glob_round_trip(base_path: str) -> None:
+    """Non-local ObStoreBackend returns backend-relative keys across listing and glob calls."""
+    store = ObStoreBackend("memory://", base_path=base_path)
+    clean_base = base_path.strip("/")
+    store.write_text_sync("dir/a.json", "alpha")
+    store.write_text_sync("top.json", "top")
+    expected_all = ["dir/a.json", "top.json"]
+    repeated_key = ""
+    if clean_base:
+        repeated_key = f"{clean_base}/repeat.json"
+        store.write_text_sync(repeated_key, "repeat")
+        store.store.put(f"{clean_base}-other/x.json", b"sibling")
+        store.store.put(clean_base, b"exact")
+        expected_all = sorted([*expected_all, repeated_key])
+
+    assert store.list_objects_sync() == expected_all
+    assert await store.list_objects_async() == expected_all
+    assert store.list_objects_sync(recursive=False) == ["top.json"]
+    assert await store.list_objects_async(recursive=False) == ["top.json"]
+    assert store.list_objects_sync("dir/") == ["dir/a.json"]
+    assert await store.list_objects_async("dir/") == ["dir/a.json"]
+    assert store.glob_sync("*.json") == ["top.json"]
+    assert store.glob_sync("dir/*.json") == ["dir/a.json"]
+    assert store.glob_sync("/dir/*.json") == ["dir/a.json"]
+    assert store.glob_sync("**/*.json") == expected_all
+
+    listed_key = store.list_objects_sync("dir/")[0]
+    assert store.read_text_sync(listed_key) == "alpha"
+    assert await store.read_text_async(listed_key) == "alpha"
+    if repeated_key:
+        assert store.read_text_sync(repeated_key) == "repeat"
+    expected_uri = f"memory://{clean_base}/dir/a.json" if clean_base else "memory://dir/a.json"
+    assert store.resolve_uri(listed_key) == expected_uri
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("base_path", ["", "mybase", "/mybase"], ids=["empty", "bare", "leading-slash"])
+@pytest.mark.parametrize(
+    ("prefix", "expected"), [("", ["top.json"]), ("dir/", ["dir/a.json"])], ids=["root-prefix", "dir-prefix"]
+)
+async def test_obstore_async_non_recursive_fallback_depth_and_stripping(
+    base_path: str, prefix: str, expected: list[str]
+) -> None:
+    """Async non-recursive fallback without list_with_delimiter_async keeps direct children as relative keys."""
+    clean_base = base_path.strip("/")
+    raw_prefix = f"{clean_base}/" if clean_base else ""
+    store = ObStoreBackend("memory://", base_path=base_path)
+    store.store = _FakeAsyncListOnlyStore([
+        f"{raw_prefix}top.json",
+        f"{raw_prefix}dir/a.json",
+        f"{raw_prefix}dir/sub/b.json",
+    ])
+
+    assert await store.list_objects_async(prefix=prefix, recursive=False) == expected

@@ -2,6 +2,7 @@
 """Unit tests for storage bridge ingestion helpers."""
 
 import contextlib
+import io
 import sqlite3
 from collections.abc import AsyncGenerator, Generator
 from dataclasses import dataclass
@@ -46,8 +47,13 @@ from sqlspec.protocols import AsyncWritableBytesSink, DirectStreamWriteProtocol,
 from sqlspec.storage import SyncStoragePipeline, get_storage_bridge_diagnostics, reset_storage_bridge_metrics
 from sqlspec.storage.pipeline import AsyncStoragePipeline, StorageDestination
 from sqlspec.storage.registry import StorageBackendFactory, StorageRegistry, storage_registry
+from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
+from sqlspec.utils.module_loader import import_optional
 from sqlspec.utils.serializers import from_json, reset_serializer_cache, serialize_collection
 from sqlspec.utils.type_guards import supports_direct_stream_write
+from sqlspec.utils.uuids import uuid4
+
+fsspec_module: Any = import_optional("fsspec")
 
 CAPABILITIES = {
     "arrow_export_enabled": True,
@@ -1340,3 +1346,137 @@ async def test_pipeline_direct_backend_dispatch_normalizes_errors_and_overwrite(
     assert async_backend.overwrite_flags == [False]
     with pytest.raises(expected_error):
         await async_pipeline.read_arrow_async("item.jsonl", file_format="jsonl")
+
+
+class _StubGcsFS:
+    """Minimal GCS-like fsspec stub returning bucket-prefixed object keys."""
+
+    root_marker = ""
+
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self._objects = objects
+
+    def find(self, path: str, **kwargs: Any) -> list[str]:
+        _ = kwargs
+        prefix = path.rstrip("/") + "/"
+        return sorted(key for key in self._objects if key.startswith(prefix))
+
+    def glob(self, pattern: str, **kwargs: Any) -> list[str]:
+        _ = kwargs
+        prefix, _, suffix = pattern.partition("*")
+        return sorted(key for key in self._objects if key.startswith(prefix) and key.endswith(suffix))
+
+    def isdir(self, path: str) -> bool:
+        prefix = path.rstrip("/") + "/"
+        return any(key.startswith(prefix) for key in self._objects)
+
+    def cat_file(self, path: str, **kwargs: Any) -> bytes:
+        _ = kwargs
+        if path not in self._objects:
+            raise FileNotFoundError(path)
+        return self._objects[path]
+
+    def open(self, path: str, mode: str = "rb", **kwargs: Any) -> io.BytesIO:
+        _ = (mode, kwargs)
+        return io.BytesIO(self.cat_file(path))
+
+    def unstrip_protocol(self, name: str) -> str:
+        return f"gs://{name}"
+
+
+@pytest.mark.parametrize(
+    "case", ["local-file", "fsspec-file", "fsspec-memory", "fsspec-gs", "obstore-file", "obstore-memory"]
+)
+@pytest.mark.parametrize("source_suffix", ["dir/", "dir/*.json"], ids=["prefix", "glob"])
+async def test_pipeline_list_sources_alias_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, source_suffix: str
+) -> None:
+    """Pipeline list_sources and list_sources_async return alias:// URIs that resolve and read back."""
+    registry = StorageRegistry()
+    payload = b'{"ok": true}'
+    mem_root = f"pipe_rel_{uuid4().hex}"
+    cleanup_fsspec_mem = False
+
+    if case == "local-file":
+        registry.register_alias("src", tmp_path.as_uri(), backend="local", base_path="nested")
+        expected_uri = str((tmp_path / "nested" / "dir" / "a.json").resolve())
+        registry.get("src").write_bytes_sync("dir/a.json", payload)
+    elif case == "fsspec-file":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        registry.register_alias("src", tmp_path.as_uri(), backend="fsspec", base_path="nested")
+        expected_uri = str((tmp_path / "nested" / "dir" / "a.json").resolve())
+        registry.get("src").write_bytes_sync("dir/a.json", payload)
+    elif case == "fsspec-memory":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        registry.register_alias("src", "memory://", backend="fsspec", base_path=mem_root)
+        expected_uri = f"memory://{mem_root}/dir/a.json"
+        registry.get("src").write_bytes_sync("dir/a.json", payload)
+        cleanup_fsspec_mem = True
+    elif case == "fsspec-gs":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        stub = _StubGcsFS({"my-bucket/dir/a.json": payload})
+        monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+        registry.register_alias("src", "gs://my-bucket", backend="fsspec")
+        expected_uri = "gs://my-bucket/dir/a.json"
+    elif case == "obstore-file":
+        if not OBSTORE_INSTALLED:
+            pytest.skip("obstore missing")
+        registry.register_alias("src", tmp_path.as_uri(), backend="obstore", base_path="nested")
+        expected_uri = str((tmp_path / "nested" / "dir" / "a.json").resolve())
+        registry.get("src").write_bytes_sync("dir/a.json", payload)
+    else:
+        if not OBSTORE_INSTALLED:
+            pytest.skip("obstore missing")
+        registry.register_alias("src", "memory://", backend="obstore", base_path="mybase")
+        expected_uri = "memory://mybase/dir/a.json"
+        registry.get("src").write_bytes_sync("dir/a.json", payload)
+
+    sync_pipeline = SyncStoragePipeline(registry=registry)
+    async_pipeline = AsyncStoragePipeline(registry=registry)
+    source = f"alias://src/{source_suffix}"
+    expected_source = "alias://src/dir/a.json"
+    try:
+        assert sync_pipeline.list_sources(source) == [expected_source]
+        assert await async_pipeline.list_sources_async(source) == [expected_source]
+        assert sync_pipeline.resolve_destination(expected_source).uri == expected_uri
+        assert async_pipeline.resolve_destination(expected_source).uri == expected_uri
+        assert sync_pipeline.read_bytes_sync(expected_source) == payload
+        chunks = [chunk async for chunk in await async_pipeline.stream_read_async(expected_source)]
+        assert b"".join(chunks) == payload
+    finally:
+        if cleanup_fsspec_mem:
+            with contextlib.suppress(FileNotFoundError):
+                cast("Any", registry.get("src")).fs.rm(mem_root, recursive=True)
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("source_kind", ["file-prefix", "file-glob", "gs-prefix", "gs-glob"])
+async def test_pipeline_list_sources_direct_uri_fsspec_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    """Direct non-alias fsspec URIs expand without duplicating bucket or local root paths."""
+    payload = b'{"ok": true}'
+    options = {"backend": "fsspec"}
+    if source_kind.startswith("file-"):
+        target_dir = tmp_path / "dir"
+        target_dir.mkdir()
+        target_file = target_dir / "a.json"
+        target_file.write_bytes(payload)
+        source = f"{target_dir.as_uri()}/" if source_kind == "file-prefix" else f"{target_dir.as_uri()}/*.json"
+        expected_uri = str(target_file.resolve())
+    else:
+        stub = _StubGcsFS({"my-bucket/dir/a.json": payload})
+        monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+        source = "gs://my-bucket/dir/" if source_kind == "gs-prefix" else "gs://my-bucket/dir/*.json"
+        expected_uri = "gs://my-bucket/dir/a.json"
+
+    registry = StorageRegistry()
+    sync_pipeline = SyncStoragePipeline(registry=registry)
+    async_pipeline = AsyncStoragePipeline(registry=registry)
+
+    assert sync_pipeline.list_sources(source, storage_options=options) == [expected_uri]
+    assert await async_pipeline.list_sources_async(source, storage_options=options) == [expected_uri]
+    assert sync_pipeline.read_bytes_sync(expected_uri, storage_options=options) == payload

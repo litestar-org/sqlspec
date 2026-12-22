@@ -104,6 +104,7 @@ assert storage_registry.unregister_backend("custom")
 
 - Passing `base_path` or extra kwargs to `register_alias(..., backend=store)` or `get(alias, backend=...)` on an instance-backed alias raises `ImproperConfigurationError`.
 - Passing an instance to `register_backend` or `get(..., backend=store)`, or passing an object missing required `ObjectStoreProtocol` members, raises `TypeError`.
+- The `list_objects_sync`, `list_objects_async`, and `glob_sync` methods return sorted POSIX keys relative to the backend root and `base_path`, ready to pass back to read, write, and `resolve_uri` calls.
 
 ### Registry Lifecycle and Clearing Methods
 

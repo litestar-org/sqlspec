@@ -215,17 +215,23 @@ async def test_fsspec_s3_async_operations(fsspec_s3_backend: "ObjectStoreProtoco
 
 @pytest.mark.xdist_group("rustfs")
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
-def test_fsspec_s3_listing_operations(fsspec_s3_backend: "ObjectStoreProtocol") -> None:
+def test_fsspec_s3_listing_operations(fsspec_s3_backend: "ObjectStoreProtocol", rustfs_bucket_name: str) -> None:
     """Test FSSpec S3 backend listing operations."""
-    test_files = ["list_test/file1.txt", "list_test/file2.txt", "list_test/subdir/file3.txt"]
-    for file_path in test_files:
-        fsspec_s3_backend.write_text_sync(file_path, f"Content of {file_path}")
+    expected = {
+        "list_test/file1.txt": "Content of list_test/file1.txt",
+        "list_test/file2.txt": "Content of list_test/file2.txt",
+        "list_test/subdir/file3.txt": "Content of list_test/subdir/file3.txt",
+    }
+    for file_path, content in expected.items():
+        fsspec_s3_backend.write_text_sync(file_path, content)
 
     objects = fsspec_s3_backend.list_objects_sync("list_test/")
-    assert len(objects) >= 3
-    assert any("file1.txt" in obj for obj in objects)
-    assert any("file2.txt" in obj for obj in objects)
-    assert any("file3.txt" in obj for obj in objects)
+    assert set(expected).issubset(objects)
+    globbed = fsspec_s3_backend.glob_sync("list_test/*.txt")
+    assert {"list_test/file1.txt", "list_test/file2.txt"}.issubset(globbed)
+    assert "list_test/subdir/file3.txt" not in globbed
+    assert {key: fsspec_s3_backend.read_text_sync(key) for key in objects if key in expected} == expected
+    assert fsspec_s3_backend.resolve_uri("list_test/file1.txt") == f"s3://{rustfs_bucket_name}/list_test/file1.txt"
 
 
 @pytest.mark.xdist_group("rustfs")
@@ -329,16 +335,69 @@ async def test_obstore_s3_async_operations(obstore_s3_backend: "ObjectStoreProto
 
 @pytest.mark.xdist_group("rustfs")
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
-def test_obstore_s3_listing_operations(obstore_s3_backend: "ObjectStoreProtocol") -> None:
+def test_obstore_s3_listing_operations(obstore_s3_backend: "ObjectStoreProtocol", rustfs_bucket_name: str) -> None:
     """Test ObStore S3 backend listing operations."""
-    test_files = ["obstore_list/file1.txt", "obstore_list/file2.txt", "obstore_list/subdir/file3.txt"]
-    for file_path in test_files:
-        obstore_s3_backend.write_text_sync(file_path, f"ObStore content of {file_path}")
+    expected = {
+        "obstore_list/file1.txt": "ObStore content of obstore_list/file1.txt",
+        "obstore_list/file2.txt": "ObStore content of obstore_list/file2.txt",
+        "obstore_list/subdir/file3.txt": "ObStore content of obstore_list/subdir/file3.txt",
+    }
+    for file_path, content in expected.items():
+        obstore_s3_backend.write_text_sync(file_path, content)
 
     objects = obstore_s3_backend.list_objects_sync("obstore_list/")
-    assert len(objects) >= 3
-    assert any("file1.txt" in obj for obj in objects)
-    assert any("file2.txt" in obj for obj in objects)
+    assert set(expected).issubset(objects)
+    globbed = obstore_s3_backend.glob_sync("obstore_list/*.txt")
+    assert {"obstore_list/file1.txt", "obstore_list/file2.txt"}.issubset(globbed)
+    assert "obstore_list/subdir/file3.txt" not in globbed
+    assert {key: obstore_s3_backend.read_text_sync(key) for key in objects if key in expected} == expected
+    assert (
+        obstore_s3_backend.resolve_uri("obstore_list/file1.txt") == f"s3://{rustfs_bucket_name}/obstore_list/file1.txt"
+    )
+
+
+@pytest.mark.xdist_group("rustfs")
+@pytest.mark.parametrize("backend_kind", ["fsspec", "obstore"])
+async def test_s3_uri_prefix_and_base_path_round_trip(
+    rustfs_service: "RustfsService", rustfs_bucket_name: str, backend_kind: str
+) -> None:
+    """S3 backends with both a URI prefix and explicit base_path return round-trippable relative keys."""
+    uri_prefix = f"uri_prefix_{uuid4().hex}"
+    uri = f"s3://{rustfs_bucket_name}/{uri_prefix}"
+    if backend_kind == "fsspec":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        pytest.importorskip("s3fs")
+        backend: ObjectStoreProtocol = FSSpecBackend(uri, base_path="tenant", **rustfs_service.fsspec_kwargs)
+    else:
+        if not OBSTORE_INSTALLED:
+            pytest.skip("obstore missing")
+        backend = ObStoreBackend(uri, base_path="tenant", **rustfs_service.obstore_kwargs)
+
+    written_keys = ["dir/a.txt", "top.txt"]
+    try:
+        backend.write_text_sync("dir/a.txt", "alpha")
+        backend.write_text_sync("top.txt", "top")
+
+        assert backend.list_objects_sync() == ["dir/a.txt", "top.txt"]
+        assert backend.list_objects_sync("dir/") == ["dir/a.txt"]
+        assert await backend.list_objects_async("dir/") == ["dir/a.txt"]
+        assert backend.glob_sync("dir/*.txt") == ["dir/a.txt"]
+
+        listed_key = backend.list_objects_sync("dir/")[0]
+        assert backend.read_text_sync(listed_key) == "alpha"
+        assert backend.resolve_uri(listed_key) == f"s3://{rustfs_bucket_name}/{uri_prefix}/tenant/dir/a.txt"
+
+        if PYARROW_INSTALLED and pyarrow is not None:
+            expected_table = pyarrow.table({"id": [1, 2], "label": ["a", "b"]})
+            backend.write_arrow_sync("dir/data.parquet", expected_table)
+            written_keys.append("dir/data.parquet")
+            streamed = pyarrow.Table.from_batches(list(backend.stream_arrow_sync("dir/*.parquet")))
+            assert streamed.equals(expected_table)
+    finally:
+        for key in written_keys:
+            if backend.exists_sync(key):
+                backend.delete_sync(key)
 
 
 def test_registry_uri_resolution_local(tmp_path: "Path") -> None:
@@ -759,10 +818,17 @@ async def _assert_cloud_backend_operations(backend: "ObjectStoreProtocol", prefi
     assert backend.exists_sync(copy_path) is True
     assert backend.read_bytes_sync(copy_path) == TEST_BINARY_CONTENT
 
+    expected_payloads = {sync_path: TEST_BINARY_CONTENT, async_path: encoded_text, copy_path: TEST_BINARY_CONTENT}
     listed = backend.list_objects_sync(f"{prefix}/")
-    assert any("sync.bin" in entry for entry in listed)
-    assert any("async.bin" in entry for entry in listed)
-    assert any("copied.bin" in entry for entry in listed)
+    listed_async = await backend.list_objects_async(f"{prefix}/")
+    globbed = backend.glob_sync(f"{prefix}/*.bin")
+    assert set(expected_payloads).issubset(listed)
+    assert set(expected_payloads).issubset(listed_async)
+    assert set(expected_payloads).issubset(globbed)
+    assert {key: backend.read_bytes_sync(key) for key in listed if key in expected_payloads} == expected_payloads
+    assert {
+        key: await backend.read_bytes_async(key) for key in listed_async if key in expected_payloads
+    } == expected_payloads
 
     backend.delete_sync(copy_path)
     assert backend.exists_sync(copy_path) is False
@@ -777,6 +843,8 @@ async def _assert_cloud_backend_operations(backend: "ObjectStoreProtocol", prefi
         backend.write_arrow_sync(arrow_path, expected_table)
         loaded_table = backend.read_arrow_sync(arrow_path)
         assert loaded_table.equals(expected_table)
+        streamed_table = pyarrow.Table.from_batches(list(backend.stream_arrow_sync(f"{prefix}/*.parquet")))
+        assert streamed_table.equals(expected_table)
 
 
 def _find_log_record(records: "list[logging.LogRecord]", message: str, logger_name: str) -> "logging.LogRecord":
