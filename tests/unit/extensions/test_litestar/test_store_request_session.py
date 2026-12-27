@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 from litestar import Litestar, Request, get
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.exceptions import HTTPException
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.testing import AsyncTestClient
@@ -27,6 +27,7 @@ from sqlspec.extensions.litestar._utils import (
     request_session_scope,
     resolve_store_lease,
 )
+from sqlspec.extensions.litestar.handlers import _build_di_provider
 
 TABLE = "litestar_session"
 KINDS = ["aiosqlite", "sqlite"]
@@ -100,7 +101,13 @@ class Harness:
         async def provide_extra(settings: NamedDependency[int]) -> int:
             return settings
 
-        @get("/sibling-fail", dependencies={"settings": Provide(provide_settings), "extra": Provide(provide_extra)})
+        @get(
+            "/sibling-fail",
+            dependencies={
+                "settings": _build_di_provider(provide_settings, key="settings", kind="named"),
+                "extra": _build_di_provider(provide_extra, key="extra", kind="named"),
+            },
+        )
         async def sibling_fail(
             request: Request[Any, Any, Any], db_session: NamedDependency[Any], extra: NamedDependency[int]
         ) -> dict[str, bool]:

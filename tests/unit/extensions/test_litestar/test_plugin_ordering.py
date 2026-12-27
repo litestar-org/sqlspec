@@ -19,7 +19,7 @@ from litestar import Litestar
 from litestar.config.app import AppConfig
 from litestar.constants import HTTP_RESPONSE_START
 from litestar.middleware import DefineMiddleware
-from litestar.plugins import InitPluginProtocol
+from litestar.plugins import InitPlugin
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
@@ -47,7 +47,7 @@ def _build_sqlspec_plugin() -> SQLSpecPlugin:
     return SQLSpecPlugin(sqlspec=sqlspec)
 
 
-class _FollowOnPlugin(InitPluginProtocol):
+class _FollowOnPlugin(InitPlugin):
     """Marker plugin that records when its ``on_app_init`` fires."""
 
     def __init__(self, fired: list[str], name: str) -> None:
@@ -59,14 +59,14 @@ class _FollowOnPlugin(InitPluginProtocol):
         return app_config
 
 
-class _AppendsFollowOnPlugin(InitPluginProtocol):
+class _AppendsFollowOnPlugin(InitPlugin):
     """Plugin that registers a follow-on plugin during its own ``on_app_init``.
 
     Mirrors the ``litestar-vite`` ``VitePlugin`` -> ``InertiaPlugin`` pattern
     that originally surfaced this bug.
     """
 
-    def __init__(self, follow_on: InitPluginProtocol) -> None:
+    def __init__(self, follow_on: InitPlugin) -> None:
         self._follow_on = follow_on
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

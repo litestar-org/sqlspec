@@ -14,6 +14,7 @@ API: `@get(..., dependencies=...)` returns a `BaseRouteHandler` whose
 """
 
 import copy
+import inspect
 from typing import Any
 
 import pytest
@@ -113,8 +114,12 @@ def test_controller_get_route_handlers_with_filter_dependencies() -> None:
         async def list_items(self) -> "list[Any]":
             return []
 
-    owner = Router(path="/api", route_handlers=[])
-    handlers = list(_ProbeController(owner=owner).get_route_handlers())
+    if "owner" in inspect.signature(_ProbeController.__init__).parameters:
+        owner = Router(path="/api", route_handlers=[])
+        controller = _ProbeController(owner=owner)
+    else:
+        controller = _ProbeController()  # type: ignore[call-arg]
+    handlers = list(controller.get_route_handlers())
 
     assert len(handlers) == 1
     assert _dep_keys(handlers[0]) == set(deps)

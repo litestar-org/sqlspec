@@ -402,10 +402,12 @@ def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
     pytest.importorskip("litestar")
     import msgspec
     from litestar import Litestar, get, post
-    from litestar.di import NamedDependency, Provide
+    from litestar.di import NamedDependency
     from litestar.params import Body, FromQuery
     from litestar.testing import TestClient
     from litestar.utils.signature import ParsedSignature
+
+    from sqlspec.extensions.litestar.handlers import _build_di_provider
 
     public_alias: Any = sqlspec.StatementParameters
     composed = public_alias | StatementFilter
@@ -436,7 +438,10 @@ def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
     def dep_fn(params: FromQuery[StatementParameters] = None) -> str:
         return type(params).__name__
 
-    @get("/dep", dependencies={"resolved": Provide(dep_fn, sync_to_thread=False)})
+    @get(
+        "/dep",
+        dependencies={"resolved": _build_di_provider(dep_fn, key="resolved", kind="named", sync_to_thread=False)},
+    )
     async def get_dep(resolved: NamedDependency[str]) -> str:
         return resolved
 

@@ -1,5 +1,7 @@
 """Pure tenant resolution over verified authentication values in an ASGI scope."""
 
+import sys
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -8,6 +10,11 @@ from uuid import UUID
 from weakref import WeakKeyDictionary
 
 from sqlspec.utils.tenant._context import TenantContextPayload, is_tenant_bypass_route
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "RouteTenantPlan",
@@ -60,30 +67,56 @@ class RouteTenantPlan:
 
 _NO_ROUTE_PLAN: Final = RouteTenantPlan(bypass=False, guard_parameters=())
 _ROUTE_PLANS: "WeakKeyDictionary[Any, RouteTenantPlan]" = WeakKeyDictionary()
+_ROUTE_PLANS_FALLBACK: "OrderedDict[int, tuple[Any, RouteTenantPlan]]" = OrderedDict()
+_ROUTE_PLANS_FALLBACK_LOCK: Final = _Lock()
+_ROUTE_PLANS_FALLBACK_MAX_SIZE: Final[int] = 1024
 
 
 def route_tenant_plan(route_handler: Any) -> RouteTenantPlan:
     """Return the bypass marker and guard selector names of a route handler, computed once.
 
-    Plans are cached per handler object and released with it.
+    Weak-referenceable handlers use ``WeakKeyDictionary`` so entries release with
+    the handler. Slotted handlers without ``__weakref__`` use a bounded lock-guarded
+    LRU cache keyed by identity and verified with ``is``.
     """
     if route_handler is None:
         return _NO_ROUTE_PLAN
+    weakrefable = True
     try:
         cached = _ROUTE_PLANS.get(route_handler)
     except TypeError:
+        weakrefable = False
         cached = None
     if cached is not None:
         return cached
+    if not weakrefable:
+        handler_id = id(route_handler)
+        with _ROUTE_PLANS_FALLBACK_LOCK:
+            entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
+            if entry is not None and entry[0] is route_handler:
+                if len(_ROUTE_PLANS_FALLBACK) >= _ROUTE_PLANS_FALLBACK_MAX_SIZE:
+                    _ROUTE_PLANS_FALLBACK.move_to_end(handler_id)
+                return entry[1]
     plan = RouteTenantPlan(
         bypass=scope_value(getattr(route_handler, "opt", None), "tenant_bypass") is True
         or is_tenant_bypass_route(route_handler),
         guard_parameters=tuple(_guard_parameters(route_handler)),
     )
-    try:
-        _ROUTE_PLANS[route_handler] = plan
-    except TypeError:
-        return plan
+    if weakrefable:
+        try:
+            _ROUTE_PLANS[route_handler] = plan
+        except TypeError:
+            weakrefable = False
+        else:
+            return plan
+    handler_id = id(route_handler)
+    with _ROUTE_PLANS_FALLBACK_LOCK:
+        entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
+        if entry is not None and entry[0] is route_handler:
+            return entry[1]
+        if len(_ROUTE_PLANS_FALLBACK) >= _ROUTE_PLANS_FALLBACK_MAX_SIZE:
+            _ROUTE_PLANS_FALLBACK.popitem(last=False)
+        _ROUTE_PLANS_FALLBACK[handler_id] = (route_handler, plan)
     return plan
 
 
@@ -240,9 +273,17 @@ def _tenant_role_memberships(value: Any) -> set[str]:
     return _memberships(value)
 
 
+def _is_litestar_v3_loaded() -> bool:
+    litestar_di = sys.modules.get("litestar.di")
+    return litestar_di is not None and getattr(litestar_di, "Provider", None) is not None
+
+
 def _guard_parameters(route_handler: Any) -> list[str]:
-    resolve_guards = getattr(route_handler, "resolve_guards", None)
-    pending = list(cast("Iterable[Any]", resolve_guards() or ())) if callable(resolve_guards) else []
+    if _is_litestar_v3_loaded() and hasattr(route_handler, "guards"):
+        pending = list(cast("Iterable[Any]", getattr(route_handler, "guards", None) or ()))
+    else:
+        resolve_guards = getattr(route_handler, "resolve_guards", None)
+        pending = list(cast("Iterable[Any]", resolve_guards() or ())) if callable(resolve_guards) else []
     parameters: list[str] = []
     seen: set[int] = set()
     while pending:

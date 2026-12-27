@@ -109,11 +109,10 @@ In Litestar services, `create_filter_dependencies` generates typed query-paramet
 Mount `create_filter_dependencies({...})` on `Controller.dependencies` and pass `*filters` into `await db_session.select_with_total(..., count_with_window=True)` (or `await service.paginate(statement, *filters, schema_type=Product)` when using a `SQLSpecAsyncService` subclass):
 
 ```python
-from typing import Annotated
-
 import msgspec
 from litestar import Controller, get
-from litestar.params import Dependency
+from litestar.di import NamedDependency
+from litestar.params import SkipValidation
 
 from sqlspec import SQL
 from sqlspec.adapters.asyncpg import AsyncpgDriver
@@ -141,7 +140,7 @@ class ProductController(Controller):
     async def list_products(
         self,
         db_session: AsyncpgDriver,
-        filters: Annotated[list[FilterTypes], Dependency(skip_validation=True)],
+        filters: SkipValidation[NamedDependency[list[FilterTypes]]],
     ) -> OffsetPagination[Product]:
         """Filter, sort, and paginate products."""
         items, total = await db_session.select_with_total(

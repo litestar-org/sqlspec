@@ -8,13 +8,18 @@ __signature__/__annotations__ at runtime for dependency injection.
 
 import asyncio
 import contextlib
+import copy
+import functools
 import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
+from litestar import di as _litestar_di
+from litestar.connection import ASGIConnection
 from litestar.constants import HTTP_RESPONSE_START, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT
-from litestar.di import NamedDependency
+from litestar.datastructures import State
+from litestar.di import Dependency, NamedDependency, Provide
 from litestar.enums import ScopeType
 from litestar.params import SkipValidation
 from litestar.types import Scope
@@ -44,7 +49,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Coroutine
 
     from litestar import Litestar
-    from litestar.datastructures.state import State
     from litestar.types import Message
 
     from sqlspec.config import DatabaseConfigProtocol, DriverT
@@ -75,6 +79,153 @@ __all__ = (
 _REQUEST_EXCEPTION_KEY: Final = "request_exception"
 SESSION_TERMINUS_ASGI_EVENTS = {HTTP_RESPONSE_START, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}
 _LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
+_PROVIDER_CLS: Any = getattr(_litestar_di, "Provider", None)
+_HAS_V3_DI: Final[bool] = _PROVIDER_CLS is not None
+_COPYABLE_PROVIDER_CLS: Any = None
+
+
+def _build_copyable_provider_cls() -> Any:
+    """Create a Litestar 3 ``Provider`` subclass whose deepcopy reuses immutable parsed signatures."""
+    if _PROVIDER_CLS is None:
+        return None
+
+    class _CopyableProvider(_PROVIDER_CLS):  # type: ignore[misc]
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            sync_flag = self.sync_to_thread if self._form.name == "SYNC" else None
+            copied = type(self)(
+                copy.deepcopy(self.fn, memo),
+                kind=self.kind,
+                scope=self.scope,
+                key=self._explicit_key,
+                sync_to_thread=sync_flag,
+                signature=self._signature,
+            )
+            memo[id(self)] = copied
+            return copied
+
+    return _CopyableProvider
+
+
+_COPYABLE_PROVIDER_CLS = _build_copyable_provider_cls()
+
+
+def _is_sync_provider_callable(fn: Callable[..., Any]) -> bool:
+    """Return whether ``fn`` (unwrapping ``functools.partial``) is a plain synchronous callable."""
+    target: Any = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    return not (
+        inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target) or inspect.isgeneratorfunction(target)
+    )
+
+
+def _build_di_provider(
+    fn: Callable[..., Any],
+    *,
+    key: Any = None,
+    kind: str | None = None,
+    scope: str = "handler",
+    sync_to_thread: bool | None = None,
+    signature: Any = None,
+    copyable: bool = False,
+) -> Any:
+    """Build a Litestar 3 ``Provider`` or Litestar 2 ``Provide`` for ``fn``."""
+    if _HAS_V3_DI:
+        resolved_sync = sync_to_thread if (sync_to_thread is not None and _is_sync_provider_callable(fn)) else None
+        provider_cls = _COPYABLE_PROVIDER_CLS if copyable and _COPYABLE_PROVIDER_CLS is not None else _PROVIDER_CLS
+        return provider_cls(fn, kind=kind, scope=scope, key=key, sync_to_thread=resolved_sync, signature=signature)
+    if sync_to_thread is not None:
+        return Provide(fn, sync_to_thread=sync_to_thread)
+    return Provide(fn)
+
+
+def _build_sync_pool_provider(pool_key: str, return_type: Any = Any) -> Callable[[State], Any]:
+    """Create a synchronous Litestar 3 pool provider reading ``pool_key`` from app state."""
+
+    def provide_pool_sync(state: State) -> Any:
+        if (db_pool := state.get(pool_key)) is None:
+            msg = (
+                f"Database pool with key '{pool_key}' not found in application state. "
+                "Ensure the SQLSpec lifespan handler is correctly configured and has run."
+            )
+            raise ImproperConfigurationError(msg)
+        return db_pool
+
+    if return_type is not Any:
+        provide_pool_sync.__annotations__["return"] = return_type
+    return provide_pool_sync
+
+
+def _build_sync_replica_pool_provider(pool_key: str, replica_pool_key: str) -> Callable[[State], Any]:
+    """Create a synchronous Litestar 3 replica-pool provider reading app state."""
+
+    def provide_replica_pool_sync(state: State) -> Any:
+        return state.get(replica_pool_key, state.get(pool_key))
+
+    return provide_replica_pool_sync
+
+
+def _wrap_scope_agen_for_v3(fn: Callable[..., Any], return_type: Any = Any) -> Callable[..., AsyncGenerator[Any, None]]:
+    """Wrap a ``(state, scope)`` async-generator provider to receive ``ASGIConnection`` on Litestar 3."""
+    cm_factory = contextlib.asynccontextmanager(fn)
+
+    async def provide_with_connection(
+        state: State, connection: ASGIConnection[Any, Any, Any, Any]
+    ) -> AsyncGenerator[Any, None]:
+        async with cm_factory(state, connection.scope) as resource:
+            yield resource  # noqa: ASYNC119
+
+    if return_type is not Any:
+        provide_with_connection.__annotations__["return"] = AsyncGenerator[return_type, None]
+    return provide_with_connection
+
+
+def _wrap_session_provider_for_v3(
+    fn: Callable[..., Any], connection_key: str, connection_type: Any, driver_type: Any
+) -> Callable[..., AsyncGenerator[Any, None]]:
+    """Wrap a session async-generator provider to inject named connection and ``ASGIConnection`` on Litestar 3."""
+    cm_factory = contextlib.asynccontextmanager(fn)
+    dependency_fn: Any = Dependency
+    conn_annotation = SkipValidation[Annotated[connection_type, dependency_fn(key=connection_key, kind="named")]]
+    asgi_annotation = ASGIConnection[Any, Any, Any, Any]
+    return_annotation = AsyncGenerator[driver_type, None]
+
+    async def provide_session_v3(
+        _sqlspec_conn: Any, *, _sqlspec_asgi_connection: ASGIConnection[Any, Any, Any, Any]
+    ) -> AsyncGenerator[Any, None]:
+        async with cm_factory(_sqlspec_conn, scope=_sqlspec_asgi_connection.scope) as session:
+            yield session  # noqa: ASYNC119
+
+    provide_session_v3.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter("_sqlspec_conn", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=conn_annotation),
+            inspect.Parameter("_sqlspec_asgi_connection", inspect.Parameter.KEYWORD_ONLY, annotation=asgi_annotation),
+        ],
+        return_annotation=return_annotation,
+    )
+    provide_session_v3.__annotations__ = {
+        "_sqlspec_conn": conn_annotation,
+        "_sqlspec_asgi_connection": asgi_annotation,
+        "return": return_annotation,
+    }
+    return provide_session_v3
+
+
+def _build_type_alias_provider(named_key: str, target_type: type[Any], *, scope: str) -> Any:
+    """Create a Litestar 3 typed ``Provider`` delegating to an existing named dependency key."""
+    dependency_fn: Any = Dependency
+    target_any: Any = target_type
+    value_annotation = SkipValidation[Annotated[target_any, dependency_fn(key=named_key, kind="named")]]
+
+    def provide_by_type(value: Any) -> Any:
+        return value
+
+    provide_by_type.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[inspect.Parameter("value", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=value_annotation)],
+        return_annotation=target_type,
+    )
+    provide_by_type.__annotations__ = {"value": value_annotation, "return": target_type}
+    return _build_di_provider(provide_by_type, key=target_type, kind="type", scope=scope, sync_to_thread=False)
 
 
 async def record_request_exception(exc: BaseException, scope: "Scope") -> None:
@@ -329,7 +480,7 @@ def db_pool_provider_maker(
         The pool provider function.
     """
 
-    async def provide_pool(state: "State", scope: "Scope") -> "PoolT":
+    async def provide_pool(state: State, scope: Scope) -> Any:
         """Provide the database pool from application state.
 
         Args:
@@ -350,6 +501,9 @@ def db_pool_provider_maker(
             raise ImproperConfigurationError(msg)
         return cast("PoolT", db_pool)
 
+    pool_type = getattr(config, "pool_type", None)
+    if isinstance(pool_type, type):
+        provide_pool.__annotations__["return"] = pool_type
     return provide_pool
 
 
@@ -372,7 +526,7 @@ def db_connection_provider_maker(
     tenant_key = tenant_payload_key(connection_key)
     tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
-    async def provide_connection(state: "State", scope: "Scope") -> "AsyncGenerator[ConnectionT, None]":
+    async def provide_connection(state: State, scope: Scope) -> AsyncGenerator[Any, None]:
         if (db_pool := state.get(pool_key)) is None:
             msg = f"Database pool with key '{pool_key}' not found. Cannot create a connection."
             raise ImproperConfigurationError(msg)
@@ -447,6 +601,9 @@ def db_connection_provider_maker(
             delete_sqlspec_scope_state(scope, tenant_key)
             raise
 
+    conn_type: Any = getattr(config, "connection_type", None)
+    if isinstance(conn_type, type):
+        provide_connection.__annotations__["return"] = AsyncGenerator[conn_type, None]
     return provide_connection
 
 
@@ -520,7 +677,7 @@ def db_session_provider_maker(
 def db_replica_pool_provider_maker(pool_key: str, replica_pool_key: str) -> "Callable[[State, Scope], Awaitable[Any]]":
     """Build an explicitly typed DI provider for replica groups or the primary pool."""
 
-    async def provide_replica_pool(state: "State", scope: "Scope") -> Any:
+    async def provide_replica_pool(state: State, scope: Scope) -> Any:
         return state.get(replica_pool_key, state.get(pool_key))
 
     return provide_replica_pool
@@ -534,7 +691,7 @@ def _request_resource_provider_maker(
     tenant_key = tenant_payload_key(resource_key)
     tenant_cache_key = f"_sqlspec_resolved_tenant_{id(config)}"
 
-    async def provide_resource(state: "State", scope: "Scope") -> "AsyncGenerator[Any, None]":
+    async def provide_resource(state: State, scope: Scope) -> AsyncGenerator[Any, None]:
         yield await _open_request_resource_async(
             config,
             scope,

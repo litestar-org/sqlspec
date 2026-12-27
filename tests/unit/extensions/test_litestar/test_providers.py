@@ -43,6 +43,12 @@ from sqlspec.typing import LITESTAR_INSTALLED
 if TYPE_CHECKING:
     from sqlspec.config import LifecycleConfig
 
+
+def _provider_fn(provider: Any) -> Any:
+    """Return the underlying callable for a Litestar 2 Provide or Litestar 3 Provider."""
+    return provider.fn if hasattr(provider, "fn") else provider.dependency
+
+
 if not LITESTAR_INSTALLED:
     pytest.skip("Litestar not installed", allow_module_level=True)
 
@@ -71,7 +77,7 @@ def test_in_fields_provider_returns_filter_when_values_present() -> None:
     config = FilterConfig(in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_in_filter"]
-    result = provider.dependency(**{"status_values": ["active", "archived"]})
+    result = _provider_fn(provider)(**{"status_values": ["active", "archived"]})
     assert isinstance(result, InCollectionFilter)
     assert result.field_name == "status"
     assert result.values is not None
@@ -83,7 +89,7 @@ def test_in_fields_provider_returns_none_when_no_values() -> None:
     config = FilterConfig(in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_in_filter"]
-    result = provider.dependency(**{"status_values": None})
+    result = _provider_fn(provider)(**{"status_values": None})
     assert result is None
 
 
@@ -95,8 +101,8 @@ def test_in_fields_provider_uses_unique_signature_param_per_field() -> None:
         in_fields={FieldNameType(name="status", type_hint=str), FieldNameType(name="role", type_hint=str)}
     )
     deps = _create_statement_filters(config)
-    status_params = list(_inspect.signature(deps["status_in_filter"].dependency).parameters)
-    role_params = list(_inspect.signature(deps["role_in_filter"].dependency).parameters)
+    status_params = list(_inspect.signature(_provider_fn(deps["status_in_filter"])).parameters)
+    role_params = list(_inspect.signature(_provider_fn(deps["role_in_filter"])).parameters)
     assert status_params == ["status_values"]
     assert role_params == ["role_values"]
 
@@ -106,7 +112,7 @@ def test_not_in_fields_provider_returns_filter_when_values_present() -> None:
     config = FilterConfig(not_in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_not_in_filter"]
-    result = provider.dependency(**{"status_values": ["deleted", "archived"]})
+    result = _provider_fn(provider)(**{"status_values": ["deleted", "archived"]})
     assert isinstance(result, NotInCollectionFilter)
     assert result.field_name == "status"
     assert result.values is not None
@@ -129,11 +135,11 @@ def test_compiled_annotation_pair_providers_build_and_call() -> None:
             sort_order="asc",
         )
     )
-    created_filter = deps["created_filter"].dependency(created_at_before=before, created_at_after=after)
-    updated_filter = deps["updated_filter"].dependency(updated_at_before=before, updated_at_after=after)
-    limit_offset_filter = deps["limit_offset_filter"].dependency(current_page=3, page_size=10)
-    search_filter = deps["search_filter"].dependency(search_string="alice", ignore_case=False)
-    order_by_filter = deps["order_by_filter"].dependency(field_name="name", sort_order="desc")
+    created_filter = _provider_fn(deps["created_filter"])(created_at_before=before, created_at_after=after)
+    updated_filter = _provider_fn(deps["updated_filter"])(updated_at_before=before, updated_at_after=after)
+    limit_offset_filter = _provider_fn(deps["limit_offset_filter"])(current_page=3, page_size=10)
+    search_filter = _provider_fn(deps["search_filter"])(search_string="alice", ignore_case=False)
+    order_by_filter = _provider_fn(deps["order_by_filter"])(field_name="name", sort_order="desc")
     assert isinstance(created_filter, BeforeAfterFilter)
     assert created_filter.field_name == "created_at"
     assert created_filter.before == before
@@ -157,8 +163,8 @@ def test_compiled_annotation_pair_providers_build_and_call() -> None:
 def test_null_fields_list_creates_litestar_providers() -> None:
     config = FilterConfig(null_fields=["email", "deleted_at"])
     deps = _create_statement_filters(config)
-    email_filter = deps["email_null_filter"].dependency(email_is_null=True)
-    deleted_filter = deps["deleted_at_null_filter"].dependency(deleted_at_is_null=True)
+    email_filter = _provider_fn(deps["email_null_filter"])(email_is_null=True)
+    deleted_filter = _provider_fn(deps["deleted_at_null_filter"])(deleted_at_is_null=True)
     assert isinstance(email_filter, NullFilter)
     assert email_filter.field_name == "email"
     assert isinstance(deleted_filter, NullFilter)
@@ -168,8 +174,8 @@ def test_null_fields_list_creates_litestar_providers() -> None:
 def test_not_null_fields_list_creates_litestar_providers() -> None:
     config = FilterConfig(not_null_fields=["email", "updated_at"])
     deps = _create_statement_filters(config)
-    email_filter = deps["email_not_null_filter"].dependency(email_is_not_null=True)
-    updated_filter = deps["updated_at_not_null_filter"].dependency(updated_at_is_not_null=True)
+    email_filter = _provider_fn(deps["email_not_null_filter"])(email_is_not_null=True)
+    updated_filter = _provider_fn(deps["updated_at_not_null_filter"])(updated_at_is_not_null=True)
     assert isinstance(email_filter, NotNullFilter)
     assert email_filter.field_name == "email"
     assert isinstance(updated_filter, NotNullFilter)
@@ -216,7 +222,7 @@ def test_in_fields_with_string_config() -> None:
     assert "status_in_filter" in deps
     assert "filters" in deps
     provider = deps["status_in_filter"]
-    result = provider.dependency(**{"status_values": ["active"]})
+    result = _provider_fn(provider)(**{"status_values": ["active"]})
     assert isinstance(result, InCollectionFilter)
     assert result.field_name == "status"
 
@@ -226,7 +232,7 @@ def test_order_by_provider_allows_configured_sort_field() -> None:
     config = FilterConfig(sort_field={"created_at", "name"})
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    result = provider.dependency(field_name="name", sort_order="asc")
+    result = _provider_fn(provider)(field_name="name", sort_order="asc")
     assert isinstance(result, OrderByFilter)
     assert result.field_name == "name"
     assert result.sort_order == "asc"
@@ -238,7 +244,7 @@ def test_order_by_provider_rejects_unconfigured_sort_field() -> None:
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
     with pytest.raises(ValidationException) as exc_info:
-        provider.dependency(field_name="password_hash", sort_order="asc")
+        _provider_fn(provider)(field_name="password_hash", sort_order="asc")
     assert "Invalid orderBy field" in str(exc_info.value)
 
 
@@ -247,7 +253,7 @@ def test_order_by_provider_accepts_camelized_sort_field_alias() -> None:
     config = FilterConfig(sort_field=["created_at", "uploaded_collections"])
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    result = provider.dependency(field_name="uploadedCollections", sort_order="asc")
+    result = _provider_fn(provider)(field_name="uploadedCollections", sort_order="asc")
     assert isinstance(result, OrderByFilter)
     assert result.field_name == "uploaded_collections"
     assert result.sort_order == "asc"
@@ -261,7 +267,7 @@ def test_order_by_provider_accepts_explicit_sort_field_alias() -> None:
     )
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    result = provider.dependency(field_name="uploadedCollections", sort_order="asc")
+    result = _provider_fn(provider)(field_name="uploadedCollections", sort_order="asc")
     assert isinstance(result, OrderByFilter)
     assert result.field_name == "uploaded_collections"
     assert result.sort_order == "asc"
@@ -272,7 +278,7 @@ def test_order_by_provider_keeps_snake_case_sort_field_in_alias_mode() -> None:
     config = FilterConfig(sort_field=["created_at", "uploaded_collections"])
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    result = provider.dependency(field_name="uploaded_collections", sort_order="desc")
+    result = _provider_fn(provider)(field_name="uploaded_collections", sort_order="desc")
     assert isinstance(result, OrderByFilter)
     assert result.field_name == "uploaded_collections"
     assert result.sort_order == "desc"
@@ -284,7 +290,7 @@ def test_order_by_provider_reports_display_aliases_for_invalid_alias() -> None:
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
     with pytest.raises(ValidationException) as exc_info:
-        provider.dependency(field_name="uploadedCollectionz", sort_order="asc")
+        _provider_fn(provider)(field_name="uploadedCollectionz", sort_order="asc")
     message = str(exc_info.value)
     assert "Invalid orderBy field 'uploadedCollectionz'" in message
     assert "Allowed fields: createdAt, uploadedCollections" in message
@@ -296,7 +302,7 @@ def test_order_by_provider_uses_display_alias_as_query_default() -> None:
     config = FilterConfig(sort_field=["created_at", "uploaded_collections"])
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    field_param = inspect.signature(provider.dependency).parameters["field_name"]
+    field_param = inspect.signature(_provider_fn(provider)).parameters["field_name"]
     assert field_param.default == "createdAt"
 
 
@@ -305,10 +311,10 @@ def test_order_by_provider_can_disable_camelized_sort_field_aliases() -> None:
     config = FilterConfig(sort_field=["created_at", "uploaded_collections"], sort_field_camelize=False)
     deps = _create_statement_filters(config)
     provider = deps["order_by_filter"]
-    field_param = inspect.signature(provider.dependency).parameters["field_name"]
+    field_param = inspect.signature(_provider_fn(provider)).parameters["field_name"]
     assert field_param.default == "created_at"
     with pytest.raises(ValidationException) as exc_info:
-        provider.dependency(field_name="uploadedCollections", sort_order="asc")
+        _provider_fn(provider)(field_name="uploadedCollections", sort_order="asc")
     message = str(exc_info.value)
     assert "Invalid orderBy field 'uploadedCollections'" in message
     assert "Allowed fields: created_at, uploaded_collections" in message
@@ -323,7 +329,7 @@ def test_boolean_fields_creates_provider_and_aggregate_param() -> None:
     assert "is_active_boolean_filter" in deps
     assert "filters" in deps
     provider = deps["is_active_boolean_filter"]
-    result = provider.dependency(**{"is_active_boolean": True})
+    result = _provider_fn(provider)(**{"is_active_boolean": True})
     assert isinstance(result, BooleanFilter)
     assert result.field_name == "is_active"
     assert result.value is True
@@ -345,7 +351,7 @@ def test_choice_fields_creates_provider_and_aggregate_param() -> None:
     assert "status_choices_filter" in deps
     assert "filters" in deps
     provider = deps["status_choices_filter"]
-    result = provider.dependency(**{"status_choices": [StatusEnum.ACTIVE]})
+    result = _provider_fn(provider)(**{"status_choices": [StatusEnum.ACTIVE]})
     assert isinstance(result, ChoicesFilter)
     assert result.field_name == "status"
     assert result.values == [StatusEnum.ACTIVE]
@@ -445,7 +451,7 @@ def test_page_size_limit_is_applied(maximum: int | None) -> None:
     config = FilterConfig(pagination_type="limit_offset")
     if maximum is not None:
         config["pagination_max_size"] = maximum
-    provider = _create_statement_filters(config)["limit_offset_filter"].dependency
+    provider = _provider_fn(_create_statement_filters(config)["limit_offset_filter"])
     assert get_args(inspect.signature(provider).parameters["page_size"].annotation)[1].le == (
         1000 if maximum is None else maximum
     )
@@ -464,7 +470,7 @@ def test_page_size_invalid_configuration(size: int, maximum: int, message: str) 
 
     config = FilterConfig(pagination_type="limit_offset", pagination_size=size, pagination_max_size=maximum)
     with pytest.raises(ImproperConfigurationError, match=message):
-        _create_statement_filters(config)["limit_offset_filter"].dependency
+        _provider_fn(_create_statement_filters(config)["limit_offset_filter"])
 
 
 @pytest.mark.parametrize("page_size, status", [(1000, 200), (1001, 400)])
@@ -494,19 +500,21 @@ def test_cursor_key_shorthand_supports_sorting_and_signed_continuation(keys: Any
     config = FilterConfig(
         pagination_type="cursor", pagination_cursor_keys=keys, pagination_cursor_secret="secret", sort_field="name"
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     expected = (CursorKey("name", "desc"), CursorKey("id"))
     page_filter = _run(provider(field_name="name", sort_order="desc"))
     assert page_filter.keys == expected
     token = page_filter.encode({"name": "sample", "id": 7}, backward=False)
-    canonical = create_filter_dependencies(
-        FilterConfig(
-            pagination_type="cursor",
-            pagination_cursor_keys=list(expected),
-            pagination_cursor_secret="secret",
-            sort_field="name",
-        )
-    )["cursor_filter"].dependency
+    canonical = _provider_fn(
+        create_filter_dependencies(
+            FilterConfig(
+                pagination_type="cursor",
+                pagination_cursor_keys=list(expected),
+                pagination_cursor_secret="secret",
+                sort_field="name",
+            )
+        )["cursor_filter"]
+    )
     assert (
         _run(canonical(field_name="name", sort_order="desc")).encode({"name": "sample", "id": 7}, backward=False)
         == token
@@ -531,19 +539,22 @@ def test_cursor_provider_builds_filter_and_preserves_key_order() -> None:
         pagination_size=2,
         search="name",
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     result = _run(provider())
     assert isinstance(result, CursorFilter)
     assert result.keys == tuple(config["pagination_cursor_keys"])
     assert result.limit == 2
     assert _run(provider(page_size=5)).limit == 5
     config["pagination_cursor_keys"] = list(reversed(config["pagination_cursor_keys"]))
-    reverse_provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    reverse_provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     assert _run(reverse_provider()).keys == tuple(config["pagination_cursor_keys"])
     assert reverse_provider is not provider
     dependencies = _create_statement_filters(config)
     assert set(dependencies) == {"cursor_filter", "search_filter", "filters"}
-    assert list(inspect.signature(dependencies["filters"].dependency).parameters) == ["search_filter", "cursor_filter"]
+    assert list(inspect.signature(_provider_fn(dependencies["filters"])).parameters) == [
+        "search_filter",
+        "cursor_filter",
+    ]
 
 
 @pytest.mark.parametrize("field_name, order", [(None, None), ("name", "asc"), ("identifier", "desc")])
@@ -557,7 +568,7 @@ def test_cursor_provider_composes_order_by(field_name: str | None, order: Litera
         sort_field=["name", "id"],
         sort_field_aliases={"identifier": "id"},
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     keys = _run(provider(field_name=field_name, sort_order=order)).keys
     if field_name == "identifier":
         assert keys == (CursorKey("id", "desc", nulls="last", result_name="identifier"),)
@@ -574,7 +585,7 @@ def test_cursor_provider_rejects_unknown_order_by() -> None:
         pagination_cursor_secret="secret",
         sort_field="name",
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     with pytest.raises(ValidationException, match="Invalid orderBy"):
         _run(provider(field_name="unknown"))
 
@@ -586,7 +597,7 @@ def test_cursor_provider_invalid_cursor(token: str) -> None:
     config = FilterConfig(
         pagination_type="cursor", pagination_cursor_keys=[CursorKey("id")], pagination_cursor_secret="secret"
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     with pytest.raises(ValidationException, match="Invalid pagination cursor"):
         _run(provider(cursor=token))
 
@@ -600,13 +611,13 @@ def test_cursor_secret_signs_tokens_and_rejects_tampering() -> None:
     config = FilterConfig(
         pagination_type="cursor", pagination_cursor_keys=[CursorKey("id")], pagination_cursor_secret="secret"
     )
-    provider = create_filter_dependencies(config)["cursor_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     token = _run(provider()).encode({"id": 1}, backward=False)
     assert _run(provider(cursor=token)).limit == 20
     other_config = FilterConfig(
         pagination_type="cursor", pagination_cursor_keys=[CursorKey("id")], pagination_cursor_secret="other"
     )
-    other_provider = create_filter_dependencies(other_config)["cursor_filter"].dependency
+    other_provider = _provider_fn(create_filter_dependencies(other_config)["cursor_filter"])
     with pytest.raises(ValidationException, match="Invalid pagination cursor"):
         _run(other_provider(cursor=token))
     payload, signature = token.split(".")
@@ -626,9 +637,9 @@ def test_cursor_sort_field_order_changes_cached_default() -> None:
         pagination_cursor_secret="secret",
         sort_field=["name", "id"],
     )
-    first = create_filter_dependencies(config)["cursor_filter"].dependency
+    first = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     config["sort_field"] = ["id", "name"]
-    second = create_filter_dependencies(config)["cursor_filter"].dependency
+    second = _provider_fn(create_filter_dependencies(config)["cursor_filter"])
     assert _run(first()).keys[0].field_name == "name"
     assert _run(second()).keys[0].field_name == "id"
 
@@ -641,7 +652,7 @@ def test_cursor_secret_cache_preserves_type(secrets: tuple[str | bytes, str | by
     providers = []
     for secret in secrets:
         config = FilterConfig(pagination_type="cursor", pagination_cursor_keys=keys, pagination_cursor_secret=secret)
-        providers.append(create_filter_dependencies(config)["cursor_filter"].dependency)
+        providers.append(_provider_fn(create_filter_dependencies(config)["cursor_filter"]))
     for index, _secret in enumerate(secrets):
         token = _run(providers[index]()).encode({"id": 1}, backward=False)
         assert _run(providers[index](cursor=token)).limit == 20
@@ -656,7 +667,7 @@ def test_single_field_name_type_in_and_not_in_fields_normalized() -> None:
     deps = _create_statement_filters(config)
     assert "status_in_filter" in deps
     assert "role_not_in_filter" in deps
-    agg_params = set(inspect.signature(deps["filters"].dependency).parameters)
+    agg_params = set(inspect.signature(_provider_fn(deps["filters"])).parameters)
     assert agg_params == {"status_in_filter", "role_not_in_filter"}
 
 
@@ -921,8 +932,8 @@ def test_litestar_explicit_none_cursor_secret_respects_env_cache_key(monkeypatch
         )
     )["cursor_filter"]
 
-    _run(dep_one.dependency())
-    _run(dep_two.dependency())
+    _run(_provider_fn(dep_one)())
+    _run(_provider_fn(dep_two)())
     assert captured[0]["secret"] == hmac.new(b"env-secret-one", b"litestar:standalone", hashlib.sha256).digest()
     assert captured[1]["secret"] == hmac.new(b"env-secret-two", b"litestar:standalone", hashlib.sha256).digest()
 
@@ -949,7 +960,7 @@ def _cursor_provider(secret: str | None = None) -> Any:
     config = FilterConfig(pagination_type="cursor", pagination_cursor_keys=["id"])
     if secret is not None:
         config["pagination_cursor_secret"] = secret
-    return create_filter_dependencies(config)["cursor_filter"].dependency
+    return _provider_fn(create_filter_dependencies(config)["cursor_filter"])
 
 
 async def _issue_and_resume(
@@ -1028,16 +1039,16 @@ def _search_compiled(provider: Any, search_string: str) -> "tuple[str, Any]":
 
 
 def test_search_provider_escapes_wildcards_by_default() -> None:
-    provider = create_filter_dependencies(FilterConfig(search="name"))["search_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies(FilterConfig(search="name"))["search_filter"])
     compiled_sql, params = _search_compiled(provider, "50%_off")
     assert "ESCAPE '/'" in compiled_sql
     assert list(params) == ["%50/%/_off%"]
 
 
 def test_search_provider_escape_opt_out() -> None:
-    provider = create_filter_dependencies(FilterConfig(search="name", search_escape_wildcards=False))[
-        "search_filter"
-    ].dependency
+    provider = _provider_fn(
+        create_filter_dependencies(FilterConfig(search="name", search_escape_wildcards=False))["search_filter"]
+    )
     compiled_sql, params = _search_compiled(provider, "50%_off")
     assert "ESCAPE" not in compiled_sql
     assert list(params) == ["%50%_off%"]
@@ -1110,14 +1121,14 @@ def test_litestar_provider_parametrized_filter_seams(
     config: FilterConfig, dep_key: str, call_kwargs: dict[str, Any], expected: Any
 ) -> None:
     """Litestar provider dependencies build expected filter objects across all filter families."""
-    provider = create_filter_dependencies(config)[dep_key].dependency
+    provider = _provider_fn(create_filter_dependencies(config)[dep_key])
     result = provider(**call_kwargs)
     assert result == expected
 
 
 def test_litestar_provider_rejects_unknown_order_by_field() -> None:
     """Litestar order_by_filter dependency raises ValidationException for unknown fields."""
-    provider = create_filter_dependencies({"sort_field": ["id"]})["order_by_filter"].dependency
+    provider = _provider_fn(create_filter_dependencies({"sort_field": ["id"]})["order_by_filter"])
     with pytest.raises(ValidationException, match="Invalid orderBy field"):
         provider(field_name="unknown_field")
 
