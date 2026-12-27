@@ -1480,3 +1480,34 @@ async def test_pipeline_list_sources_direct_uri_fsspec_round_trip(
     assert sync_pipeline.list_sources(source, storage_options=options) == [expected_uri]
     assert await async_pipeline.list_sources_async(source, storage_options=options) == [expected_uri]
     assert sync_pipeline.read_bytes_sync(expected_uri, storage_options=options) == payload
+
+
+@pytest.mark.parametrize(
+    ("pattern_suffix", "use_file_uri", "expected_names"),
+    [
+        ("*", False, ["alpha", "beta"]),
+        ("*", True, ["alpha", "beta"]),
+        ("sub*/file", False, ["sub1/file"]),
+        ("sub*/file", True, ["sub1/file"]),
+    ],
+)
+async def test_pipeline_list_sources_extensionless_local_glob_avoids_wildcard_dir(
+    tmp_path: Path, pattern_suffix: str, use_file_uri: bool, expected_names: list[str]
+) -> None:
+    """Pipeline list_sources handles extensionless local globs without creating literal wildcard directories."""
+    root = tmp_path / "inputs"
+    (root / "sub1").mkdir(parents=True)
+    (root / "alpha").write_bytes(b"1")
+    (root / "beta").write_bytes(b"2")
+    (root / "sub1" / "file").write_bytes(b"3")
+
+    source = (root / pattern_suffix).as_uri() if use_file_uri else str(root / pattern_suffix)
+    expected = [str((root / name).resolve()) for name in expected_names]
+    registry = StorageRegistry()
+    sync_pipeline = SyncStoragePipeline(registry=registry)
+    async_pipeline = AsyncStoragePipeline(registry=registry)
+
+    assert sync_pipeline.list_sources(source) == expected
+    assert await async_pipeline.list_sources_async(source) == expected
+    assert not (root / "*").exists()
+    assert not (root / "sub*").exists()

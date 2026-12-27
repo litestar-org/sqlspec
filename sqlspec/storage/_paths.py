@@ -16,10 +16,12 @@ __all__ = (
     "ensure_path_within_root",
     "extract_glob_static_prefix",
     "glob_to_regex",
+    "has_glob_magic",
     "is_file_destination",
     "parse_file_uri_path",
     "reject_parent_traversal",
     "resolve_storage_path",
+    "strip_glob_root",
     "strip_storage_base_paths",
     "strip_windows_drive_prefix",
 )
@@ -93,6 +95,22 @@ def ensure_path_within_root(path: "str | Path", root: "str | Path", *, root_reso
 
 
 _GLOB_MAGIC: Final = re.compile(r"[*?\[]")
+
+
+def has_glob_magic(path: str) -> bool:
+    """Return True when ``path`` contains glob metacharacters (``*``, ``?``, or ``[``)."""
+    return _GLOB_MAGIC.search(path) is not None
+
+
+def strip_glob_root(path: Path) -> Path:
+    """Return the deepest ancestor of ``path`` whose segments contain no glob metacharacters."""
+    parts = path.parts
+    for index, part in enumerate(parts):
+        if _GLOB_MAGIC.search(part):
+            if index == 0:
+                return path.parents[0]
+            return path.parents[len(parts) - index - 1]
+    return path
 
 
 def check_local_delete_target(

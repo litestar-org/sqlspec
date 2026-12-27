@@ -335,7 +335,8 @@ async def test_aq_hubs_reset_session_on_database_error_and_sync_pool_hook() -> N
 
     async_hub._queues["ch1"] = fake_async_queue
     hook_ret = async_hub._pool_destroying_hook({})
-    assert hook_ret is None
+    assert hook_ret is not None
+    await hook_ret
     assert async_hub._queues == {}
 
 

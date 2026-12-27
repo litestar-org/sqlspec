@@ -78,7 +78,9 @@ class AsyncpgListenerHub:
                 return
             validated = normalize_event_channel_name(channel)
             connection = self._connection
-            assert connection is not None
+            if connection is None:
+                msg = "AsyncpgListenerHub connection is unavailable"
+                raise RuntimeError(msg)
 
             def _callback(_conn: Any, _pid: int, notified_channel: str, payload: str) -> None:
                 self._dispatch(notified_channel, payload)

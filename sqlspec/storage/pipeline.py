@@ -21,7 +21,7 @@ from sqlspec.storage._arrow_payload import (
     join_shielded,
 )
 from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
-from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, parse_file_uri_path
+from sqlspec.storage._paths import FILE_PROTOCOL, FILE_SCHEME_PREFIX, has_glob_magic, parse_file_uri_path
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator
 from sqlspec.storage.errors import raise_storage_error
 from sqlspec.storage.registry import (
@@ -621,7 +621,7 @@ class _StoragePipelineBase:
     ) -> "list[str]":
         source_str = source.as_posix() if isinstance(source, Path) else str(source)
         backend, path, _backend_name = self._backend(source, storage_options)
-        has_glob = any(ch in path for ch in ("*", "?", "["))
+        has_glob = has_glob_magic(path)
         if has_glob:
             matched = backend.glob_sync(path)
         elif source_str.endswith("/") or backend.is_path_sync(path):

@@ -1459,7 +1459,7 @@ async def test_fsspec_memory_listing_and_glob_round_trip_with_base_path(base_tem
         expected_all = sorted(["dir/a.json", "top.json", repeated_key])
         assert store.list_objects_sync() == expected_all
         assert await store.list_objects_async() == expected_all
-        assert store.list_objects_sync(recursive=False) == sorted(["dir", root, "top.json"])
+        assert store.list_objects_sync(recursive=False) == ["top.json"]
         assert store.list_objects_sync("dir/") == ["dir/a.json"]
         assert await store.list_objects_async("dir/") == ["dir/a.json"]
         assert store.glob_sync("*.json") == ["top.json"]
@@ -1494,7 +1494,7 @@ async def test_fsspec_memory_listing_and_glob_round_trip_without_base_path(base_
 
         assert store.list_objects_sync(f"{prefix}/") == [key, nested_key]
         assert await store.list_objects_async(f"{prefix}/") == [key, nested_key]
-        assert store.list_objects_sync(f"{prefix}/", recursive=False) == [key, f"{prefix}/sub"]
+        assert store.list_objects_sync(f"{prefix}/", recursive=False) == [key]
         assert store.glob_sync(f"{prefix}/*.json") == [key]
 
         assert store.read_text_sync(key) == "alpha"
@@ -1605,3 +1605,75 @@ def test_fsspec_empty_root_marker_preserves_leading_slash_without_base_path(
     assert store.glob_sync("/srv/data/*.txt" if not base_path else "*.txt") == [expected_key]
     assert store.read_bytes_sync(listed[0]) == b"payload"
     assert stub.read_paths == ["/srv/data/a.txt"]
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize(
+    ("uri", "expected_base"),
+    [
+        ("s3://bucket/prefix", "bucket/prefix"),
+        ("s3a://bucket/prefix", "bucket/prefix"),
+        ("gs://bucket/prefix", "bucket/prefix"),
+        ("gcs://bucket/prefix", "bucket/prefix"),
+        ("az://container/path", "container/path"),
+        ("abfs://container@account.dfs.core.windows.net/path", "container@account.dfs.core.windows.net/path"),
+        ("abfss://container@account.dfs.core.windows.net/path/", "container@account.dfs.core.windows.net/path"),
+    ],
+)
+def test_fsspec_object_store_protocols_derive_base_path(
+    monkeypatch: pytest.MonkeyPatch, uri: str, expected_base: str
+) -> None:
+    """All supported object-store schemes derive base_path from netloc and path."""
+    protocol = uri.split("://", maxsplit=1)[0]
+    stub = _StubRemoteListingFS(protocol, {}, find_results=[])
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+
+    store = FSSpecBackend(uri)
+
+    assert store.base_path == expected_base
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize(
+    ("ls_entries", "expected"),
+    [
+        (
+            [
+                {"name": "bucket/file.json", "type": "file"},
+                {"name": "bucket/subdir", "type": "directory"},
+                {"name": "bucket/link.json", "type": "other"},
+            ],
+            ["file.json", "link.json"],
+        ),
+        (["bucket/file.json", "bucket/other.json"], ["file.json", "other.json"]),
+    ],
+    ids=["detail-dicts", "string-fallback"],
+)
+def test_fsspec_list_objects_non_recursive_filters_directories(
+    monkeypatch: pytest.MonkeyPatch, ls_entries: list[Any], expected: list[str]
+) -> None:
+    """list_objects_sync(recursive=False) requests detail=True, drops directories, and supports string fallbacks."""
+    seen_detail: list[bool] = []
+
+    class _DetailStubFS(_StubRemoteListingFS):
+        def ls(self, path: str, detail: bool = False, **kwargs: Any) -> Any:
+            _ = (path, kwargs)
+            seen_detail.append(detail)
+            return list(ls_entries)
+
+    stub = _DetailStubFS("s3", {}, find_results=[])
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+    store = FSSpecBackend("s3://bucket")
+
+    assert store.list_objects_sync(recursive=False) == expected
+    assert seen_detail == [True]
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("strategy", ["local", "staged"])
+def test_fsspec_close_and_publish_raises_when_stage_missing(strategy: Any) -> None:
+    """_close_and_publish_fsspec_stream raises RuntimeError instead of asserting when stage is None."""
+    from sqlspec.storage.backends.fsspec import _close_and_publish_fsspec_stream
+
+    with pytest.raises(RuntimeError, match="Missing"):
+        _close_and_publish_fsspec_stream(strategy, object(), None, object(), "dest.bin", overwrite=True)

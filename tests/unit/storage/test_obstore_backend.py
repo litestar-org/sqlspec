@@ -1811,3 +1811,39 @@ async def test_obstore_async_non_recursive_fallback_depth_and_stripping(
     ])
 
     assert await store.list_objects_async(prefix=prefix, recursive=False) == expected
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("use_file_uri", [False, True], ids=["memory", "file"])
+@pytest.mark.parametrize(
+    ("query", "expected"), [("foo", False), ("foo/", True), ("bar", True), ("", True), ("missing", False)]
+)
+def test_obstore_is_path_sync_boundary_matching(tmp_path: Path, use_file_uri: bool, query: str, expected: bool) -> None:
+    """is_path_sync appends '/' for non-empty prefixes so foo.txt and foo_bar/a.txt do not match 'foo'."""
+    uri = f"file://{tmp_path}" if use_file_uri else "memory://"
+    store = ObStoreBackend(uri)
+    store.write_text_sync("foo.txt", "file")
+    store.write_text_sync("foo_bar/a.txt", "sibling")
+    store.write_text_sync("bar/b.txt", "dir")
+
+    assert store.is_path_sync(query) is expected
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+def test_obstore_is_path_sync_empty_store_and_naive_prefix_store() -> None:
+    """is_path_sync returns False on an empty store and queries with trailing slash on naive prefix stores."""
+    store = ObStoreBackend("memory://")
+    assert store.is_path_sync("") is False
+
+    seen_prefixes: list[str] = []
+
+    class _NaivePrefixStore:
+        def list(self, prefix: str) -> Any:
+            seen_prefixes.append(prefix)
+            keys = ["foo.txt", "foo_bar/a.txt", "baz/item.txt"]
+            return iter([[{"path": k} for k in keys if k.startswith(prefix)]])
+
+    store.store = _NaivePrefixStore()
+    assert store.is_path_sync("foo") is False
+    assert store.is_path_sync("baz") is True
+    assert seen_prefixes == ["foo/", "baz/"]

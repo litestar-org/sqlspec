@@ -53,7 +53,7 @@ __all__ = ("FSSpecBackend",)
 
 _FsspecStrategy: TypeAlias = Literal["local", "commit", "block", "staged"]
 
-_OBJECT_STORE_PROTOCOLS = {"s3", "gs", "az", "gcs"}
+_OBJECT_STORE_PROTOCOLS: Final[frozenset[str]] = frozenset({"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss"})
 _FSSPEC_VALIDATED_PROTOCOLS: Final[frozenset[str]] = frozenset({"file", "memory"})
 _FSSPEC_BASIC_OPEN_OPTIONS: Final[frozenset[str]] = frozenset({
     "autocommit",
@@ -462,12 +462,17 @@ class FSSpecBackend:
                 path=resolved_prefix,
             )
         else:
-            raw_results = execute_sync_storage_operation(
-                partial(self.fs.ls, resolved_prefix, detail=False, **kwargs),
+            raw_entries = execute_sync_storage_operation(
+                partial(self.fs.ls, resolved_prefix, detail=True, **kwargs),
                 backend=self.backend_type,
                 operation="list_objects",
                 path=resolved_prefix,
             )
+            raw_results = [
+                entry["name"] if isinstance(entry, dict) else entry
+                for entry in raw_entries
+                if not isinstance(entry, dict) or entry.get("type") != "directory"
+            ]
         results = self._normalize_listed_keys(raw_results)
         log_storage_event(
             "storage.list",
@@ -1027,7 +1032,9 @@ def _close_and_publish_fsspec_stream(
 ) -> None:
     """Close and atomically publish an fsspec direct write stream."""
     if strategy == "local":
-        assert stage is not None
+        if stage is None:
+            msg = f"Missing local stage path for fsspec write stream to {destination!r}"
+            raise RuntimeError(msg)
         _close_and_publish_local_stage(Path(stage), file_obj, Path(destination), overwrite=overwrite)
         return
     if strategy == "commit":
@@ -1054,7 +1061,9 @@ def _close_and_publish_fsspec_stream(
     if strategy == "block":
         file_obj.close()
         return
-    assert stage is not None
+    if stage is None:
+        msg = f"Missing stage key for fsspec write stream to {destination!r}"
+        raise RuntimeError(msg)
     try:
         file_obj.close()
         _move_fsspec_object(fs, stage, destination, {}, False)

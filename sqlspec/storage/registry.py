@@ -18,7 +18,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.protocols import ObjectStoreProtocol
-from sqlspec.storage._paths import is_file_destination, parse_file_uri_path
+from sqlspec.storage._paths import is_file_destination, parse_file_uri_path, strip_glob_root
 from sqlspec.storage._utils import sanitize_uri_for_log
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
 from sqlspec.utils.logging import get_logger, log_with_context
@@ -670,12 +670,6 @@ class StorageRegistry:
         self._fast_alias_cache = dict(self._alias_instances)
         self._resolved_uri_cache = {}
 
-    def _evict_backend_instances(self, backend_names: set[str] | frozenset[str]) -> None:
-        """Evict cached instances constructed with any of the given backend override names."""
-        with self._lock:
-            self._evict_backend_instances_locked(backend_names)
-            self._mutation_generation += 1
-
     def _evict_backend_instances_locked(self, backend_names: set[str] | frozenset[str]) -> None:
         keys_to_remove: list[str | tuple[str, tuple[tuple[str, Any], ...]]] = []
         for key in list(self._instances):
@@ -955,7 +949,8 @@ def _is_absolute_local_path(path_str: str) -> bool:
 
 
 def _local_backend_uri(path: Path) -> str:
-    root_path = path.parent if is_file_destination(path) else path
+    stripped = strip_glob_root(path)
+    root_path = stripped if stripped != path else (path.parent if is_file_destination(path) else path)
     uri_path = root_path.as_posix()
     if root_path.drive and not uri_path.startswith("/"):
         uri_path = f"/{uri_path}"
