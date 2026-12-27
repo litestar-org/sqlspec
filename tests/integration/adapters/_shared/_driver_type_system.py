@@ -247,6 +247,7 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "events_backend",
     ),
     "cockroach_psycopg": (
+        "enable_free_threaded_pool_tuning",
         "reset_session_on_release",
         "tenant_strategy",
         "pooler_mode",
@@ -385,6 +386,7 @@ DRIVER_FEATURE_CONSUMED_KEYS.update({
         "pooler_mode",
         "direct_dsn",
         "enable_pooling",
+        "enable_free_threaded_pool_tuning",
     ),
     "pg8000": (
         "enable_pgvector",

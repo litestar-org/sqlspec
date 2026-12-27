@@ -416,6 +416,14 @@ class Pg8000Driver(SyncDriverAdapterBase):
         if not statement.returns_rows():
             return None
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                self.statement_config.parameter_config.json_serializer or to_json,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,

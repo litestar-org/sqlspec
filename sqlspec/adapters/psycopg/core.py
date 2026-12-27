@@ -1211,7 +1211,7 @@ def _coerce_parameters_with_casts(
         return tuple(coerced) if isinstance(parameters, tuple) else coerced
     if isinstance(parameters, dict) and named_parameters:
         coerced_dict: dict[str, Any] | None = None
-        for idx, name in enumerate(named_parameters, start=1):
+        for idx, name in enumerate(dict.fromkeys(named_parameters), start=1):
             cast_type = parameter_casts.get(idx)
             if cast_type is None or cast_type not in _JSON_CAST_TYPES or name not in parameters:
                 continue

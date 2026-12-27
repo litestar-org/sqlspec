@@ -94,8 +94,7 @@ def route_tenant_plan(route_handler: Any) -> RouteTenantPlan:
         with _ROUTE_PLANS_FALLBACK_LOCK:
             entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
             if entry is not None and entry[0] is route_handler:
-                if len(_ROUTE_PLANS_FALLBACK) >= _ROUTE_PLANS_FALLBACK_MAX_SIZE:
-                    _ROUTE_PLANS_FALLBACK.move_to_end(handler_id)
+                _ROUTE_PLANS_FALLBACK.move_to_end(handler_id)
                 return entry[1]
     plan = RouteTenantPlan(
         bypass=scope_value(getattr(route_handler, "opt", None), "tenant_bypass") is True

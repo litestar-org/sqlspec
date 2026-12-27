@@ -4,7 +4,7 @@ import datetime as dt
 import inspect
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pg8000.dbapi
@@ -31,6 +31,7 @@ from sqlspec.adapters.pg8000.core import (
     resolve_rowcount,
     source_uses_pyformat,
 )
+from sqlspec.adapters.pg8000.driver import Pg8000Driver
 from sqlspec.adapters.pg8000.type_converter import resolve_column_types
 from sqlspec.core import (
     SQL,
@@ -737,3 +738,34 @@ def test_pg8000_coerce_parameters_with_casts_serializes_containers(cast_type: st
 
     coerced = pg8000_core._coerce_parameters_with_casts([payload], {1: cast_type}, to_json)  # pyright: ignore[reportPrivateUsage]
     assert coerced == [expected]
+
+
+@pytest.mark.parametrize("cast_type", ["JSONB", "JSON"])
+def test_pg8000_coerce_repeated_named_placeholder_before_json_cast(cast_type: str) -> None:
+    """Repeated named placeholders before a JSON/JSONB cast keep earlier parameters unserialized."""
+    coerced = pg8000_core._coerce_parameters_with_casts(  # pyright: ignore[reportPrivateUsage]
+        {"a": [1, 2], "b": []}, {2: cast_type}, to_json, named_parameters=("a", "a", "b")
+    )
+    assert coerced == {"a": [1, 2], "b": "[]"}
+    assert type(coerced["a"]) is list
+
+
+@pytest.mark.parametrize(
+    ("sql_text", "params", "expected"),
+    [
+        ("SELECT :arg::jsonb AS v", {"arg": []}, ("[]",)),
+        ("SELECT :arg::jsonb AS v", {"arg": ()}, ("[]",)),
+        ("SELECT :a, :a, :b::jsonb AS v", {"a": 1, "b": []}, (1, 1, "[]")),
+        ("SELECT :a::jsonb, :b::jsonb", {"a": [], "b": ()}, ("[]", "[]")),
+    ],
+)
+def test_pg8000_dispatch_select_stream_serializes_inline_jsonb_cast(
+    sql_text: str, params: dict[str, Any], expected: tuple[Any, ...]
+) -> None:
+    """Pg8000Driver.dispatch_select_stream serializes inline JSONB casts at their compiled positions."""
+    driver = Pg8000Driver(connection=cast("Any", FakePg8000Connection()))
+    stmt = SQL(sql_text, params, statement_config=driver.statement_config)
+    stmt.compile()
+    stream = driver.dispatch_select_stream(stmt, 10)
+    assert stream is not None
+    assert cast("Any", stream._source)._parameters == expected  # pyright: ignore[reportPrivateUsage]

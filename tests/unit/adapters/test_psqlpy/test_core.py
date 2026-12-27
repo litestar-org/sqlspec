@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from psqlpy import exceptions as psqlpy_exceptions
+from psqlpy.extra_types import JSONB
 from sqlglot import exp, parse_one
 
 from sqlspec.adapters.psqlpy import core as psqlpy_core
@@ -19,6 +20,7 @@ from sqlspec.adapters.psqlpy.core import (
     format_execute_many_parameters,
     get_parameter_casts,
     prepare_parameters_with_casts,
+    unwrap_encoded_json_parameters,
 )
 from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
 from sqlspec.core import SQL
@@ -475,6 +477,67 @@ def test_psqlpy_json_parameter_preserves_none_and_structured_containers() -> Non
     assert type(prepared_jsonb[1]).__name__ == "JSONB"
 
 
+@pytest.mark.parametrize("decl_type", ["json", "jsonb"])
+@pytest.mark.parametrize("cast_type", ["JSON", "JSONB", ""])
+@pytest.mark.parametrize(("scalar", "expected"), [(1, "1"), (1.5, "1.5"), (True, "true"), (False, "false")])
+def test_psqlpy_declared_json_scalar_avoids_double_encoding_with_casts(
+    decl_type: str, cast_type: str, scalar: Any, expected: str
+) -> None:
+    """Declared json/jsonb scalar values encode once even with inline JSON/JSONB casts and unwrap to plain str."""
+    stmt_config = build_statement_config()
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+
+    coerced = coercer(scalar, decl_type)
+    prepared = prepare_parameters_with_casts([coerced], {1: cast_type} if cast_type else {}, stmt_config)
+    assert prepared == [expected]
+    assert type(prepared[0]) is str
+
+    plain_prepared = prepare_parameters_with_casts(["1"], {1: "JSONB"}, stmt_config)
+    assert plain_prepared == ['"1"']
+
+
+@pytest.mark.parametrize("is_many", [False, True])
+def test_psqlpy_unwraps_encoded_json_scalar_when_cast_detection_disabled(is_many: bool) -> None:
+    """Encoded JSON scalar markers unwrap to plain str even when cast detection is disabled or absent."""
+    stmt_config = build_statement_config()
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+    coerced = coercer(True, "jsonb")
+    driver = PsqlpyDriver(
+        connection=cast("Any", SimpleNamespace()),
+        statement_config=stmt_config,
+        driver_features={"enable_cast_detection": False},
+    )
+    stmt = SQL("SELECT $1", statement_config=stmt_config)
+    payload: Any = [[coerced]] if is_many else [coerced]
+    prepared = driver.prepare_driver_parameters(payload, stmt_config, is_many=is_many, prepared_statement=stmt)
+    bound = prepared[0][0] if is_many else prepared[0]
+    assert bound == "true"
+    assert type(bound) is str
+
+    plain = ["keep", 1]
+    assert unwrap_encoded_json_parameters(plain) is plain
+    unwrapped_many = unwrap_encoded_json_parameters([(coerced,)], is_many=True)
+    assert unwrapped_many == [("true",)]
+    assert type(unwrapped_many[0][0]) is str
+
+
+@pytest.mark.parametrize("decl_type", ["json", "jsonb"])
+@pytest.mark.parametrize("payload", [{"price": Decimal("1.50")}, [Decimal("2.50")], (Decimal("2.50"),)])
+def test_psqlpy_declared_json_normalizes_decimal_containers(decl_type: str, payload: Any) -> None:
+    """Declared json/jsonb coercer normalizes Decimal values in dicts, lists, and tuples before JSONB wrapping."""
+    stmt_config = build_statement_config()
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+
+    coerced = coercer(payload, decl_type)
+    if decl_type == "jsonb":
+        assert isinstance(coerced, JSONB)
+    else:
+        assert isinstance(coerced, (dict, list))
+
+
 @pytest.mark.parametrize(
     ("exc_factory", "expected_cls"),
     [
@@ -512,7 +575,7 @@ def test_psqlpy_maps_type_error_to_data_error() -> None:
         ("jsonb", [], "JSONB"),
         ("jsonb", (), "JSONB"),
         ("jsonb", {"a": 1}, "JSONB"),
-        ("jsonb", 1, "str"),
+        ("jsonb", 1, "_EncodedJsonStr"),
         ("json", (), "list"),
         ("json", [], "list"),
         ("json", {"a": 1}, "dict"),

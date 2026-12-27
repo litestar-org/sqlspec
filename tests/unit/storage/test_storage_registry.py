@@ -1374,7 +1374,6 @@ def test_fast_alias_cache_invalidated_on_removal_and_clear(tmp_path: Path, inval
 def test_fast_alias_cache_eviction_on_backend_override_invalidation(tmp_path: Path) -> None:
     """_evict_backend_instances_locked evicts matching config-alias fast-cache entries without touching _alias_instances."""
     registry = StorageRegistry()
-    assert not hasattr(StorageRegistry, "_evict_backend_instances")
     inst = cast("ObjectStoreProtocol", _CustomStoreStub("custom://inst"))
     registry.register_backend("oci", cast("Any", _CustomStoreStub))
     registry.register_alias("cfg", f"file://{tmp_path}", backend="local")

@@ -1295,10 +1295,27 @@ def test_dynamic_sqlcommenter_skips_expression_copy_on_hits() -> None:
     assert copy_calls == 0
 
 
-def test_parameter_casts_assigns_distinct_positions_for_multiple_qmark() -> None:
-    """Multiple anonymous '?' placeholders advance positions instead of collapsing onto index 1."""
-    expression = sqlglot.parse_one("SELECT ?, CAST(? AS INT)")
-    assert SQLProcessor._parameter_casts(expression) == {2: "INT"}
+@pytest.mark.parametrize(
+    ("sql_text", "dialect", "expected"),
+    [
+        ("SELECT ?, CAST(? AS INT)", None, {2: "INT"}),
+        ("SELECT ?::jsonb, ?::jsonb", None, {1: "JSONB", 2: "JSONB"}),
+        ("SELECT %s, %s::jsonb", "postgres", {2: "JSONB"}),
+        ("SELECT %s, %s, %s::jsonb", "postgres", {3: "JSONB"}),
+        ("SELECT %s::jsonb, %s::jsonb", "postgres", {1: "JSONB", 2: "JSONB"}),
+        ("SELECT ?, ?::jsonb", "postgres", {2: "JSONB"}),
+        ("SELECT COALESCE(?, 1), CAST(? AS INT)", None, {2: "INT"}),
+        ("SELECT %(a)s, %(a)s, %(b)s::jsonb", "postgres", {2: "JSONB"}),
+    ],
+)
+def test_parameter_casts_assigns_distinct_positions_for_multiple_qmark(
+    sql_text: str, dialect: str | None, expected: dict[int, str]
+) -> None:
+    """Anonymous placeholders advance once per AST node without colliding or double-counting."""
+    expression = sqlglot.parse_one(sql_text, read=dialect)
+    assert SQLProcessor._parameter_casts(expression) == expected
+    _, inspected = compiler_module._inspect_operation_profile(expression, "SELECT", dialect, collect_casts=True)
+    assert inspected == expected
 
 
 def test_expression_override_skips_reparse_on_placeholder_conversion(

@@ -780,28 +780,27 @@ class SQLProcessor:
         if param_fingerprint is None:
             param_fingerprint = self._parameter_fingerprint(parameters, is_many)
 
-        last = self._last_mru
-        if expression is None:
-            if last is not None:
-                last_key = last[0]
-                if (
-                    len(last_key) == _BASE_CACHE_KEY_LEN
-                    and last_key[0] == sql
-                    and last_key[1] == param_fingerprint
-                    and last_key[2] == is_many
-                ):
-                    with self._cache_lock:
-                        self._cache_hits += 1
-                    return last[1], True, param_fingerprint
-            cache_key: tuple[Any, ...] = (sql, param_fingerprint, is_many)
-        else:
-            cache_key = (sql, param_fingerprint, is_many, hash(expression))
-            if last is not None and last[0] == cache_key:
-                with self._cache_lock:
-                    self._cache_hits += 1
-                return last[1], True, param_fingerprint
+        cache_key: tuple[Any, ...] | None = (
+            None if expression is None else (sql, param_fingerprint, is_many, hash(expression))
+        )
 
         with self._cache_lock:
+            last = self._last_mru
+            if cache_key is None:
+                if last is not None:
+                    last_key = last[0]
+                    if (
+                        len(last_key) == _BASE_CACHE_KEY_LEN
+                        and last_key[0] == sql
+                        and last_key[1] == param_fingerprint
+                        and last_key[2] == is_many
+                    ):
+                        self._cache_hits += 1
+                        return last[1], True, param_fingerprint
+                cache_key = (sql, param_fingerprint, is_many)
+            elif last is not None and last[0] == cache_key:
+                self._cache_hits += 1
+                return last[1], True, param_fingerprint
             cached_result = self._cache.get(cache_key)
             if cached_result is not None:
                 self._cache_hits += 1
@@ -1608,7 +1607,7 @@ class SQLProcessor:
         placeholder_positions: dict[str, int] = {}
         placeholder_counter = [0]
 
-        for node in expression.walk():
+        for node in expression.walk(bfs=False):
             if isinstance(node, exp.Placeholder):
                 _placeholder_position(node, placeholder_positions, placeholder_counter)
             if isinstance(node, exp.Cast):
@@ -2010,10 +2009,7 @@ def _placeholder_position(
 ) -> "int | None":
     value = placeholder.args.get("this")
     if value is None:
-        if not placeholder.args:
-            placeholder_counter[0] += 1
-            return placeholder_counter[0]
-        placeholder_key = placeholder.sql(copy=False)
+        placeholder_key = f"\x00{id(placeholder)}"
     else:
         name_expr = placeholder.name
         placeholder_key = str(name_expr) if name_expr else str(value)

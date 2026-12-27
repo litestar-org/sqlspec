@@ -1771,6 +1771,7 @@ def test_cockroach_psycopg_replica_and_conninfo_override_clear_inherited_endpoin
         (False, 16, {}, {}, None, 3),
         (True, 8, {}, {}, 16, 4),
         (True, 32, {}, {}, 32, 8),
+        (True, 8, {"min_size": None}, {}, 16, 4),
         (True, 16, {"max_size": 7, "num_workers": 2}, {}, 7, 2),
         (True, 16, {}, {"enable_free_threaded_pool_tuning": False}, None, 3),
     ],

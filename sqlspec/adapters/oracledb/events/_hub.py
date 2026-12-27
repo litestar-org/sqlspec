@@ -45,7 +45,9 @@ class OracleSyncAQHub:
         "_session_driver",
         "_shutdown_active",
         "_shutdown_generation",
+        "_shutdown_waiters",
         "_shutting_down",
+        "_state_lock",
         "_visibility",
         "_wait_ceiling",
     )
@@ -67,11 +69,13 @@ class OracleSyncAQHub:
         self._wait_ceiling = wait_ceiling
         self._backend_name = backend_name
         self._lock = _Lock()
+        self._state_lock = _Lock()
         self._queues: dict[str, Any] = {}
         self._session_cm: Any | None = None
         self._session_driver: Any | None = None
         self._shutdown_active = False
         self._shutdown_generation = 0
+        self._shutdown_waiters = 0
         self._shutting_down = False
         self._pool_destroying_registered = False
 
@@ -134,16 +138,20 @@ class OracleSyncAQHub:
         return payload
 
     def shutdown(self) -> None:
-        self._shutting_down = True
+        with self._state_lock:
+            self._shutdown_waiters += 1
+            self._shutting_down = True
         is_owner = False
         session_cm: Any | None = None
         try:
             with self._lock:
-                if not self._shutdown_active:
-                    self._shutdown_active = True
-                    self._shutdown_generation += 1
-                    self._shutting_down = True
-                    is_owner = True
+                with self._state_lock:
+                    if not self._shutdown_active:
+                        self._shutdown_active = True
+                        self._shutdown_generation += 1
+                        self._shutting_down = True
+                        is_owner = True
+                if is_owner:
                     session_cm = self._session_cm
                     self._queues.clear()
                     self._session_cm = None
@@ -152,9 +160,11 @@ class OracleSyncAQHub:
                 with contextlib.suppress(Exception):
                     session_cm.__exit__(None, None, None)
         finally:
-            if is_owner:
-                with self._lock:
+            with self._state_lock:
+                self._shutdown_waiters -= 1
+                if is_owner:
                     self._shutdown_active = False
+                if not self._shutdown_active and self._shutdown_waiters == 0:
                     self._shutting_down = False
 
     def _ensure_handle_locked(self, channel: str) -> Any:

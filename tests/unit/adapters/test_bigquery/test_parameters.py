@@ -1,15 +1,18 @@
 """Unit tests for BigQuery parameter handling utilities."""
 
 from enum import Enum
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from google.cloud import bigquery
 
 from sqlspec.adapters.bigquery import BigQueryConfig
-from sqlspec.adapters.bigquery.core import create_parameters, default_statement_config
+from sqlspec.adapters.bigquery.core import build_statement_config, create_parameters, default_statement_config
+from sqlspec.adapters.bigquery.driver import BigQueryDriver
 from sqlspec.core import SQL, TypedParameter
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.loader import SQLFileLoader
 
 
 def test_create_parameters_requires_named_parameters() -> None:
@@ -139,21 +142,21 @@ def test_bigquery_declared_json_coercer_routes_to_json_parameter(
     tmp_path: Any, decl_type: str, value: Any, expected: Any
 ) -> None:
     """BigQuery declared json/jsonb params tag values as JSON and preserve TypedParameter through compilation."""
-    from sqlspec.adapters.bigquery.core import build_statement_config
-    from sqlspec.loader import SQLFileLoader
-
     sql_file = tmp_path / "bq_json.sql"
     sql_file.write_text(f"-- name: get_val\n-- dialect: bigquery\n-- param: arg {decl_type}\nSELECT @arg AS v\n")
     loader = SQLFileLoader()
     loader.load_sql(sql_file)
 
     stmt_config = build_statement_config()
-    coercer = stmt_config.parameter_config.declared_json_coercer
-    assert coercer is not None
-    tagged = coercer(value, decl_type)
-    assert type(tagged) is TypedParameter
-    assert tagged.semantic_name == "JSON"
+    driver = BigQueryDriver(connection=cast("Any", SimpleNamespace()), statement_config=stmt_config)
+    statement = loader.get_sql("get_val")
+    prepared = driver.prepare_statement(statement, ({"arg": value},), statement_config=stmt_config)
+    _, compiled_params = prepared.compile()
 
-    bq_param = cast("Any", create_parameters({"arg": tagged})[0])
+    assert isinstance(compiled_params, dict)
+    assert type(compiled_params["arg"]) is TypedParameter
+    assert compiled_params["arg"].semantic_name == "JSON"
+
+    bq_param = cast("Any", create_parameters(compiled_params)[0])
     assert bq_param.type_ == "JSON"
     assert bq_param.value == expected

@@ -78,6 +78,42 @@ class _PsqlpyHubCallback:
         self._dispatch(self._channel, payload)
 
 
+class _PendingProbe:
+    """Snapshot of an in-flight psqlpy ready probe captured under the hub lock."""
+
+    __slots__ = (
+        "callback",
+        "consumer_queue",
+        "consumer_task",
+        "listener",
+        "listener_config",
+        "pending_event",
+        "ready_event",
+        "ready_payload",
+    )
+
+    def __init__(
+        self,
+        *,
+        listener: Any,
+        listener_config: "PsqlpyConfig",
+        callback: _PsqlpyHubCallback,
+        ready_payload: str,
+        ready_event: asyncio.Event,
+        pending_event: asyncio.Event,
+        consumer_task: "asyncio.Task[Any] | None",
+        consumer_queue: "asyncio.Queue[str] | None",
+    ) -> None:
+        self.listener = listener
+        self.listener_config = listener_config
+        self.callback = callback
+        self.ready_payload = ready_payload
+        self.ready_event = ready_event
+        self.pending_event = pending_event
+        self.consumer_task = consumer_task
+        self.consumer_queue = consumer_queue
+
+
 class PsqlpyListenerHub:
     """Per-channel persistent listener for psqlpy event backends."""
 
@@ -90,6 +126,7 @@ class PsqlpyListenerHub:
         "_listener_queue_capacity",
         "_listener_started",
         "_lock",
+        "_pending_ready",
         "_pool_destroying_registered",
         "_queues",
         "_ready_events",
@@ -105,13 +142,15 @@ class PsqlpyListenerHub:
         self._queues: dict[str, WeakKeyDictionary[asyncio.Task[Any], asyncio.Queue[str]]] = {}
         self._callbacks: dict[str, _PsqlpyHubCallback] = {}
         self._ready_events: dict[str, dict[str, asyncio.Event]] = {}
+        self._pending_ready: dict[str, asyncio.Event] = {}
         self._listener: Any | None = None
         self._listener_started = False
         self._shutting_down = False
         self._pool_destroying_registered = False
 
     async def subscribe(self, channel: str) -> None:
-        pending_probe: tuple[Any, _PsqlpyHubCallback, str, asyncio.Event] | None = None
+        pending_probe: _PendingProbe | None = None
+        pending_ready: asyncio.Event | None = None
         async with self._lock:
             if self._shutting_down:
                 msg = "PsqlpyListenerHub is shutting down"
@@ -121,10 +160,14 @@ class PsqlpyListenerHub:
             if channel in self._queues:
                 if task is not None:
                     self._get_consumer_queue(channel, task=task)
-                return
-            _queue, pending_probe = await self._subscribe_locked(channel, consumer_task=task)
+                pending_ready = self._pending_ready.get(channel)
+            else:
+                _queue, pending_probe = await self._subscribe_locked(channel, consumer_task=task)
         if pending_probe is not None:
             await self._await_ready_probe(channel, pending_probe, timeout=_READY_TIMEOUT)
+            return
+        if pending_ready is not None:
+            await self._wait_for_pending_ready(channel, pending_ready, timeout=_READY_TIMEOUT)
 
     async def unsubscribe(self, channel: str) -> None:
         async with self._lock:
@@ -143,16 +186,21 @@ class PsqlpyListenerHub:
         if task is None:  # pragma: no cover
             msg = "PsqlpyListenerHub.dequeue requires an active asyncio task"
             raise RuntimeError(msg)
-        pending_probe: tuple[Any, _PsqlpyHubCallback, str, asyncio.Event] | None = None
+        pending_probe: _PendingProbe | None = None
+        pending_ready: asyncio.Event | None = None
         async with self._lock:
             await self._ensure_listener_locked()
             if channel not in self._queues:
                 queue, pending_probe = await self._subscribe_locked(channel, consumer_task=task)
             else:
                 queue = self._get_consumer_queue(channel, task=task)
+                pending_ready = self._pending_ready.get(channel)
         if pending_probe is not None:
             await self._await_ready_probe(channel, pending_probe, timeout=poll_interval)
-        if queue is None:
+        elif pending_ready is not None:
+            await self._wait_for_pending_ready(channel, pending_ready, timeout=poll_interval)
+        queues = self._queues.get(channel)
+        if self._shutting_down or queue is None or queues is None or queues.get(task) is not queue:
             return None
         try:
             payload = await asyncio.wait_for(queue.get(), timeout=poll_interval)
@@ -170,9 +218,15 @@ class PsqlpyListenerHub:
             listener = self._listener
             channels = list(self._queues.keys())
             was_started = self._listener_started
+            for payloads in self._ready_events.values():
+                for event in payloads.values():
+                    event.set()
+            for pending_event in self._pending_ready.values():
+                pending_event.set()
             self._queues.clear()
             self._callbacks.clear()
             self._ready_events.clear()
+            self._pending_ready.clear()
             self._record_queue_depth()
             self._listener = None
             self._listener_started = False
@@ -218,12 +272,13 @@ class PsqlpyListenerHub:
 
     async def _subscribe_locked(
         self, channel: str, *, consumer_task: "asyncio.Task[Any] | None" = None
-    ) -> "tuple[asyncio.Queue[str] | None, tuple[Any, _PsqlpyHubCallback, str, asyncio.Event]]":
+    ) -> "tuple[asyncio.Queue[str] | None, _PendingProbe]":
         if self._shutting_down:
             msg = "PsqlpyListenerHub is shutting down"
             raise RuntimeError(msg)
         normalize_event_channel_name(channel)
         listener = await self._ensure_listener_locked()
+        listener_config = self._resolve_listener_config()
         callback = _PsqlpyHubCallback(channel, self._dispatch)
         queues: WeakKeyDictionary[asyncio.Task[Any], asyncio.Queue[str]] = WeakKeyDictionary()
         consumer_queue: asyncio.Queue[str] | None = None
@@ -232,9 +287,11 @@ class PsqlpyListenerHub:
             queues[consumer_task] = consumer_queue
         ready_payload = f"{_READY_PAYLOAD_PREFIX}{uuid4().hex}"
         ready_event = asyncio.Event()
+        pending_event = asyncio.Event()
         self._queues[channel] = queues
         self._callbacks[channel] = callback
         self._ready_events.setdefault(channel, {})[ready_payload] = ready_event
+        self._pending_ready[channel] = pending_event
         subscribe_error: BaseException | None = None
         try:
             await listener.add_callback(channel=channel, callback=callback.__call__)
@@ -246,27 +303,62 @@ class PsqlpyListenerHub:
             subscribe_error = exc
         if subscribe_error is not None:
             self._pop_ready_event(channel, ready_payload)
+            if self._pending_ready.get(channel) is pending_event:
+                self._pending_ready.pop(channel, None)
+            pending_event.set()
             self._queues.pop(channel, None)
             self._callbacks.pop(channel, None)
             with contextlib.suppress(Exception):
                 await listener.clear_channel_callbacks(channel=channel)
             raise subscribe_error
-        return consumer_queue, (listener, callback, ready_payload, ready_event)
+        return consumer_queue, _PendingProbe(
+            listener=listener,
+            listener_config=listener_config,
+            callback=callback,
+            ready_payload=ready_payload,
+            ready_event=ready_event,
+            pending_event=pending_event,
+            consumer_task=consumer_task,
+            consumer_queue=consumer_queue,
+        )
 
-    async def _await_ready_probe(
-        self, channel: str, pending_probe: "tuple[Any, _PsqlpyHubCallback, str, asyncio.Event]", *, timeout: float
-    ) -> None:
-        listener, callback, ready_payload, ready_event = pending_probe
+    async def _await_ready_probe(self, channel: str, pending_probe: _PendingProbe, *, timeout: float) -> None:
         try:
-            await self._wait_until_ready(channel, payload=ready_payload, ready=ready_event, timeout=timeout)
+            await self._wait_until_ready(
+                channel,
+                listener_config=pending_probe.listener_config,
+                callback=pending_probe.callback,
+                payload=pending_probe.ready_payload,
+                ready=pending_probe.ready_event,
+                timeout=timeout,
+            )
         except BaseException:
             async with self._lock:
-                if self._callbacks.get(channel) is callback:
-                    self._queues.pop(channel, None)
-                    self._callbacks.pop(channel, None)
-                    with contextlib.suppress(Exception):
-                        await listener.clear_channel_callbacks(channel=channel)
+                if self._callbacks.get(channel) is pending_probe.callback:
+                    queues = self._queues.get(channel)
+                    if (
+                        queues is not None
+                        and pending_probe.consumer_task is not None
+                        and pending_probe.consumer_queue is not None
+                        and queues.get(pending_probe.consumer_task) is pending_probe.consumer_queue
+                    ):
+                        queues.pop(pending_probe.consumer_task, None)
+                    if not queues:
+                        self._queues.pop(channel, None)
+                        self._callbacks.pop(channel, None)
+                        with contextlib.suppress(Exception):
+                            await pending_probe.listener.clear_channel_callbacks(channel=channel)
             raise
+        finally:
+            if self._pending_ready.get(channel) is pending_probe.pending_event:
+                self._pending_ready.pop(channel, None)
+            pending_probe.pending_event.set()
+
+    async def _wait_for_pending_ready(self, channel: str, pending_ready: asyncio.Event, *, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(pending_ready.wait(), timeout=timeout)
+        except TimeoutError:
+            logger.warning("psqlpy listener ready probe timed out for channel %s", channel)
 
     def _resolve_listener_config(self) -> "PsqlpyConfig":
         if self._listener_config is None:
@@ -323,18 +415,31 @@ class PsqlpyListenerHub:
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> "Any":
         return self.shutdown()
 
-    async def _wait_until_ready(self, channel: str, *, payload: str, ready: asyncio.Event, timeout: float) -> None:
+    async def _wait_until_ready(
+        self,
+        channel: str,
+        *,
+        listener_config: "PsqlpyConfig",
+        callback: _PsqlpyHubCallback,
+        payload: str,
+        ready: asyncio.Event,
+        timeout: float,
+    ) -> None:
         try:
-            listener_config = self._resolve_listener_config()
+            if self._shutting_down or self._callbacks.get(channel) is not callback:
+                return
             probe_session = listener_config.provide_session()
             driver = await probe_session.__aenter__()
             probe_error: BaseException | None = None
             try:
-                await driver.execute_script(SQL("SELECT pg_notify($1, $2)", channel, payload))
-                await driver.commit()
+                if not self._shutting_down and self._callbacks.get(channel) is callback:
+                    await driver.execute_script(SQL("SELECT pg_notify($1, $2)", channel, payload))
+                    await driver.commit()
             except BaseException as caught:
                 probe_error = caught
             await exit_async_context(probe_session, probe_error)
+            if self._shutting_down or self._callbacks.get(channel) is not callback:
+                return
             await asyncio.wait_for(ready.wait(), timeout=timeout)
         except TimeoutError:
             logger.warning("psqlpy listener ready probe timed out for channel %s", channel)

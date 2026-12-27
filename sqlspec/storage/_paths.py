@@ -108,7 +108,7 @@ def strip_glob_root(path: Path) -> Path:
     for index, part in enumerate(parts):
         if _GLOB_MAGIC.search(part):
             if index == 0:
-                return path.parents[0]
+                return path.parents[-1] if path.parents else path
             return path.parents[len(parts) - index - 1]
     return path
 

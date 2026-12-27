@@ -9,11 +9,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import psycopg
 import pytest
+from psycopg.types.json import Json, Jsonb
 
 from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
-from sqlspec.adapters.psycopg.driver import PsycopgAsyncDriver, PsycopgSyncDriver
+from sqlspec.adapters.psycopg.driver import (
+    PsycopgAsyncDriver,
+    PsycopgSyncDriver,
+    _psycopg_prepare_pipeline_operations,  # pyright: ignore[reportPrivateUsage]
+)
 from sqlspec.core import SQL
+from sqlspec.core.cache import clear_all_caches
+from sqlspec.core.stack import StatementStack
 from sqlspec.exceptions import SerializationConflictError, SQLSpecError, UniqueViolationError
+from sqlspec.typing import Empty
 
 if TYPE_CHECKING:
     from sqlspec.adapters.psycopg._typing import PsycopgAsyncConnection, PsycopgSyncConnection
@@ -965,3 +973,130 @@ async def test_execute_many_forwards_declared_jsonb_parameters(is_async: bool, p
         if inspect.isawaitable(invalid):
             await invalid
     cursor.executemany.assert_not_called()
+
+
+@pytest.mark.parametrize(("cast_type", "wrapper_cls_name"), [("jsonb", "Jsonb"), ("json", "Json")])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_repeated_named_placeholder_before_json_cast_preserves_earlier_param(
+    cast_type: str, wrapper_cls_name: str, is_async: bool
+) -> None:
+    """Repeated %(a)s placeholders before %(b)s::json/jsonb leave a unwrapped and wrap b."""
+    wrapper_cls: Any = Jsonb if wrapper_cls_name == "Jsonb" else Json
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [
+        SimpleNamespace(name="first", type_code=25),
+        SimpleNamespace(name="second", type_code=25),
+        SimpleNamespace(name="payload", type_code=3802 if cast_type == "jsonb" else 114),
+    ]
+    if is_async:
+        cursor.execute = AsyncMock()
+        cursor.fetchall = AsyncMock(return_value=[([1, 2], [1, 2], [])])
+        driver: Any = PsycopgAsyncDriver(connection=connection)
+    else:
+        cursor.execute = MagicMock()
+        cursor.fetchall = MagicMock(return_value=[([1, 2], [1, 2], [])])
+        driver = PsycopgSyncDriver(connection=connection)
+    connection.cursor.return_value = cursor
+
+    sql_text = f"SELECT %(a)s, %(a)s, %(b)s::{cast_type}"
+    stmt = SQL(sql_text, {"a": [1, 2], "b": []}, statement_config=driver.statement_config)
+    stmt.compile()
+    result = driver.dispatch_execute(cursor, stmt)
+    if inspect.isawaitable(result):
+        await result
+
+    bound = cursor.execute.call_args.args[1]
+    assert bound["a"] == [1, 2]
+    assert type(bound["a"]) is list
+    assert isinstance(bound["b"], wrapper_cls)
+    assert bound["b"].obj == []
+
+
+@pytest.mark.parametrize("payload", [[], ()])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_dispatch_select_stream_wraps_inline_jsonb_cast(payload: Any, is_async: bool) -> None:
+    """dispatch_select_stream wraps inline :arg::jsonb empty list and tuple parameters in Jsonb."""
+    driver: Any = PsycopgAsyncDriver(connection=MagicMock()) if is_async else PsycopgSyncDriver(connection=MagicMock())
+    stmt = SQL("SELECT :arg::jsonb AS v", {"arg": payload}, statement_config=driver.statement_config)
+    stmt.compile()
+    stream = driver.dispatch_select_stream(stmt, 10)
+    assert stream is not None
+    bound = stream._source._parameters[0]  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(bound, Jsonb)
+    assert bound.obj == payload
+
+
+@pytest.mark.parametrize("payload", [[], ()])
+def test_pipeline_prepare_operations_wraps_inline_jsonb_cast_cold_and_warm(payload: Any) -> None:
+    """_psycopg_prepare_pipeline_operations wraps :arg::jsonb on cold compile and warm statement cache hits."""
+    clear_all_caches()
+    driver = PsycopgSyncDriver(connection=MagicMock())
+    driver.statement_config = driver.statement_config.replace(enable_caching=True)
+
+    stack = StatementStack().push_execute(
+        "SELECT %(a)s, %(a)s, %(b)s::jsonb AS v_pipeline_b, %(c)s::json AS v_pipeline_c",
+        {"a": [1, 2], "b": payload, "c": payload},
+    )
+
+    cold_ops = _psycopg_prepare_pipeline_operations(driver, stack)
+    assert cold_ops is not None
+    cold_params = cast("dict[str, Any]", cold_ops[0].parameters)
+    assert cold_params["a"] == [1, 2]
+    assert type(cold_params["a"]) is list
+    assert isinstance(cold_params["b"], Jsonb)
+    assert cold_params["b"].obj == payload
+    assert isinstance(cold_params["c"], Json)
+    assert cold_params["c"].obj == payload
+
+    warm_ops = _psycopg_prepare_pipeline_operations(driver, stack)
+    assert warm_ops is not None
+    warm_params = cast("dict[str, Any]", warm_ops[0].parameters)
+    assert warm_params["a"] == [1, 2]
+    assert type(warm_params["a"]) is list
+    assert isinstance(warm_params["b"], Jsonb)
+    assert warm_params["b"].obj == payload
+    assert isinstance(warm_params["c"], Json)
+    assert warm_params["c"].obj == payload
+
+    fresh_sql = SQL(
+        "SELECT %(a)s, %(a)s, %(b)s::jsonb AS v_pipeline_b, %(c)s::json AS v_pipeline_c",
+        {"a": [1, 2], "b": payload, "c": payload},
+        statement_config=driver.statement_config,
+    )
+    stmt_cache_ops = _psycopg_prepare_pipeline_operations(driver, StatementStack().push_execute(fresh_sql))
+    assert stmt_cache_ops is not None
+    assert stmt_cache_ops[0].statement.get_processed_state() is Empty
+    stmt_cache_params = cast("dict[str, Any]", stmt_cache_ops[0].parameters)
+    assert stmt_cache_params["a"] == [1, 2]
+    assert type(stmt_cache_params["a"]) is list
+    assert isinstance(stmt_cache_params["b"], Jsonb)
+    assert stmt_cache_params["b"].obj == payload
+    assert isinstance(stmt_cache_params["c"], Json)
+    assert stmt_cache_params["c"].obj == payload
+
+    clear_all_caches()
+
+
+@pytest.mark.parametrize("payload", [[], ()])
+def test_pipeline_prepare_operations_wraps_colon_jsonb_cast_cold_and_warm(payload: Any) -> None:
+    """_psycopg_prepare_pipeline_operations wraps inline :arg::jsonb on cold and warm cache hits."""
+    clear_all_caches()
+    driver = PsycopgSyncDriver(connection=MagicMock())
+    driver.statement_config = driver.statement_config.replace(enable_caching=True)
+
+    stack = StatementStack().push_execute("SELECT :arg::jsonb AS v_pipeline_inline", {"arg": payload})
+
+    cold_ops = _psycopg_prepare_pipeline_operations(driver, stack)
+    assert cold_ops is not None
+    cold_bound = cast("tuple[Any, ...]", cold_ops[0].parameters)[0]
+    assert isinstance(cold_bound, Jsonb)
+    assert cold_bound.obj == payload
+
+    warm_ops = _psycopg_prepare_pipeline_operations(driver, stack)
+    assert warm_ops is not None
+    warm_bound = cast("tuple[Any, ...]", warm_ops[0].parameters)[0]
+    assert isinstance(warm_bound, Jsonb)
+    assert warm_bound.obj == payload
+
+    clear_all_caches()

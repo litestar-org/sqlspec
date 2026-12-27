@@ -5,7 +5,14 @@ from typing import Any
 import pytest
 
 from sqlspec.adapters.adbc import AdbcConfig
+from sqlspec.adapters.adbc.core import (
+    apply_driver_features,
+    get_statement_config,
+    prepare_parameters_with_casts,
+    prepare_postgres_parameters,
+)
 from sqlspec.adapters.adbc.type_converter import ADBCOutputConverter
+from sqlspec.core import SQL
 from sqlspec.utils.serializers import to_json
 
 
@@ -177,3 +184,43 @@ def test_adbc_declared_json_coercer_serializes_and_pickles(value: Any) -> None:
     restored = pickle.loads(pickle.dumps(coercer))
     assert restored == coercer
     assert hash(restored) == hash(coercer)
+
+
+@pytest.mark.parametrize("cast_type", ["JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"])
+@pytest.mark.parametrize("payload", [[{"a": 1}], ({"a": 1},)])
+def test_adbc_prepare_postgres_parameters_avoids_double_encoding_json_sequences(cast_type: str, payload: Any) -> None:
+    """prepare_postgres_parameters skips convert_sequence for JSON/JSONB cast positions and preserves single encoding."""
+    stmt_config, _ = apply_driver_features(get_statement_config("postgres"), {})
+    direct = prepare_postgres_parameters(
+        [payload], {1: cast_type}, stmt_config, dialect="postgres", json_serializer=to_json
+    )
+    assert direct == ['[{"a":1}]']
+
+    sql_stmt = SQL(f"SELECT $1::{cast_type.removeprefix('TYPE.').lower()}", [payload], statement_config=stmt_config)
+    _, compiled_params = sql_stmt.compile()
+    state = sql_stmt.get_processed_state()
+    prepared = prepare_postgres_parameters(
+        compiled_params, state.parameter_casts, stmt_config, dialect="postgres", json_serializer=to_json
+    )
+    assert prepared == ['[{"a":1}]']
+
+
+@pytest.mark.parametrize(
+    ("cast_type", "payload", "expected"),
+    [("JSONB[]", [{"a": 1}], [['{"a":1}']]), ("TEXT[]", ("a", None, "b"), [["a", None, "b"]])],
+)
+def test_adbc_prepare_postgres_parameters_converts_non_json_array_sequences(
+    cast_type: str, payload: Any, expected: Any
+) -> None:
+    """Non-JSON array cast positions still pass sequences through convert_sequence."""
+    stmt_config, _ = apply_driver_features(get_statement_config("postgres"), {})
+    assert (
+        prepare_postgres_parameters([payload], {1: cast_type}, stmt_config, dialect="postgres", json_serializer=to_json)
+        == expected
+    )
+    assert (
+        prepare_parameters_with_casts(
+            [payload], {1: cast_type}, stmt_config, dialect="postgres", json_serializer=to_json
+        )
+        == expected
+    )

@@ -187,8 +187,8 @@ def test_glob_to_regex_character_classes(pattern: str, candidate: str, matches: 
     [
         ("a/**/b.parquet", ["a/b.parquet", "a/x/b.parquet"]),
         ("**/b.parquet", ["a/b.parquet", "a/x/b.parquet", "b.parquet", "other/a/b.parquet"]),
-        ("**", []),
-        ("a/**", []),
+        ("**", ["a/b.parquet", "a/x/b.parquet", "b.parquet", "other/a/b.parquet"]),
+        ("a/**", ["a/b.parquet", "a/x/b.parquet"]),
     ],
 )
 def test_local_store_glob_does_not_expand_nested_double_star_to_siblings(
@@ -211,6 +211,9 @@ def test_local_store_glob_does_not_expand_nested_double_star_to_siblings(
         ("/tmp/dir/sub*/file", True, "/tmp/dir"),
         ("/tmp/dir/file?", True, "/tmp/dir"),
         ("/tmp/dir/a[0-9]/x", True, "/tmp/dir"),
+        ("*", True, "."),
+        ("sub*/file", True, "."),
+        ("a*/b/c", True, "."),
         ("/tmp/dir/file.parquet", False, "/tmp/dir/file.parquet"),
         ("/tmp/dir", False, "/tmp/dir"),
     ],

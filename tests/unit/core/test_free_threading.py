@@ -691,6 +691,54 @@ def test_concurrent_cache_config_and_default_serializer() -> None:
         json_module._default_serializer = previous_serializer
 
 
+def test_concurrent_global_cache_access_and_reconfiguration() -> None:
+    """8 threads reading global caches during update_cache_config and set_cache_instances never receive None."""
+    from sqlspec.core.cache import (
+        CacheConfig,
+        LRUCache,
+        NamespacedCache,
+        clear_all_caches,
+        get_cache,
+        get_cache_config,
+        get_cache_instances,
+        get_cache_statistics,
+        get_default_cache,
+        reset_stats_only,
+        set_cache_instances,
+        update_cache_config,
+    )
+
+    previous_config = get_cache_config()
+    previous_default, previous_namespaced = get_cache_instances()
+    try:
+        set_cache_instances(None, None)
+
+        def worker(worker_id: int) -> int:
+            for idx in range(30):
+                default_cache = get_default_cache()
+                namespaced_cache = get_cache()
+                assert isinstance(default_cache, LRUCache)
+                assert isinstance(namespaced_cache, NamespacedCache)
+                if (worker_id + idx) % 6 == 0:
+                    update_cache_config(CacheConfig(sql_cache_size=16 + worker_id))
+                elif (worker_id + idx) % 6 == 1:
+                    set_cache_instances(None, None)
+                elif (worker_id + idx) % 6 == 2:
+                    clear_all_caches()
+                elif (worker_id + idx) % 6 == 3:
+                    reset_stats_only()
+                elif (worker_id + idx) % 6 == 4:
+                    stats = get_cache_statistics()
+                    assert "default" in stats
+                    assert "namespaced" in stats
+            return 30
+
+        assert _run_with_barrier(worker) == [30] * _WORKERS
+    finally:
+        update_cache_config(previous_config)
+        set_cache_instances(previous_default, previous_namespaced)
+
+
 def test_free_threaded_python_gil_disabled_subprocess_probe() -> None:
     """Verify SQLSpec runs with sys._is_gil_enabled() is False under PYTHON_GIL=0 on free-threaded Python."""
     if not sysconfig.get_config_var("Py_GIL_DISABLED"):

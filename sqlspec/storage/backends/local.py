@@ -382,6 +382,11 @@ class LocalStore:
         else:
             rel_pattern = normalized_pattern
 
+        if rel_pattern == "**":
+            rel_pattern = "**/*"
+        elif rel_pattern.endswith("/**"):
+            rel_pattern = f"{rel_pattern}/*"
+
         matches = base_path.glob(rel_pattern)
 
         results = []
@@ -727,7 +732,7 @@ class LocalStore:
     def _collect_metadata(self, resolved: "Path") -> "dict[str, object]":
         try:
             stat = resolved.stat()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return {}
 
         return {

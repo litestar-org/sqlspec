@@ -140,6 +140,7 @@ RECONCILE_ADBC_DIALECTS: Final = frozenset({
 })
 _IMPLICIT_UPPER_COLUMN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
 _UUID_TYPES: Final[tuple[type[Any], ...]] = tuple(build_uuid_coercions())
+_JSON_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"})
 NoneType: Final = type(None)
 _STRICT_COERCION_ALLOWED_TYPES: Final[tuple[type[Any], ...]] = (
     NoneType,
@@ -1007,9 +1008,9 @@ def prepare_postgres_parameters(
     if isinstance(postgres_compatible, (list, tuple)):
         seq = [
             converter.convert_sequence(item, json_serializer=json_serializer)
-            if isinstance(item, (list, tuple))
+            if isinstance(item, (list, tuple)) and parameter_casts.get(idx, "").upper() not in _JSON_CAST_TYPES
             else item
-            for item in postgres_compatible
+            for idx, item in enumerate(postgres_compatible, start=1)
         ]
         postgres_compatible = tuple(seq) if isinstance(postgres_compatible, tuple) else seq
     if not parameter_casts:
@@ -2473,12 +2474,19 @@ def _apply_adbc_json_serializer(
     previous_dict_converter = parameter_config.type_coercion_map.get(dict)
     previous_list_converter = parameter_config.type_coercion_map.get(list)
     previous_tuple_converter = parameter_config.type_coercion_map.get(tuple)
+    effective_tuple_converter = (
+        _identity
+        if previous_tuple_converter is _convert_array_for_postgres_adbc
+        and is_postgres_dialect(str(statement_config.dialect or ""))
+        else previous_tuple_converter
+    )
     if (
         parameter_config.json_serializer == json_serializer
         and parameter_config.declared_json_coercer == declared_coercer
         and previous_dict_converter == json_serializer
         and previous_list_converter is not None
-        and previous_tuple_converter is not None
+        and effective_tuple_converter is not None
+        and previous_tuple_converter == effective_tuple_converter
     ):
         return statement_config
 
@@ -2487,8 +2495,8 @@ def _apply_adbc_json_serializer(
 
     if previous_list_converter is not None:
         updated_map[list] = previous_list_converter
-    if previous_tuple_converter is not None:
-        updated_map[tuple] = previous_tuple_converter
+    if effective_tuple_converter is not None:
+        updated_map[tuple] = effective_tuple_converter
 
     return statement_config.replace(
         parameter_config=updated_parameter_config.replace(
@@ -2510,7 +2518,7 @@ def _prepare_parameter_sequence_with_casts(
         if type(param) is TypedParameter:
             param = param.value
         cast_type = parameter_casts.get(idx, "").upper()
-        if cast_type in {"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"}:
+        if cast_type in _JSON_CAST_TYPES:
             if isinstance(param, (dict, list, tuple)):
                 result.append(json_encoder(param))
             else:
@@ -2523,7 +2531,7 @@ def _prepare_parameter_sequence_with_casts(
                 coercer = type_map.get(type(param))
                 if coercer is None:
                     coercer = dispatcher.get(param)
-            if coercer is not None:
+            if coercer is not None and coercer is not _identity and coercer is not _convert_array_for_postgres_adbc:
                 param = coercer(param)
             elif isinstance(param, (list, tuple)):
                 param = converter.convert_sequence(param, json_serializer=json_encoder)

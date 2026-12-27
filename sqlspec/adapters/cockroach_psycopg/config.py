@@ -6,7 +6,7 @@ import re
 import sysconfig
 import threading
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast, overload
 
 from sqlspec.adapters.cockroach_psycopg._typing import (
@@ -655,10 +655,10 @@ class CockroachPsycopgSyncConfig(
 
         if self.driver_features.get("reset_session_on_release", False):
             pool_parameters["reset"] = _build_session_reset(pool_parameters.get("reset"))
-        _log_free_threaded_runtime_once()
-        _apply_free_threaded_pool_defaults(pool_parameters, self.connection_config, self.driver_features)
         pool_parameters["configure"] = self._configure_connection
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
+        _log_free_threaded_runtime_once()
+        _apply_free_threaded_pool_defaults(pool_parameters, self.connection_config, self.driver_features)
 
         conninfo = all_config.pop("conninfo", None)
         kwargs = all_config.pop("kwargs", {})
@@ -1223,19 +1223,12 @@ def _configure_json_adapters(
     conn: Any, serializer: "Callable[[Any], str] | None", deserializer: "Callable[[str | bytes], Any] | None"
 ) -> None:
     """Register JSON codecs on a connection, serializing first-time global map cloning without the GIL."""
-    if is_free_threaded():
-        with _ADAPTERS_INIT_LOCK:
-            if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-                if serializer is not None:
-                    set_json_dumps(serializer, conn)
-                if deserializer is not None:
-                    set_json_loads(deserializer, conn)
-        return
-    if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-        if serializer is not None:
-            set_json_dumps(serializer, conn)
-        if deserializer is not None:
-            set_json_loads(deserializer, conn)
+    with _ADAPTERS_INIT_LOCK if is_free_threaded() else nullcontext():
+        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
+            if serializer is not None:
+                set_json_dumps(serializer, conn)
+            if deserializer is not None:
+                set_json_loads(deserializer, conn)
 
 
 def _apply_free_threaded_pool_defaults(
@@ -1246,7 +1239,8 @@ def _apply_free_threaded_pool_defaults(
         return
     cpu_count = os.cpu_count() or 4
     if pool_parameters.get("max_size") is None:
-        min_size = int(pool_parameters.get("min_size", 4))
+        raw_min_size = pool_parameters.get("min_size")
+        min_size = 4 if raw_min_size is None else int(raw_min_size)
         pool_parameters["max_size"] = max(min_size, min(32, cpu_count * 2))
     if "num_workers" not in connection_config or connection_config.get("num_workers") is None:
         pool_parameters["num_workers"] = max(3, min(8, (cpu_count + 1) // 2))
@@ -1254,7 +1248,7 @@ def _apply_free_threaded_pool_defaults(
 
 def _log_free_threaded_runtime_once() -> None:
     """Emit a single diagnostic note per process on free-threaded Python builds."""
-    if not (sysconfig.get_config_var("Py_GIL_DISABLED") or sysconfig.get_config_var("Py_GIL_Disabled")):
+    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
         return
     global _free_threaded_runtime_logged
     if _free_threaded_runtime_logged:

@@ -464,12 +464,15 @@ def get_default_cache() -> LRUCache:
         Singleton default cache instance
     """
     global _default_cache
-    if _default_cache is None:
+    cache = _default_cache
+    if cache is None:
         with _cache_lock:
-            if _default_cache is None:
+            cache = _default_cache
+            if cache is None:
                 config = get_cache_config()
-                _default_cache = LRUCache(config.sql_cache_size)
-    return _default_cache
+                cache = LRUCache(config.sql_cache_size)
+                _default_cache = cache
+    return cache
 
 
 def get_cache_instances() -> "tuple[LRUCache | None, NamespacedCache | None]":
@@ -496,10 +499,12 @@ def set_cache_instances(default_cache: "LRUCache | None", namespaced_cache: "Nam
 
 def clear_all_caches() -> None:
     """Clear all L1 driver statement caches and L2 global caches."""
-    if _default_cache is not None:
-        _default_cache.clear()
-    if _namespaced_cache is not None:
-        _namespaced_cache.clear()
+    default_cache = _default_cache
+    if default_cache is not None:
+        default_cache.clear()
+    namespaced_cache = _namespaced_cache
+    if namespaced_cache is not None:
+        namespaced_cache.clear()
     reset_statement_pipeline_cache()
     clear_rebind_processor_cache()
     clear_type_coercion_caches()
@@ -512,10 +517,12 @@ def clear_all_caches() -> None:
 
 def reset_stats_only() -> None:
     """Reset cache statistics without evicting cached entries."""
-    if _default_cache is not None:
-        _default_cache.get_stats().reset()
-    if _namespaced_cache is not None:
-        for cache in _namespaced_cache._caches.values():
+    default_cache = _default_cache
+    if default_cache is not None:
+        default_cache.get_stats().reset()
+    namespaced_cache = _namespaced_cache
+    if namespaced_cache is not None:
+        for cache in namespaced_cache._caches.values():
             cache.get_stats().reset()
     with _holders_lock:
         holders = list(_statement_cache_holders)
@@ -530,9 +537,11 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
     Returns:
         Dictionary mapping cache type to statistics
     """
+    default_cache = _default_cache
+    namespaced_cache = _namespaced_cache
     stats: dict[str, CacheStats] = {
-        "default": _default_cache.get_stats() if _default_cache is not None else CacheStats(),
-        "namespaced": _namespaced_cache.get_stats() if _namespaced_cache is not None else CacheStats(),
+        "default": default_cache.get_stats() if default_cache is not None else CacheStats(),
+        "namespaced": namespaced_cache.get_stats() if namespaced_cache is not None else CacheStats(),
     }
     query_stats = CacheStats()
     with _holders_lock:
@@ -641,8 +650,8 @@ def update_cache_config(config: CacheConfig) -> None:
     global _default_cache, _global_cache_config, _namespaced_cache
     with _cache_lock:
         with _cache_config_lock:
-            _global_cache_config = config
             _configure_pipeline_cache(config)
+            _global_cache_config = config
         default_cache = _default_cache
         namespaced_cache = _namespaced_cache
         _default_cache = None
@@ -1089,11 +1098,14 @@ def get_cache() -> NamespacedCache:
         Singleton namespaced cache instance
     """
     global _namespaced_cache
-    if _namespaced_cache is None:
+    cache = _namespaced_cache
+    if cache is None:
         with _cache_lock:
-            if _namespaced_cache is None:
-                _namespaced_cache = NamespacedCache(get_cache_config())
-    return _namespaced_cache
+            cache = _namespaced_cache
+            if cache is None:
+                cache = NamespacedCache(get_cache_config())
+                _namespaced_cache = cache
+    return cache
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)

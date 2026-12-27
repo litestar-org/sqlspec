@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import logging
+import types
 from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from contextlib import suppress
@@ -17,6 +18,7 @@ from typing import (
     NoReturn,
     TypeAlias,
     TypeGuard,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -2365,7 +2367,7 @@ class _NumpySignatureNamespace:
 
 def _is_injectable_concrete_type(value: Any) -> TypeGuard[type[Any]]:
     """Return whether ``value`` is a concrete class suitable for typed dependency registration."""
-    return isinstance(value, type) and value not in (object, Any, _NONE_TYPE)
+    return isinstance(value, type) and value not in (object, Any, _NONE_TYPE, types.UnionType)
 
 
 def _resolve_v3_app_scope(app_config: "AppConfig") -> str:
@@ -2397,6 +2399,8 @@ def _resolve_config_pool_type(config: "DatabaseConfigProtocol[Any, Any, Any]") -
                     namespace = config.get_signature_namespace()
                 candidate = namespace.get(candidate.__forward_arg__.split("[", 1)[0].strip())
             origin = get_origin(candidate)
+            if origin is Union or origin is types.UnionType:
+                continue
             resolved = origin if origin is not None else candidate
             if _is_injectable_concrete_type(resolved):
                 return resolved
