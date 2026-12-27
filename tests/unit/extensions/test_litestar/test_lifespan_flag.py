@@ -153,9 +153,9 @@ def test_v3_type_dependency_shares_named_session_and_respects_override() -> None
     @get("/shared")
     async def read_shared(
         db_session: NamedDependency[AiosqliteDriver],
-        typed_session: type_dependency[AiosqliteDriver],  # pyright: ignore[reportInvalidTypeForm]
+        typed_session: type_dependency[AiosqliteDriver],  # type: ignore[valid-type]  # pyright: ignore[reportInvalidTypeForm]
         db_pool: NamedDependency[AiosqliteConnectionPool],
-        typed_pool: type_dependency[AiosqliteConnectionPool],  # pyright: ignore[reportInvalidTypeForm]
+        typed_pool: type_dependency[AiosqliteConnectionPool],  # type: ignore[valid-type]  # pyright: ignore[reportInvalidTypeForm]
     ) -> dict[str, Any]:
         return {
             "same_session": db_session is typed_session,

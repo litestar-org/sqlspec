@@ -833,7 +833,7 @@ def test_declared_jsonb_execute_many_mixed_dict_and_mapping_proxy(tmp_path: Any,
     loader = SQLFileLoader()
     loader.load_sql(sql_file)
 
-    row_dict = {"arg": []}
+    row_dict: dict[str, list[Any]] = {"arg": []}
     row_proxy = MappingProxyType({"arg": ()})
     rows: list[Any] = [row_proxy, row_dict] if proxy_first else [row_dict, row_proxy]
     expected_first: Any = () if proxy_first else []

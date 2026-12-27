@@ -1459,11 +1459,11 @@ def test_relative_path_resolution_updates_across_chdir(
 @pytest.mark.parametrize(
     ("pattern_suffix", "use_file_uri", "expected_matches"),
     [
-        ("*", False, ["alpha", "beta.txt"]),
-        ("*", True, ["alpha", "beta.txt"]),
+        ("*", False, ["acorn", "beta.txt"]),
+        ("*", True, ["acorn", "beta.txt"]),
         ("sub*/file", False, ["sub1/file"]),
         ("sub*/file", True, ["sub1/file"]),
-        ("alph?", False, ["alpha"]),
+        ("acor?", False, ["acorn"]),
         ("sub[12]/file", False, ["sub1/file"]),
     ],
 )
@@ -1473,7 +1473,7 @@ def test_registry_local_extensionless_glob_roots_at_static_parent(
     """Extensionless local globs root LocalStore at the deepest non-glob parent without creating literal wildcard dirs."""
     data_dir = tmp_path / "data"
     (data_dir / "sub1").mkdir(parents=True)
-    (data_dir / "alpha").write_bytes(b"a")
+    (data_dir / "acorn").write_bytes(b"a")
     (data_dir / "beta.txt").write_bytes(b"b")
     (data_dir / "sub1" / "file").write_bytes(b"s")
 
@@ -1485,6 +1485,6 @@ def test_registry_local_extensionless_glob_roots_at_static_parent(
     assert store.base_path == data_dir.resolve()
     assert not (data_dir / "*").exists()
     assert not (data_dir / "sub*").exists()
-    assert not (data_dir / "alph?").exists()
+    assert not (data_dir / "acor?").exists()
     assert not (data_dir / "sub[12]").exists()
     assert store.glob_sync(pattern_suffix) == expected_matches

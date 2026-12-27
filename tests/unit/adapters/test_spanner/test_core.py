@@ -701,10 +701,10 @@ def test_coerce_params_for_spanner_wraps_typed_json_values(value: Any, expected_
     assert coerced is not None
     wrapped = coerced["arg"]
     assert isinstance(wrapped, JsonObject)
-    assert wrapped.serialize() == expected_serialized
+    assert cast("Any", wrapped).serialize() == expected_serialized
 
 
-@pytest.mark.parametrize("value", [None, '{"a":1}', "plain", JsonObject({"a": 1})])
+@pytest.mark.parametrize("value", [None, '{"a":1}', "plain", cast("Any", JsonObject)({"a": 1})])
 def test_coerce_params_for_spanner_preserves_json_passthrough_values(value: Any) -> None:
     """Typed JSON parameters leave None, raw strings, and existing JsonObject values unchanged."""
     coerced = coerce_params_for_spanner({"arg": TypedParameter(value, type(value), "JSON")})
