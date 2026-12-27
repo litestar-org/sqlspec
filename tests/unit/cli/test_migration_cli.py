@@ -805,8 +805,8 @@ def test_cli_verify_json_no_verify_checksums_and_fix_accept_checksums(tmp_path: 
     assert clean_payload[0]["valid"] is True
 
 
-def test_cli_verify_json_stays_valid_on_legacy_table_missing_down_checksum(tmp_path: Path) -> None:
-    """verify --json emits pure JSON even when re-recording legacy checksums migrates ddl_migrations."""
+def test_cli_verify_json_stays_read_only_on_legacy_table_missing_down_checksum(tmp_path: Path) -> None:
+    """verify --json emits pure JSON without altering a legacy ddl_migrations table."""
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     (migrations_dir / "0001_users.sql").write_text(USERS_UP, encoding="utf-8")
@@ -839,7 +839,9 @@ def test_cli_verify_json_stays_valid_on_legacy_table_missing_down_checksum(tmp_p
     assert payload[0]["valid"] is True
     with sqlite3.connect(db_path) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(ddl_migrations)").fetchall()}
-    assert "down_checksum" in columns
+        recorded = connection.execute("SELECT checksum FROM ddl_migrations WHERE version_num = '0001'").fetchone()
+    assert "down_checksum" not in columns
+    assert recorded == (legacy_digest,)
 
 
 def test_cli_verify_against_ref_offline(tmp_path: Path) -> None:

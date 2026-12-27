@@ -209,6 +209,25 @@ async def test_verified_legacy_checksum_upgraded_to_marker_digest(
     )
     _set_checksum(db_path, "0001", legacy_digest)
 
+    if command == "verify":
+        with (
+            patch.object(commands, "_hold_migration_lock", side_effect=AssertionError("verify must not lock")),
+            patch.object(
+                commands.tracker,
+                "ensure_tracking_table",
+                side_effect=AssertionError("verify must not ensure tracking table"),
+            ),
+            patch.object(
+                commands,
+                "_rerecord_legacy_checksums",
+                side_effect=AssertionError("verify must not re-record checksums"),
+            ),
+        ):
+            report = await _call(commands, command, echo=False)
+        assert report["valid"] is True
+        assert _ledger(db_path) == [("0001", legacy_digest)]
+        return
+
     await _call(commands, command, echo=False)
 
     assert _ledger(db_path) == [("0001", _marker_digest(tmp_path, original))]
@@ -276,7 +295,7 @@ async def test_upgrade_accepts_fix_renamed_files(tmp_path: Path, make_commands: 
 async def test_md5_checksum_with_version_header_passes_and_upgrades_to_sha256(
     tmp_path: Path, make_commands: CommandsFactory, mode: str, file_kind: str, md5_form: str, command: str
 ) -> None:
-    """Pre-v0.67.0 and raw MD5 rows with Version headers pass upgrade/verify and re-record to SHA-256."""
+    """Pre-v0.67.0 and raw MD5 rows with Version headers pass verify read-only and upgrade to SHA-256 on upgrade."""
     directory = _migrations_dir(tmp_path)
     if file_kind == "sql":
         content = (
@@ -301,6 +320,20 @@ async def test_md5_checksum_with_version_header_passes_and_upgrades_to_sha256(
     )
     md5_checksum = hashlib.md5(digest_input.encode("utf-8"), usedforsecurity=False).hexdigest()
     _set_checksum(db_path, "0001", md5_checksum)
+
+    if command == "verify":
+        with (
+            patch.object(commands, "_hold_migration_lock", side_effect=AssertionError("verify must not lock")),
+            patch.object(
+                commands.tracker,
+                "ensure_tracking_table",
+                side_effect=AssertionError("verify must not ensure tracking table"),
+            ),
+        ):
+            report = await _call(commands, command, echo=False)
+        assert report["valid"] is True
+        assert _ledger(db_path) == [("0001", md5_checksum)]
+        return
 
     await _call(commands, command, echo=False)
 

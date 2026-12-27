@@ -9,7 +9,9 @@ import pytest
 
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.core import StatementConfig
 from sqlspec.exceptions import MigrationError, SquashValidationError
+from sqlspec.migrations.checksum import MigrationChecksums
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.loaders import _load_migration_sql
@@ -919,3 +921,45 @@ async def test_upgrade_reconciles_fresh_full_partial_and_body_comment_squashes(t
         assert {"users", "posts"} <= tables
     finally:
         body_cfg.close_pool()
+
+
+def test_same_version_squash_reconciliation_uses_context_dialect(tmp_path: Path) -> None:
+    """_plan_version_reconciliation passes the configured dialect when classifying same-version squashes."""
+    migrations_dir = tmp_path / "pg_squash"
+    migrations_dir.mkdir()
+    baseline_sql = "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\nCREATE TABLE items (id INT);\nSELECT 1;\n"
+    squashed_sql = (
+        "-- Squashed from: 0001, 0002\n"
+        "-- name: migrate-0001-up\n"
+        "CREATE TABLE items (id INT);\n"
+        "SELECT /* outer /* inner */ still comment */ 1;\n"
+    )
+    squash_path = migrations_dir / "0001_release.sql"
+    squash_path.write_text(squashed_sql, encoding="utf-8")
+
+    pg_checksums = MigrationChecksums.from_content(baseline_sql, dialect="postgres")
+    assert MigrationChecksums.from_content(squashed_sql, dialect="postgres").up == pg_checksums.up
+    assert MigrationChecksums.from_content(squashed_sql, dialect=None).up != pg_checksums.up
+
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        statement_config=StatementConfig(dialect="postgres"),
+        migration_config={"script_location": str(migrations_dir)},
+    )
+    commands = SyncMigrationCommands(config)
+    all_migrations = [("0001", squash_path)]
+    loaded_files = {"0001": commands.runner.load_migration(squash_path, "0001")}
+    applied_migrations: list[Any] = [
+        {"version_num": "0001", "checksum": pg_checksums.up, "down_checksum": None, "replaces": None}
+    ]
+
+    plan = commands._plan_version_reconciliation(all_migrations, applied_migrations, loaded_files)  # pyright: ignore[reportPrivateUsage]
+    verification = commands._evaluate_verification(applied_migrations, loaded_files, dialect="postgres")  # pyright: ignore[reportPrivateUsage]
+    generic_verification = commands._evaluate_verification(applied_migrations, loaded_files, dialect=None)  # pyright: ignore[reportPrivateUsage]
+
+    assert plan.squashes == ()
+    assert plan.renames == ()
+    assert plan.checksum_mismatches == ()
+    assert plan.applied_versions == ("0001",)
+    assert verification["valid"] is True
+    assert generic_verification["partial_squash_errors"]
