@@ -346,7 +346,9 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
             raise exec_error
         if auto_started and self._connection_in_transaction():
             await self.commit()
-        assert result is not None
+        if result is None:
+            msg = "CockroachDB dispatch_execute completed without returning a result"
+            raise RuntimeError(msg)
         return result
 
     def dispatch_select_stream(self, statement: "SQL", chunk_size: int) -> "AsyncRowStream[dict[str, Any]] | None":
@@ -390,7 +392,9 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
             raise exec_error
         if auto_started and self._connection_in_transaction():
             await self.commit()
-        assert result is not None
+        if result is None:
+            msg = "CockroachDB cache-hit execution completed without returning a result"
+            raise RuntimeError(msg)
         return result
 
     def _native_storage_ready(self) -> bool:

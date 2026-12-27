@@ -94,13 +94,13 @@ class MssqlPythonSessionContext:
             _DRIVER_CLS = import_optional_attr("sqlspec.adapters.mssql_python.driver", "MssqlPythonDriver")
         self._connection = self._acquire_connection()
         try:
-            self._driver = _DRIVER_CLS(
+            driver = _DRIVER_CLS(
                 connection=self._connection,
                 statement_config=self._statement_config,
                 driver_features=self._driver_features,
             )
-            assert self._driver is not None
-            return self._prepare_driver(self._driver)
+            self._driver = driver
+            return self._prepare_driver(driver)
         except BaseException as exc:
             self.__exit__(type(exc), exc, exc.__traceback__)
             raise

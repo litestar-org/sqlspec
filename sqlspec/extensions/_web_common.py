@@ -111,7 +111,10 @@ def should_auto_begin_on_write(config: Any, commit_mode: str) -> bool:
 def has_tenant_strategy(config: Any) -> bool:
     """Return whether a database configuration enables an active tenant strategy."""
     features = getattr(config, "driver_features", None)
-    return isinstance(features, Mapping) and features.get("tenant_strategy") not in (None, False)
+    return (type(features) is dict or isinstance(features, Mapping)) and features.get("tenant_strategy") not in (
+        None,
+        False,
+    )
 
 
 def merge_tenant_payload(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +165,7 @@ def resolve_plugin_config(states: Sequence[Any], name: Any = None) -> Any:
             if getattr(state.config, "bind_key", None) == name:
                 return state.config
         for state in states:
-            if name in {
+            if name in (
                 state.session_key,
                 state.connection_key,
                 getattr(state, "pool_key", None),
@@ -170,7 +173,7 @@ def resolve_plugin_config(states: Sequence[Any], name: Any = None) -> Any:
                 state.replica_connection_key,
                 getattr(state, "replica_pool_key", None),
                 state.routing_session_key,
-            }:
+            ):
                 return state.config
         msg = f"No configuration found for key '{name}'."
         raise KeyError(msg)

@@ -2462,7 +2462,9 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             except BaseException as exc:
                 index_error = exc
             await exit_async_context(index_context, index_error)
-            assert index_job is not None
+            if index_job is None:
+                msg = "Oracle Arrow load completed without returning a load job"
+                raise RuntimeError(msg)
             return index_job
         if stage_table or conflict_keys:
             return await self._execute_staged_load_async(
@@ -2804,7 +2806,9 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                 logger.warning("Failed to clean up Oracle plan rows after plan retrieval failed", exc_info=True)
             raise display_error
         await cursor.execute(PLAN_CLEANUP_SQL, {"statement_id": statement_id})
-        assert result is not None
+        if result is None:
+            msg = "Oracle execution plan retrieval completed without returning a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_arrow_dataframe(self, sql: str, parameters: "Any", batch_size: int | None) -> "Any":
@@ -2833,7 +2837,9 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             fetch_error = exc
             retry_kwargs = _retry_arrow_without_fetch_lobs(exc, fetch_kwargs)
         if retry_kwargs is None:
-            assert fetch_error is not None
+            if fetch_error is None:
+                msg = "Oracle Arrow DataFrame fetch failed without capturing an error"
+                raise RuntimeError(msg)
             raise fetch_error
         return await self.connection.fetch_df_all(
             statement=sql, parameters=params, arraysize=batch_size or 1000, **retry_kwargs

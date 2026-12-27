@@ -1241,7 +1241,7 @@ class SQL:
         if ctes:
             builder.load_ctes(ctes)
 
-        if isinstance(converted_params, Mapping):
+        if type(converted_params) is dict or isinstance(converted_params, Mapping):
             builder.load_parameters(converted_params)
             return builder
 

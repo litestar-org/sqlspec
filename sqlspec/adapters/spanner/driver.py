@@ -1280,7 +1280,9 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
             except BaseException as exc:
                 index_error = exc
             await exit_async_context(index_context, index_error)
-            assert index_job is not None
+            if index_job is None:
+                msg = "Spanner Arrow load completed without returning a load job"
+                raise RuntimeError(msg)
             return index_job
         if stage_table or (
             conflict_keys and on_conflict == "nothing" and not hasattr(self.connection, "insert_or_ignore")

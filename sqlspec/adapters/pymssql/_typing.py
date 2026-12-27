@@ -61,7 +61,9 @@ class PymssqlCursor:
                 self.cursor = raw_cursor
             except TypeError:
                 self.cursor = self.connection.cursor()
-        assert self.cursor is not None
+        if self.cursor is None:
+            msg = "Failed to create pymssql cursor"
+            raise RuntimeError(msg)
         return self.cursor
 
     def __exit__(self, *_: Any) -> None:
@@ -112,16 +114,18 @@ class PymssqlSessionContext:
             module = importlib.import_module("sqlspec.adapters.pymssql.driver")
             _DRIVER_CLS = module.PymssqlDriver
             driver_cls = _DRIVER_CLS
-        assert driver_cls is not None
+        if driver_cls is None:
+            msg = "Failed to resolve PymssqlDriver"
+            raise RuntimeError(msg)
         self._connection = self._acquire_connection()
         try:
-            self._driver = driver_cls(
+            driver = driver_cls(
                 connection=self._connection,
                 statement_config=self._statement_config,
                 driver_features=self._driver_features,
             )
-            assert self._driver is not None
-            return self._prepare_driver(self._driver)
+            self._driver = driver
+            return self._prepare_driver(driver)
         except BaseException as exc:
             self.__exit__(type(exc), exc, exc.__traceback__)
             raise

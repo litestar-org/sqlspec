@@ -652,7 +652,9 @@ def sql_named_parameters(sql_obj: Any) -> "Mapping[str, Any]":
         SQLBuilderError: If the SQL object carries positional parameters.
     """
     parameters = sql_obj.parameters
-    if sql_obj.positional_parameters or (parameters and not isinstance(parameters, Mapping)):
+    if sql_obj.positional_parameters or (
+        parameters and type(parameters) is not dict and not isinstance(parameters, Mapping)
+    ):
         msg = "Positional parameters on a SQL object cannot merge into a builder; use named parameters."
         raise SQLBuilderError(msg)
     return parameters or {}

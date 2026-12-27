@@ -1250,7 +1250,9 @@ def _normalize_native_constraints(
 def _arrow_type_to_sql(data_type: Any) -> str:
     ensure_pyarrow()
     pa = import_optional("pyarrow")
-    assert pa is not None
+    if pa is None:
+        msg = "pyarrow is required for Arrow type conversion"
+        raise RuntimeError(msg)
     types = pa.types
     if types.is_boolean(data_type):
         return "BOOLEAN"

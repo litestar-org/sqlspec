@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.db2 import _typing as typing_module
-from sqlspec.adapters.db2._typing import Db2Error, ibm_db_dbi
+from sqlspec.adapters.db2._typing import Db2Error
 from sqlspec.adapters.db2.core import build_dsn_string, create_mapped_exception
 from sqlspec.driver._pool import (
     AsyncBoundedConnectionPool,
@@ -25,7 +25,6 @@ __all__ = ("Db2AsyncConnectionPool", "Db2AsyncPoolConnectionContext", "Db2SyncCo
 
 logger = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "db2"
-_IBM_DB_DBI = ibm_db_dbi
 
 
 def _build_connection_options(base: dict[int, Any], autocommit_mode: int, read_only: bool) -> dict[int, Any]:

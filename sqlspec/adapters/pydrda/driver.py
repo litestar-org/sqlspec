@@ -780,7 +780,9 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
                     with contextlib.suppress(Exception):
                         await self.connection.rollback()
                 raise bound_error
-            assert bound_result is not None
+            if bound_result is None:
+                msg = "Pydrda bound script execution completed without returning a result"
+                raise RuntimeError(msg)
             return bound_result
 
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)

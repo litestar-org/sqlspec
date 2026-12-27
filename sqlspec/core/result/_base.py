@@ -1273,7 +1273,7 @@ class ArrowResult(StatementResult):
             batches: Any = None
             if has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
                 table = table_data
-            elif isinstance(self.data, Mapping):
+            elif type(self.data) is dict or isinstance(self.data, Mapping):
                 table = coerce_arrow_table(self.data)
             elif has_arrow_table_stats(self.data) or hasattr(self.data, "__arrow_c_stream__"):
                 batches = self.data
@@ -1348,7 +1348,7 @@ class ArrowResult(StatementResult):
                 batches = self.data
             elif has_arrow_table_stats(table_data) and hasattr(table_data, "combine_chunks"):
                 table = table_data
-            elif isinstance(self.data, Mapping):
+            elif type(self.data) is dict or isinstance(self.data, Mapping):
                 table = coerce_arrow_table(self.data)
             elif has_arrow_table_stats(self.data) or hasattr(self.data, "__arrow_c_stream__"):
                 batches = self.data

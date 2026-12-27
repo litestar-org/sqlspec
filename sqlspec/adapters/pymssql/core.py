@@ -525,7 +525,7 @@ def build_describe_first_result_set_sql(
     if is_seq:
         if len(placeholders) != len(parameters):
             return None
-    elif not isinstance(parameters, Mapping):
+    elif not (type(parameters) is dict or isinstance(parameters, Mapping)):
         return None
 
     sql_lower = sql.lower()

@@ -92,7 +92,7 @@ class SyncLoopShardedResource(Generic[T]):
         self._factory: Final[Callable[[], T]] = factory
         self._cleanup: Final[Callable[[T], None] | None] = cleanup
         self._lock: Final = _Lock()
-        self._pid: int | None = os.getpid()
+        self._pid: int | None = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         self._resources: WeakKeyDictionary[asyncio.AbstractEventLoop, T] = WeakKeyDictionary()
 
     def get(self, loop: "asyncio.AbstractEventLoop | None" = None) -> T:
@@ -105,7 +105,7 @@ class SyncLoopShardedResource(Generic[T]):
             The resource instance associated with ``loop``.
         """
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -120,7 +120,7 @@ class SyncLoopShardedResource(Generic[T]):
     def get_existing(self, loop: "asyncio.AbstractEventLoop | None" = None) -> "T | None":
         """Return an already-created resource for ``loop`` without constructing one."""
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -131,7 +131,7 @@ class SyncLoopShardedResource(Generic[T]):
     def discard(self, loop: "asyncio.AbstractEventLoop | None" = None) -> "T | None":
         """Remove and optionally clean up the resource associated with ``loop``."""
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -147,7 +147,7 @@ class SyncLoopShardedResource(Generic[T]):
 
     def clear(self) -> None:
         """Drop all cached loop entries, invoking ``cleanup`` when in the owning process."""
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             same_pid = self._pid == current_pid
             items = tuple(self._resources.values()) if same_pid else ()
@@ -162,7 +162,7 @@ class SyncLoopShardedResource(Generic[T]):
         self.clear()
 
     def __len__(self) -> int:
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -194,7 +194,7 @@ class AsyncLoopShardedResource(Generic[T]):
         self._factory: Final[Callable[[], Awaitable[T]]] = factory
         self._aclose: Final[Callable[[T], Awaitable[None]] | None] = aclose
         self._lock: Final = _Lock()
-        self._pid: int | None = os.getpid()
+        self._pid: int | None = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         self._resources: WeakKeyDictionary[asyncio.AbstractEventLoop, T] = WeakKeyDictionary()
         self._loop_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
@@ -208,7 +208,7 @@ class AsyncLoopShardedResource(Generic[T]):
             The resource instance associated with ``loop``.
         """
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -244,7 +244,7 @@ class AsyncLoopShardedResource(Generic[T]):
     def get_existing(self, loop: "asyncio.AbstractEventLoop | None" = None) -> "T | None":
         """Return an already-created resource for ``loop`` without awaiting construction."""
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -256,7 +256,7 @@ class AsyncLoopShardedResource(Generic[T]):
     async def discard(self, loop: "asyncio.AbstractEventLoop | None" = None) -> "T | None":
         """Remove and optionally close the resource associated with ``loop``."""
         target_loop = asyncio.get_running_loop() if loop is None else loop
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -276,7 +276,7 @@ class AsyncLoopShardedResource(Generic[T]):
         if loop is not None:
             await self.discard(loop)
             return
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             same_pid = self._pid == current_pid
             items = tuple(self._resources.values()) if same_pid else ()
@@ -292,10 +292,10 @@ class AsyncLoopShardedResource(Generic[T]):
         with self._lock:
             self._resources.clear()
             self._loop_locks.clear()
-            self._pid = os.getpid()
+            self._pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
 
     def __len__(self) -> int:
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             if self._pid != current_pid:
                 self._resources.clear()
@@ -663,7 +663,7 @@ class _AsyncExecutorManager:
         with self._lock:
             self._default_executor = validated_executor
             if validated_executor is not None:
-                current_pid = os.getpid()
+                current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
                 self._default_pid = current_pid
                 self._cached = (current_pid, None, False, validated_executor)
             else:
@@ -671,7 +671,7 @@ class _AsyncExecutorManager:
                 self._cached = None
 
     def enable_managed(self, max_workers: "int | None" = None) -> None:
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         with self._lock:
             self._managed_max_workers = max_workers
             check_env = max_workers is None
@@ -683,7 +683,7 @@ class _AsyncExecutorManager:
                 self._cached = (current_pid, raw_env, check_env, managed)
 
     def get(self) -> concurrent.futures.ThreadPoolExecutor:
-        current_pid = os.getpid()
+        current_pid = _fork_state.pid if os.getpid is _STDLIB_GETPID else os.getpid()
         cached = self._cached
         if cached is not None:
             cached_pid, cached_env, check_env, cached_executor = cached

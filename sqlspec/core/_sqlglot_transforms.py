@@ -116,6 +116,12 @@ def _set_operation_sql(generator: Generator, expression: exp.SetOperation) -> st
 
 def _register_transforms() -> None:
     """Install the JSONB top-key and set-operation renderers on every loaded generator class."""
+    try:
+        from sqlglot.generator import _DISPATCH_CACHE  # pyright: ignore[reportPrivateUsage,reportPrivateImportUsage]
+    except ImportError:
+        dispatch_cache = None
+    else:
+        dispatch_cache = _DISPATCH_CACHE
     transforms: dict[Any, Any] = dict.fromkeys(_SET_OPERATION_TYPES, _set_operation_sql)
     top_key = getattr(exp, "JSONBContainsTopKey", None)
     if top_key is not None:
@@ -134,13 +140,8 @@ def _register_transforms() -> None:
             if cls.TRANSFORMS.get(kind) is defaults[kind]:
                 cls.TRANSFORMS[kind] = transform
                 changed = True
-        if changed:
-            try:
-                from sqlglot.generator import _DISPATCH_CACHE
-
-                _DISPATCH_CACHE.pop(cls, None)
-            except ImportError:
-                pass
+        if changed and dispatch_cache is not None:
+            dispatch_cache.pop(cls, None)
 
 
 _register_transforms()

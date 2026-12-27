@@ -784,7 +784,9 @@ class AsyncpgStreamSource:
         else:
             records = await self._driver._run_with_exception_handler(handler, self._cursor.fetch, self._chunk_size)
         self._driver._check_pending_exception(handler)
-        assert records is not None
+        if records is None:
+            msg = "Asyncpg cursor fetch completed without returning records"
+            raise RuntimeError(msg)
         return [dict(record) for record in records]
 
     async def close(self, error: bool = False) -> None:

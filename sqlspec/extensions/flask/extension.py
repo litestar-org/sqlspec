@@ -362,7 +362,9 @@ class SQLSpecPlugin:
             else:
                 context = state.config.provide_replica_connection()
             if state.is_async:
-                assert self._portal is not None
+                if self._portal is None:
+                    msg = "Async database configuration requires a running portal"
+                    raise ImproperConfigurationError(msg)
                 current = self._call_portal(state, context.__aenter__, tenant_override=captured_payload)
                 if kind != "connection":
                     current = PortalSession(current, self._portal.portal, routing_bind_key=state.config.bind_key)
@@ -688,7 +690,6 @@ class SQLSpecPlugin:
                 if resource_key == config_state.routing_session_key and _exc is not None and resource.pinned_to_primary:
                     self._execute_rollback(resource, config_state)
                 if config_state.is_async:
-                    assert self._portal is not None
                     self._call_portal(config_state, context.__aexit__, *exc_info, tenant_override=captured_payload)
                 else:
                     with TenantContext.bind(captured_payload):
@@ -885,7 +886,6 @@ class SQLSpecPlugin:
 
             if conn_ctx is not None:
                 if config_state.is_async:
-                    assert self._portal is not None
                     connection = self._call_portal(
                         config_state, conn_ctx.__aenter__, tenant_override=payload if bind_payload else "ambient"
                     )

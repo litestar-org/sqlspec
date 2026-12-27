@@ -313,7 +313,9 @@ def encode_cursor(
 
     plaintext = msgspec_cursor_encode(payload)
     if encrypted:
-        assert secret is not None
+        if secret is None:
+            msg = "secret must be non-empty when encrypted=True"
+            raise ValueError(msg)
         encryption_key, mac_key = _derive_encryption_keys(secret)
         nonce = secrets.token_bytes(_NONCE_LENGTH)
         ciphertext = _apply_keystream(encryption_key, nonce, plaintext)

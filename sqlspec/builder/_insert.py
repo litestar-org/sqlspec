@@ -342,10 +342,12 @@ class Insert(
 
         param_names: list[str] = []
         for col, val in ordered_items:
-            column_name = col.split(".")[-1]
+            column_name = col.rsplit(".", maxsplit=1)[-1]
             param_names.append(self._bind_unique_parameter(val, column_name))
 
-        assert self._shape_ops is not None
+        if self._shape_ops is None:
+            msg = "Lazy insert operations buffer is not initialized."
+            raise SQLBuilderError(msg)
         self._shape_ops.append(("insert_values", tuple(param_names)))
         return self
 
@@ -370,7 +372,9 @@ class Insert(
                 column_name = f"value_{index + 1}"
             param_names.append(self._bind_unique_parameter(raw_value, column_name))
 
-        assert self._shape_ops is not None
+        if self._shape_ops is None:
+            msg = "Lazy insert operations buffer is not initialized."
+            raise SQLBuilderError(msg)
         self._shape_ops.append(("insert_values", tuple(param_names)))
         return self
 
