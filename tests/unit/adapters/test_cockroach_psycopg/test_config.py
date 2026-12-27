@@ -1763,3 +1763,37 @@ def test_cockroach_psycopg_replica_and_conninfo_override_clear_inherited_endpoin
         assert parsed["port"] == "26258"
         assert parsed["dbname"] == "ro_db"
         assert parsed["user"] == "ro"
+
+
+@pytest.mark.parametrize(
+    ("free_threaded", "cpu_count", "connection_config", "driver_features", "expected_max_size", "expected_workers"),
+    [
+        (False, 16, {}, {}, None, 3),
+        (True, 8, {}, {}, 16, 4),
+        (True, 32, {}, {}, 32, 8),
+        (True, 16, {"max_size": 7, "num_workers": 2}, {}, 7, 2),
+        (True, 16, {}, {"enable_free_threaded_pool_tuning": False}, None, 3),
+    ],
+)
+def test_cockroach_psycopg_sync_free_threaded_pool_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+    free_threaded: bool,
+    cpu_count: int,
+    connection_config: "dict[str, Any]",
+    driver_features: "dict[str, Any]",
+    expected_max_size: int | None,
+    expected_workers: int,
+) -> None:
+    """Sync CockroachDB pool scales unset max_size and num_workers on free-threaded Python unless disabled."""
+    monkeypatch.setattr("sqlspec.adapters.cockroach_psycopg.config.ConnectionPool", _SyncPoolSpy)
+    monkeypatch.setattr("sqlspec.adapters.cockroach_psycopg.config.is_free_threaded", lambda: free_threaded)
+    monkeypatch.setattr("sqlspec.adapters.cockroach_psycopg.config.os.cpu_count", lambda: cpu_count)
+
+    CockroachPsycopgSyncConfig(
+        connection_config=cast("Any", {"conninfo": "postgresql://localhost:26257/db", **connection_config}),
+        driver_features=cast("Any", driver_features),
+    )._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    _, pool_kwargs = _SyncPoolSpy.calls[-1]
+    assert pool_kwargs.get("max_size") == expected_max_size
+    assert pool_kwargs["num_workers"] == expected_workers

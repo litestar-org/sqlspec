@@ -8,7 +8,7 @@ import copy
 import datetime as dt
 import inspect
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 from fastapi import Depends, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -79,6 +79,11 @@ if TYPE_CHECKING:
 
     from sqlspec.extensions.fastapi.extension import SQLSpecPlugin
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "DEPENDENCY_DEFAULTS",
     "BooleanOrNone",
@@ -107,6 +112,7 @@ class DependencyCache:
     """Simple dependency cache to memoize dynamically generated dependencies."""
 
     def __init__(self) -> None:
+        self._lock: Final = _Lock()
         self.dependencies: dict[int, Callable[..., list[FilterTypes]]] = {}
 
     def add_dependencies(self, key: int, dependencies: "Callable[..., list[FilterTypes]]") -> None:
@@ -116,7 +122,10 @@ class DependencyCache:
             key: Cache key (hash of config).
             dependencies: Dependency callable to cache.
         """
-        self.dependencies[key] = dependencies
+        with self._lock:
+            updated = dict(self.dependencies)
+            updated[key] = dependencies
+            self.dependencies = updated
 
     def get_dependencies(self, key: int) -> "Callable[..., list[FilterTypes]] | None":
         """Get dependencies from cache.

@@ -171,29 +171,52 @@ jobs:
         run: |
           set -euo pipefail
           .venv/bin/python -c "import sys; assert hasattr(sys, '_is_gil_enabled') and sys._is_gil_enabled() is False"
+          .venv/bin/python - <<'PY'
+          import sys
+
+          try:
+              import psycopg
+              import psycopg_pool
+              import sqlspec.adapters.psycopg.config  # noqa: F401
+          except ImportError as exc:
+              print(f"::notice::Skipping psycopg free-threaded import probe: {exc}")
+          else:
+              impl = getattr(getattr(psycopg, "pq", None), "__impl__", "unknown")
+              print(f"psycopg {psycopg.__version__} loaded (pq={impl})")
+              assert sys._is_gil_enabled() is False, f"Importing psycopg ({impl}) re-enabled the GIL"
+          PY
           .venv/bin/python -m pytest tests/unit/core/test_free_threading.py -v --tb=short
 
       - name: Run core, driver, builder, utils, and compatible adapter unit tests
         env:
           PYTHON_GIL: "0"
-        run: >-
-          .venv/bin/python -m pytest
-          tests/unit/core
-          tests/unit/driver
-          tests/unit/builder
-          tests/unit/dialects
-          tests/unit/loader
-          tests/unit/config
-          tests/unit/exceptions
-          tests/unit/observability
-          tests/unit/service
-          tests/unit/utils
-          tests/unit/adapters/test_sqlite
-          tests/unit/adapters/test_aiosqlite
-          tests/unit/adapters/test_pg8000
-          tests/unit/adapters/test_pymysql
-          -m "not repo_meta"
-          -n auto --dist=loadgroup
+        run: |
+          set -euo pipefail
+          extra_targets=()
+          if .venv/bin/python -c "import psycopg, psycopg_pool" 2>/dev/null; then
+            extra_targets+=(tests/unit/adapters/test_psycopg)
+          fi
+          if .venv/bin/python -c "import psycopg, psycopg_pool, psycopg_crdb" 2>/dev/null; then
+            extra_targets+=(tests/unit/adapters/test_cockroach_psycopg)
+          fi
+          .venv/bin/python -m pytest \
+            tests/unit/core \
+            tests/unit/driver \
+            tests/unit/builder \
+            tests/unit/dialects \
+            tests/unit/loader \
+            tests/unit/config \
+            tests/unit/exceptions \
+            tests/unit/observability \
+            tests/unit/service \
+            tests/unit/utils \
+            tests/unit/adapters/test_sqlite \
+            tests/unit/adapters/test_aiosqlite \
+            tests/unit/adapters/test_pg8000 \
+            tests/unit/adapters/test_pymysql \
+            "${extra_targets[@]}" \
+            -m "not repo_meta" \
+            -n auto --dist=loadgroup
 
   test-integration:
     name: "full-ci-integration (${{ matrix.python-version }}, ${{ matrix.shard }})"

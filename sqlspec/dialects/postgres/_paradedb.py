@@ -17,9 +17,13 @@ sqlglot through the ``sqlglot.dialects`` entry-point group in
 ``pyproject.toml`` and by the ``Dialect`` metaclass on import.
 """
 
-from sqlglot.dialects.postgres import Postgres
+from typing import Any
 
-from sqlspec.dialects.postgres._generators import ParadeDBGenerator
+from sqlglot import generator
+from sqlglot.dialects.postgres import Postgres
+from sqlglot.generators.postgres import PostgresGenerator
+
+from sqlspec.dialects.postgres._generators import ParadeDBGenerator, postgres_extension_dispatch
 from sqlspec.dialects.postgres._operators import (
     PARADEDB_OPERATOR_TOKENS,
     PGVECTOR_OPERATOR_TOKENS,
@@ -27,6 +31,8 @@ from sqlspec.dialects.postgres._operators import (
 )
 
 __all__ = ("ParadeDB",)
+
+_DISPATCH_ATTR = "_dispatch"
 
 register_postgres_extension_operators()
 
@@ -42,3 +48,9 @@ class ParadeDB(Postgres):
 
     Tokenizer = ParadeDBTokenizer
     Generator = ParadeDBGenerator
+
+    def generator(self, **opts: Any) -> generator.Generator:
+        """Return a Postgres generator whose dispatch table carries the extension operator handlers."""
+        instance = PostgresGenerator(dialect=self, **opts)
+        setattr(instance, _DISPATCH_ATTR, postgres_extension_dispatch(getattr(instance, _DISPATCH_ATTR)))
+        return instance

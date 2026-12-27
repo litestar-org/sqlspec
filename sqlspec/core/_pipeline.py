@@ -274,7 +274,7 @@ def get_statement_pipeline_metrics() -> "list[dict[str, Any]]":
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class _StatementPipeline:
-    __slots__ = ("_evicted", "_metrics", "_processor", "config", "dialect", "parameter_style")
+    __slots__ = ("_evicted", "_metrics", "_metrics_lock", "_processor", "config", "dialect", "parameter_style")
 
     def __init__(
         self,
@@ -297,6 +297,7 @@ class _StatementPipeline:
         parameter_style = config.parameter_config.default_parameter_style
         self.parameter_style: Final[str] = parameter_style.value if parameter_style else "unknown"
         self._metrics: Final[dict[str, int] | None] = dict.fromkeys(_METRIC_KEYS, 0) if record_metrics else None
+        self._metrics_lock: Final[Any | None] = _Lock() if record_metrics else None
         self._evicted: bool = False
 
     def compile(
@@ -313,23 +314,30 @@ class _StatementPipeline:
         )
         if record_metrics:
             values = self._metrics
-            if values is not None:
+            lock = self._metrics_lock
+            if values is not None and lock is not None:
                 stats = self._processor.cache_stats
-                for key in _METRIC_KEYS:
-                    values[key] = stats.get(key, 0)
+                with lock:
+                    for key in _METRIC_KEYS:
+                        values[key] = stats.get(key, 0)
         return result
 
     def reset(self) -> None:
         self._processor.clear_cache()
         values = self._metrics
-        if values is not None:
-            for key in _METRIC_KEYS:
-                values[key] = 0
+        lock = self._metrics_lock
+        if values is not None and lock is not None:
+            with lock:
+                for key in _METRIC_KEYS:
+                    values[key] = 0
 
     def metrics(self) -> "dict[str, int] | None":
-        if self._metrics is None:
+        values = self._metrics
+        lock = self._metrics_lock
+        if values is None or lock is None:
             return None
-        return self._metrics.copy()
+        with lock:
+            return values.copy()
 
 
 def _allocate_pipeline_epoch() -> int:

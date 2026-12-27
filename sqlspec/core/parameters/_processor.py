@@ -67,13 +67,14 @@ _NONE_TYPE: Final[type] = type(None)
 _ALL_SCALAR_PASSTHROUGH: Final[frozenset[type]] = frozenset((str, int, float, _NONE_TYPE))
 _WRAPPABLE_TYPES: Final[tuple[type, ...]] = (bool, Decimal, datetime, date, time, bytes)
 
-_REBIND_PROCESSORS: Final[dict[tuple[int, int], tuple[Any, Any, "ParameterProcessor"]]] = {}
-_TYPE_COERCION_DISPATCHERS: Final[dict[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]] = {}
-_TYPE_COERCION_DISPATCHERS_BY_ID: Final[
-    dict[int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]]
+_GLOBAL_CACHE_LOCK: Final = _Lock()
+_REBIND_PROCESSORS: dict[tuple[int, int], tuple[Any, Any, "ParameterProcessor"]] = {}
+_TYPE_COERCION_DISPATCHERS: dict[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]] = {}
+_TYPE_COERCION_DISPATCHERS_BY_ID: dict[
+    int, tuple[tuple[TypeCoercionFallback, ...], TypeDispatcher[Callable[[Any], Any]]]
 ] = {}
-_TYPE_COERCION_PASSTHROUGH: Final[dict[int, tuple[TypeDispatcher[Callable[[Any], Any]], frozenset[type]]]] = {}
-_TYPE_COERCION_FALLBACKS_CACHE: Final[dict[tuple[TypeCoercionFallback, ...], tuple[TypeCoercionFallback, ...]]] = {}
+_TYPE_COERCION_PASSTHROUGH: dict[int, tuple[TypeDispatcher[Callable[[Any], Any]], frozenset[type]]] = {}
+_TYPE_COERCION_FALLBACKS_CACHE: dict[tuple[TypeCoercionFallback, ...], tuple[TypeCoercionFallback, ...]] = {}
 
 
 def structural_fingerprint(parameters: "ParameterPayload", is_many: bool = False) -> Any:
@@ -2177,6 +2178,7 @@ def type_coercion_dispatcher(
     fallback_items: "tuple[TypeCoercionFallback, ...]",
 ) -> "TypeDispatcher[Callable[[Any], Any]]":
     """Return the process-wide dispatcher registered for the fallback items."""
+    global _TYPE_COERCION_DISPATCHERS, _TYPE_COERCION_DISPATCHERS_BY_ID
     items_id = id(fallback_items)
     cached_by_id = _TYPE_COERCION_DISPATCHERS_BY_ID.get(items_id)
     if cached_by_id is not None and cached_by_id[0] is fallback_items:
@@ -2184,26 +2186,42 @@ def type_coercion_dispatcher(
 
     dispatcher = _TYPE_COERCION_DISPATCHERS.get(fallback_items)
     if dispatcher is not None:
-        if len(_TYPE_COERCION_DISPATCHERS_BY_ID) >= _FALLBACK_CACHE_MAX_SIZE:
-            _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
-        _TYPE_COERCION_DISPATCHERS_BY_ID[items_id] = (fallback_items, dispatcher)
+        with _GLOBAL_CACHE_LOCK:
+            updated_by_id = (
+                {}
+                if len(_TYPE_COERCION_DISPATCHERS_BY_ID) >= _FALLBACK_CACHE_MAX_SIZE
+                else dict(_TYPE_COERCION_DISPATCHERS_BY_ID)
+            )
+            updated_by_id[items_id] = (fallback_items, dispatcher)
+            _TYPE_COERCION_DISPATCHERS_BY_ID = updated_by_id
         return dispatcher
 
-    dispatcher = TypeDispatcher["Callable[[Any], Any]"]()
-    dispatcher.register_all(fallback_items)
-    if len(_TYPE_COERCION_DISPATCHERS) >= _FALLBACK_CACHE_MAX_SIZE:
-        _TYPE_COERCION_DISPATCHERS.clear()
-    _TYPE_COERCION_DISPATCHERS[fallback_items] = dispatcher
-    if len(_TYPE_COERCION_DISPATCHERS_BY_ID) >= _FALLBACK_CACHE_MAX_SIZE:
-        _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
-    _TYPE_COERCION_DISPATCHERS_BY_ID[items_id] = (fallback_items, dispatcher)
-    return dispatcher
+    new_dispatcher = TypeDispatcher["Callable[[Any], Any]"]()
+    new_dispatcher.register_all(fallback_items)
+    with _GLOBAL_CACHE_LOCK:
+        existing = _TYPE_COERCION_DISPATCHERS.get(fallback_items)
+        resolved = existing if existing is not None else new_dispatcher
+        if existing is None:
+            updated_dispatchers = (
+                {} if len(_TYPE_COERCION_DISPATCHERS) >= _FALLBACK_CACHE_MAX_SIZE else dict(_TYPE_COERCION_DISPATCHERS)
+            )
+            updated_dispatchers[fallback_items] = resolved
+            _TYPE_COERCION_DISPATCHERS = updated_dispatchers
+        updated_by_id = (
+            {}
+            if len(_TYPE_COERCION_DISPATCHERS_BY_ID) >= _FALLBACK_CACHE_MAX_SIZE
+            else dict(_TYPE_COERCION_DISPATCHERS_BY_ID)
+        )
+        updated_by_id[items_id] = (fallback_items, resolved)
+        _TYPE_COERCION_DISPATCHERS_BY_ID = updated_by_id
+    return resolved
 
 
 def _get_passthrough_types(
     type_coercion_map: "dict[type, Callable[[Any], Any]]", dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None"
 ) -> "frozenset[type]":
     """Return precomputed scalar types guaranteed to bypass both coercion and type wrapping."""
+    global _TYPE_COERCION_PASSTHROUGH
     if dispatcher is not None:
         disp_id = id(dispatcher)
         cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
@@ -2224,9 +2242,15 @@ def _get_passthrough_types(
             if dispatcher.resolve_type(float) is None:
                 allowed.append(float)
             passthrough = frozenset(allowed)
-        if len(_TYPE_COERCION_PASSTHROUGH) >= _FALLBACK_CACHE_MAX_SIZE:
-            _TYPE_COERCION_PASSTHROUGH.clear()
-        _TYPE_COERCION_PASSTHROUGH[disp_id] = (dispatcher, passthrough)
+        with _GLOBAL_CACHE_LOCK:
+            cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
+            if cached is not None and cached[0] is dispatcher:
+                return cached[1]
+            updated = (
+                {} if len(_TYPE_COERCION_PASSTHROUGH) >= _FALLBACK_CACHE_MAX_SIZE else dict(_TYPE_COERCION_PASSTHROUGH)
+            )
+            updated[disp_id] = (dispatcher, passthrough)
+            _TYPE_COERCION_PASSTHROUGH = updated
         return passthrough
     if not type_coercion_map or (
         str not in type_coercion_map and int not in type_coercion_map and float not in type_coercion_map
@@ -2246,6 +2270,7 @@ def type_coercion_fallbacks(
     type_coercion_map: "dict[type, Callable[[Any], Any]] | None",
 ) -> "tuple[TypeCoercionFallback, ...]":
     """Return the ordered fallback items for a coercion map, empty when none is configured."""
+    global _TYPE_COERCION_FALLBACKS_CACHE
     if not type_coercion_map:
         return ()
     if type(type_coercion_map) is _CoercionMap:
@@ -2262,9 +2287,17 @@ def type_coercion_fallbacks(
         return items
     if cached is not None:
         return cached
-    if len(_TYPE_COERCION_FALLBACKS_CACHE) >= _FALLBACK_CACHE_MAX_SIZE:
-        _TYPE_COERCION_FALLBACKS_CACHE.clear()
-    _TYPE_COERCION_FALLBACKS_CACHE[items] = items
+    with _GLOBAL_CACHE_LOCK:
+        cached = _TYPE_COERCION_FALLBACKS_CACHE.get(items)
+        if cached is not None:
+            return cached
+        updated = (
+            {}
+            if len(_TYPE_COERCION_FALLBACKS_CACHE) >= _FALLBACK_CACHE_MAX_SIZE
+            else dict(_TYPE_COERCION_FALLBACKS_CACHE)
+        )
+        updated[items] = items
+        _TYPE_COERCION_FALLBACKS_CACHE = updated
     return items
 
 
@@ -2294,28 +2327,41 @@ def executes_qmark(config: "ParameterStyleConfig") -> bool:
 
 def get_rebind_processor(converter: "ParameterConverter", validator: "ParameterValidator") -> ParameterProcessor:
     """Return a shared stateless ParameterProcessor for cached-statement rebinding."""
+    global _REBIND_PROCESSORS
     key = (id(converter), id(validator))
     cached = _REBIND_PROCESSORS.get(key)
     if cached is not None and cached[0] is converter and cached[1] is validator:
         return cached[2]
-    if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE:
-        _REBIND_PROCESSORS.clear()
     processor = ParameterProcessor(converter=converter, validator=validator, cache_max_size=0)
-    _REBIND_PROCESSORS[key] = (converter, validator, processor)
+    with _GLOBAL_CACHE_LOCK:
+        cached = _REBIND_PROCESSORS.get(key)
+        if cached is not None and cached[0] is converter and cached[1] is validator:
+            return cached[2]
+        updated = {} if len(_REBIND_PROCESSORS) >= _REBIND_PROCESSOR_CACHE_MAX_SIZE else dict(_REBIND_PROCESSORS)
+        updated[key] = (converter, validator, processor)
+        _REBIND_PROCESSORS = updated
     return processor
 
 
 def clear_rebind_processor_cache() -> None:
     """Clear the cached rebind parameter processor lookup table."""
-    _REBIND_PROCESSORS.clear()
+    global _REBIND_PROCESSORS
+    with _GLOBAL_CACHE_LOCK:
+        _REBIND_PROCESSORS = {}
 
 
 def clear_type_coercion_caches() -> None:
     """Clear process-wide type coercion fallback and dispatcher caches."""
-    _TYPE_COERCION_DISPATCHERS.clear()
-    _TYPE_COERCION_DISPATCHERS_BY_ID.clear()
-    _TYPE_COERCION_PASSTHROUGH.clear()
-    _TYPE_COERCION_FALLBACKS_CACHE.clear()
+    global \
+        _TYPE_COERCION_DISPATCHERS, \
+        _TYPE_COERCION_DISPATCHERS_BY_ID, \
+        _TYPE_COERCION_FALLBACKS_CACHE, \
+        _TYPE_COERCION_PASSTHROUGH
+    with _GLOBAL_CACHE_LOCK:
+        _TYPE_COERCION_DISPATCHERS = {}
+        _TYPE_COERCION_DISPATCHERS_BY_ID = {}
+        _TYPE_COERCION_PASSTHROUGH = {}
+        _TYPE_COERCION_FALLBACKS_CACHE = {}
 
 
 def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:

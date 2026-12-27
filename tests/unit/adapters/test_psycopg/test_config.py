@@ -1,5 +1,6 @@
 """Psycopg configuration tests covering statement config builders."""
 
+import logging
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -1351,3 +1352,106 @@ def test_psycopg_derive_conninfo_replica_and_direct_dsn_clear_inherited_endpoint
     assert parsed_direct["port"] == "5439"
     assert parsed_direct["dbname"] == "direct_db"
     assert parsed_direct["user"] == "du"
+
+
+@pytest.mark.parametrize(
+    ("free_threaded", "cpu_count", "connection_config", "driver_features", "expected_max_size", "expected_workers"),
+    [
+        (False, 16, {}, {}, None, 3),
+        (True, 8, {}, {}, 16, 4),
+        (True, 32, {}, {}, 32, 8),
+        (True, 1, {}, {}, 4, 3),
+        (True, 4, {"min_size": 20}, {}, 20, 3),
+        (True, 16, {"max_size": 6, "num_workers": 2}, {}, 6, 2),
+        (True, 16, {}, {"enable_free_threaded_pool_tuning": False}, None, 3),
+    ],
+    ids=[
+        "gil_enabled",
+        "ft_8_cpus",
+        "ft_32_cpus_capped",
+        "ft_1_cpu_floor",
+        "ft_respects_min_size",
+        "ft_explicit_overrides",
+        "ft_opt_out",
+    ],
+)
+def test_psycopg_sync_free_threaded_pool_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+    free_threaded: bool,
+    cpu_count: int,
+    connection_config: "dict[str, Any]",
+    driver_features: "dict[str, Any]",
+    expected_max_size: int | None,
+    expected_workers: int,
+) -> None:
+    """Sync pool scales unset max_size and num_workers on free-threaded Python unless disabled or overridden."""
+    _CapturedSyncPool.calls.clear()
+    monkeypatch.setattr(psycopg_config, "ConnectionPool", _CapturedSyncPool)
+    monkeypatch.setattr(psycopg_config, "is_free_threaded", lambda: free_threaded)
+    monkeypatch.setattr(psycopg_config.os, "cpu_count", lambda: cpu_count)
+
+    PsycopgSyncConfig(
+        connection_config=cast("Any", {"conninfo": "postgresql://localhost/db", **connection_config}),
+        driver_features=cast("Any", driver_features),
+    )._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    _, pool_kwargs = _CapturedSyncPool.calls[-1]
+    assert pool_kwargs.get("max_size") == expected_max_size
+    assert pool_kwargs["num_workers"] == expected_workers
+
+
+def test_psycopg_sync_free_threaded_pool_tuning_skips_null_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NullConnectionPool does not receive max_size when enable_pooling is False."""
+    _CapturedSyncPool.calls.clear()
+    monkeypatch.setattr(psycopg_config, "NullConnectionPool", _CapturedSyncPool)
+    monkeypatch.setattr(psycopg_config, "is_free_threaded", lambda: True)
+    monkeypatch.setattr(psycopg_config.os, "cpu_count", lambda: 16)
+
+    PsycopgSyncConfig(
+        connection_config={"conninfo": "postgresql://localhost/db"}, driver_features={"enable_pooling": False}
+    )._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    _, pool_kwargs = _CapturedSyncPool.calls[-1]
+    assert "max_size" not in pool_kwargs
+
+
+async def test_psycopg_async_pool_ignores_free_threaded_sync_tuning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Async pool defaults remain unchanged on free-threaded Python."""
+    _CapturedAsyncPool.calls.clear()
+    monkeypatch.setattr(psycopg_config, "AsyncConnectionPool", _CapturedAsyncPool)
+    monkeypatch.setattr(psycopg_config, "is_free_threaded", lambda: True)
+    monkeypatch.setattr(psycopg_config.os, "cpu_count", lambda: 16)
+
+    await PsycopgAsyncConfig(connection_config={"conninfo": "postgresql://localhost/db", "open": False})._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    _, pool_kwargs = _CapturedAsyncPool.calls[-1]
+    assert "max_size" not in pool_kwargs
+    assert pool_kwargs["num_workers"] == 3
+
+
+@pytest.mark.parametrize(
+    ("free_threaded", "pq_impl", "expected_level", "expected_substring"),
+    [(True, "python", logging.DEBUG, "pure-Python pq backend"), (False, "binary", logging.WARNING, "GIL enabled")],
+)
+def test_psycopg_free_threaded_runtime_log_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    free_threaded: bool,
+    pq_impl: str,
+    expected_level: int,
+    expected_substring: str,
+) -> None:
+    """Diagnostic log on Py_GIL_DISABLED builds fires at most once per process."""
+    monkeypatch.setattr(psycopg_config, "_free_threaded_runtime_logged", False)
+    monkeypatch.setattr(psycopg_config, "is_free_threaded", lambda: free_threaded)
+    monkeypatch.setattr(psycopg_config.sysconfig, "get_config_var", lambda name: 1 if name == "Py_GIL_DISABLED" else 0)
+    fake_psycopg = SimpleNamespace(__version__="3.3.11", pq=SimpleNamespace(__impl__=pq_impl))
+    monkeypatch.setattr(psycopg_config._psycopg_typing, "psycopg_module", fake_psycopg)  # pyright: ignore[reportPrivateUsage]
+
+    with caplog.at_level(logging.DEBUG, logger="sqlspec.adapters.psycopg"):
+        psycopg_config._log_free_threaded_runtime_once()  # pyright: ignore[reportPrivateUsage]
+        psycopg_config._log_free_threaded_runtime_once()  # pyright: ignore[reportPrivateUsage]
+
+    matching = [record for record in caplog.records if expected_substring in record.getMessage()]
+    assert len(matching) == 1
+    assert matching[0].levelno == expected_level

@@ -12,6 +12,11 @@ from sqlglot import exp
 from sqlglot.parsers.postgres import PostgresParser
 from sqlglot.tokenizer_core import TokenType
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "PARADEDB_OPERATOR_TOKENS",
     "PGVECTOR_OPERATOR_TOKENS",
@@ -23,6 +28,7 @@ __all__ = (
 
 _CUSTOM_OPERATOR_META_KEY: Final[str] = "sqlspec_postgres_extension_operator"
 _OPERATOR_PARSERS_REGISTERED_ATTR: Final[str] = "_sqlspec_postgres_operator_parsers"
+_OPERATOR_PARSERS_LOCK: Final = _Lock()
 _POSTGRES_EXTENSION_DIALECT_NAMES: Final[frozenset[str]] = frozenset({
     "Postgres",
     "PGVector",
@@ -53,14 +59,15 @@ def register_postgres_extension_operators() -> None:
     """Patch the compiled Postgres parser with PostgreSQL extension operators."""
     if getattr(PostgresParser, _OPERATOR_PARSERS_REGISTERED_ATTR, False):
         return
-
-    operators: dict[TokenType, Any] = dict(PostgresParser.JSON_OPERATORS)
-    extension_tokens = {**PGVECTOR_OPERATOR_TOKENS, **PARADEDB_OPERATOR_TOKENS, **PG_TEXTSEARCH_OPERATOR_TOKENS}
-    for operator, token in extension_tokens.items():
-        operators[token] = _build_operator_factory(operator, operators.get(token))
-
-    setattr(PostgresParser, "JSON_OPERATORS", operators)
-    setattr(PostgresParser, _OPERATOR_PARSERS_REGISTERED_ATTR, True)
+    with _OPERATOR_PARSERS_LOCK:
+        if getattr(PostgresParser, _OPERATOR_PARSERS_REGISTERED_ATTR, False):
+            return
+        operators: dict[TokenType, Any] = dict(PostgresParser.JSON_OPERATORS)
+        extension_tokens = {**PGVECTOR_OPERATOR_TOKENS, **PARADEDB_OPERATOR_TOKENS, **PG_TEXTSEARCH_OPERATOR_TOKENS}
+        for operator, token in extension_tokens.items():
+            operators[token] = _build_operator_factory(operator, operators.get(token))
+        setattr(PostgresParser, "JSON_OPERATORS", operators)
+        setattr(PostgresParser, _OPERATOR_PARSERS_REGISTERED_ATTR, True)
 
 
 def is_postgres_extension_operator(expression: object) -> bool:

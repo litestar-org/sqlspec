@@ -94,9 +94,11 @@ def worker(worker_id: int) -> tuple[str, str, str, str, str, str]:
     from sqlspec.builder._vector_distance import VectorDistance, register_vector_distance_generator
     from sqlspec.data_dictionary import get_dialect_config
     from sqlspec.dialects.postgres import _generators as pg_generators
+    from sqlspec.dialects.postgres._operators import register_postgres_extension_operators
     from sqlspec.dialects.spanner._parsers import register_spanner_property_parsers
 
-    pg_generators._register_postgres_generator_transforms()
+    register_postgres_extension_operators()
+    pg_generators.postgres_extension_dispatch(getattr(Postgres.Generator(dialect=Postgres()), "_dispatch"))
     register_spanner_property_parsers()
     register_lock_generator("postgres")
     register_lock_generator("mysql")
@@ -136,17 +138,13 @@ for vec_pg, plain_op, temporal_sql, lock_sql, pgv_sql, spanner_sql in results:
     assert "INTERLEAVE IN PARENT" in spanner_sql, spanner_sql
 
 from sqlspec.builder import _vector_distance as vd
-from sqlspec.dialects.postgres import _generators as pg_gen
 from sqlspec.dialects.spanner._parsers import register_spanner_property_parsers
 
 assert Generator.TRANSFORMS[exp.Operator] is vd._operator_sql_base
 assert vd._BASE_OPERATOR_TRANSFORM is not vd._operator_sql_base
 assert vd._POSTGRES_OPERATOR_TRANSFORM is not vd._operator_sql_postgres
-assert pg_gen._BASE_OPERATOR_TRANSFORM is not pg_gen._postgres_extension_operator_sql
-assert Postgres.Generator.TRANSFORMS[exp.Operator] in (
-    vd._operator_sql_postgres,
-    pg_gen._postgres_extension_operator_sql,
-)
+assert not getattr(Postgres.Generator.TRANSFORMS[exp.Operator], "__module__", "").startswith("sqlspec.dialects.postgres")
+assert Postgres.Generator.TRANSFORMS[exp.Operator] is vd._operator_sql_postgres
 
 bq_before = BigQueryParser.PROPERTY_PARSERS
 pg_before = PostgresParser.PROPERTY_PARSERS
@@ -587,6 +585,112 @@ def test_concurrent_module_loader_and_data_dictionary_registry() -> None:
         module_loader.reset_dependency_cache(missing_pkg)
 
 
+def test_concurrent_sql_processor_compilation_and_eviction() -> None:
+    """8 threads compiling and evicting on a bounded SQLProcessor keep cache sizes and counters exact."""
+    config = StatementConfig(dialect="postgres")
+    config.freeze()
+    processor = SQLProcessor(config, max_cache_size=8, parse_cache_size=8)
+    iterations = 64
+
+    def worker(worker_id: int) -> int:
+        for idx in range(iterations):
+            tenant_id = (worker_id * 11 + idx) % 32
+            raw_sql = f"SELECT id FROM items WHERE id = :id AND tenant_id = {tenant_id}"
+            compiled = processor.compile(raw_sql, {"id": idx})
+            assert f"tenant_id = {tenant_id}" in compiled.compiled_sql
+            parsed = processor.get_parsed_expression(raw_sql)
+            assert parsed is not None
+        return iterations
+
+    counts = _run_with_barrier(worker)
+    assert counts == [iterations] * _WORKERS
+    stats = processor.cache_stats
+    assert stats["size"] <= 8
+    assert stats["parse_size"] <= 8
+    assert stats["hits"] + stats["misses"] == _WORKERS * iterations
+
+
+def test_concurrent_register_postgres_extension_operators() -> None:
+    """8 threads registering Postgres extension operators preserve table identity and base Postgres isolation."""
+    script = """
+import concurrent.futures
+import threading
+import sqlglot
+from sqlglot import exp
+from sqlglot.generators.postgres import PostgresGenerator
+from sqlglot.parsers.postgres import PostgresParser
+
+WORKERS = 8
+barrier = threading.Barrier(WORKERS)
+
+
+def worker(worker_id: int) -> tuple[str, str, str, object]:
+    barrier.wait(timeout=10)
+    from sqlspec.dialects.postgres import PGTextSearch, PGVector, ParadeDB
+    from sqlspec.dialects.postgres._operators import register_postgres_extension_operators
+
+    register_postgres_extension_operators()
+    pgv = sqlglot.parse_one("SELECT embedding <=> '[1,2]' FROM items", dialect=PGVector).sql(dialect=PGVector)
+    pdb = sqlglot.parse_one("SELECT * FROM items WHERE body @@@ 'shoes'", dialect=ParadeDB).sql(dialect=ParadeDB)
+    pts = sqlglot.parse_one("SELECT content <@> 'search' FROM docs", dialect=PGTextSearch).sql(dialect=PGTextSearch)
+    return pgv, pdb, pts, PostgresParser.JSON_OPERATORS
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+    results = [f.result(timeout=30) for f in [pool.submit(worker, i) for i in range(WORKERS)]]
+
+tables = {id(entry[3]) for entry in results}
+assert len(tables) == 1
+for pgv, pdb, pts, _ in results:
+    assert "<=>" in pgv, pgv
+    assert "@@@" in pdb, pdb
+    assert "<@>" in pts, pts
+
+assert not getattr(PostgresGenerator.TRANSFORMS[exp.Operator], "__module__", "").startswith("sqlspec.dialects.postgres")
+print("ok")
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, f"stderr:\n{result.stderr}\nstdout:\n{result.stdout}"
+    assert "ok" in result.stdout
+
+
+def test_concurrent_cache_config_and_default_serializer() -> None:
+    """8 threads cold-initializing cache config and default serializer share one instance cleanly."""
+    import sqlspec.core.cache as cache_module
+    import sqlspec.utils.serializers._json as json_module
+    from sqlspec.core.cache import CacheConfig, get_cache_config, update_cache_config
+    from sqlspec.utils.serializers._json import get_default_serializer
+
+    previous_config = cache_module._global_cache_config
+    previous_serializer = json_module._default_serializer
+    cache_module._global_cache_config = None
+    json_module._default_serializer = None
+    try:
+
+        def cold_worker(_worker_id: int) -> tuple[CacheConfig, Any]:
+            return get_cache_config(), get_default_serializer()
+
+        cold_results = _run_with_barrier(cold_worker)
+        configs = {id(item[0]) for item in cold_results}
+        serializers = {id(item[1]) for item in cold_results}
+        assert len(configs) == 1
+        assert len(serializers) == 1
+
+        def update_worker(worker_id: int) -> int:
+            for idx in range(20):
+                if (worker_id + idx) % 4 == 0:
+                    update_cache_config(CacheConfig(sql_cache_size=16 + worker_id))
+                else:
+                    cfg = get_cache_config()
+                    assert cfg.sql_cache_size > 0
+            return 20
+
+        assert _run_with_barrier(update_worker) == [20] * _WORKERS
+    finally:
+        cache_module._global_cache_config = previous_config
+        json_module._default_serializer = previous_serializer
+
+
 def test_free_threaded_python_gil_disabled_subprocess_probe() -> None:
     """Verify SQLSpec runs with sys._is_gil_enabled() is False under PYTHON_GIL=0 on free-threaded Python."""
     if not sysconfig.get_config_var("Py_GIL_DISABLED"):
@@ -635,6 +739,17 @@ with tempfile.TemporaryDirectory() as tmpdir:
 
 assert all(outcomes)
 assert sys._is_gil_enabled() is False, "Exercising sqlspec re-enabled the GIL"
+
+try:
+    import psycopg
+    import psycopg_pool
+    import sqlspec.adapters.psycopg.config
+except ImportError:
+    pass
+else:
+    pq_impl = getattr(getattr(psycopg, "pq", None), "__impl__", "unknown")
+    assert sys._is_gil_enabled() is False, f"Importing psycopg (pq={pq_impl}) re-enabled the GIL"
+
 print("gil_disabled_ok")
 """
     env = dict(os.environ)

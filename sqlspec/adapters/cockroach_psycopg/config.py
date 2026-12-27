@@ -1,7 +1,10 @@
 """CockroachDB configuration using psycopg."""
 
 import inspect
+import os
 import re
+import sysconfig
+import threading
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast, overload
@@ -61,6 +64,8 @@ from sqlspec.driver import (
 )
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils.concurrency import is_free_threaded
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.tenant import TenantContextPayload
 
 if TYPE_CHECKING:
@@ -84,6 +89,10 @@ __all__ = (
 )
 
 default_statement_config = build_statement_config()
+logger = get_logger("sqlspec.adapters.cockroach_psycopg")
+_ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
+_FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
+_free_threaded_runtime_logged = False
 _COCKROACH_PSYCOPG_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "conninfo",
     "dsn",
@@ -241,6 +250,8 @@ class CockroachPsycopgDriverFeatures(TypedDict):
     """Enable durable queue-backed SQLSpec event channel support."""
     events_backend: NotRequired[Literal["poll_queue"]]
     """Event channel backend (``poll_queue`` for CockroachDB table-backed polling)."""
+    enable_free_threaded_pool_tuning: NotRequired[bool]
+    """Scale unset sync pool ``max_size`` and ``num_workers`` for the host CPU count when running without the GIL (defaults to ``True``)."""
 
 
 def _build_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
@@ -644,6 +655,8 @@ class CockroachPsycopgSyncConfig(
 
         if self.driver_features.get("reset_session_on_release", False):
             pool_parameters["reset"] = _build_session_reset(pool_parameters.get("reset"))
+        _log_free_threaded_runtime_once()
+        _apply_free_threaded_pool_defaults(pool_parameters, self.connection_config, self.driver_features)
         pool_parameters["configure"] = self._configure_connection
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
 
@@ -665,13 +678,10 @@ class CockroachPsycopgSyncConfig(
         if autocommit_setting is not None:
             conn.autocommit = autocommit_setting
 
-        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-            serializer = self.driver_features.get("json_serializer")
-            deserializer = self.driver_features.get("json_deserializer")
-            if serializer is not None:
-                set_json_dumps(serializer, conn)
-            if deserializer is not None:
-                set_json_loads(deserializer, conn)
+        serializer = self.driver_features.get("json_serializer")
+        deserializer = self.driver_features.get("json_deserializer")
+        if serializer is not None or deserializer is not None:
+            _configure_json_adapters(conn, serializer, deserializer)
 
         if self._user_connection_hook is not None:
             self._user_connection_hook(conn)
@@ -1055,6 +1065,7 @@ class CockroachPsycopgAsyncConfig(
 
         if self.driver_features.get("reset_session_on_release", False):
             pool_parameters["reset"] = _build_async_session_reset(pool_parameters.get("reset"))
+        _log_free_threaded_runtime_once()
         pool_parameters["configure"] = self._configure_async_connection
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
 
@@ -1080,13 +1091,10 @@ class CockroachPsycopgAsyncConfig(
         if autocommit_setting is not None:
             await conn.set_autocommit(autocommit_setting)
 
-        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-            serializer = self.driver_features.get("json_serializer")
-            deserializer = self.driver_features.get("json_deserializer")
-            if serializer is not None:
-                set_json_dumps(serializer, conn)
-            if deserializer is not None:
-                set_json_loads(deserializer, conn)
+        serializer = self.driver_features.get("json_serializer")
+        deserializer = self.driver_features.get("json_deserializer")
+        if serializer is not None or deserializer is not None:
+            _configure_json_adapters(conn, serializer, deserializer)
 
         if self._user_connection_hook is not None:
             await self._user_connection_hook(conn)
@@ -1209,6 +1217,63 @@ def _validate_native_storage_options(driver_features: "dict[str, Any]") -> None:
         msg = "native_storage_csv_options skip must be a nonnegative integer, excluding bool."
         raise ImproperConfigurationError(msg)
     driver_features["native_storage_csv_options"] = dict(options)
+
+
+def _configure_json_adapters(
+    conn: Any, serializer: "Callable[[Any], str] | None", deserializer: "Callable[[str | bytes], Any] | None"
+) -> None:
+    """Register JSON codecs on a connection, serializing first-time global map cloning without the GIL."""
+    if is_free_threaded():
+        with _ADAPTERS_INIT_LOCK:
+            if isinstance(getattr(conn, "adapters", None), AdaptersMap):
+                if serializer is not None:
+                    set_json_dumps(serializer, conn)
+                if deserializer is not None:
+                    set_json_loads(deserializer, conn)
+        return
+    if isinstance(getattr(conn, "adapters", None), AdaptersMap):
+        if serializer is not None:
+            set_json_dumps(serializer, conn)
+        if deserializer is not None:
+            set_json_loads(deserializer, conn)
+
+
+def _apply_free_threaded_pool_defaults(
+    pool_parameters: "dict[str, Any]", connection_config: Mapping[str, Any], driver_features: Mapping[str, Any]
+) -> None:
+    """Scale unset sync pool size and maintenance workers on free-threaded Python runtimes."""
+    if not is_free_threaded() or not driver_features.get("enable_free_threaded_pool_tuning", True):
+        return
+    cpu_count = os.cpu_count() or 4
+    if pool_parameters.get("max_size") is None:
+        min_size = int(pool_parameters.get("min_size", 4))
+        pool_parameters["max_size"] = max(min_size, min(32, cpu_count * 2))
+    if "num_workers" not in connection_config or connection_config.get("num_workers") is None:
+        pool_parameters["num_workers"] = max(3, min(8, (cpu_count + 1) // 2))
+
+
+def _log_free_threaded_runtime_once() -> None:
+    """Emit a single diagnostic note per process on free-threaded Python builds."""
+    if not (sysconfig.get_config_var("Py_GIL_DISABLED") or sysconfig.get_config_var("Py_GIL_Disabled")):
+        return
+    global _free_threaded_runtime_logged
+    if _free_threaded_runtime_logged:
+        return
+    with _FREE_THREADED_LOG_LOCK:
+        if _free_threaded_runtime_logged:
+            return
+        _free_threaded_runtime_logged = True
+    version = getattr(cockroach_psycopg_module, "__version__", "unknown")
+    pq_impl = getattr(getattr(cockroach_psycopg_module, "pq", None), "__impl__", "unknown")
+    if is_free_threaded():
+        if pq_impl == "python":
+            logger.debug(
+                "Psycopg %s is using the pure-Python pq backend on free-threaded Python; "
+                "install psycopg[binary]>=3.4.0 or psycopg[c]>=3.4.0 for the native free-threaded backend.",
+                version,
+            )
+    else:
+        logger.warning("Free-threaded Python build has the GIL enabled (psycopg %s, pq=%s).", version, pq_impl)
 
 
 def _strip_endpoint_identity(config: "dict[str, Any]") -> None:

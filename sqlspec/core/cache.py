@@ -10,6 +10,7 @@ Components:
 """
 
 import logging
+import sys
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 from weakref import WeakSet
@@ -92,6 +93,8 @@ _POSITIONAL_NUMBERED_STYLES: Final[frozenset[str]] = frozenset((
     ParameterStyle.POSITIONAL_COLON.value,
 ))
 _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, bytes, type(None))
+_GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
+_IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 _V = TypeVar("_V")
 
 
@@ -282,7 +285,7 @@ class LRUCache:
         ttl = self._ttl
         expired_entry: tuple[Any, float] | None = None
 
-        if not self._at_capacity:
+        if not _IS_FREE_THREADED and not self._at_capacity:
             entry = cache.get(key)
             if entry is None:
                 stats.misses += 1
@@ -449,6 +452,7 @@ class LRUCache:
 
 _default_cache: LRUCache | None = None
 _cache_lock = _Lock()
+_cache_config_lock = _Lock()
 _statement_cache_holders: "WeakSet[StatementCacheHolder]" = WeakSet()
 _holders_lock = _Lock()
 
@@ -485,8 +489,9 @@ def set_cache_instances(default_cache: "LRUCache | None", namespaced_cache: "Nam
         namespaced_cache: Namespaced cache instance or None.
     """
     global _default_cache, _namespaced_cache
-    _default_cache = default_cache
-    _namespaced_cache = namespaced_cache
+    with _cache_lock:
+        _default_cache = default_cache
+        _namespaced_cache = namespaced_cache
 
 
 def clear_all_caches() -> None:
@@ -600,10 +605,15 @@ def get_cache_config() -> CacheConfig:
         Current global cache configuration instance
     """
     global _global_cache_config
-    if _global_cache_config is None:
-        _global_cache_config = CacheConfig()
-        _configure_pipeline_cache(_global_cache_config)
-    return _global_cache_config
+    config = _global_cache_config
+    if config is None:
+        with _cache_config_lock:
+            config = _global_cache_config
+            if config is None:
+                config = CacheConfig()
+                _configure_pipeline_cache(config)
+                _global_cache_config = config
+    return config
 
 
 def update_cache_config(config: CacheConfig) -> None:
@@ -629,16 +639,19 @@ def update_cache_config(config: CacheConfig) -> None:
     )
 
     global _default_cache, _global_cache_config, _namespaced_cache
-    _global_cache_config = config
+    with _cache_lock:
+        with _cache_config_lock:
+            _global_cache_config = config
+            _configure_pipeline_cache(config)
+        default_cache = _default_cache
+        namespaced_cache = _namespaced_cache
+        _default_cache = None
+        _namespaced_cache = None
 
-    _configure_pipeline_cache(config)
-
-    if _default_cache is not None:
-        _default_cache.clear()
-    if _namespaced_cache is not None:
-        _namespaced_cache.clear()
-    _default_cache = None
-    _namespaced_cache = None
+    if default_cache is not None:
+        default_cache.clear()
+    if namespaced_cache is not None:
+        namespaced_cache.clear()
     with _holders_lock:
         holders = list(_statement_cache_holders)
     for holder in holders:
@@ -1333,6 +1346,32 @@ class QueryCache:
         or ``clear()``. At capacity, a hit verifies entry identity under the
         writer lock before promoting in LRU order and updating ``_last_item``.
         """
+        if _IS_FREE_THREADED:
+            with self._lock:
+                last = self._last_item
+                if last is not None and last[0] == sql:
+                    self._hits += 1
+                    return last[1]
+                cache = self._cache
+                entry = cache.get(sql)
+                if entry is None:
+                    self._misses += 1
+                    return None
+                prev_hits = self._hits
+                hits = prev_hits + 1
+                self._hits = hits
+                if not self._at_capacity:
+                    if self._prev_sql != sql or self._prev_hit != prev_hits:
+                        self._prev_sql = sql
+                        self._prev_hit = hits
+                        return entry
+                    self._prev_sql = None
+                    self._prev_hit = -1
+                if cache.get(sql) is entry:
+                    if self._at_capacity:
+                        cache.move_to_end(sql)
+                    self._last_item = (sql, entry)
+                return entry
         last = self._last_item
         if last is not None and last[0] == sql:
             self._hits += 1
