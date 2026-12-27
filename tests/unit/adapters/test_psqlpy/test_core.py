@@ -504,3 +504,30 @@ def test_psqlpy_maps_type_error_to_data_error() -> None:
     handler = PsqlpyExceptionHandler()
     assert handler._handle_exception(TypeError, err) is True
     assert type(handler.pending_exception) is DataError
+
+
+@pytest.mark.parametrize(
+    ("decl_type", "value", "expected_kind"),
+    [
+        ("jsonb", [], "JSONB"),
+        ("jsonb", (), "JSONB"),
+        ("jsonb", {"a": 1}, "JSONB"),
+        ("jsonb", 1, "str"),
+        ("json", (), "list"),
+        ("json", [], "list"),
+        ("json", {"a": 1}, "dict"),
+    ],
+)
+def test_psqlpy_declared_json_coercer_handles_containers_and_scalars(
+    decl_type: str, value: Any, expected_kind: str
+) -> None:
+    """psqlpy declared JSON coercer delegates to cast-aware JSON coercion and pickles cleanly."""
+    import pickle
+
+    coercer = build_statement_config().parameter_config.declared_json_coercer
+    assert coercer is not None
+    result = coercer(value, decl_type)
+    assert type(result).__name__ == expected_kind
+    restored = pickle.loads(pickle.dumps(coercer))
+    assert restored == coercer
+    assert hash(restored) == hash(coercer)

@@ -36,7 +36,7 @@ from sqlspec.adapters.spanner.core import (
 from sqlspec.adapters.spanner.data_dictionary import SpannerSyncDataDictionary
 from sqlspec.adapters.spanner.driver import SpannerSyncDriver
 from sqlspec.adapters.spanner.litestar.store import SpannerSyncStore
-from sqlspec.adapters.spanner.type_converter import spanner_json, spanner_to_uuid
+from sqlspec.adapters.spanner.type_converter import coerce_params_for_spanner, spanner_json, spanner_to_uuid
 from sqlspec.core import SQL, TypedParameter
 from sqlspec.exceptions import (
     DataError,
@@ -672,3 +672,41 @@ def test_snapshot_default_timestamp_is_timezone_aware() -> None:
         "read_timestamp": datetime(2026, 11, 13, 10, tzinfo=UTC),
         "multi_use": True,
     }
+
+
+@pytest.mark.parametrize("value", [[], (), [1, 2], {"a": 1}, True])
+def test_spanner_declared_json_coercer_tags_and_infers_json(value: Any) -> None:
+    """Spanner declared JSON coercer tags values as TypedParameter(semantic_name='JSON') for type inference."""
+    from google.cloud.spanner_v1.types.type import TypeCode
+
+    stmt_config = build_statement_config()
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+    tagged = coercer(value, "jsonb")
+    assert type(tagged) is TypedParameter
+    assert tagged.value is value
+    assert tagged.original_type is type(value)
+    assert tagged.semantic_name == "JSON"
+    inferred = infer_param_types({"arg": tagged})
+    assert inferred["arg"].code == TypeCode.JSON
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_serialized"),
+    [([], "[]"), ((), "[]"), ([1, 2], "[1,2]"), (True, "true"), ({"a": 1}, '{"a":1}'), (3, "3")],
+)
+def test_coerce_params_for_spanner_wraps_typed_json_values(value: Any, expected_serialized: str) -> None:
+    """Typed JSON parameters wrap non-string, non-null values in JsonObject."""
+    coerced = coerce_params_for_spanner({"arg": TypedParameter(value, type(value), "JSON")})
+    assert coerced is not None
+    wrapped = coerced["arg"]
+    assert isinstance(wrapped, JsonObject)
+    assert wrapped.serialize() == expected_serialized
+
+
+@pytest.mark.parametrize("value", [None, '{"a":1}', "plain", JsonObject({"a": 1})])
+def test_coerce_params_for_spanner_preserves_json_passthrough_values(value: Any) -> None:
+    """Typed JSON parameters leave None, raw strings, and existing JsonObject values unchanged."""
+    coerced = coerce_params_for_spanner({"arg": TypedParameter(value, type(value), "JSON")})
+    assert coerced is not None
+    assert coerced["arg"] is value

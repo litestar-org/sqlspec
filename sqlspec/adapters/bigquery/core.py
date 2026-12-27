@@ -275,8 +275,10 @@ def create_parameters(parameters: Any, json_serializer: "Callable[[Any], str] | 
                 bq_parameters.append(value)
                 continue
             declared_type: type[Any] | None = None
+            declared_semantic: str | None = None
             if type(value) is TypedParameter:
                 declared_type = value.original_type
+                declared_semantic = value.semantic_name
                 actual_value = value.value
                 if isinstance(actual_value, Enum):
                     actual_value = actual_value.value
@@ -288,7 +290,11 @@ def create_parameters(parameters: Any, json_serializer: "Callable[[Any], str] | 
                 actual_value = str(value)
             else:
                 actual_value = value
-            param_type, array_element_type = _query_parameter_type(actual_value, declared_type)
+            if declared_semantic is not None and declared_semantic.strip().upper() in {"JSON", "JSONB"}:
+                param_type: str | None = "JSON"
+                array_element_type: str | None = None
+            else:
+                param_type, array_element_type = _query_parameter_type(actual_value, declared_type)
 
             if param_type == "ARRAY" and array_element_type:
                 bq_parameters.append(
@@ -694,6 +700,7 @@ def build_profile() -> "DriverParameterProfile":
             dict: _identity,
             list: _identity,
             none_type: _return_none,
+            TypedParameter: _identity,
             **build_uuid_coercions(),
         },
         default_ast_transformer=build_null_pruning_transform(dialect="bigquery"),
@@ -707,7 +714,10 @@ def build_statement_config(*, json_serializer: "Callable[[Any], str] | None" = N
     serializer = json_serializer or to_json
     profile = driver_profile
     return build_statement_config_from_profile(
-        profile, statement_overrides={"dialect": "bigquery"}, json_serializer=serializer
+        profile,
+        parameter_overrides={"declared_json_coercer": _coerce_declared_json},
+        statement_overrides={"dialect": "bigquery"},
+        json_serializer=serializer,
     )
 
 
@@ -1359,6 +1369,12 @@ def _create_bigquery_error(
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Tag declared JSON and JSONB values so BigQuery emits a JSON query parameter."""
+    _ = declared_type
+    return TypedParameter(value, type(value), "JSON")
 
 
 driver_profile = build_profile()

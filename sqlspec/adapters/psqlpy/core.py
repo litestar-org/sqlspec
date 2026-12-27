@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Mapping
 from functools import lru_cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, final
 
 import sqlglot
 from mypy_extensions import mypyc_attr
@@ -36,12 +36,13 @@ from sqlspec.core.config_runtime import (
     resolve_postgres_extension_state,
     resolve_runtime_statement_config,
 )
+from sqlspec.core.parameters._declared import register_param_wrapper
 from sqlspec.core.parameters._processor import type_coercion_dispatcher, type_coercion_fallbacks
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, ParameterStyleConfig
 from sqlspec.core.result._base import DMLResult, SQLResult
 from sqlspec.core.sqlcommenter import split_sqlcomment
-from sqlspec.core.type_converter import build_nested_decimal_normalizer, build_uuid_coercions
+from sqlspec.core.type_converter import build_nested_decimal_normalizer, build_uuid_coercions, hash_callable
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -187,7 +188,7 @@ def build_statement_config(
     base_config = build_statement_config_from_profile(
         profile, json_serializer=serializer, json_deserializer=deserializer
     )
-    parameter_config = _parameter_config(base_config.parameter_config)
+    parameter_config = _parameter_config(base_config.parameter_config, serializer)
     return base_config.replace(parameter_config=parameter_config)
 
 
@@ -272,7 +273,7 @@ def apply_driver_features(
     base_config = build_statement_config_from_profile(
         driver_profile, json_serializer=serializer, json_deserializer=deserializer
     )
-    parameter_config = _parameter_config(base_config.parameter_config)
+    parameter_config = _parameter_config(base_config.parameter_config, serializer)
     statement_config = statement_config.replace(parameter_config=parameter_config)
 
     return statement_config, features
@@ -979,11 +980,39 @@ def _prepare_tuple_parameter(value: "tuple[Any, ...]") -> "tuple[Any, ...]":
     return normalized if isinstance(normalized, tuple) else value
 
 
-def _parameter_config(base_config: "ParameterStyleConfig") -> "ParameterStyleConfig":
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _PsqlpyDeclaredJsonCoercer:
+    """Coerce non-string values declared as JSON or JSONB for psqlpy."""
+
+    __slots__ = ("_serializer",)
+
+    def __init__(self, serializer: "Callable[[Any], str]") -> None:
+        self._serializer = serializer
+
+    def __call__(self, value: Any, declared_type: str) -> Any:
+        return _coerce_json_parameter(value, declared_type.upper(), self._serializer)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _PsqlpyDeclaredJsonCoercer:
+            return NotImplemented
+        return self._serializer == other._serializer
+
+    def __hash__(self) -> int:
+        return hash((_PsqlpyDeclaredJsonCoercer, hash_callable(self._serializer)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_PsqlpyDeclaredJsonCoercer, (self._serializer,))
+
+
+def _parameter_config(
+    base_config: "ParameterStyleConfig", serializer: "Callable[[Any], str]"
+) -> "ParameterStyleConfig":
     """Construct parameter configuration for psqlpy.
 
     Args:
         base_config: Base parameter configuration to extend.
+        serializer: JSON serializer used for scalar declared JSON values.
 
     Returns:
         ParameterStyleConfig with updated type coercions.
@@ -994,7 +1023,9 @@ def _parameter_config(base_config: "ParameterStyleConfig") -> "ParameterStyleCon
     updated_type_map[list] = _prepare_list_parameter
     updated_type_map[tuple] = _prepare_tuple_parameter
 
-    return base_config.replace(type_coercion_map=updated_type_map)
+    return base_config.replace(
+        type_coercion_map=updated_type_map, declared_json_coercer=_PsqlpyDeclaredJsonCoercer(serializer)
+    )
 
 
 def _parse_psqlpy_command_tag(tag: str) -> int:
@@ -1135,3 +1166,6 @@ def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
+
+if _JSONB_TYPE is not None:
+    register_param_wrapper(("json", "jsonb"), _JSONB_TYPE, unwrap=None)

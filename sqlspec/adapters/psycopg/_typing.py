@@ -25,6 +25,7 @@ from psycopg.rows import tuple_row as psycopg_tuple_row
 from psycopg.sql import SQL as PsycopgSQL  # noqa: N811
 from psycopg.sql import Composed as PsycopgComposed
 from psycopg.sql import Identifier as PsycopgIdentifier
+from psycopg.types.json import Json as PsycopgJson
 from psycopg.types.json import Jsonb as PsycopgJsonb
 from psycopg_pool import AsyncConnectionPool as PsycopgAsyncConnectionPool
 from psycopg_pool import AsyncNullConnectionPool as PsycopgAsyncNullConnectionPool
@@ -79,6 +80,7 @@ __all__ = (
     "PsycopgCursor",
     "PsycopgDictRow",
     "PsycopgIdentifier",
+    "PsycopgJson",
     "PsycopgJsonb",
     "PsycopgNativeAsyncConnection",
     "PsycopgNativeAsyncCursor",
@@ -393,7 +395,9 @@ def _resolve_psycopg_sync_driver() -> "type[PsycopgSyncDriver]":
     cls = _psycopg_sync_driver_cls
     if cls is None:
         cls = import_optional_attr("sqlspec.adapters.psycopg.driver", "PsycopgSyncDriver")
-        assert cls is not None
+        if cls is None:
+            msg = "Failed to resolve PsycopgSyncDriver"
+            raise RuntimeError(msg)
         _psycopg_sync_driver_cls = cls
     return cls
 
@@ -403,6 +407,8 @@ def _resolve_psycopg_async_driver() -> "type[PsycopgAsyncDriver]":
     cls = _psycopg_async_driver_cls
     if cls is None:
         cls = import_optional_attr("sqlspec.adapters.psycopg.driver", "PsycopgAsyncDriver")
-        assert cls is not None
+        if cls is None:
+            msg = "Failed to resolve PsycopgAsyncDriver"
+            raise RuntimeError(msg)
         _psycopg_async_driver_cls = cls
     return cls

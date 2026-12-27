@@ -25,10 +25,10 @@ from sqlspec.adapters.adbc.type_converter import ADBCOutputConverter, get_adbc_t
 from sqlspec.core.parameters._processor import type_coercion_dispatcher
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._transformers import build_null_pruning_transform
-from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
+from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, TypedParameter
 from sqlspec.core.result._base import DMLResult, SQLResult
 from sqlspec.core.statement import StatementConfig
-from sqlspec.core.type_converter import build_uuid_coercions
+from sqlspec.core.type_converter import build_uuid_coercions, hash_callable
 from sqlspec.data_dictionary._registry import normalize_dialect_name
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -706,14 +706,13 @@ def is_sqlite_reconcile_target(connection_config: "Mapping[str, Any]") -> bool:
         return False
 
     raw_driver_name = connection_config.get("driver_name") or connection_config.get("driver")
-    has_driver_name = isinstance(raw_driver_name, str) and bool(raw_driver_name.strip())
-    if has_driver_name:
-        assert isinstance(raw_driver_name, str)
-        if is_shared_object_driver(raw_driver_name):
-            basename = raw_driver_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    driver_name = raw_driver_name if isinstance(raw_driver_name, str) and raw_driver_name.strip() else None
+    if driver_name is not None:
+        if is_shared_object_driver(driver_name):
+            basename = driver_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if "sqlite" not in basename:
                 return False
-        elif driver_kind_from_driver_name(raw_driver_name) != "sqlite":
+        elif driver_kind_from_driver_name(driver_name) != "sqlite":
             return False
 
     db_kwargs = connection_config.get("db_kwargs")
@@ -725,16 +724,15 @@ def is_sqlite_reconcile_target(connection_config: "Mapping[str, Any]") -> bool:
         or connection_config.get("connection_string")
         or nested_uri
     )
-    has_uri = isinstance(raw_uri, str) and bool(raw_uri.strip())
-    if has_uri:
-        assert isinstance(raw_uri, str)
-        if driver_kind_from_uri(raw_uri) not in {"sqlite", None}:
+    uri = raw_uri if isinstance(raw_uri, str) and raw_uri.strip() else None
+    if uri is not None:
+        if driver_kind_from_uri(uri) not in {"sqlite", None}:
             return False
-        if not has_driver_name:
+        if driver_name is None:
             return driver_kind_from_driver_name(resolve_driver_name_from_config(connection_config)) == "sqlite"
         return True
 
-    if has_driver_name:
+    if driver_name is not None:
         return True
     return driver_kind_from_driver_name(resolve_driver_name_from_config(connection_config)) == "sqlite"
 
@@ -2432,6 +2430,32 @@ def _transform_duckdb_copy_parameters(
     return transformed_copy, tuple(remaining) if isinstance(parameters, tuple) else remaining
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _AdbcDeclaredJsonCoercer:
+    """Serialize non-string values declared as JSON or JSONB for ADBC."""
+
+    __slots__ = ("_serializer",)
+
+    def __init__(self, serializer: "Callable[[Any], str]") -> None:
+        self._serializer = serializer
+
+    def __call__(self, value: Any, declared_type: str) -> Any:
+        _ = declared_type
+        return self._serializer(value)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _AdbcDeclaredJsonCoercer:
+            return NotImplemented
+        return self._serializer == other._serializer
+
+    def __hash__(self) -> int:
+        return hash((_AdbcDeclaredJsonCoercer, hash_callable(self._serializer)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_AdbcDeclaredJsonCoercer, (self._serializer,))
+
+
 def _apply_adbc_json_serializer(
     statement_config: "StatementConfig", json_serializer: "Callable[[Any], str]"
 ) -> "StatementConfig":
@@ -2445,11 +2469,13 @@ def _apply_adbc_json_serializer(
         Updated statement configuration.
     """
     parameter_config = statement_config.parameter_config
+    declared_coercer = _AdbcDeclaredJsonCoercer(json_serializer)
     previous_dict_converter = parameter_config.type_coercion_map.get(dict)
     previous_list_converter = parameter_config.type_coercion_map.get(list)
     previous_tuple_converter = parameter_config.type_coercion_map.get(tuple)
     if (
         parameter_config.json_serializer == json_serializer
+        and parameter_config.declared_json_coercer == declared_coercer
         and previous_dict_converter == json_serializer
         and previous_list_converter is not None
         and previous_tuple_converter is not None
@@ -2464,7 +2490,11 @@ def _apply_adbc_json_serializer(
     if previous_tuple_converter is not None:
         updated_map[tuple] = previous_tuple_converter
 
-    return statement_config.replace(parameter_config=updated_parameter_config.replace(type_coercion_map=updated_map))
+    return statement_config.replace(
+        parameter_config=updated_parameter_config.replace(
+            type_coercion_map=updated_map, declared_json_coercer=declared_coercer
+        )
+    )
 
 
 def _prepare_parameter_sequence_with_casts(
@@ -2477,9 +2507,11 @@ def _prepare_parameter_sequence_with_casts(
 ) -> "list[Any] | tuple[Any, ...]":
     result: list[Any] = []
     for idx, param in enumerate(parameters, start=1):
+        if type(param) is TypedParameter:
+            param = param.value
         cast_type = parameter_casts.get(idx, "").upper()
         if cast_type in {"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"}:
-            if isinstance(param, dict):
+            if isinstance(param, (dict, list, tuple)):
                 result.append(json_encoder(param))
             else:
                 result.append(param)

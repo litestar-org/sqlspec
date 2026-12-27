@@ -6,28 +6,42 @@ that resolves declared type strings to Python types for validation. Resolution i
 pure lookup; declared type strings are never evaluated.
 """
 
+import sys
 from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Final, TypeAlias, final
+from typing import Any, Final, TypeAlias, final
 from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.core.parameters._types import TypedParameter
 from sqlspec.utils.serializers._json import to_json
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "ParamTypeMatcher",
     "ParameterDeclaration",
+    "is_registered_json_wrapper",
     "matches_param_type",
     "register_param_type",
+    "register_param_wrapper",
     "resolve_param_type",
 )
 
 ParamTypeMatcher: TypeAlias = type | tuple[type, ...] | Callable[[object], bool]
+_WrapperEntry: TypeAlias = tuple[type[Any], Callable[[Any], Any] | None]
 
-
-_JSON_VALUE_TYPES: Final[tuple[type, ...]] = (dict, list, str, int, float, bool)
+_JSON_VALUE_TYPES: Final[tuple[type, ...]] = (dict, list, tuple, str, int, float, bool)
+_JSON_TYPE_NAMES: Final[frozenset[str]] = frozenset({"json", "jsonb"})
+_REGISTRY_LOCK: Final = _Lock()
+_WRAPPER_REGISTRY: dict[str, tuple[_WrapperEntry, ...]] = {}
+_JSON_WRAPPER_TYPES: tuple[_WrapperEntry, ...] = ()
+_JSON_WRAPPER_CLASSES: tuple[type[Any], ...] = ()
 
 
 @final
@@ -74,7 +88,55 @@ def register_param_type(name: str, py_type: ParamTypeMatcher) -> None:
         name: The declared type string as written in ``-- param:`` (case-insensitive).
         py_type: The Python type, tuple of types, or predicate used for validation.
     """
-    _TYPE_REGISTRY[_normalize_type_key(name)] = py_type
+    key = _normalize_type_key(name)
+    with _REGISTRY_LOCK:
+        _TYPE_REGISTRY[key] = py_type
+
+
+def register_param_wrapper(
+    type_names: "str | tuple[str, ...]", wrapper_type: type[Any], *, unwrap: "Callable[[Any], Any] | None" = None
+) -> None:
+    """Register a driver parameter wrapper for one or more declared type names.
+
+    Args:
+        type_names: Declared type name or tuple of names (case-insensitive).
+        wrapper_type: Wrapper class matched via ``isinstance``.
+        unwrap: Optional callable returning the wrapped payload, or ``None`` for
+            opaque wrappers accepted directly without inner validation.
+    """
+    global _JSON_WRAPPER_CLASSES, _JSON_WRAPPER_TYPES, _WRAPPER_REGISTRY
+    names = (type_names,) if isinstance(type_names, str) else type_names
+    normalized_names = tuple(_normalize_type_key(name) for name in names)
+    with _REGISTRY_LOCK:
+        updated = dict(_WRAPPER_REGISTRY)
+        for key in normalized_names:
+            existing = updated.get(key, ())
+            filtered = [entry for entry in existing if entry[0] is not wrapper_type]
+            filtered.append((wrapper_type, unwrap))
+            updated[key] = tuple(filtered)
+        _WRAPPER_REGISTRY = updated
+        json_entries_map: dict[type[Any], Callable[[Any], Any] | None] = {}
+        for json_key in _JSON_TYPE_NAMES:
+            json_entries_map.update(updated.get(json_key, ()))
+        _JSON_WRAPPER_TYPES = tuple(json_entries_map.items())
+        _JSON_WRAPPER_CLASSES = tuple(json_entries_map)
+
+
+def is_registered_json_wrapper(value: object) -> bool:
+    """Return whether ``value`` is an instance of a registered JSON wrapper type.
+
+    Also recognizes loaded ``psycopg.types.json`` wrapper instances without
+    importing ``psycopg`` when it is not already present in ``sys.modules``.
+    """
+    wrapper_classes = _JSON_WRAPPER_CLASSES
+    if wrapper_classes and isinstance(value, wrapper_classes):
+        return True
+    psycopg_json = sys.modules.get("psycopg.types.json")
+    if psycopg_json is not None:
+        wrapper_base = getattr(psycopg_json, "_JsonWrapper", None)
+        if isinstance(wrapper_base, type) and isinstance(value, wrapper_base):
+            return True
+    return False
 
 
 def resolve_param_type(type_str: str) -> "ParamTypeMatcher | None":
@@ -101,12 +163,27 @@ def matches_param_type(type_str: str, value: object) -> bool:
 
     Unknown type strings are documentation-only and always match. ``None`` is
     handled by the driver as SQL ``NULL`` before this helper is called.
+    ``TypedParameter`` wrappers and registered driver wrappers are unwrapped
+    before matching unless registered as opaque.
     """
-    resolved = _TYPE_REGISTRY.get(type_str)
-    if resolved is None:
-        resolved = _TYPE_REGISTRY.get(_normalize_type_key(type_str))
-        if resolved is None:
+    if type(value) is TypedParameter:
+        value = value.value
+        if value is None:
             return True
+    key = type_str if type_str in _TYPE_REGISTRY else _normalize_type_key(type_str)
+    wrappers = _WRAPPER_REGISTRY.get(key)
+    if wrappers is not None:
+        for wrapper_type, unwrap in wrappers:
+            if isinstance(value, wrapper_type):
+                if unwrap is None:
+                    return True
+                inner = unwrap(value)
+                if inner is None:
+                    return True
+                return matches_param_type(key, inner)
+    resolved = _TYPE_REGISTRY.get(key)
+    if resolved is None:
+        return True
     if isinstance(resolved, type):
         return isinstance(value, resolved)
     if isinstance(resolved, tuple):
@@ -124,6 +201,18 @@ def _rebuild_parameter_declaration(
 def _is_json_value(value: object) -> bool:
     """Return whether a value can be encoded by SQLSpec's JSON serializer."""
     if not isinstance(value, _JSON_VALUE_TYPES):
+        for wrapper_type, unwrap in _JSON_WRAPPER_TYPES:
+            if isinstance(value, wrapper_type):
+                if unwrap is None:
+                    return True
+                inner = unwrap(value)
+                return True if inner is None else _is_json_value(inner)
+        psycopg_json = sys.modules.get("psycopg.types.json")
+        if psycopg_json is not None:
+            wrapper_base = getattr(psycopg_json, "_JsonWrapper", None)
+            if isinstance(wrapper_base, type) and isinstance(value, wrapper_base):
+                inner = getattr(value, "obj", None)
+                return True if inner is None else _is_json_value(inner)
         return False
     try:
         to_json(value)

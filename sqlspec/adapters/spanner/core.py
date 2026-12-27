@@ -238,7 +238,11 @@ def build_profile() -> "DriverParameterProfile":
 def build_statement_config() -> StatementConfig:
     """Construct the Spanner statement configuration."""
     profile = driver_profile
-    return build_statement_config_from_profile(profile, statement_overrides={"dialect": "spanner"})
+    return build_statement_config_from_profile(
+        profile,
+        parameter_overrides={"declared_json_coercer": _coerce_declared_json},
+        statement_overrides={"dialect": "spanner"},
+    )
 
 
 def apply_driver_features(
@@ -1128,6 +1132,12 @@ def _create_spanner_error(error: Any, error_class: type[SQLSpecError], descripti
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Tag declared JSON and JSONB values so Spanner infers a JSON parameter type."""
+    _ = declared_type
+    return TypedParameter(value, type(value), "JSON")
 
 
 driver_profile = build_profile()

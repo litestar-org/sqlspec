@@ -27,6 +27,8 @@ from sqlspec.adapters.psycopg.core import (
     PreparedStackOperation,
     PsycopgAsyncStreamSource,
     PsycopgSyncStreamSource,
+    _coerce_many_parameters_with_casts,  # pyright: ignore[reportPrivateUsage]
+    _coerce_parameters_with_casts,  # pyright: ignore[reportPrivateUsage]
     build_async_pipeline_execution_result,
     build_copy_from_command,
     build_pipeline_execution_result,
@@ -61,6 +63,7 @@ from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.driver._wire_arrow import iter_pgcopy_binary_chunks
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
+from sqlspec.typing import Empty
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.text import normalize_identifier
@@ -258,6 +261,13 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             ExecutionResult with statement execution details
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,
@@ -299,6 +309,13 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             ExecutionResult with batch execution details
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_many_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,
@@ -911,6 +928,13 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             ExecutionResult with statement execution details
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,
@@ -952,6 +976,13 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             ExecutionResult with batch execution details
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_many_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,

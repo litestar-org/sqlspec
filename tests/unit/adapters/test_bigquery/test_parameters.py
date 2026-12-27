@@ -121,3 +121,39 @@ def test_typed_parameter_with_a_value_is_unwrapped() -> None:
 
     assert parameter.type_ == "INT64"
     assert parameter.value == 7
+
+
+@pytest.mark.parametrize(
+    ("decl_type", "value", "expected"),
+    [
+        ("jsonb", [], []),
+        ("jsonb", [1, 2], [1, 2]),
+        ("jsonb", (), []),
+        ("jsonb", (1, 2), [1, 2]),
+        ("json", {"a": 1}, {"a": 1}),
+        ("jsonb", True, True),
+        ("jsonb", 1, 1),
+    ],
+)
+def test_bigquery_declared_json_coercer_routes_to_json_parameter(
+    tmp_path: Any, decl_type: str, value: Any, expected: Any
+) -> None:
+    """BigQuery declared json/jsonb params tag values as JSON and preserve TypedParameter through compilation."""
+    from sqlspec.adapters.bigquery.core import build_statement_config
+    from sqlspec.loader import SQLFileLoader
+
+    sql_file = tmp_path / "bq_json.sql"
+    sql_file.write_text(f"-- name: get_val\n-- dialect: bigquery\n-- param: arg {decl_type}\nSELECT @arg AS v\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    stmt_config = build_statement_config()
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+    tagged = coercer(value, decl_type)
+    assert type(tagged) is TypedParameter
+    assert tagged.semantic_name == "JSON"
+
+    bq_param = cast("Any", create_parameters({"arg": tagged})[0])
+    assert bq_param.type_ == "JSON"
+    assert bq_param.value == expected

@@ -709,3 +709,31 @@ def _make_cached_query(
         param_count=param_count,
         processed_state=processed_state,
     )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_json"),
+    [([], "[]"), ((), "[]"), ([1, 2], "[1,2]"), ((1, 2), "[1,2]"), ({"a": 1}, '{"a":1}'), (True, "true"), (1, "1")],
+)
+def test_pg8000_declared_json_coercer_serializes_and_pickles(value: Any, expected_json: str) -> None:
+    """pg8000 declared JSON coercer serializes non-string values and round-trips through pickle."""
+    import pickle
+
+    coercer = pg8000_core.build_statement_config().parameter_config.declared_json_coercer
+    assert coercer is not None
+    assert coercer(value, "jsonb") == expected_json
+    restored = pickle.loads(pickle.dumps(coercer))
+    assert restored == coercer
+    assert hash(restored) == hash(coercer)
+    assert restored(value, "json") == expected_json
+
+
+@pytest.mark.parametrize(
+    ("cast_type", "payload", "expected"), [("JSONB", [], "[]"), ("JSON", (), "[]"), ("JSONB", [1, 2], "[1,2]")]
+)
+def test_pg8000_coerce_parameters_with_casts_serializes_containers(cast_type: str, payload: Any, expected: str) -> None:
+    """pg8000 cast-aware coercion serializes container values bound to JSON/JSONB cast targets."""
+    from sqlspec.utils.serializers._json import to_json
+
+    coerced = pg8000_core._coerce_parameters_with_casts([payload], {1: cast_type}, to_json)  # pyright: ignore[reportPrivateUsage]
+    assert coerced == [expected]

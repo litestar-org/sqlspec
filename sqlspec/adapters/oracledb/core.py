@@ -22,6 +22,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.oracledb._param_types import OracleBlob, OracleClob, OracleJson, is_json_payload
 from sqlspec.adapters.oracledb._typing import DB_TYPE_BLOB, DB_TYPE_CLOB, oracledb_module
+from sqlspec.core.parameters._declared import register_param_wrapper
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult, StackResult, create_sql_result
@@ -3095,13 +3096,32 @@ def build_statement_config(*, json_serializer: "Callable[[Any], str] | None" = N
     serializer = json_serializer or to_json
     profile = driver_profile
     return build_statement_config_from_profile(
-        profile, statement_overrides={"dialect": "oracle"}, json_serializer=serializer
+        profile,
+        parameter_overrides={"declared_json_coercer": _coerce_declared_json},
+        statement_overrides={"dialect": "oracle"},
+        json_serializer=serializer,
     )
+
+
+def _unwrap_oracle_param(value: Any) -> Any:
+    return value.value
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Wrap declared JSON and JSONB values in ``OracleJson`` so numeric lists stay JSON."""
+    _ = declared_type
+    if isinstance(value, OracleJson):
+        return value
+    return OracleJson(value)
 
 
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
+
+register_param_wrapper(("json", "jsonb"), OracleJson, unwrap=_unwrap_oracle_param)
+register_param_wrapper(("str", "bytes"), OracleClob, unwrap=_unwrap_oracle_param)
+register_param_wrapper(("bytes", "str"), OracleBlob, unwrap=_unwrap_oracle_param)
 
 
 def extract_oracle_wallet_zip(

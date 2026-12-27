@@ -135,3 +135,45 @@ def test_adbc_output_converter_respects_custom_json_serializer_and_nested_contai
 
     duck_converter = ADBCOutputConverter("duckdb", json_serializer=lambda val: f"duck:{val}")
     assert duck_converter.convert_dict({"nested": (1, 2)}) == {"nested": [1, 2]}
+
+
+@pytest.mark.parametrize("cast_type", ["JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"])
+@pytest.mark.parametrize(
+    ("value", "expected"), [({"a": 1}, '{"a":1}'), ([1, 2], "[1,2]"), ((1, 2), "[1,2]"), ([], "[]"), ((), "[]")]
+)
+def test_adbc_prepare_parameters_with_casts_serializes_json_containers(
+    cast_type: str, value: Any, expected: str
+) -> None:
+    """ADBC JSON/JSONB cast coercion serializes dict, list, and tuple values and unwraps TypedParameter."""
+    from sqlspec.adapters.adbc.core import apply_driver_features, get_statement_config, prepare_parameters_with_casts
+    from sqlspec.core import TypedParameter
+    from sqlspec.utils.serializers._json import to_json
+
+    stmt_config, _ = apply_driver_features(get_statement_config("postgres"), {})
+    assert prepare_parameters_with_casts(
+        [value], {1: cast_type}, stmt_config, dialect="postgres", json_serializer=to_json
+    ) == [expected]
+    assert prepare_parameters_with_casts(
+        [TypedParameter(value, type(value), "jsonb")],
+        {1: cast_type},
+        stmt_config,
+        dialect="postgres",
+        json_serializer=to_json,
+    ) == [expected]
+
+
+@pytest.mark.parametrize("value", [[], (), [1, 2], {"a": 1}, True])
+def test_adbc_declared_json_coercer_serializes_and_pickles(value: Any) -> None:
+    """ADBC apply_driver_features wires a picklable declared JSON coercer."""
+    import pickle
+
+    from sqlspec.adapters.adbc.core import apply_driver_features, get_statement_config
+    from sqlspec.utils.serializers._json import to_json
+
+    stmt_config, _ = apply_driver_features(get_statement_config("postgres"), {})
+    coercer = stmt_config.parameter_config.declared_json_coercer
+    assert coercer is not None
+    assert coercer(value, "jsonb") == to_json(value)
+    restored = pickle.loads(pickle.dumps(coercer))
+    assert restored == coercer
+    assert hash(restored) == hash(coercer)

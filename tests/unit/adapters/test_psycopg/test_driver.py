@@ -713,3 +713,255 @@ async def test_select_dispatch_resolves_names_and_types_from_one_description_rea
     assert result.column_names == ["id", "name"]
     assert result.column_types == {"id": "int32", "name": "string"}
     assert cursor.description_reads == 1
+
+
+@pytest.mark.parametrize(
+    ("decl_type", "value", "expected_wrapper", "expected_inner"),
+    [
+        ("jsonb", [], "Jsonb", []),
+        ("jsonb", (), "Jsonb", ()),
+        ("jsonb", [1, 2], "Jsonb", [1, 2]),
+        ("jsonb", (1, 2), "Jsonb", (1, 2)),
+        ("jsonb", {"a": 1}, "Jsonb", {"a": 1}),
+        ("jsonb", 1, "Jsonb", 1),
+        ("jsonb", True, "Jsonb", True),
+        ("jsonb", "raw", None, "raw"),
+        ("jsonb", None, None, None),
+        ("json", [], "Json", []),
+        ("json", (), "Json", ()),
+        ("json", {"a": 1}, "Json", {"a": 1}),
+        ("json", "raw", None, "raw"),
+        ("json", None, None, None),
+    ],
+)
+def test_declared_json_parameters_coerce_on_psycopg(
+    tmp_path: Any, decl_type: str, value: Any, expected_wrapper: "str | None", expected_inner: Any
+) -> None:
+    """SQLFileLoader declared json/jsonb params wrap non-string values in Psycopg Json/Jsonb."""
+    from sqlspec.loader import SQLFileLoader
+
+    sql_file = tmp_path / "declared_json.sql"
+    sql_file.write_text(f"-- name: get_val\n-- param: arg {decl_type}\nSELECT :arg AS v\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="v", type_code=3802)]
+    cursor.fetchall.return_value = [(None,)]
+    connection.cursor.return_value = cursor
+    driver = PsycopgSyncDriver(connection=connection)
+
+    driver.execute(loader.get_sql("get_val"), {"arg": value})
+    bound = cursor.execute.call_args.args[1][0]
+    if expected_wrapper is None:
+        assert bound == expected_inner
+        assert type(bound).__name__ not in {"Json", "Jsonb"}
+    else:
+        assert type(bound).__name__ == expected_wrapper
+        assert bound.obj == expected_inner
+
+
+@pytest.mark.parametrize("wrapper_name", ["Jsonb", "Json"])
+@pytest.mark.parametrize("inner", [[], (), {"a": 1}, None])
+def test_declared_json_parameters_preserve_prewrapped_psycopg_values(
+    tmp_path: Any, wrapper_name: str, inner: Any
+) -> None:
+    """Pre-wrapped psycopg Json/Jsonb values pass through declared jsonb validation unchanged."""
+    from psycopg.types.json import Json, Jsonb
+
+    from sqlspec.loader import SQLFileLoader
+
+    wrapper_cls = Jsonb if wrapper_name == "Jsonb" else Json
+    wrapped = wrapper_cls(inner)
+    sql_file = tmp_path / "declared_wrapped.sql"
+    sql_file.write_text("-- name: get_val\n-- param: arg jsonb?\nSELECT :arg AS v\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="v", type_code=3802)]
+    cursor.fetchall.return_value = [(None,)]
+    connection.cursor.return_value = cursor
+    driver = PsycopgSyncDriver(connection=connection)
+
+    driver.execute(loader.get_sql("get_val"), {"arg": wrapped})
+    bound = cursor.execute.call_args.args[1][0]
+    assert bound is wrapped
+
+
+def test_declared_optional_jsonb_missing_binds_none(tmp_path: Any) -> None:
+    """Optional declared jsonb? parameter binds None when omitted from mapping."""
+    from sqlspec.loader import SQLFileLoader
+
+    sql_file = tmp_path / "declared_opt.sql"
+    sql_file.write_text("-- name: get_opt\n-- param: arg jsonb?\nSELECT :arg AS v\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="v", type_code=3802)]
+    cursor.fetchall.return_value = [(None,)]
+    connection.cursor.return_value = cursor
+    driver = PsycopgSyncDriver(connection=connection)
+
+    driver.execute(loader.get_sql("get_opt"), {})
+    assert cursor.execute.call_args.args[1][0] is None
+
+
+@pytest.mark.parametrize("proxy_first", [False, True])
+def test_declared_jsonb_execute_many_mixed_dict_and_mapping_proxy(tmp_path: Any, proxy_first: bool) -> None:
+    """prepare_statement validates and coerces mixed dict and MappingProxyType execute_many rows without mutating callers."""
+    from types import MappingProxyType
+
+    from psycopg.types.json import Jsonb
+
+    from sqlspec.loader import SQLFileLoader
+
+    sql_file = tmp_path / "declared_many.sql"
+    sql_file.write_text("-- name: ins\n-- param: arg jsonb\nINSERT INTO t (payload) VALUES (:arg)\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    row_dict = {"arg": []}
+    row_proxy = MappingProxyType({"arg": ()})
+    rows: list[Any] = [row_proxy, row_dict] if proxy_first else [row_dict, row_proxy]
+    expected_first: Any = () if proxy_first else []
+    expected_second: Any = [] if proxy_first else ()
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.rowcount = 2
+    connection.cursor.return_value = cursor
+    driver = PsycopgSyncDriver(connection=connection)
+
+    base = loader.get_sql("ins")
+    stmt = SQL(
+        base.raw_sql,
+        rows,
+        is_many=True,
+        declared_parameters=base.declared_parameters,
+        statement_config=driver.statement_config,
+    )
+    prepared = driver.prepare_statement(stmt, ())
+    driver.dispatch_execute_many(cursor, prepared)
+    rows_bound = cursor.executemany.call_args.args[1]
+    assert isinstance(rows_bound[0][0], Jsonb)
+    assert rows_bound[0][0].obj == expected_first
+    assert isinstance(rows_bound[1][0], Jsonb)
+    assert rows_bound[1][0].obj == expected_second
+    assert row_dict["arg"] == []
+
+
+def test_declared_jsonb_warm_cache_isolation_from_untyped_empty_list(tmp_path: Any) -> None:
+    """Warm statement cache keeps declared jsonb [] wrapped and untyped [] unwrapped."""
+    from psycopg.types.json import Jsonb
+
+    from sqlspec.loader import SQLFileLoader
+
+    sql_file = tmp_path / "cache_iso.sql"
+    sql_file.write_text("-- name: get_val\n-- param: arg jsonb\nSELECT :arg AS v\n")
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="v", type_code=3802)]
+    cursor.fetchall.return_value = [(None,)]
+    connection.cursor.return_value = cursor
+    driver = PsycopgSyncDriver(connection=connection)
+
+    driver.execute(loader.get_sql("get_val"), {"arg": []})
+    first_bound = cursor.execute.call_args_list[-1].args[1][0]
+    driver.execute("SELECT :arg AS v", {"arg": []})
+    second_bound = cursor.execute.call_args_list[-1].args[1][0]
+    driver.execute(loader.get_sql("get_val"), {"arg": []})
+    third_bound = cursor.execute.call_args_list[-1].args[1][0]
+
+    assert isinstance(first_bound, Jsonb)
+    assert first_bound.obj == []
+    assert type(second_bound) is list
+    assert second_bound == []
+    assert isinstance(third_bound, Jsonb)
+    assert third_bound.obj == []
+
+
+@pytest.mark.parametrize("payload", [[], ()])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_inline_jsonb_cast_wraps_empty_containers(payload: Any, is_async: bool) -> None:
+    """Inline :arg::jsonb casts wrap empty list and tuple parameters in psycopg Jsonb."""
+    from psycopg.types.json import Jsonb
+
+    connection = MagicMock()
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="v", type_code=3802)]
+    if is_async:
+        cursor.execute = AsyncMock()
+        cursor.fetchall = AsyncMock(return_value=[(None,)])
+        driver: Any = PsycopgAsyncDriver(connection=connection)
+    else:
+        cursor.execute = MagicMock()
+        cursor.fetchall = MagicMock(return_value=[(None,)])
+        driver = PsycopgSyncDriver(connection=connection)
+    connection.cursor.return_value = cursor
+
+    stmt = SQL("SELECT :arg::jsonb AS v", {"arg": payload}, statement_config=driver.statement_config)
+    stmt.compile()
+    result = driver.dispatch_execute(cursor, stmt)
+    if inspect.isawaitable(result):
+        await result
+
+    bound = cursor.execute.call_args.args[1][0]
+    assert isinstance(bound, Jsonb)
+    assert bound.obj == payload
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("proxy_first", [False, True])
+async def test_execute_many_forwards_declared_jsonb_parameters(is_async: bool, proxy_first: bool) -> None:
+    """driver.execute_many validates and coerces declared jsonb parameters for dict and MappingProxyType rows."""
+    from types import MappingProxyType
+
+    from psycopg.types.json import Jsonb
+
+    from sqlspec.core import ParameterDeclaration
+    from sqlspec.exceptions import SQLSpecError
+
+    row_dict: dict[str, Any] = {"arg": []}
+    row_proxy = MappingProxyType({"arg": ()})
+    rows: list[Any] = [row_proxy, row_dict] if proxy_first else [row_dict, row_proxy]
+    expected_first: Any = () if proxy_first else []
+    expected_second: Any = [] if proxy_first else ()
+
+    connection = MagicMock()
+    if is_async:
+        cursor = AsyncMock()
+        cursor.rowcount = 2
+        driver: Any = PsycopgAsyncDriver(connection=connection)
+    else:
+        cursor = MagicMock()
+        cursor.rowcount = 2
+        driver = PsycopgSyncDriver(connection=connection)
+    connection.cursor.return_value = cursor
+
+    sql_obj = SQL("INSERT INTO t (payload) VALUES (:arg)", declared_parameters=(ParameterDeclaration("arg", "jsonb"),))
+
+    result = driver.execute_many(sql_obj, rows)
+    if inspect.isawaitable(result):
+        await result
+
+    rows_bound = cursor.executemany.call_args.args[1]
+    assert isinstance(rows_bound[0][0], Jsonb)
+    assert rows_bound[0][0].obj == expected_first
+    assert isinstance(rows_bound[1][0], Jsonb)
+    assert rows_bound[1][0].obj == expected_second
+    assert row_dict["arg"] == []
+
+    cursor.executemany.reset_mock()
+    with pytest.raises(SQLSpecError, match="expected type 'jsonb'"):
+        invalid = driver.execute_many(sql_obj, [{"arg": object()}])
+        if inspect.isawaitable(invalid):
+            await invalid
+    cursor.executemany.assert_not_called()

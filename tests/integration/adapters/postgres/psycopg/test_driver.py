@@ -1,12 +1,14 @@
 """Integration tests for psycopg driver implementation."""
 
 from collections.abc import AsyncGenerator, Generator
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from psycopg.types.json import Json, Jsonb
 from pytest_databases.docker.postgres import PostgresService
 
-from sqlspec import SQLResult, StatementStack
+from sqlspec import SQLFileLoader, SQLResult, StatementStack
 from sqlspec.adapters.psycopg import PsycopgAsyncConfig, PsycopgSyncConfig, PsycopgSyncDriver
 
 pytestmark = pytest.mark.xdist_group("postgres")
@@ -425,3 +427,46 @@ async def test_tenant_rls_reuse_and_transaction_ownership(
         admin.execute(SQL("DROP TABLE IF EXISTS {}").format(Identifier(table)))
         admin.execute(SQL("DROP ROLE {}").format(Identifier(role)))
         admin.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([], []),
+        ((), []),
+        ([1, 2], [1, 2]),
+        ({"a": 1}, {"a": 1}),
+        (True, True),
+        ('{"raw": 1}', {"raw": 1}),
+        (None, None),
+    ],
+    ids=["empty_list", "empty_tuple", "int_list", "dict", "bool", "raw_json_str", "none"],
+)
+def test_psycopg_declared_jsonb_parameter_and_recordset(
+    psycopg_sync_config: "PsycopgSyncConfig", tmp_path: Path, value: Any, expected: Any
+) -> None:
+    """Declared jsonb parameters bind empty lists, tuples, wrappers, and raw JSON strings against Postgres."""
+    sql_file = tmp_path / "jsonb_probe.sql"
+    sql_file.write_text(
+        "-- name: echo-jsonb\n"
+        "-- param: arg jsonb?\n"
+        "SELECT :arg::jsonb AS val;\n\n"
+        "-- name: echo-json\n"
+        "-- param: arg json?\n"
+        "SELECT :arg::json AS val;\n\n"
+        "-- name: recordset-jsonb\n"
+        "-- param: arg jsonb\n"
+        "SELECT count(*) AS n FROM jsonb_to_recordset(:arg) AS x(id int);\n",
+        encoding="utf-8",
+    )
+    loader = SQLFileLoader()
+    loader.load_sql(sql_file)
+    with psycopg_sync_config.provide_session() as session:
+        assert session.select_value(loader.get_sql("echo-jsonb"), arg=value) == expected
+        if value == []:
+            assert session.select_value(loader.get_sql("echo-jsonb"), arg=Jsonb([])) == []
+            assert session.select_value(loader.get_sql("echo-jsonb"), arg=Jsonb(())) == []
+            assert session.select_value(loader.get_sql("echo-jsonb"), arg=Jsonb(None)) is None
+            assert session.select_value(loader.get_sql("echo-json"), arg=Json([])) == []
+            assert session.select_value(loader.get_sql("recordset-jsonb"), arg=[]) == 0
+            assert session.select_value(loader.get_sql("recordset-jsonb"), arg=[{"id": 1}, {"id": 2}]) == 2
