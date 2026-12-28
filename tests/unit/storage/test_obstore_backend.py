@@ -10,6 +10,7 @@ import pytest
 
 from sqlspec.exceptions import (
     FileExistsInStorageError,
+    FileNotFoundInStorageError,
     MissingDependencyError,
     StorageCapabilityError,
     StorageOperationFailedError,
@@ -1847,3 +1848,73 @@ def test_obstore_is_path_sync_empty_store_and_naive_prefix_store() -> None:
     assert store.is_path_sync("foo") is False
     assert store.is_path_sync("baz") is True
     assert seen_prefixes == ["foo/", "baz/"]
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_obstore_remote_recursive_prefix_delete_and_missing_ok(use_async: bool) -> None:
+    """Non-local recursive delete honors prefix boundaries, refuses root, and supports missing_ok."""
+    store = ObStoreBackend("memory://", base_path="tenant-a")
+    store.write_text_sync("runs/job-1/part-0.parquet", "a")
+    store.write_text_sync("runs/job-1/nested/part-1.parquet", "b")
+    store.write_text_sync("runs/job-10/part-0.parquet", "sibling")
+
+    if use_async:
+        with pytest.raises(StorageOperationFailedError):
+            await store.delete_async(".", recursive=True)
+        with pytest.raises(FileNotFoundInStorageError):
+            await store.delete_async("runs/missing", recursive=True)
+        await store.delete_async("runs/missing", recursive=True, missing_ok=True)
+        await store.delete_async("runs/missing.txt", missing_ok=True)
+        await store.delete_async("runs/job-1", recursive=True, missing_ok=True)
+    else:
+        with pytest.raises(StorageOperationFailedError):
+            store.delete_sync(".", recursive=True)
+        with pytest.raises(FileNotFoundInStorageError):
+            store.delete_sync("runs/missing", recursive=True)
+        store.delete_sync("runs/missing", recursive=True, missing_ok=True)
+        store.delete_sync("runs/missing.txt", missing_ok=True)
+        store.delete_sync("runs/job-1", recursive=True, missing_ok=True)
+
+    assert store.list_objects_sync("runs") == ["runs/job-10/part-0.parquet"]
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("use_file_uri", [False, True], ids=["memory", "file"])
+async def test_obstore_delete_many_and_partial_missing_fallback(
+    tmp_path: Path, use_file_uri: bool, use_async: bool
+) -> None:
+    """delete_many deletes batches across memory and local stores, tolerating missing keys when missing_ok=True."""
+    uri = f"file://{tmp_path}" if use_file_uri else "memory://"
+    store = ObStoreBackend(uri)
+    store.write_text_sync("a.txt", "a")
+    store.write_text_sync("b.txt", "b")
+    store.write_text_sync("keep.txt", "keep")
+
+    if use_async:
+        await store.delete_many_async([])
+        await store.delete_many_async(["a.txt", "missing.txt", "b.txt"])
+    else:
+        store.delete_many_sync([])
+        store.delete_many_sync(["a.txt", "missing.txt", "b.txt"])
+
+    assert store.list_objects_sync() == ["keep.txt"]
+
+    if use_file_uri:
+        (tmp_path / "subdir").mkdir()
+        (tmp_path / "subdir" / "nested.txt").write_text("n")
+        if use_async:
+            with pytest.raises(FileNotFoundInStorageError):
+                await store.delete_many_async(["keep.txt", "missing.txt"], missing_ok=False)
+            store.write_text_sync("keep.txt", "keep")
+            with pytest.raises(StorageOperationFailedError):
+                await store.delete_many_async(["keep.txt", "subdir"])
+        else:
+            with pytest.raises(FileNotFoundInStorageError):
+                store.delete_many_sync(["keep.txt", "missing.txt"], missing_ok=False)
+            store.write_text_sync("keep.txt", "keep")
+            with pytest.raises(StorageOperationFailedError):
+                store.delete_many_sync(["keep.txt", "subdir"])
+        assert (tmp_path / "keep.txt").exists()
+        assert (tmp_path / "subdir" / "nested.txt").exists()

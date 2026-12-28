@@ -41,7 +41,12 @@ from sqlspec.storage.backends.local import (
     _open_local_stage,
     _prepare_local_arrow_write,
 )
-from sqlspec.storage.errors import execute_async_storage_operation, execute_sync_storage_operation, raise_storage_error
+from sqlspec.storage.errors import (
+    execute_async_storage_operation,
+    execute_sync_storage_operation,
+    is_missing_error,
+    raise_storage_error,
+)
 from sqlspec.utils.sync_tools import async_, exit_async_context
 from sqlspec.utils.uuids import uuid4
 
@@ -301,13 +306,20 @@ class FSSpecBackend:
         )
         return exists
 
-    def delete_sync(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
-        """Delete an object synchronously.
+    def delete_sync(
+        self, path: str | Path, *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
+        """Delete an object or prefix synchronously.
 
         Args:
             path: Path relative to ``base_path``.
-            recursive: Allow deleting directories and their contents. Local ``file`` protocol only
-                deletes directories when this is True; other protocols forward it to the filesystem.
+            recursive: Allow deleting directories or prefixes and their contents. Local ``file``
+                protocol only deletes directories when this is True; other protocols forward it to
+                the filesystem.
+            missing_ok: Tolerate already-missing objects or prefixes. When combined with
+                ``recursive=True`` and a batch ``fs.rm`` raises a missing-object error (such as a
+                ``gcsfs`` HTTP 404 ``OSError`` during concurrent pruning), falls back to per-key
+                deletion so remaining keys under the prefix are still removed.
             **kwargs: Additional options forwarded to the filesystem.
 
         Raises:
@@ -315,12 +327,13 @@ class FSSpecBackend:
                 directory and ``recursive`` is False.
         """
         resolved_path = self._resolve_path(path)
-        if self.protocol in _LOCAL_PROTOCOLS:
+        is_local = self.protocol in _LOCAL_PROTOCOLS
+        if is_local:
             check_local_delete_target(resolved_path, self.base_path, recursive=recursive)
         delete_fn = (
-            partial(_delete_fsspec_tree, self.fs, resolved_path, kwargs, self.protocol in _LOCAL_PROTOCOLS)
+            partial(_delete_fsspec_tree, self.fs, resolved_path, kwargs, is_local, missing_ok)
             if recursive
-            else partial(_delete_fsspec_object, self.fs, resolved_path, kwargs)
+            else partial(_delete_fsspec_single, self.fs, resolved_path, kwargs, missing_ok)
         )
         execute_sync_storage_operation(delete_fn, backend=self.backend_type, operation="delete", path=resolved_path)
         log_storage_event(
@@ -329,6 +342,38 @@ class FSSpecBackend:
             protocol=self.protocol,
             operation="delete",
             path=resolved_path,
+        )
+
+    def delete_many_sync(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects synchronously using batch ``fs.rm`` with per-key 404 fallback.
+
+        Args:
+            paths: Backend-relative object paths to delete.
+            missing_ok: Tolerate already-missing keys and fall back to per-key deletion when a
+                batch ``fs.rm`` raises a missing-object error so remaining keys are still removed.
+            **kwargs: Additional options forwarded to the filesystem.
+
+        Raises:
+            FileNotFoundInStorageError: If ``missing_ok`` is False and a key does not exist.
+            StorageOperationFailedError: If deleting a local root or directory, or on backend errors.
+        """
+        resolved_paths = [self._resolve_path(path) for path in paths]
+        if not resolved_paths:
+            return
+        is_local = self.protocol in _LOCAL_PROTOCOLS
+        if is_local:
+            for resolved_path in resolved_paths:
+                check_local_delete_target(resolved_path, self.base_path, recursive=False)
+        _delete_fsspec_many(
+            self.fs, resolved_paths, kwargs, literal_rm=is_local, missing_ok=missing_ok, backend_type=self.backend_type
+        )
+        log_storage_event(
+            "storage.write",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="delete_many",
+            path=resolved_paths[0],
+            count=len(resolved_paths),
         )
 
     def copy_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
@@ -697,9 +742,15 @@ class FSSpecBackend:
         """Check if object exists in storage asynchronously."""
         return await async_(self.exists_sync)(path, **kwargs)
 
-    async def delete_async(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
+    async def delete_async(
+        self, path: str | Path, *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete object from storage asynchronously."""
-        await async_(self.delete_sync)(path, recursive=recursive, **kwargs)
+        await async_(self.delete_sync)(path, recursive=recursive, missing_ok=missing_ok, **kwargs)
+
+    async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects from storage asynchronously."""
+        await async_(self.delete_many_sync)(list(paths), missing_ok=missing_ok, **kwargs)
 
     async def copy_async(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy object in storage asynchronously."""
@@ -845,7 +896,48 @@ def _delete_fsspec_object(fs: Any, path: str, options: "dict[str, Any]") -> None
     fs.rm(path, recursive=False, **options)
 
 
-def _delete_fsspec_tree(fs: Any, path: str, options: "dict[str, Any]", literal_rm: bool) -> None:
+def _delete_fsspec_single(fs: Any, path: str, options: "dict[str, Any]", missing_ok: bool) -> None:
+    """Delete one object literally, suppressing missing-object errors when ``missing_ok`` is True."""
+    try:
+        _delete_fsspec_object(fs, path, options)
+    except Exception as exc:
+        if missing_ok and is_missing_error(exc):
+            return
+        raise
+
+
+def _delete_fsspec_tree_members(
+    fs: Any, path: str, options: "dict[str, Any]", *, missing_ok: bool, raise_if_empty: bool
+) -> None:
+    """Enumerate members beneath ``path`` via ``find`` and delete each entry individually."""
+    try:
+        found = fs.find(path, withdirs=True, detail=True)
+    except Exception as exc:
+        if missing_ok and is_missing_error(exc):
+            return
+        raise
+    if not found:
+        if raise_if_empty and not missing_ok:
+            raise FileNotFoundError(path)
+        return
+    entries: dict[str, Any] = found if isinstance(found, dict) else {member: {} for member in found}
+    for member in sorted(entries, reverse=True):
+        if entries[member].get("type") == "directory":
+            try:
+                fs.rmdir(member)
+            except (FileNotFoundError, FileExistsError, NotImplementedError):
+                continue
+            except Exception as exc:
+                if missing_ok and is_missing_error(exc):
+                    continue
+                raise
+        else:
+            _delete_fsspec_single(fs, member, options, missing_ok)
+
+
+def _delete_fsspec_tree(
+    fs: Any, path: str, options: "dict[str, Any]", literal_rm: bool, missing_ok: bool = False
+) -> None:
     """Delete ``path`` and everything beneath it, never expanding glob characters in the key.
 
     Args:
@@ -853,23 +945,74 @@ def _delete_fsspec_tree(fs: Any, path: str, options: "dict[str, Any]", literal_r
         path: Resolved key or prefix to delete.
         options: Additional options forwarded to the filesystem.
         literal_rm: Whether ``fs.rm`` already treats every path literally.
+        missing_ok: Whether to tolerate missing entries and fall back to per-key deletion.
 
     Raises:
-        FileNotFoundError: If nothing exists at ``path``.
+        FileNotFoundError: If nothing exists at ``path`` and ``missing_ok`` is False.
     """
     if literal_rm or _GLOB_MAGIC.search(path) is None:
-        fs.rm(path, recursive=True, **options)
+        try:
+            fs.rm(path, recursive=True, **options)
+        except Exception as exc:
+            if not (missing_ok and is_missing_error(exc)):
+                raise
+            _delete_fsspec_tree_members(fs, path, options, missing_ok=True, raise_if_empty=False)
         return
-    found = fs.find(path, withdirs=True, detail=True)
-    if not found:
-        raise FileNotFoundError(path)
-    entries: dict[str, Any] = found if isinstance(found, dict) else {member: {} for member in found}
-    for member in sorted(entries, reverse=True):
-        if entries[member].get("type") == "directory":
-            with contextlib.suppress(FileNotFoundError, FileExistsError, NotImplementedError):
-                fs.rmdir(member)
-        else:
-            _delete_fsspec_object(fs, member, options)
+    _delete_fsspec_tree_members(fs, path, options, missing_ok=missing_ok, raise_if_empty=True)
+
+
+def _delete_fsspec_many(
+    fs: Any,
+    resolved_paths: "list[str]",
+    options: "dict[str, Any]",
+    *,
+    literal_rm: bool,
+    missing_ok: bool,
+    backend_type: str,
+) -> None:
+    """Delete multiple resolved keys, using batch ``fs.rm`` with per-key fallback on missing errors."""
+    if literal_rm:
+        batch_paths = resolved_paths
+        literal_paths: list[str] = []
+    else:
+        batch_paths = []
+        literal_paths = []
+        for path in resolved_paths:
+            if _GLOB_MAGIC.search(path) is not None:
+                literal_paths.append(path)
+            else:
+                batch_paths.append(path)
+
+    if len(batch_paths) == 1:
+        single_path = batch_paths[0]
+        execute_sync_storage_operation(
+            partial(_delete_fsspec_single, fs, single_path, options, missing_ok),
+            backend=backend_type,
+            operation="delete_many",
+            path=single_path,
+        )
+    elif len(batch_paths) > 1:
+        try:
+            fs.rm(batch_paths, recursive=False, **options)
+        except Exception as exc:
+            if missing_ok and is_missing_error(exc):
+                for key in batch_paths:
+                    execute_sync_storage_operation(
+                        partial(_delete_fsspec_single, fs, key, options, True),
+                        backend=backend_type,
+                        operation="delete_many",
+                        path=key,
+                    )
+            else:
+                raise_storage_error(exc, backend=backend_type, operation="delete_many", path=batch_paths[0])
+
+    for key in literal_paths:
+        execute_sync_storage_operation(
+            partial(_delete_fsspec_single, fs, key, options, missing_ok),
+            backend=backend_type,
+            operation="delete_many",
+            path=key,
+        )
 
 
 def _copy_fsspec_object(fs: Any, source: str, destination: str, options: "dict[str, Any]") -> None:

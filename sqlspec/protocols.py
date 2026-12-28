@@ -7,7 +7,7 @@ and runtime isinstance() checks.
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, overload, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
 
@@ -353,7 +353,9 @@ class AsyncWriteBytesProtocol(Protocol):
 class AsyncDeleteProtocol(Protocol):
     """Protocol for async delete support."""
 
-    async def delete_async(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None: ...
+    async def delete_async(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -608,8 +610,14 @@ class ObjectStoreProtocol(Protocol):
         """Check if an object exists synchronously."""
         return False
 
-    def delete_sync(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    def delete_sync(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete an object synchronously."""
+        return
+
+    def delete_many_sync(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects synchronously."""
         return
 
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
@@ -706,8 +714,15 @@ class ObjectStoreProtocol(Protocol):
         msg = "Async operations not implemented"
         raise NotImplementedError(msg)
 
-    async def delete_async(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    async def delete_async(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Async delete an object."""
+        msg = "Async operations not implemented"
+        raise NotImplementedError(msg)
+
+    async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Async delete multiple objects."""
         msg = "Async operations not implemented"
         raise NotImplementedError(msg)
 
