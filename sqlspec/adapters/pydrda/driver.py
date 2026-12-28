@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -70,7 +70,7 @@ __all__ = (
     "PydrdaSyncStreamSource",
 )
 
-logger = get_logger("sqlspec.adapters.pydrda")
+logger: Final = get_logger("sqlspec.adapters.pydrda")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

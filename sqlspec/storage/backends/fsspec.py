@@ -1156,7 +1156,7 @@ def _resolve_fsspec_write_options(
 def _write_fsspec_bytes(fs: Any, resolved_path: str, data: bytes, open_mode: str, options: "dict[str, Any]") -> None:
     """Write raw bytes via an fsspec filesystem handle."""
     with fs.open(resolved_path, mode=open_mode, **options) as file_obj:
-        file_obj.write(data)  # pyright: ignore
+        file_obj.write(data)
 
 
 def _fsspec_write_strategy(protocol: str) -> "_FsspecStrategy":

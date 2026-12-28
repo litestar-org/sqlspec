@@ -64,8 +64,8 @@ __all__ = (
     "AiosqliteSessionContext",
 )
 
-_SYSTEM_RANDOM = secrets.SystemRandom()
-_NO_CURSOR: Any = None
+_SYSTEM_RANDOM: Final = secrets.SystemRandom()
+_NO_CURSOR: Final[Any] = None
 _DISPATCH_HOOKS: Final[tuple[str, ...]] = (
     "with_cursor",
     "dispatch_special_handling",

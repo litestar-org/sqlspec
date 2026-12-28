@@ -36,7 +36,7 @@ even when this module is compiled with mypyc.
 """
 
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.oracledb._param_types import OracleJson, is_json_payload
 from sqlspec.adapters.oracledb._typing import (
@@ -84,7 +84,7 @@ __all__ = (
 )
 
 
-_JSON_STRING_TYPE_CODES = (DB_TYPE_VARCHAR, DB_TYPE_CHAR, DB_TYPE_NVARCHAR, DB_TYPE_NCHAR)
+_JSON_STRING_TYPE_CODES: Final = (DB_TYPE_VARCHAR, DB_TYPE_CHAR, DB_TYPE_NVARCHAR, DB_TYPE_NCHAR)
 
 
 def json_converter_in_native(value: Any) -> Any:

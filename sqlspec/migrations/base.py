@@ -54,7 +54,7 @@ __all__ = (
 DriverT = TypeVar("DriverT")
 ConfigT = TypeVar("ConfigT", bound="DatabaseConfigProtocol[Any, Any, Any]")
 
-logger = get_logger("sqlspec.migrations.base")
+logger: Final = get_logger("sqlspec.migrations.base")
 _MAX_LOCK_NAME_LENGTH: Final[int] = 64
 _LOCK_NAME_HASH_BYTES: Final[int] = 6
 _LOCK_NAME_PREFIX_LENGTH: Final[int] = _MAX_LOCK_NAME_LENGTH - 1 - (_LOCK_NAME_HASH_BYTES * 2)

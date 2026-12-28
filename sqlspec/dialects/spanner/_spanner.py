@@ -7,7 +7,7 @@ is accepted on parse and normalized to the canonical row deletion policy so
 generation always emits valid GoogleSQL.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlglot import generator
 from sqlglot.dialects.bigquery import BigQuery
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ("Spanner",)
 
-_DISPATCH_ATTR = "_dispatch"
+_DISPATCH_ATTR: Final = "_dispatch"
 
 
 class SpannerTokenizer(BigQuery.Tokenizer):

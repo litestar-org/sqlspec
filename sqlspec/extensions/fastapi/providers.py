@@ -105,7 +105,7 @@ __all__ = (
     "provide_filters",
 )
 
-_UNSET_REQUEST: Request = cast("Request", None)
+_UNSET_REQUEST: Final[Request] = cast("Request", None)
 
 
 class DependencyCache:

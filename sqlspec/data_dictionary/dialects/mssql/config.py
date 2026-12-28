@@ -44,9 +44,7 @@ __all__ = (
     "MSSQL_PERMISSIONS_WARNING",
     "MSSQL_PRODUCT_VERSION_PATTERN",
     "MSSQL_QUERY_STORE_PERMISSION_WARNING",
-    "MSSQL_REDACTED_VALUE",
     "MSSQL_REPLACEMENT_DOMAINS",
-    "MSSQL_SENSITIVE_SYSTEM_KEYS",
     "MSSQL_SYSTEM_METADATA_DOMAINS",
     "MSSQL_SYSTEM_OPT_IN_WARNING",
     "MSSQL_SYSTEM_PERMISSION_WARNING",
@@ -75,8 +73,8 @@ __all__ = (
     "validate_mssql_system_metadata_options",
 )
 
-MSSQL_VERSION_PATTERN = re.compile(r"(\d+)")
-MSSQL_PRODUCT_VERSION_PATTERN = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\.(\d+)\b")
+MSSQL_VERSION_PATTERN: Final = re.compile(r"(\d+)")
+MSSQL_PRODUCT_VERSION_PATTERN: Final = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\.(\d+)\b")
 MSSQL_VERSION_PARTS_COUNT: Final[int] = 4
 MSSQL_MIN_JSON_FUNCTIONS_VERSION: Final[int] = 13
 MSSQL_MIN_STRING_AGG_VERSION: Final[int] = 14
@@ -132,23 +130,13 @@ MSSQL_SYSTEM_PERMISSION_WARNING: Final[str] = (
     "equivalent."
 )
 MSSQL_QUERY_STORE_PERMISSION_WARNING: Final[str] = "Query Store metadata requires explicit query_store access."
-MSSQL_REDACTED_VALUE: Final[str] = "[redacted]"
-MSSQL_SENSITIVE_SYSTEM_KEYS: Final[frozenset[str]] = frozenset({
-    "client_interface_name",
-    "host_name",
-    "login_name",
-    "program_name",
-    "query_sql_text",
-    "sql_text",
-    "user_name",
-})
 
-MSSQL_FEATURE_VERSIONS: "FeatureVersions" = {
+MSSQL_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(13, 0, 0),
     "supports_vectors": VersionInfo(17, 0, 0),
 }
 
-MSSQL_FEATURE_FLAGS: "FeatureFlags" = {
+MSSQL_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_transactions": True,
     "supports_prepared_statements": True,
     "supports_schemas": True,
@@ -163,7 +151,7 @@ MSSQL_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_cte": True,
 }
 
-MSSQL_TYPE_MAPPINGS: dict[str, str] = {
+MSSQL_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "UNIQUEIDENTIFIER",
     "boolean": "BIT",
     "text": "NVARCHAR(MAX)",
@@ -179,7 +167,7 @@ MSSQL_TYPE_MAPPINGS: dict[str, str] = {
     "varchar": "NVARCHAR({length})",
 }
 
-MSSQL_CONFIG = DialectConfig(
+MSSQL_CONFIG: Final = DialectConfig(
     name="mssql",
     feature_versions=MSSQL_FEATURE_VERSIONS,
     feature_flags=MSSQL_FEATURE_FLAGS,

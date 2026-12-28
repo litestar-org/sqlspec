@@ -57,7 +57,10 @@ _MruEntry: TypeAlias = tuple[
     str, str | None, bool, bool, bool, ParameterStyleConfig, int, str, str, Any, ParameterProcessingResult
 ]
 
-_DOLLAR_PARSE_STYLES: "frozenset[ParameterStyle]" = frozenset({ParameterStyle.NUMERIC, ParameterStyle.NAMED_DOLLAR})
+_DOLLAR_PARSE_STYLES: Final["frozenset[ParameterStyle]"] = frozenset({
+    ParameterStyle.NUMERIC,
+    ParameterStyle.NAMED_DOLLAR,
+})
 _FALLBACK_CACHE_MAX_SIZE: Final[int] = 256
 _REBIND_PROCESSOR_CACHE_MAX_SIZE: Final[int] = 256
 _MANY_MIN_ROWS: Final[int] = 2
@@ -905,17 +908,6 @@ class ParameterProcessor:
                 return cast("ConvertedParameters", parameters)
             return fallback_mapping
         return None
-
-    def _coerce_parameter_types(
-        self,
-        parameters: "ParameterPayload",
-        type_coercion_map: "dict[type, Callable[[Any], Any]]",
-        is_many: bool = False,
-    ) -> "ConvertedParameters":
-        fallback_items = type_coercion_fallbacks(type_coercion_map)
-        dispatcher = type_coercion_dispatcher(fallback_items) if fallback_items else None
-        coerced, _ = self._coerce_parameters_payload(parameters, type_coercion_map, fallback_items, is_many, dispatcher)
-        return coerced
 
     def _coerce_with_config(
         self, parameters: "ParameterPayload", config: "ParameterStyleConfig", is_many: bool

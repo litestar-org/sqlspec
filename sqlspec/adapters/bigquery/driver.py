@@ -88,8 +88,8 @@ if TYPE_CHECKING:
 
 __all__ = ("BigQueryCursor", "BigQueryDriver", "BigQueryExceptionHandler", "BigQuerySessionContext")
 
-_DATASET_TABLE_PARTS = 2
-_PROJECT_DATASET_TABLE_PARTS = 3
+_DATASET_TABLE_PARTS: Final = 2
+_PROJECT_DATASET_TABLE_PARTS: Final = 3
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

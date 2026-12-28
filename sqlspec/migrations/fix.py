@@ -8,13 +8,14 @@ uses timestamps and production uses sequential numbers.
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from sqlspec.migrations._backup import create_backup, remove_backup, restore_backup
 from sqlspec.utils.logging import get_logger
 
 __all__ = ("MigrationFixer", "MigrationRename")
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
 @dataclass(slots=True)

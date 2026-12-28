@@ -73,7 +73,7 @@ __all__ = (
     "split_schema_and_table",
 )
 
-logger = get_logger("sqlspec.adapters.pymssql")
+logger: Final = get_logger("sqlspec.adapters.pymssql")
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
 _ODBC_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -881,5 +881,5 @@ def _custom_type_coercions() -> dict[type, Callable[[Any], Any]]:
     return coercions
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

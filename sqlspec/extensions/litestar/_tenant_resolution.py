@@ -66,8 +66,8 @@ class RouteTenantPlan:
 
 
 _NO_ROUTE_PLAN: Final = RouteTenantPlan(bypass=False, guard_parameters=())
-_ROUTE_PLANS: "WeakKeyDictionary[Any, RouteTenantPlan]" = WeakKeyDictionary()
-_ROUTE_PLANS_FALLBACK: "OrderedDict[int, tuple[Any, RouteTenantPlan]]" = OrderedDict()
+_ROUTE_PLANS: Final["WeakKeyDictionary[Any, RouteTenantPlan]"] = WeakKeyDictionary()
+_ROUTE_PLANS_FALLBACK: Final["OrderedDict[int, tuple[Any, RouteTenantPlan]]"] = OrderedDict()
 _ROUTE_PLANS_FALLBACK_LOCK: Final = _Lock()
 _ROUTE_PLANS_FALLBACK_MAX_SIZE: Final[int] = 1024
 

@@ -2,7 +2,7 @@
 
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.adapters.asyncpg.events._hub import AsyncpgListenerHub
 from sqlspec.core import SQL
@@ -25,9 +25,9 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncpgEventsBackend", "AsyncpgHybridEventsBackend", "create_event_backend")
 
-logger = get_logger("sqlspec.events.postgres")
-_MIN_LISTENER_POOL_SIZE = 2
-_MAX_SEEN_MARKERS = 1_024
+logger: Final = get_logger("sqlspec.events.postgres")
+_MIN_LISTENER_POOL_SIZE: Final = 2
+_MAX_SEEN_MARKERS: Final = 1_024
 
 
 class AsyncpgHybridEventsBackend:

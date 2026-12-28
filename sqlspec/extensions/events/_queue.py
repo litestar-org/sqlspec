@@ -6,7 +6,7 @@ import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, final
 
 from sqlspec.core.statement import SQL, StatementConfig
 from sqlspec.exceptions import EventChannelError, ImproperConfigurationError, with_cause
@@ -36,15 +36,15 @@ except ImportError:
 
 __all__ = ("AsyncTableEventQueue", "SyncTableEventQueue", "build_queue_backend")
 
-logger = get_logger("sqlspec.events.queue")
+logger: Final = get_logger("sqlspec.events.queue")
 
 
-_PENDING_STATUS = "pending"
-_LEASED_STATUS = "leased"
-_ACKED_STATUS = "acked"
-_FAILED_STATUS = "failed"
-_DEFAULT_TABLE = "sqlspec_event_queue"
-_MAX_TRACKED_LEASES = 10_000
+_PENDING_STATUS: Final = "pending"
+_LEASED_STATUS: Final = "leased"
+_ACKED_STATUS: Final = "acked"
+_FAILED_STATUS: Final = "failed"
+_DEFAULT_TABLE: Final = "sqlspec_event_queue"
+_MAX_TRACKED_LEASES: Final = 10_000
 
 
 class _BaseTableEventQueue:

@@ -3,7 +3,7 @@
 import contextlib
 import warnings
 import weakref
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 __all__ = ("MssqlPythonConnectionPool",)
 
 _POOLING_PARAMS: "tuple[int, int, bool] | None" = None
-_POOL_LOCK = _Lock()
-_ACTIVE_ENABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
-_ACTIVE_DISABLED_POOLS: "weakref.WeakSet[MssqlPythonConnectionPool]" = weakref.WeakSet()
+_POOL_LOCK: Final = _Lock()
+_ACTIVE_ENABLED_POOLS: Final["weakref.WeakSet[MssqlPythonConnectionPool]"] = weakref.WeakSet()
+_ACTIVE_DISABLED_POOLS: Final["weakref.WeakSet[MssqlPythonConnectionPool]"] = weakref.WeakSet()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, weakrefs=True)

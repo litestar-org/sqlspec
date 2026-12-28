@@ -213,7 +213,7 @@ def resolve_optional_attr(module_name: str, attr: "str | None", fallback: T) -> 
     return fallback if resolved is None else resolved
 
 
-_DEFAULT_MODULE_AVAILABLE: Callable[[str], bool] = module_available
+_DEFAULT_MODULE_AVAILABLE: Final[Callable[[str], bool]] = module_available
 
 
 @final

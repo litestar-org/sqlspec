@@ -5,7 +5,7 @@ import pytest
 
 from sqlspec.exceptions import FileExistsInStorageError, FileNotFoundInStorageError, StorageOperationFailedError
 from sqlspec.storage.errors import (
-    _storage_error,  # pyright: ignore
+    _storage_error,  # pyright: ignore[reportPrivateUsage]
     execute_sync_storage_operation,
     is_missing_error,
     raise_storage_error,

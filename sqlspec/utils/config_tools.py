@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from sqlspec.exceptions import ConfigResolverError, ImproperConfigurationError, with_cause
@@ -46,7 +46,7 @@ __all__ = (
     "resolve_extension_commit_mode",
 )
 
-logger = get_logger("sqlspec.utils.config_tools")
+logger: Final = get_logger("sqlspec.utils.config_tools")
 
 
 def discover_config_from_pyproject() -> str | None:
@@ -127,70 +127,6 @@ def parse_pyproject_config(pyproject_path: "Path") -> str | None:
         raise with_cause(ValueError(msg), e) from e
 
     return _config_from_pyproject_data(data, pyproject_path)
-
-
-def _load_trusted_pyproject(pyproject_path: "Path") -> "dict[str, Any] | None":
-    """Read a discovered pyproject.toml, applying the ownership test to the file that was opened.
-
-    The file is opened once, and its ownership and permissions are read from the open
-    descriptor before its content is parsed, so the file that is checked is the file that is read.
-
-    Args:
-        pyproject_path: Path returned by ``find_pyproject_toml``.
-
-    Returns:
-        The parsed document, or None when the opened file is not trusted.
-
-    Raises:
-        ValueError: If the file cannot be read or parsed.
-    """
-    current_uid: int | None = os.getuid() if hasattr(os, "getuid") else None
-    try:
-        with pyproject_path.open("rb") as f:
-            if current_uid is not None and not _is_trusted_file_stat(pyproject_path, os.fstat(f.fileno()), current_uid):
-                return None
-            return tomllib.load(f)
-    except Exception as e:
-        msg = f"Failed to parse {pyproject_path}: {e}"
-        raise with_cause(ValueError(msg), e) from e
-
-
-def _config_from_pyproject_data(data: "dict[str, Any]", pyproject_path: "Path") -> str | None:
-    """Return the ``[tool.sqlspec].config`` value of a parsed pyproject document.
-
-    Args:
-        data: Parsed pyproject.toml content.
-        pyproject_path: Path the content was read from, used in error messages.
-
-    Returns:
-        Config path(s) as string (converts list to comma-separated), or None if not found.
-
-    Raises:
-        ValueError: If [tool.sqlspec].config has invalid type (not str or list[str]).
-    """
-    tool_section = data.get("tool", {})
-    if not isinstance(tool_section, dict):
-        return None
-
-    sqlspec_section = tool_section.get("sqlspec", {})
-    if not isinstance(sqlspec_section, dict):
-        return None
-
-    config = sqlspec_section.get("config")
-    if config is None:
-        return None
-
-    if isinstance(config, str):
-        return config
-
-    if isinstance(config, list):
-        if not all(isinstance(item, str) for item in config):
-            msg = f"Invalid [tool.sqlspec].config in {pyproject_path}: list items must be strings"
-            raise ValueError(msg)
-        return ",".join(config)
-
-    msg = f"Invalid [tool.sqlspec].config in {pyproject_path}: must be string or list of strings, got {type(config).__name__}"
-    raise ValueError(msg)
 
 
 async def resolve_config_async(
@@ -391,6 +327,109 @@ def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
     return key_value_params
 
 
+def normalize_extension_status_codes(value: Any) -> Any:
+    """Return framework status-code overrides as a ``set``, treating empty values as unset.
+
+    Args:
+        value: The configured ``extra_commit_statuses`` or ``extra_rollback_statuses`` value.
+
+    Returns:
+        ``None`` for unset or empty values, a ``set`` for any set-like value, list, or tuple,
+        and any other value unchanged.
+    """
+    if value is None or isinstance(value, set):
+        return value
+    if not value:
+        return None
+    if isinstance(value, (AbstractSet, list, tuple)):
+        return set(value)
+    return value
+
+
+def resolve_extension_commit_mode(
+    config: Any,
+    framework_config: "Mapping[str, Any]",
+    default_commit_mode: Literal["manual", "autocommit", "autocommit_include_redirect"] = "autocommit",
+) -> Literal["manual", "autocommit", "autocommit_include_redirect"]:
+    """Resolve web extension ``commit_mode``, requiring manual mode on non-transactional configs."""
+    explicit = framework_config.get("commit_mode")
+    if not getattr(config, "supports_transactions", True):
+        if explicit is not None and explicit != "manual":
+            msg = (
+                f"{type(config).__name__} does not support transactions "
+                f"(supports_transactions=False); commit_mode={explicit!r} is not supported, use 'manual'."
+            )
+            raise ImproperConfigurationError(msg)
+        return "manual"
+    if explicit is None:
+        return default_commit_mode
+    return cast("Literal['manual', 'autocommit', 'autocommit_include_redirect']", explicit)
+
+
+def _load_trusted_pyproject(pyproject_path: "Path") -> "dict[str, Any] | None":
+    """Read a discovered pyproject.toml, applying the ownership test to the file that was opened.
+
+    The file is opened once, and its ownership and permissions are read from the open
+    descriptor before its content is parsed, so the file that is checked is the file that is read.
+
+    Args:
+        pyproject_path: Path returned by ``find_pyproject_toml``.
+
+    Returns:
+        The parsed document, or None when the opened file is not trusted.
+
+    Raises:
+        ValueError: If the file cannot be read or parsed.
+    """
+    current_uid: int | None = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        with pyproject_path.open("rb") as f:
+            if current_uid is not None and not _is_trusted_file_stat(pyproject_path, os.fstat(f.fileno()), current_uid):
+                return None
+            return tomllib.load(f)
+    except Exception as e:
+        msg = f"Failed to parse {pyproject_path}: {e}"
+        raise with_cause(ValueError(msg), e) from e
+
+
+def _config_from_pyproject_data(data: "dict[str, Any]", pyproject_path: "Path") -> str | None:
+    """Return the ``[tool.sqlspec].config`` value of a parsed pyproject document.
+
+    Args:
+        data: Parsed pyproject.toml content.
+        pyproject_path: Path the content was read from, used in error messages.
+
+    Returns:
+        Config path(s) as string (converts list to comma-separated), or None if not found.
+
+    Raises:
+        ValueError: If [tool.sqlspec].config has invalid type (not str or list[str]).
+    """
+    tool_section = data.get("tool", {})
+    if not isinstance(tool_section, dict):
+        return None
+
+    sqlspec_section = tool_section.get("sqlspec", {})
+    if not isinstance(sqlspec_section, dict):
+        return None
+
+    config = sqlspec_section.get("config")
+    if config is None:
+        return None
+
+    if isinstance(config, str):
+        return config
+
+    if isinstance(config, list):
+        if not all(isinstance(item, str) for item in config):
+            msg = f"Invalid [tool.sqlspec].config in {pyproject_path}: list items must be strings"
+            raise ValueError(msg)
+        return ",".join(config)
+
+    msg = f"Invalid [tool.sqlspec].config in {pyproject_path}: must be string or list of strings, got {type(config).__name__}"
+    raise ValueError(msg)
+
+
 def _coerce_dsn_value(val: str) -> Any:
     """Coerce a raw DSN string value to bool, int, or str."""
     lower = val.lower()
@@ -454,14 +493,14 @@ def _validate_config_result(
             msg = f"Config '{config_path}' resolved to empty list. Expected at least one config."
             raise ConfigResolverError(msg)
 
-        for i, config in enumerate(config_result):  # pyright: ignore
+        for i, config in enumerate(config_result):
             if not _is_valid_config(config):
                 msg = f"Config '{config_path}' returned invalid config at index {i}. Expected database config instance."
                 raise ConfigResolverError(msg)
 
         return cast(
             "list[AsyncDatabaseConfig[Any, Any, Any] | SyncDatabaseConfig[Any, Any, Any]]",
-            [_unwrap_nested_config(config) for config in config_result],  # pyright: ignore
+            [_unwrap_nested_config(config) for config in config_result],
         )
 
     if not _is_valid_config(config_result):
@@ -647,45 +686,6 @@ def _is_trusted_file_stat(path: Path, file_stat: Any, current_uid: int) -> bool:
         logger.warning("Refusing %s: it is world-writable inside a shared world-writable directory", path)
         return False
     return True
-
-
-def normalize_extension_status_codes(value: Any) -> Any:
-    """Return framework status-code overrides as a ``set``, treating empty values as unset.
-
-    Args:
-        value: The configured ``extra_commit_statuses`` or ``extra_rollback_statuses`` value.
-
-    Returns:
-        ``None`` for unset or empty values, a ``set`` for any set-like value, list, or tuple,
-        and any other value unchanged.
-    """
-    if value is None or isinstance(value, set):
-        return value
-    if not value:
-        return None
-    if isinstance(value, (AbstractSet, list, tuple)):
-        return set(value)
-    return value
-
-
-def resolve_extension_commit_mode(
-    config: Any,
-    framework_config: "Mapping[str, Any]",
-    default_commit_mode: Literal["manual", "autocommit", "autocommit_include_redirect"] = "autocommit",
-) -> Literal["manual", "autocommit", "autocommit_include_redirect"]:
-    """Resolve web extension ``commit_mode``, requiring manual mode on non-transactional configs."""
-    explicit = framework_config.get("commit_mode")
-    if not getattr(config, "supports_transactions", True):
-        if explicit is not None and explicit != "manual":
-            msg = (
-                f"{type(config).__name__} does not support transactions "
-                f"(supports_transactions=False); commit_mode={explicit!r} is not supported, use 'manual'."
-            )
-            raise ImproperConfigurationError(msg)
-        return "manual"
-    if explicit is None:
-        return default_commit_mode
-    return cast("Literal['manual', 'autocommit', 'autocommit_include_redirect']", explicit)
 
 
 def _path_exists_or_symlink(path: Path) -> bool:

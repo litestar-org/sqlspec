@@ -31,7 +31,7 @@ except ImportError:
 
 __all__ = ("StorageBackendFactory", "StorageRegistry", "storage_registry")
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 SCHEME_REGEX: Final = re.compile(r"([a-zA-Z0-9+.-]+)://")
 
@@ -476,6 +476,70 @@ class StorageRegistry:
         self._log_storage_resolve(path_str, cached=False)
         return instance
 
+    def is_alias_registered(self, alias: str) -> bool:
+        """Check if a named alias is registered.
+
+        Args:
+            alias: Alias name to check.
+
+        Returns:
+            ``True`` when ``alias`` is registered as a config or instance alias.
+
+        Raises:
+            TypeError: If ``alias`` is not a ``str``.
+        """
+        if not isinstance(alias, str):
+            msg = "Storage alias must be a string."
+            raise TypeError(msg)
+        with self._lock:
+            return alias in self._alias_configs or alias in self._alias_instances
+
+    def list_aliases(self) -> list[str]:
+        """List all registered aliases (sorted and deduplicated)."""
+        with self._lock:
+            return sorted({*self._alias_configs, *self._alias_instances})
+
+    def clear_cache(self, uri_or_alias: str | None = None) -> None:
+        """Clear resolved backend cache without removing registered aliases."""
+        with self._lock:
+            self._clear_cache_locked(uri_or_alias)
+            self._mutation_generation += 1
+
+    def clear(self) -> None:
+        """Clear all aliases, instance aliases, custom backends, and cached instances."""
+        with self._lock:
+            self._alias_configs.clear()
+            self._alias_instances.clear()
+            self._backends.clear()
+            self._fast_alias_cache = {}
+            self._instances.clear()
+            self._resolved_uri_cache = {}
+            self._mutation_generation += 1
+
+    def clear_instances(self) -> None:
+        """Clear only cached transient instances, keeping aliases and custom backends."""
+        with self._lock:
+            self._instances.clear()
+            self._fast_alias_cache = dict(self._alias_instances)
+            self._resolved_uri_cache = {}
+            self._mutation_generation += 1
+
+    def clear_aliases(self) -> None:
+        """Clear only aliases (both config and instance), keeping cached instances and custom backends."""
+        with self._lock:
+            self._alias_configs.clear()
+            self._alias_instances.clear()
+            self._fast_alias_cache = {}
+            self._mutation_generation += 1
+
+    def clear_backends(self) -> None:
+        """Clear all custom backends and evict instances cached for those backend names."""
+        with self._lock:
+            removed = set(self._backends)
+            self._backends.clear()
+            self._evict_backend_instances_locked(removed)
+            self._mutation_generation += 1
+
     def _publish_fast_alias_locked(self, alias: str, instance: ObjectStoreProtocol) -> None:
         if self._fast_alias_cache.get(alias) is instance:
             return
@@ -580,70 +644,6 @@ class StorageRegistry:
             if is_alias and not has_cache_params:
                 self._publish_fast_alias_locked(base_uri, instance)
             return instance
-
-    def is_alias_registered(self, alias: str) -> bool:
-        """Check if a named alias is registered.
-
-        Args:
-            alias: Alias name to check.
-
-        Returns:
-            ``True`` when ``alias`` is registered as a config or instance alias.
-
-        Raises:
-            TypeError: If ``alias`` is not a ``str``.
-        """
-        if not isinstance(alias, str):
-            msg = "Storage alias must be a string."
-            raise TypeError(msg)
-        with self._lock:
-            return alias in self._alias_configs or alias in self._alias_instances
-
-    def list_aliases(self) -> list[str]:
-        """List all registered aliases (sorted and deduplicated)."""
-        with self._lock:
-            return sorted({*self._alias_configs, *self._alias_instances})
-
-    def clear_cache(self, uri_or_alias: str | None = None) -> None:
-        """Clear resolved backend cache without removing registered aliases."""
-        with self._lock:
-            self._clear_cache_locked(uri_or_alias)
-            self._mutation_generation += 1
-
-    def clear(self) -> None:
-        """Clear all aliases, instance aliases, custom backends, and cached instances."""
-        with self._lock:
-            self._alias_configs.clear()
-            self._alias_instances.clear()
-            self._backends.clear()
-            self._fast_alias_cache = {}
-            self._instances.clear()
-            self._resolved_uri_cache = {}
-            self._mutation_generation += 1
-
-    def clear_instances(self) -> None:
-        """Clear only cached transient instances, keeping aliases and custom backends."""
-        with self._lock:
-            self._instances.clear()
-            self._fast_alias_cache = dict(self._alias_instances)
-            self._resolved_uri_cache = {}
-            self._mutation_generation += 1
-
-    def clear_aliases(self) -> None:
-        """Clear only aliases (both config and instance), keeping cached instances and custom backends."""
-        with self._lock:
-            self._alias_configs.clear()
-            self._alias_instances.clear()
-            self._fast_alias_cache = {}
-            self._mutation_generation += 1
-
-    def clear_backends(self) -> None:
-        """Clear all custom backends and evict instances cached for those backend names."""
-        with self._lock:
-            removed = set(self._backends)
-            self._backends.clear()
-            self._evict_backend_instances_locked(removed)
-            self._mutation_generation += 1
 
     def _clear_cache_locked(self, uri_or_alias: str | None = None) -> None:
         if uri_or_alias:

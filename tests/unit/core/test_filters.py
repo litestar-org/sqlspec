@@ -1901,3 +1901,157 @@ def test_empty_set_search_filter_does_not_misalign_warm_cached_filters() -> None
     assert cold_sql == warm_sql
     assert cold_params == ("%foo%",)
     assert warm_params == ("%foo%",)
+
+
+def _make_filter_contract_config(backend: str) -> Any:
+    if backend == "sqlite":
+        from sqlspec.adapters.sqlite import SqliteConfig
+
+        return SqliteConfig(connection_config={"database": ":memory:"})
+    pytest.importorskip("duckdb")
+    from sqlspec.adapters.duckdb import DuckDBConfig
+
+    return DuckDBConfig(connection_config={"database": ":memory:"})
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+@pytest.mark.parametrize("limit_first", [False, True], ids=["where-then-limit", "limit-then-where"])
+def test_union_limit_offset_and_where_filter_ordering_live(backend: str, limit_first: bool) -> None:
+    """LimitOffsetFilter and WHERE filters apply in logical WHERE-before-LIMIT order on UNION queries."""
+    config = _make_filter_contract_config(backend)
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE u_left (id INTEGER, grp TEXT, name TEXT)")
+            session.execute("CREATE TABLE u_right (id INTEGER, grp TEXT, name TEXT)")
+            session.execute_many(
+                "INSERT INTO u_left VALUES (?, ?, ?)", [(1, "keep", "a"), (2, "drop", "b"), (3, "keep", "c")]
+            )
+            session.execute_many(
+                "INSERT INTO u_right VALUES (?, ?, ?)", [(4, "keep", "d"), (5, "drop", "e"), (6, "keep", "f")]
+            )
+            union_sql = "SELECT id, grp, name FROM u_left UNION ALL SELECT id, grp, name FROM u_right"
+            where_filter = InCollectionFilter("grp", ["keep"])
+            order_filter = OrderByFilter("id", "asc")
+            page_filter = LimitOffsetFilter(2, 1)
+            filters: tuple[StatementFilter, ...] = (
+                (page_filter, order_filter, where_filter) if limit_first else (where_filter, order_filter, page_filter)
+            )
+            rows = session.select(union_sql, *filters)
+            assert rows == [{"id": 3, "grp": "keep", "name": "c"}, {"id": 4, "grp": "keep", "name": "d"}]
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("backend", "sql", "expected_total", "expected_page_len"),
+    [
+        pytest.param(
+            "sqlite",
+            "SELECT id, grp FROM tot_items WHERE grp = 'a' UNION ALL SELECT id, grp FROM tot_items WHERE grp = 'b' ORDER BY id",
+            4,
+            2,
+            id="sqlite-union",
+        ),
+        pytest.param("sqlite", "SELECT DISTINCT grp FROM tot_items ORDER BY grp", 3, 2, id="sqlite-distinct"),
+        pytest.param(
+            "duckdb",
+            "SELECT id, grp FROM tot_items WHERE grp = 'a' UNION ALL SELECT id, grp FROM tot_items WHERE grp = 'b' ORDER BY id",
+            4,
+            2,
+            id="duckdb-union",
+        ),
+        pytest.param("duckdb", "SELECT DISTINCT grp FROM tot_items ORDER BY grp", 3, 2, id="duckdb-distinct"),
+        pytest.param(
+            "duckdb",
+            "SELECT id, grp FROM tot_items QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) = 1 ORDER BY id",
+            3,
+            2,
+            id="duckdb-qualify",
+        ),
+    ],
+)
+def test_select_with_total_window_count_live(
+    backend: str, sql: str, expected_total: int, expected_page_len: int
+) -> None:
+    """select_with_total(count_with_window=True) returns exact totals across UNION, DISTINCT, and QUALIFY."""
+    config = _make_filter_contract_config(backend)
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE tot_items (id INTEGER, grp TEXT)")
+            session.execute_many(
+                "INSERT INTO tot_items VALUES (?, ?)", [(1, "a"), (2, "a"), (3, "b"), (4, "b"), (5, "c")]
+            )
+            rows, total = session.select_with_total(sql, LimitOffsetFilter(2, 0), count_with_window=True)
+            assert total == expected_total
+            assert len(rows) == expected_page_len
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_cursor_filter_over_window_query_live(backend: str) -> None:
+    """CursorFilter paginates window-function queries deterministically without losing rows."""
+    config = _make_filter_contract_config(backend)
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE win_items (id INTEGER PRIMARY KEY, grp TEXT, score INTEGER)")
+            session.execute_many(
+                "INSERT INTO win_items VALUES (?, ?, ?)",
+                [(1, "a", 10), (2, "a", 20), (3, "b", 15), (4, "b", 25), (5, "b", 30)],
+            )
+            window_sql = (
+                "SELECT id, grp, score, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC) AS rn FROM win_items"
+            )
+            first_filter = CursorFilter(keys=[("id", "asc")], limit=2)
+            first_rows = session.select(window_sql, first_filter)
+            page_1 = first_filter.build_page(first_rows)
+            assert [row["id"] for row in page_1.items] == [1, 2]
+            assert page_1.has_next is True
+            assert page_1.next_cursor is not None
+
+            second_filter = CursorFilter(keys=[("id", "asc")], limit=2, cursor=page_1.next_cursor)
+            second_rows = session.select(window_sql, second_filter)
+            page_2 = second_filter.build_page(second_rows)
+            assert [row["id"] for row in page_2.items] == [3, 4]
+            assert page_2.has_next is True
+            assert page_2.next_cursor is not None
+
+            third_filter = CursorFilter(keys=[("id", "asc")], limit=2, cursor=page_2.next_cursor)
+            third_rows = session.select(window_sql, third_filter)
+            page_3 = third_filter.build_page(third_rows)
+            assert [row["id"] for row in page_3.items] == [5]
+            assert page_3.has_next is False
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+@pytest.mark.parametrize("param_mode", ["kwargs", "dict"])
+def test_query_builder_bound_values_with_extra_named_params_live(backend: str, param_mode: str) -> None:
+    """QueryBuilder preserves its bound values when combined with extra kwargs or dict parameters."""
+    config = _make_filter_contract_config(backend)
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE qb_items (id INTEGER PRIMARY KEY, cat TEXT, active INTEGER)")
+            session.execute_many(
+                "INSERT INTO qb_items VALUES (?, ?, ?)",
+                [(1, "alpha", 1), (2, "alpha", 0), (3, "beta", 1), (4, "beta", 1)],
+            )
+            builder = (
+                sql_builder
+                .select("id", "cat")
+                .from_("qb_items")
+                .where_eq("active", 1)
+                .where("cat = :cat")
+                .order_by("id")
+            )
+            if param_mode == "kwargs":
+                rows_a = session.select(builder, cat="alpha")
+                rows_b = session.select(builder, cat="beta")
+            else:
+                rows_a = session.select(builder, {"cat": "alpha"})
+                rows_b = session.select(builder, {"cat": "beta"})
+            assert rows_a == [{"id": 1, "cat": "alpha"}]
+            assert rows_b == [{"id": 3, "cat": "beta"}, {"id": 4, "cat": "beta"}]
+    finally:
+        config.close_pool()

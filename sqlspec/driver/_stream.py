@@ -27,19 +27,11 @@ _THREE_COLUMNS: Final[int] = 3
 _FOUR_COLUMNS: Final[int] = 4
 _FIVE_COLUMNS: Final[int] = 5
 
-__all__ = (
-    "AsyncRowSource",
-    "AsyncRowStream",
-    "EagerAsyncRowSource",
-    "EagerSyncRowSource",
-    "SyncRowSource",
-    "SyncRowStream",
-    "rows_to_dicts",
-)
+__all__ = ("AsyncRowSource", "AsyncRowStream", "SyncRowSource", "SyncRowStream", "rows_to_dicts")
 
 _CLOSED_CONNECTION_MESSAGE: Final[str] = "Database session has already closed and its connection has been released."
 
-logger = get_logger("sqlspec.driver")
+logger: Final = get_logger("sqlspec.driver")
 
 RowT = TypeVar("RowT")
 SchemaRowT = TypeVar("SchemaRowT")
@@ -323,54 +315,6 @@ class AsyncRowStream(Generic[RowT]):
             await self._source.close(error=error)
         except Exception as exc:
             logger.debug("AsyncRowStream source close failed: %s", exc)
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class EagerSyncRowSource:
-    """Chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
-
-    __slots__ = ("_chunk_size", "_position", "_rows")
-
-    def __init__(self, rows: "list[dict[str, Any]]", chunk_size: int) -> None:
-        self._rows = rows
-        self._chunk_size = chunk_size
-        self._position = 0
-
-    def start(self) -> None:
-        return None
-
-    def fetch_chunk(self) -> "list[dict[str, Any]]":
-        chunk = self._rows[self._position : self._position + self._chunk_size]
-        self._position += len(chunk)
-        return chunk
-
-    def close(self, error: bool = False) -> None:
-        self._rows = []
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class EagerAsyncRowSource:
-    """Async chunk source over pre-materialized rows (eager fallback; not bounded-memory)."""
-
-    __slots__ = ("_chunk_size", "_position", "_rows")
-
-    def __init__(self, rows: "list[dict[str, Any]]", chunk_size: int) -> None:
-        self._rows = rows
-        self._chunk_size = chunk_size
-        self._position = 0
-
-    async def start(self) -> None:
-        return None
-
-    async def fetch_chunk(self) -> "list[dict[str, Any]]":
-        chunk = self._rows[self._position : self._position + self._chunk_size]
-        self._position += len(chunk)
-        return chunk
-
-    async def close(self, error: bool = False) -> None:
-        self._rows = []
 
 
 @final

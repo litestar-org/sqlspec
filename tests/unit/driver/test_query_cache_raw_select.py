@@ -13,86 +13,20 @@ from sqlglot import exp
 from sqlspec import ObservabilityConfig
 from sqlspec.adapters.aiosqlite import AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteDriver
-from sqlspec.core import SQL, OperationProfile, OperationType, ParameterProfile, ProcessedState, StatementConfig
-from sqlspec.core.cache import CachedQuery
+from sqlspec.core import SQL, OperationProfile, StatementConfig
 from sqlspec.core.filters import InCollectionFilter
 from sqlspec.core.result import DMLResult, SQLResult
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import ExecutionResult
-from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.driver._common import _CLOSED_CONNECTION
-from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, MultipleResultsFoundError, NotFoundError
 from sqlspec.observability import ObservabilityRuntime, StatementEvent
 from tests.conftest import is_compiled
-
-
-def _make_cached(
-    compiled_sql: str = "SELECT 1",
-    param_count: int = 0,
-    operation_type: OperationType = "SELECT",
-    operation_profile: OperationProfile | None = None,
-    parameter_profile: ParameterProfile | None = None,
-    processed_state: ProcessedState | None = None,
-    input_named_parameters: tuple[str, ...] = (),
-) -> CachedQuery:
-    if operation_profile is None:
-        operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
-    if processed_state is None:
-        processed_state = ProcessedState(
-            compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type
-        )
-    return CachedQuery(
-        compiled_sql=compiled_sql,
-        parameter_profile=parameter_profile or ParameterProfile(),
-        input_named_parameters=input_named_parameters,
-        applied_wrap_types=False,
-        parameter_casts={},
-        operation_type=operation_type,
-        operation_profile=operation_profile,
-        param_count=param_count,
-        processed_state=processed_state,
-    )
-
-
-class _BaseSyncRawSelectDriver(SqliteDriver):
-    _execute_cache_hit = SyncDriverAdapterBase._execute_cache_hit
-    _execute_cache_hit_with_cursor = SyncDriverAdapterBase._execute_cache_hit_with_cursor
-
-    def __init__(self, connection: Any, statement_config: StatementConfig) -> None:
-        super().__init__(connection=connection, statement_config=statement_config)
-        self._cache_hit_executor = None
-        self._raw_select_executor = None
-
-
-class _BaseAsyncRawSelectDriver(AiosqliteDriver):
-    _execute_cache_hit = AsyncDriverAdapterBase._execute_cache_hit
-    _execute_cache_hit_with_cursor = AsyncDriverAdapterBase._execute_cache_hit_with_cursor
-
-    def __init__(self, connection: Any, statement_config: StatementConfig) -> None:
-        super().__init__(connection=connection, statement_config=statement_config)
-        self._cache_hit_executor = None
-        self._raw_select_executor = None
-
-
-def _make_raw_sync_driver(base_driver: SqliteDriver) -> _BaseSyncRawSelectDriver:
-    driver = _BaseSyncRawSelectDriver(connection=base_driver.connection, statement_config=base_driver.statement_config)
-    driver._stmt_cache_enabled = True
-    driver.execute("CREATE TABLE raw_items (id INTEGER PRIMARY KEY, name TEXT, score TEXT)")
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (1, "alpha", "42"))
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (2, "beta", None))
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (3, "gamma", "99"))
-    return driver
-
-
-async def _make_raw_async_driver(base_driver: AiosqliteDriver) -> _BaseAsyncRawSelectDriver:
-    driver = _BaseAsyncRawSelectDriver(connection=base_driver.connection, statement_config=base_driver.statement_config)
-    driver._stmt_cache_enabled = True
-    await driver.execute("CREATE TABLE raw_items (id INTEGER PRIMARY KEY, name TEXT, score TEXT)")
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (1, "alpha", "42"))
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (2, "beta", None))
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (3, "gamma", "99"))
-    return driver
+from tests.unit.driver._query_cache_helpers import BaseAsyncRawSelectDriver as _BaseAsyncRawSelectDriver
+from tests.unit.driver._query_cache_helpers import BaseSyncRawSelectDriver as _BaseSyncRawSelectDriver
+from tests.unit.driver._query_cache_helpers import make_cached as _make_cached
+from tests.unit.driver._query_cache_helpers import make_raw_async_driver as _make_raw_async_driver
+from tests.unit.driver._query_cache_helpers import make_raw_sync_driver as _make_raw_sync_driver
 
 
 async def test_raw_select_hit_auto_begin_on_write_for_returning_statement(

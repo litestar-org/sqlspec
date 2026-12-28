@@ -1,20 +1,15 @@
 """Framework-free helpers shared across Starlette, Litestar, Flask, and Sanic extensions."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.utils.adapters import resolve_adapter_name
-from sqlspec.utils.tenant._context import TenantContextPayload
-
-if TYPE_CHECKING:
-    from uuid import UUID
 
 __all__ = (
     "LAZY_BEGIN_ADAPTERS",
     "TENANT_RECEIPT_KEY",
     "build_tenant_receipt_keys",
-    "build_tenant_receipt_payload",
     "has_tenant_strategy",
     "merge_tenant_payload",
     "resolve_plugin_config",
@@ -123,20 +118,6 @@ def merge_tenant_payload(base: dict[str, Any], incoming: dict[str, Any]) -> dict
     merged = dict(base)
     merged.update(incoming)
     return merged
-
-
-def build_tenant_receipt_payload(
-    tenant_id: "str | UUID | TenantContextPayload", *, variables: "Mapping[str, str] | None" = None
-) -> TenantContextPayload:
-    """Normalize a tenant identifier and optional session variables into an immutable receipt payload."""
-    payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
-    if variables is not None:
-        return TenantContextPayload(
-            payload.tenant_id,
-            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
-            is_bypass=payload.is_bypass,
-        )
-    return payload
 
 
 def resolve_plugin_config(states: Sequence[Any], name: Any = None) -> Any:

@@ -115,8 +115,8 @@ _TIMESTAMP_CASTS: Final[frozenset[str]] = frozenset({
     "TIMESTAMP WITHOUT TIME ZONE",
 })
 _UUID_CASTS: Final[frozenset[str]] = frozenset({"UUID"})
-_DECIMAL_NORMALIZER = build_nested_decimal_normalizer(mode="float")
-PSQLPY_STATUS_REGEX: "re.Pattern[str]" = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
+_DECIMAL_NORMALIZER: Final = build_nested_decimal_normalizer(mode="float")
+PSQLPY_STATUS_REGEX: Final["re.Pattern[str]"] = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
 _DML_COUNT_CTE_ALIAS: Final = "_sqlspec_affected"
 _encoded_json_emitted: bool = False
 _DML_COUNT_COLUMN: Final = "_sqlspec_rows_affected"
@@ -133,8 +133,8 @@ _PASSTHROUGH_READ_SCALARS: Final[frozenset[type[Any]]] = frozenset({
     type(None),
 })
 
-logger = get_logger("sqlspec.adapters.psqlpy.core")
-_NUMERIC_COERCE_TYPES: "tuple[type[Any], ...]" = (float, decimal.Decimal, list, tuple)
+logger: Final = get_logger("sqlspec.adapters.psqlpy.core")
+_NUMERIC_COERCE_TYPES: Final["tuple[type[Any], ...]"] = (float, decimal.Decimal, list, tuple)
 
 
 def build_postgres_storage_params_sql(
@@ -1304,9 +1304,9 @@ def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
     return found
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 if _JSONB_TYPE is not None:
     register_param_wrapper(("json", "jsonb"), _JSONB_TYPE, unwrap=None)

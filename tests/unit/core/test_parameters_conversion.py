@@ -11,6 +11,7 @@ import pytest
 import sqlglot
 
 from sqlspec.core import (
+    DriverParameterProfile,
     ParameterConverter,
     ParameterInfo,
     ParameterProcessor,
@@ -25,20 +26,29 @@ from sqlspec.core.parameters import _processor as _processor_module
 from sqlspec.exceptions import SQLSpecError
 from tests.conftest import requires_patchable_internals
 
+asyncpg_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.asyncpg.core import driver_profile as asyncpg_driver_profile
+    from sqlspec.adapters.asyncpg.core import driver_profile as _asyncpg_driver_profile
 except ImportError:
     asyncpg_driver_profile = None
+else:
+    asyncpg_driver_profile = _asyncpg_driver_profile
 
+psycopg_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.psycopg.core import driver_profile as psycopg_driver_profile
+    from sqlspec.adapters.psycopg.core import driver_profile as _psycopg_driver_profile
 except ImportError:
     psycopg_driver_profile = None
+else:
+    psycopg_driver_profile = _psycopg_driver_profile
 
+pymysql_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.pymysql.core import driver_profile as pymysql_driver_profile
+    from sqlspec.adapters.pymysql.core import driver_profile as _pymysql_driver_profile
 except ImportError:
     pymysql_driver_profile = None
+else:
+    pymysql_driver_profile = _pymysql_driver_profile
 
 _ADAPTER_DRIVER_MODULES: "tuple[str, ...]" = (
     "sqlspec.adapters.adbc.driver",
@@ -571,9 +581,16 @@ def test_process_type_coercion_supports_subclass_fallback(processor: "ParameterP
 
 def test_coerce_parameter_types_returns_decimal_scalar(processor: "ParameterProcessor") -> None:
     """Test scalar type coercion results are preserved."""
-    result = processor._coerce_parameter_types(Decimal("3.14"), {Decimal: float})
-    assert result == 3.14
-    assert isinstance(result, float)
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        type_coercion_map={Decimal: float},
+    )
+    result = processor.process("SELECT ?", Decimal("3.14"), config, wrap_types=False)
+    assert isinstance(result.parameters, list)
+    assert result.parameters == [3.14]
+    assert isinstance(result.parameters[0], float)
 
 
 def test_coerce_parameter_types_returns_custom_scalar(processor: "ParameterProcessor") -> None:
@@ -582,8 +599,14 @@ def test_coerce_parameter_types_returns_custom_scalar(processor: "ParameterProce
     class CustomValue:
         pass
 
-    result = processor._coerce_parameter_types(CustomValue(), {CustomValue: lambda value: "coerced"})
-    assert result == "coerced"
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        type_coercion_map={CustomValue: lambda value: "coerced"},
+    )
+    result = processor.process("SELECT ?", CustomValue(), config, wrap_types=False)
+    assert result.parameters == ["coerced"]
 
 
 def test_process_type_coercion_preserves_scalar_parameter(processor: "ParameterProcessor") -> None:

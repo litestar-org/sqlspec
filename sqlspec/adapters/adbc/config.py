@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from sqlspec.adapters.adbc._typing import AdbcConnection, AdbcCursor, AdbcNativeError, AdbcSessionContext
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcConfig", "AdbcConnectionParams", "AdbcDriverFeatures", "AdbcPoolConfig")
 
-_POOLED_DRIVER_SPECS: dict[str, tuple[str, tuple[int, int, int], str, bool]] = {
+_POOLED_DRIVER_SPECS: Final[dict[str, tuple[str, tuple[int, int, int], str, bool]]] = {
     "adbc_driver_postgresql.dbapi.connect": ("adbc-driver-postgresql", (1, 12, 0), "postgres", True),
     "adbc_driver_snowflake.dbapi.connect": ("adbc-driver-snowflake", (1, 11, 0), "rollback", False),
     "adbc_driver_sqlite.dbapi.connect": ("adbc-driver-sqlite", (1, 12, 0), "rollback", False),

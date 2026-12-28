@@ -1,7 +1,7 @@
 """System metadata capability and safety helpers."""
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Final
 
 from sqlspec.data_dictionary._types import (
     MetadataFidelity,
@@ -21,7 +21,7 @@ __all__ = (
     "unsupported_system_metadata_capability",
 )
 
-DEFAULT_SYSTEM_METADATA_DOMAINS: tuple[str, ...] = (
+DEFAULT_SYSTEM_METADATA_DOMAINS: Final[tuple[str, ...]] = (
     "settings",
     "extensions",
     "sessions",

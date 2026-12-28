@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from litestar.channels.backends.base import ChannelsBackend
 
@@ -26,10 +26,10 @@ except ImportError:
 
 __all__ = ("SQLSpecChannelsBackend",)
 
-logger = get_logger("sqlspec.extensions.litestar.channels")
+logger: Final = get_logger("sqlspec.extensions.litestar.channels")
 
-_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_MAX_CHANNEL_CACHE_SIZE = 1024
+_IDENTIFIER_PATTERN: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MAX_CHANNEL_CACHE_SIZE: Final = 1024
 
 
 class SQLSpecChannelsBackend(ChannelsBackend):

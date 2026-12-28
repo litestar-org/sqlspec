@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -66,7 +66,7 @@ __all__ = (
     "Db2SyncSessionContext",
 )
 
-logger = get_logger("sqlspec.adapters.db2")
+logger: Final = get_logger("sqlspec.adapters.db2")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

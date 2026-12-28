@@ -45,7 +45,7 @@ __all__ = (
 )
 
 
-ORACLE_VERSION_PATTERN = re.compile(r"(\d+)")
+ORACLE_VERSION_PATTERN: Final = re.compile(r"(\d+)")
 ORACLE_VERSION_PARTS_COUNT: Final[int] = 3
 ORACLE_MIN_JSON_NATIVE_VERSION: Final[int] = 21
 ORACLE_MIN_JSON_NATIVE_COMPATIBLE: Final[int] = 20
@@ -65,12 +65,12 @@ ORACLE_DYNAMIC_FEATURES: Final[tuple[str, ...]] = (
     "supports_json",
 )
 
-ORACLE_FEATURE_VERSIONS: "FeatureVersions" = {
+ORACLE_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(12, 1, 0),
     "supports_vectors": VersionInfo(23, 4, 0),
 }
 
-ORACLE_FEATURE_FLAGS: "FeatureFlags" = {
+ORACLE_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_transactions": True,
     "supports_prepared_statements": True,
     "supports_schemas": True,
@@ -86,7 +86,7 @@ ORACLE_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_arrays": False,
 }
 
-ORACLE_TYPE_MAPPINGS: dict[str, str] = {
+ORACLE_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "RAW(16)",
     "boolean": "NUMBER(1)",
     "timestamp": "TIMESTAMP",
@@ -100,7 +100,7 @@ ORACLE_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-ORACLE_CONFIG = DialectConfig(
+ORACLE_CONFIG: Final = DialectConfig(
     name="oracle",
     feature_versions=ORACLE_FEATURE_VERSIONS,
     feature_flags=ORACLE_FEATURE_FLAGS,

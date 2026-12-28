@@ -2,10 +2,9 @@
 
 import sqlite3
 import threading
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager
+from collections.abc import Generator
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlglot import parse_one
@@ -14,75 +13,22 @@ from sqlspec import ObservabilityConfig
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.base import SQLSpec
 from sqlspec.config import LifecycleConfig
-from sqlspec.core import SQL, OperationProfile, OperationType, ParameterProfile, ProcessedState
+from sqlspec.core import SQL, OperationProfile, ProcessedState
 from sqlspec.core.cache import CachedQuery, QueryCache
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError
 from sqlspec.observability import LoggingConfig, StatementEvent
-
-
-def _make_cached(
-    compiled_sql: str = "SELECT 1",
-    param_count: int = 0,
-    operation_type: OperationType = "SELECT",
-    operation_profile: OperationProfile | None = None,
-    parameter_profile: ParameterProfile | None = None,
-    processed_state: ProcessedState | None = None,
-    input_named_parameters: tuple[str, ...] = (),
-) -> CachedQuery:
-    if operation_profile is None:
-        operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
-    if processed_state is None:
-        processed_state = ProcessedState(
-            compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type
-        )
-    return CachedQuery(
-        compiled_sql=compiled_sql,
-        parameter_profile=parameter_profile or ParameterProfile(),
-        input_named_parameters=input_named_parameters,
-        applied_wrap_types=False,
-        parameter_casts={},
-        operation_type=operation_type,
-        operation_profile=operation_profile,
-        param_count=param_count,
-        processed_state=processed_state,
-    )
+from tests.unit.driver._query_cache_helpers import cached_async_cursor_ctx
+from tests.unit.driver._query_cache_helpers import make_cached as _make_cached
 
 
 @pytest.fixture
 def cached_async_cursor(
     sqlite_sync_driver: Any, aiosqlite_async_driver: Any, monkeypatch: Any
 ) -> Generator[tuple[Any, Any, list[str], AsyncMock], None, None]:
-    raw_cursor = sqlite_sync_driver.connection.cursor()
-    cursor = Mock(spec=["execute", "fetchall", "rowcount", "description"])
-    cursor.rowcount = 0
-
-    def execute(sql: str, params: Any = ()) -> None:
-        raw_cursor.execute(sql, params)
-        cursor.description = raw_cursor.description
-        cursor.rowcount = raw_cursor.rowcount
-
-    cursor.execute = Mock(side_effect=execute)
-    cursor.fetchall = raw_cursor.fetchall
-
-    @asynccontextmanager
-    async def with_cursor(_connection: Any) -> AsyncGenerator[Any, None]:
-        yield cursor
-
-    async def dispatch(_cursor: Any, statement: SQL) -> Any:
-        return sqlite_sync_driver.dispatch_execute(raw_cursor, statement)
-
-    fallback = AsyncMock(side_effect=dispatch)
-    monkeypatch.setattr(aiosqlite_async_driver, "with_cursor", with_cursor)
-    monkeypatch.setattr(aiosqlite_async_driver, "dispatch_execute", fallback)
-    statements: list[str] = []
-    sqlite_sync_driver.connection.set_trace_callback(statements.append)
-    try:
-        yield aiosqlite_async_driver, cursor, statements, fallback
-    finally:
-        sqlite_sync_driver.connection.set_trace_callback(None)
-        raw_cursor.close()
+    with cached_async_cursor_ctx(sqlite_sync_driver, aiosqlite_async_driver, monkeypatch) as value:
+        yield value
 
 
 @pytest.mark.parametrize("returns_rows", [True, False], ids=["select", "insert"])

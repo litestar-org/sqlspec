@@ -319,22 +319,10 @@ def test_all_frameworks_default_to_autocommit(framework: str) -> None:
     assert states[0].commit_mode == "autocommit"
 
 
-@pytest.mark.parametrize(
-    "module_path",
-    [
-        "sqlspec.extensions.litestar.handlers",
-        "sqlspec.extensions.starlette._utils",
-        "sqlspec.extensions.flask._utils",
-        "sqlspec.extensions.sanic._utils",
-    ],
-)
-def test_lazy_begin_adapters_parity(module_path: str) -> None:
-    """Verify _LAZY_BEGIN_ADAPTERS aliases _web_common.LAZY_BEGIN_ADAPTERS across all framework registries."""
-    import importlib
-
+def test_lazy_begin_adapters_parity() -> None:
+    """Verify _web_common.LAZY_BEGIN_ADAPTERS matches the canonical adapter set."""
     from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS
 
-    mod = importlib.import_module(module_path)
     expected = frozenset({
         "adbc",
         "arrow_odbc",
@@ -349,8 +337,7 @@ def test_lazy_begin_adapters_parity(module_path: str) -> None:
         "sybase",
         "teradata",
     })
-    assert mod._LAZY_BEGIN_ADAPTERS is LAZY_BEGIN_ADAPTERS
-    assert mod._LAZY_BEGIN_ADAPTERS == expected
+    assert LAZY_BEGIN_ADAPTERS == expected
 
 
 @pytest.mark.parametrize(

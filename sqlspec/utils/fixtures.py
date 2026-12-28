@@ -153,7 +153,7 @@ _FLOAT32_BYTES: Final[int] = 4
 _PG_VECTOR_HEADER_BYTES: Final[int] = 4
 _NEXT_VAL_PLACEHOLDER: Final[str] = "__SQLSPEC_NEXT_VAL__"
 
-logger = get_logger("sqlspec.utils.fixtures")
+logger: Final = get_logger("sqlspec.utils.fixtures")
 storage_registry: Any = None
 
 

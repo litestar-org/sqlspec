@@ -10,23 +10,23 @@ error instead.
 
 import re
 from collections.abc import Mapping
-from typing import Any, TypedDict
+from typing import Any, Final, TypedDict
 
 from sqlspec.exceptions import with_cause
 
 __all__ = ("oracle_table_feature_report", "validate_oracle_identifier")
 
-_UNQUOTED_ORACLE_IDENTIFIER_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Za-z][A-Za-z0-9_$#]*\Z")
+_UNQUOTED_ORACLE_IDENTIFIER_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\A[A-Za-z][A-Za-z0-9_$#]*\Z")
 
-ORACLE_DEFAULT_HASH_PARTITIONS = 16
-ORACLE_MIN_HASH_PARTITIONS = 2
-ORACLE_RANGE_INTERVALS = {
+ORACLE_DEFAULT_HASH_PARTITIONS: Final = 16
+ORACLE_MIN_HASH_PARTITIONS: Final = 2
+ORACLE_RANGE_INTERVALS: Final = {
     "day": "NUMTODSINTERVAL(1, 'DAY')",
     "week": "NUMTODSINTERVAL(7, 'DAY')",
     "month": "NUMTOYMINTERVAL(1, 'MONTH')",
     "year": "NUMTOYMINTERVAL(1, 'YEAR')",
 }
-ORACLE_COMPRESSION_CLAUSES = {
+ORACLE_COMPRESSION_CLAUSES: Final = {
     "basic": "ROW STORE COMPRESS BASIC",
     "oltp": "ROW STORE COMPRESS ADVANCED",
     "advanced": "ROW STORE COMPRESS ADVANCED",

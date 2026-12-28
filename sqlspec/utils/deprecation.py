@@ -10,14 +10,14 @@ import os
 import sys
 import types
 from collections.abc import Callable
-from typing import Generic, Literal, cast
+from typing import Final, Generic, Literal, cast
 from warnings import warn
 
 from typing_extensions import ParamSpec, TypeVar
 
 __all__ = ("deprecated", "warn_deprecation")
 
-_PACKAGE_ROOT = os.path.dirname(os.path.dirname(__file__)) + os.sep  # noqa: PTH120
+_PACKAGE_ROOT: Final = os.path.dirname(os.path.dirname(__file__)) + os.sep  # noqa: PTH120
 
 
 T = TypeVar("T")

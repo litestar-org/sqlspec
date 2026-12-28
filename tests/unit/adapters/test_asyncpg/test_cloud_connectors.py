@@ -229,7 +229,7 @@ async def test_cloud_sql_connector_initialization(mock_cloud_sql_module) -> None
 
             assert pool is mock_pool
             mock_cloud_sql_module.assert_called_once()
-            assert config._cloud_sql_connector is mock_connector  # pyright: ignore
+            assert config._cloud_sql_connector is mock_connector
             mock_create_pool.assert_called_once()
             call_kwargs = mock_create_pool.call_args.kwargs
             assert "connect" in call_kwargs

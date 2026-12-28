@@ -5,39 +5,11 @@ from typing import Any, cast
 import pytest
 
 from sqlspec.adapters.sqlite import SqliteDriver
-from sqlspec.core import SQL, OperationProfile, OperationType, ParameterProfile, ProcessedState, StatementConfig
-from sqlspec.core.cache import CachedQuery
+from sqlspec.core import SQL, OperationProfile, StatementConfig
 from sqlspec.core.result import DMLResult, SQLResult
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver._common import cache_hit_hooks_unchanged
-
-
-def _make_cached(
-    compiled_sql: str = "SELECT 1",
-    param_count: int = 0,
-    operation_type: OperationType = "SELECT",
-    operation_profile: OperationProfile | None = None,
-    parameter_profile: ParameterProfile | None = None,
-    processed_state: ProcessedState | None = None,
-    input_named_parameters: tuple[str, ...] = (),
-) -> CachedQuery:
-    if operation_profile is None:
-        operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
-    if processed_state is None:
-        processed_state = ProcessedState(
-            compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type
-        )
-    return CachedQuery(
-        compiled_sql=compiled_sql,
-        parameter_profile=parameter_profile or ParameterProfile(),
-        input_named_parameters=input_named_parameters,
-        applied_wrap_types=False,
-        parameter_casts={},
-        operation_type=operation_type,
-        operation_profile=operation_profile,
-        param_count=param_count,
-        processed_state=processed_state,
-    )
+from tests.unit.driver._query_cache_helpers import make_cached as _make_cached
 
 
 async def test_high_traffic_adapter_executors_wire_sql_passthrough_and_adapter_declines() -> None:

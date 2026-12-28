@@ -1,6 +1,6 @@
 """IBM Db2 database configuration."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -60,7 +60,7 @@ __all__ = (
     "build_connection_config",
 )
 
-_ASYNC_POOL_KEYS = ("max_size", "acquire_timeout")
+_ASYNC_POOL_KEYS: Final = ("max_size", "acquire_timeout")
 
 
 class Db2ConnectionParams(TypedDict):

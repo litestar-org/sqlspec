@@ -29,7 +29,7 @@ __all__ = (
     "run_drop_statements_sync",
 )
 
-logger = get_logger("sqlspec.migrations.schema")
+logger: Final = get_logger("sqlspec.migrations.schema")
 
 _SAFE_ADD_COLUMN_CONSTRAINTS: Final[tuple[type[exp.Expr], ...]] = (
     exp.NotNullColumnConstraint,

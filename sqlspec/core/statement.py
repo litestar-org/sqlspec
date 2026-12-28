@@ -94,7 +94,7 @@ __all__ = (
     "get_default_config",
     "get_default_parameter_config",
 )
-logger = get_logger("sqlspec.core.statement")
+logger: Final = get_logger("sqlspec.core.statement")
 
 RETURNS_ROWS_OPERATIONS: Final[frozenset[str]] = frozenset({"SELECT", "PRAGMA"})
 """Operation types that return rows independently of the operation profile."""

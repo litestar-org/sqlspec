@@ -1,6 +1,6 @@
 """Shared MySQL-family data dictionary implementations for sync and async drivers."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 __all__ = ("MySQLAsyncDataDictionary", "MySQLSyncDataDictionary")
 
-_MAX_ENGINE_VERSION_CACHE_SIZE = 256
+_MAX_ENGINE_VERSION_CACHE_SIZE: Final = 256
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)

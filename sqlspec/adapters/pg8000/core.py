@@ -1499,6 +1499,6 @@ def _extract_column_names(description: Any) -> "list[str]":
 
 _SUPPORTS_BLOCK_COMMENTS, _SUPPORTS_TAGGED_DOLLAR = _probe_paramstyle_lexer()
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()

@@ -4,7 +4,7 @@ import contextlib
 import warnings
 from datetime import datetime, timedelta
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Protocol, TypedDict, cast
 
 from sqlspec.adapters.spanner._typing import SpannerAbstractSessionPool as AbstractSessionPool
 from sqlspec.adapters.spanner._typing import SpannerAsyncAbstractSessionPool as AsyncAbstractSessionPool
@@ -98,7 +98,7 @@ _DEFAULT_SESSION_TRANSACTION: bool = True
 ``True`` yields a write-capable ``Transaction`` context; read-only
 ``Snapshot`` contexts are available through ``provide_replica_session``."""
 
-_CLIENT_CONFIG_FIELDS = frozenset({
+_CLIENT_CONFIG_FIELDS: Final = frozenset({
     "project",
     "credentials",
     "client_info",
@@ -117,8 +117,8 @@ _CLIENT_CONFIG_FIELDS = frozenset({
     "client_key",
     "instance_type",
 })
-_INSTANCE_CONFIG_FIELDS = frozenset({"configuration_name", "display_name", "node_count", "processing_units"})
-_DATABASE_CONFIG_FIELDS = frozenset({
+_INSTANCE_CONFIG_FIELDS: Final = frozenset({"configuration_name", "display_name", "node_count", "processing_units"})
+_DATABASE_CONFIG_FIELDS: Final = frozenset({
     "ddl_statements",
     "logger",
     "encryption_config",

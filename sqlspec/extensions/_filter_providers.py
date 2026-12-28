@@ -11,7 +11,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from inspect import isclass
 from types import GenericAlias
-from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypedDict, TypeVar, cast, overload
+from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, TypedDict, TypeVar, cast, overload
 from uuid import UUID
 
 from sqlspec.core._cursor import resolve_env_pagination_cursor_secret
@@ -97,12 +97,12 @@ HashableValue = str | bytes | int | float | bool | None
 HashableType = HashableValue | tuple[Any, ...] | tuple[tuple[str, Any], ...] | tuple[HashableValue, ...]
 ProviderT = TypeVar("ProviderT")
 
-CURSOR_KEY_REQUIRED_MESSAGE: str = (
+CURSOR_KEY_REQUIRED_MESSAGE: Final[str] = (
     "Cursor pagination requires a cursor secret; set pagination_cursor_secret or the "
     "SQLSPEC_PAGINATION_CURSOR_SECRET environment variable"
 )
 
-FILTER_CONFIG_KEYS: frozenset[str] = frozenset({
+FILTER_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "id_filter",
     "created_at",
     "updated_at",
@@ -132,7 +132,7 @@ class DependencyDefaults:
     DEFAULT_PAGINATION_MAX_SIZE: int = 1000
 
 
-DEPENDENCY_DEFAULTS = DependencyDefaults()
+DEPENDENCY_DEFAULTS: Final = DependencyDefaults()
 
 
 class FieldNameType(NamedTuple):

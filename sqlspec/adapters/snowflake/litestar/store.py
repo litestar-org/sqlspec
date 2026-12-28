@@ -1,12 +1,9 @@
 """Snowflake server-side session persistence for Litestar."""
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 from sqlspec.adapters.snowflake.config import SnowflakeConfig
-from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex, SyncSessionSQLSpecStore
-
-if TYPE_CHECKING:
-    from datetime import datetime
+from sqlspec.extensions.litestar.store import CompanionIndex, SyncSessionSQLSpecStore
 
 __all__ = ("SnowflakeStore",)
 
@@ -33,10 +30,6 @@ class SnowflakeStore(SyncSessionSQLSpecStore[SnowflakeConfig]):
 
     def _drop_table_sql(self) -> list[str]:
         return [f"DROP TABLE IF EXISTS {self._table_name}"]
-
-    @staticmethod
-    def _timestamp_to_datetime(value: "str | datetime | None") -> "datetime | None":
-        return BaseSQLSpecStore._normalize_utc(value, parse_iso=True)
 
     def _select_sql(self) -> str:
         return (

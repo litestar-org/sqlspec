@@ -95,7 +95,7 @@ __all__ = (
     "PsycopgSyncSessionContext",
 )
 
-logger = get_logger("sqlspec.adapters.psycopg")
+logger: Final = get_logger("sqlspec.adapters.psycopg")
 
 _PIPELINE_FAILED_STATUSES: Final[frozenset[Any]] = frozenset({
     psycopg.pq.ExecStatus.FATAL_ERROR,

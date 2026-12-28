@@ -352,5 +352,5 @@ def _is_truthy(value: "str | None") -> bool:
     return bool(value and value.strip().lower() in {"1", "true", "yes", "on"})
 
 
-_PIPELINE_REGISTRY: "StatementPipelineRegistry" = StatementPipelineRegistry()
+_PIPELINE_REGISTRY: Final["StatementPipelineRegistry"] = StatementPipelineRegistry()
 _RECORD_PIPELINE_METRICS: Final[bool] = _is_truthy(os.environ.get(DEBUG_ENV_FLAG))

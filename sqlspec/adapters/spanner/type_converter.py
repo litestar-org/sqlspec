@@ -19,7 +19,7 @@ Input conversion handles:
 import base64
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
 from sqlspec.adapters.spanner._typing import SpannerInterval as Interval
@@ -56,9 +56,9 @@ _uuid_utils_uuid = import_optional_attr("uuid_utils", "UUID")
 if _uuid_utils_uuid is not None:
     _UUID_TYPES = (UUID, _uuid_utils_uuid)
 
-_STRING_PARAM_TYPES: "tuple[type[Any], ...]" = (str, *_UUID_TYPES)
+_STRING_PARAM_TYPES: Final["tuple[type[Any], ...]"] = (str, *_UUID_TYPES)
 
-_NULL_PARAM_TYPE_NAMES: "dict[type[Any], str]" = {
+_NULL_PARAM_TYPE_NAMES: Final["dict[type[Any], str]"] = {
     bool: "BOOL",
     int: "INT64",
     float: "FLOAT64",
@@ -72,8 +72,8 @@ _NULL_PARAM_TYPE_NAMES: "dict[type[Any], str]" = {
     **dict.fromkeys(_UUID_TYPES, "STRING"),
 }
 
-UUID_BYTE_LENGTH: int = 16
-_PARAM_TYPES: "SpannerParamTypesProtocol" = cast("SpannerParamTypesProtocol", param_types)
+UUID_BYTE_LENGTH: Final[int] = 16
+_PARAM_TYPES: Final["SpannerParamTypesProtocol"] = cast("SpannerParamTypesProtocol", param_types)
 
 
 def bytes_to_spanner(value: "bytes | None") -> "bytes | None":

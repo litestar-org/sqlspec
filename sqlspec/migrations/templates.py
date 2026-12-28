@@ -263,9 +263,9 @@ def _format_template(template: str, context: "Mapping[str, str]", template_kind:
 
 
 _HEADER_UNSAFE_PATTERN: Final[re.Pattern[str]] = re.compile("[\x01-\x1f\x7f-\x9f\u2028\u2029]+")
-_DEFAULT_TITLE = "SQLSpec Migration"
+_DEFAULT_TITLE: Final = "SQLSpec Migration"
 
-_DEFAULT_SQL_TEMPLATE = SQLTemplateDefinition(
+_DEFAULT_SQL_TEMPLATE: Final = SQLTemplateDefinition(
     header="-- {title}",
     metadata=[
         "-- Version: {version}",
@@ -283,7 +283,7 @@ _DEFAULT_SQL_TEMPLATE = SQLTemplateDefinition(
     ),
 )
 
-_DEFAULT_PY_TEMPLATE = PythonTemplateDefinition(
+_DEFAULT_PY_TEMPLATE: Final = PythonTemplateDefinition(
     docstring=(
         "{title} - {message}\n"
         "Description: {description}\n"

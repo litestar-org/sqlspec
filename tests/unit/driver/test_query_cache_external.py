@@ -1,7 +1,5 @@
 """Tests for SQL query caching functionality."""
 
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,7 +18,6 @@ from sqlspec.core import (
     ParameterInfo,
     ParameterProfile,
     ParameterStyle,
-    ParameterStyleConfig,
     ProcessedState,
     StatementConfig,
     build_null_pruning_transform,
@@ -29,45 +26,14 @@ from sqlspec.core import (
 )
 from sqlspec.core.cache import CachedQuery
 from sqlspec.core.result import DMLResult, SQLResult
-from sqlspec.driver import (
-    AsyncCachedStatementExecutor,
-    BaseAsyncExceptionHandler,
-    BaseSyncExceptionHandler,
-    ExecutionResult,
-    SyncCachedStatementExecutor,
-)
-from sqlspec.driver._async import AsyncDriverAdapterBase
+from sqlspec.driver import AsyncCachedStatementExecutor, SyncCachedStatementExecutor
 from sqlspec.driver._common import cache_hit_hooks_unchanged, run_cached_execution
-from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.observability import ObservabilityRuntime, StatementEvent
-
-
-def _make_cached(
-    compiled_sql: str = "SELECT 1",
-    param_count: int = 0,
-    operation_type: OperationType = "SELECT",
-    operation_profile: OperationProfile | None = None,
-    parameter_profile: ParameterProfile | None = None,
-    processed_state: ProcessedState | None = None,
-    input_named_parameters: tuple[str, ...] = (),
-) -> CachedQuery:
-    if operation_profile is None:
-        operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
-    if processed_state is None:
-        processed_state = ProcessedState(
-            compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type
-        )
-    return CachedQuery(
-        compiled_sql=compiled_sql,
-        parameter_profile=parameter_profile or ParameterProfile(),
-        input_named_parameters=input_named_parameters,
-        applied_wrap_types=False,
-        parameter_casts={},
-        operation_type=operation_type,
-        operation_profile=operation_profile,
-        param_count=param_count,
-        processed_state=processed_state,
-    )
+from tests.unit.driver._query_cache_helpers import ExternalAsyncCursor as _ExternalAsyncCursor
+from tests.unit.driver._query_cache_helpers import ExternalAsyncDriver as _ExternalAsyncDriver
+from tests.unit.driver._query_cache_helpers import ExternalSyncCursor as _ExternalSyncCursor
+from tests.unit.driver._query_cache_helpers import ExternalSyncDriver as _ExternalSyncDriver
+from tests.unit.driver._query_cache_helpers import make_cached as _make_cached
 
 
 def test_ast_transformer_bypasses_statement_cache_with_named_null_pruning(tmp_path: Path) -> None:
@@ -355,218 +321,6 @@ def test_open_session_cached_statements_see_query_hooks_registered_later() -> No
             session.execute("SELECT ?", (1,))
 
     assert seen == ["q", "q", "q"]
-
-
-class _NoopSyncExceptionHandler(BaseSyncExceptionHandler):
-    def _handle_exception(self, exc_type: type[BaseException] | None, exc_val: BaseException) -> bool:
-        _ = (exc_type, exc_val)
-        return False
-
-
-class _NoopAsyncExceptionHandler(BaseAsyncExceptionHandler):
-    def _handle_exception(self, exc_type: type[BaseException] | None, exc_val: BaseException) -> bool:
-        _ = (exc_type, exc_val)
-        return False
-
-
-class _ExternalSyncCursor:
-    def __init__(self, rowcount: int, lastrowid: Any, rows: list[tuple[Any, ...]] | None = None) -> None:
-        self.rowcount = rowcount
-        self.lastrowid = lastrowid
-        self._rows = rows or []
-        self.executed: list[tuple[str, Any]] = []
-
-    def execute(self, sql: str, params: Any = None) -> None:
-        self.executed.append((sql, params))
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        return list(self._rows)
-
-
-class _ExternalAsyncCursor:
-    def __init__(self, rowcount: int, lastrowid: Any, rows: list[tuple[Any, ...]] | None = None) -> None:
-        self.rowcount = rowcount
-        self.lastrowid = lastrowid
-        self._rows = rows or []
-        self.executed: list[tuple[str, Any]] = []
-
-    async def execute(self, sql: str, params: Any = None) -> None:
-        self.executed.append((sql, params))
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        return list(self._rows)
-
-
-class _ExternalSyncDriver(SyncDriverAdapterBase):
-    """Minimal synchronous external adapter implementing the abstract driver surface."""
-
-    dialect = "sqlite"
-
-    def __init__(
-        self,
-        connection: Any,
-        *,
-        cursor: Any | None = None,
-        fallback_rowcount: int = 1,
-        fallback_last_id: int | str | None = None,
-    ) -> None:
-        config = StatementConfig(
-            dialect="sqlite",
-            enable_caching=True,
-            parameter_config=ParameterStyleConfig(
-                default_parameter_style=ParameterStyle.QMARK,
-                supported_parameter_styles={ParameterStyle.QMARK},
-                default_execution_parameter_style=ParameterStyle.QMARK,
-                supported_execution_parameter_styles={ParameterStyle.QMARK},
-            ),
-        )
-        super().__init__(connection=connection, statement_config=config)
-        self._cursor = cursor
-        self._fallback_rowcount = fallback_rowcount
-        self._fallback_last_id = fallback_last_id
-        self.cursor_used = 0
-        self.dispatch_calls = 0
-
-    @property
-    def data_dictionary(self) -> Any:
-        return cast("Any", None)
-
-    @contextmanager
-    def with_cursor(self, connection: Any) -> Generator[Any, None, None]:
-        self.cursor_used += 1
-        yield connection if self._cursor is None else self._cursor
-
-    def handle_database_exceptions(self) -> _NoopSyncExceptionHandler:
-        return _NoopSyncExceptionHandler()
-
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        _ = cursor
-        return fetched, ["v"], len(fetched)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        return int(cursor.rowcount) if isinstance(cursor.rowcount, int) and cursor.rowcount >= 0 else 0
-
-    def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        self.dispatch_calls += 1
-        self._compiled_sql(statement, self.statement_config)
-        if statement.returns_rows():
-            return self.create_execution_result(
-                cursor,
-                selected_data=[(1,)],
-                column_names=["v"],
-                data_row_count=1,
-                is_select_result=True,
-                row_format="tuple",
-            )
-        return self.create_execution_result(
-            cursor, rowcount_override=self._fallback_rowcount, last_inserted_id=self._fallback_last_id
-        )
-
-    def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        _ = statement
-        return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-
-    def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        _ = statement
-        return self.create_execution_result(cursor, statement_count=1, successful_statements=1, is_script_result=True)
-
-    def begin(self) -> None:
-        return None
-
-    def commit(self) -> None:
-        return None
-
-    def rollback(self) -> None:
-        return None
-
-    def _connection_in_transaction(self) -> bool:
-        return False
-
-
-class _ExternalAsyncDriver(AsyncDriverAdapterBase):
-    """Minimal asynchronous external adapter implementing the abstract driver surface."""
-
-    dialect = "sqlite"
-
-    def __init__(
-        self,
-        connection: Any,
-        *,
-        cursor: Any | None = None,
-        fallback_rowcount: int = 1,
-        fallback_last_id: int | str | None = None,
-    ) -> None:
-        config = StatementConfig(
-            dialect="sqlite",
-            enable_caching=True,
-            parameter_config=ParameterStyleConfig(
-                default_parameter_style=ParameterStyle.QMARK,
-                supported_parameter_styles={ParameterStyle.QMARK},
-                default_execution_parameter_style=ParameterStyle.QMARK,
-                supported_execution_parameter_styles={ParameterStyle.QMARK},
-            ),
-        )
-        super().__init__(connection=connection, statement_config=config)
-        self._cursor = cursor
-        self._fallback_rowcount = fallback_rowcount
-        self._fallback_last_id = fallback_last_id
-        self.cursor_used = 0
-        self.dispatch_calls = 0
-
-    @property
-    def data_dictionary(self) -> Any:
-        return cast("Any", None)
-
-    @asynccontextmanager
-    async def with_cursor(self, connection: Any) -> AsyncGenerator[Any, None]:
-        self.cursor_used += 1
-        yield connection if self._cursor is None else self._cursor
-
-    def handle_database_exceptions(self) -> _NoopAsyncExceptionHandler:
-        return _NoopAsyncExceptionHandler()
-
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        _ = cursor
-        return fetched, ["v"], len(fetched)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        return int(cursor.rowcount) if isinstance(cursor.rowcount, int) and cursor.rowcount >= 0 else 0
-
-    async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        self.dispatch_calls += 1
-        self._compiled_sql(statement, self.statement_config)
-        if statement.returns_rows():
-            return self.create_execution_result(
-                cursor,
-                selected_data=[(1,)],
-                column_names=["v"],
-                data_row_count=1,
-                is_select_result=True,
-                row_format="tuple",
-            )
-        return self.create_execution_result(
-            cursor, rowcount_override=self._fallback_rowcount, last_inserted_id=self._fallback_last_id
-        )
-
-    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        _ = statement
-        return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-
-    async def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        _ = statement
-        return self.create_execution_result(cursor, statement_count=1, successful_statements=1, is_script_result=True)
-
-    async def begin(self) -> None:
-        return None
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-    def _connection_in_transaction(self) -> bool:
-        return False
 
 
 def test_cached_statement_executor_driver_and_core_exports() -> None:

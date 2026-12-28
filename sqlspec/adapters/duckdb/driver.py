@@ -3,7 +3,7 @@
 import contextlib
 import weakref
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, final
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 
 __all__ = ("DuckDBCursor", "DuckDBDriver", "DuckDBExceptionHandler", "DuckDBSessionContext")
 
-logger = get_logger("sqlspec.adapters.duckdb")
+logger: Final = get_logger("sqlspec.adapters.duckdb")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

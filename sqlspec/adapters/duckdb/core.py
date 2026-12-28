@@ -96,7 +96,6 @@ __all__ = (
     "description_has_arrow_divergent_types",
     "driver_profile",
     "duckdb_copy_filename_follows_query",
-    "duckdb_version_tuple",
     "execute_cache_hit",
     "execute_many_cache_hit",
     "execute_raw_select_hit",
@@ -195,8 +194,8 @@ def format_identifier(identifier: str) -> str:
     return ".".join(quote_identifier(part) for part in parts)
 
 
-_TIME_TO_ISO = time_iso_convert
-_DECIMAL_TO_STRING = build_decimal_converter(mode="string")
+_TIME_TO_ISO: Final = time_iso_convert
+_DECIMAL_TO_STRING: Final = build_decimal_converter(mode="string")
 
 
 def collect_rows(fetched_data: "list[Any] | None", description: "list[Any] | None") -> "tuple[list[Any], list[str]]":
@@ -804,11 +803,6 @@ def build_statement_config(*, json_serializer: "Callable[[Any], str] | None" = N
     )
 
 
-def duckdb_version_tuple() -> "tuple[int, int, int]":
-    """Return the installed DuckDB version as a 3-tuple of integers."""
-    return _INSTALLED_DUCKDB_VERSION
-
-
 def duckdb_copy_filename_follows_query() -> bool:
     """Return whether DuckDB COPY TO parameter binding follows query bindings."""
     return _DUCKDB_COPY_FILENAME_FOLLOWS_QUERY
@@ -1389,6 +1383,6 @@ def _type_str_is_arrow_divergent(type_str: str) -> bool:
     return "[" in type_str and _FIXED_ARRAY_PATTERN.search(type_str) is not None
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()

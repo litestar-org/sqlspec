@@ -64,122 +64,148 @@ CREATE TABLE child (
   ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 7 DAY))
 """
 
+REVERSE_COMBINED_DDL = """
+CREATE TABLE child (
+  parent_id STRING(36),
+  child_id INT64,
+  expires_at TIMESTAMP,
+) PRIMARY KEY (parent_id, child_id),
+  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 7 DAY)),
+  INTERLEAVE IN PARENT parent_table ON DELETE NO ACTION
+"""
 
-def _render(sql: str) -> str:
-    return parse_one(sql, dialect="spanner").sql(dialect="spanner")
+INLINE_PK_INTERLEAVE_DDL = """
+CREATE TABLE child (
+    parent_id STRING(36),
+    child_id INT64,
+    PRIMARY KEY (parent_id, child_id)
+) INTERLEAVE IN PARENT parent_table ON DELETE CASCADE
+"""
+
+INTERLEAVE_NO_ON_DELETE_DDL = """
+CREATE TABLE child (
+    parent_id STRING(36),
+    child_id INT64,
+) PRIMARY KEY (parent_id, child_id),
+  INTERLEAVE IN PARENT parent_table
+"""
+
+STRING_INTERVAL_TTL_DDL = """
+CREATE TABLE logs (
+    id STRING(36),
+    created_at TIMESTAMP,
+) PRIMARY KEY (id),
+  ROW DELETION POLICY (OLDER_THAN(created_at, INTERVAL '90 days'))
+"""
+
+PG_TTL_DDL = """
+CREATE TABLE ttl_table (
+    id INT64,
+    expires_at TIMESTAMP,
+    PRIMARY KEY (id)
+) TTL INTERVAL '5 days' ON expires_at
+"""
 
 
-def test_official_interleave_example_parses_and_renders() -> None:
-    rendered = _render(OFFICIAL_INTERLEAVE_DDL)
-    assert "PRIMARY KEY (SingerId, AlbumId), INTERLEAVE IN PARENT Singers ON DELETE CASCADE" in rendered
+@pytest.mark.parametrize(
+    ("sql", "expected_substrings", "forbidden_substrings", "check_roundtrip"),
+    [
+        (
+            OFFICIAL_INTERLEAVE_DDL,
+            ("PRIMARY KEY (SingerId, AlbumId), INTERLEAVE IN PARENT Singers ON DELETE CASCADE",),
+            (),
+            False,
+        ),
+        (OFFICIAL_INTERLEAVE_IN_DDL, (", INTERLEAVE IN Projects",), ("PARENT",), False),
+        (OFFICIAL_ROW_DELETION_DDL, (", ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 30 DAY))",), (), False),
+        (INLINE_PK_INTERLEAVE_DDL, ("INTERLEAVE IN PARENT parent_table ON DELETE CASCADE",), (), True),
+        (INTERLEAVE_NO_ON_DELETE_DDL, ("INTERLEAVE IN PARENT parent_table",), ("ON DELETE",), False),
+        (STRING_INTERVAL_TTL_DDL, ("ROW DELETION POLICY (OLDER_THAN(created_at, INTERVAL 90 DAY))",), (), False),
+        (PG_TTL_DDL, ("ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 5 DAY))",), ("TTL INTERVAL",), False),
+    ],
+    ids=[
+        "official-interleave",
+        "interleave-without-parent",
+        "official-row-deletion-policy",
+        "inline-primary-key",
+        "interleave-without-on-delete",
+        "string-interval-normalized-to-day",
+        "pg-ttl-normalized-to-row-deletion-policy",
+    ],
+)
+def test_ddl_clauses_parse_and_render(
+    sql: str, expected_substrings: tuple[str, ...], forbidden_substrings: tuple[str, ...], check_roundtrip: bool
+) -> None:
+    """Verify GoogleSQL INTERLEAVE and ROW DELETION POLICY DDL clauses parse and render properly."""
+    rendered = parse_one(sql, dialect="spanner").sql(dialect="spanner")
+    for expected in expected_substrings:
+        assert expected in rendered
+    for forbidden in forbidden_substrings:
+        assert forbidden not in rendered
+    if check_roundtrip:
+        assert parse_one(rendered, dialect="spanner").sql(dialect="spanner") == rendered
 
 
-def test_official_interleave_without_parent_keyword() -> None:
-    rendered = _render(OFFICIAL_INTERLEAVE_IN_DDL)
-    assert ", INTERLEAVE IN Projects" in rendered
-    assert "PARENT" not in rendered
-
-
-def test_official_row_deletion_policy_example() -> None:
-    rendered = _render(OFFICIAL_ROW_DELETION_DDL)
-    assert ", ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 30 DAY))" in rendered
-
-
-def test_combined_clauses_are_comma_separated_and_ordered() -> None:
-    rendered = _render(COMBINED_DDL)
-    assert ", INTERLEAVE IN PARENT parent_table ON DELETE NO ACTION" in rendered
-    assert ", ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 7 DAY))" in rendered
-    assert rendered.find("INTERLEAVE IN PARENT") < rendered.find("ROW DELETION POLICY")
-
-
-def test_combined_clauses_reverse_input_order_preserved() -> None:
-    sql = """
-    CREATE TABLE child (
-      parent_id STRING(36),
-      child_id INT64,
-      expires_at TIMESTAMP,
-    ) PRIMARY KEY (parent_id, child_id),
-      ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 7 DAY)),
-      INTERLEAVE IN PARENT parent_table ON DELETE NO ACTION
-    """
+@pytest.mark.parametrize(
+    ("sql", "expected_substrings", "first_clause", "second_clause"),
+    [
+        (
+            COMBINED_DDL,
+            (
+                ", INTERLEAVE IN PARENT parent_table ON DELETE NO ACTION",
+                ", ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 7 DAY))",
+            ),
+            "INTERLEAVE IN PARENT",
+            "ROW DELETION POLICY",
+        ),
+        (REVERSE_COMBINED_DDL, (), "ROW DELETION POLICY", "INTERLEAVE IN PARENT"),
+    ],
+    ids=["forward-order", "reverse-order"],
+)
+def test_combined_clauses_are_comma_separated_and_order_preserved(
+    sql: str, expected_substrings: tuple[str, ...], first_clause: str, second_clause: str
+) -> None:
+    """Verify combined INTERLEAVE and ROW DELETION POLICY clauses keep comma separation and input order."""
     rendered = _render(sql)
-    assert rendered.find("ROW DELETION POLICY") < rendered.find("INTERLEAVE IN PARENT")
+    for expected in expected_substrings:
+        assert expected in rendered
+    assert rendered.find(first_clause) < rendered.find(second_clause)
 
 
-def test_roundtrip_is_stable() -> None:
-    for sql in (OFFICIAL_INTERLEAVE_DDL, OFFICIAL_INTERLEAVE_IN_DDL, OFFICIAL_ROW_DELETION_DDL, COMBINED_DDL):
-        first = _render(sql)
-        assert _render(first) == first
+@pytest.mark.parametrize(
+    "sql",
+    [OFFICIAL_INTERLEAVE_DDL, OFFICIAL_INTERLEAVE_IN_DDL, OFFICIAL_ROW_DELETION_DDL, COMBINED_DDL],
+    ids=["official-interleave", "interleave-in", "row-deletion", "combined"],
+)
+def test_roundtrip_is_stable(sql: str) -> None:
+    """Verify rendering a parsed GoogleSQL DDL statement twice produces identical SQL."""
+    first = _render(sql)
+    assert _render(first) == first
 
 
-def test_interleave_create_repairs_command_fallback() -> None:
-    expression = parse_one(OFFICIAL_INTERLEAVE_DDL, dialect="spanner")
+@pytest.mark.parametrize(
+    ("sql", "expected_substring"),
+    [
+        (OFFICIAL_INTERLEAVE_DDL, "INTERLEAVE IN PARENT Singers ON DELETE CASCADE"),
+        (
+            (
+                "CREATE TABLE Albums (SingerId INT64 NOT NULL, AlbumId INT64 NOT NULL) "
+                "PRIMARY KEY (SingerId, AlbumId DESC), INTERLEAVE IN PARENT Singers ON DELETE CASCADE"
+            ),
+            "PRIMARY KEY (SingerId, AlbumId DESC), INTERLEAVE IN PARENT Singers ON DELETE CASCADE",
+        ),
+    ],
+    ids=["standard-primary-key", "ordered-primary-key-desc"],
+)
+def test_interleave_create_repairs_command_fallback(sql: str, expected_substring: str) -> None:
+    """Verify INTERLEAVE CREATE TABLE statements parse into exp.Create rather than falling back to Command."""
+    expression = parse_one(sql, dialect="spanner")
     assert isinstance(expression, exp.Create)
-    assert "INTERLEAVE IN PARENT Singers ON DELETE CASCADE" in expression.sql(dialect="spanner")
-
-    ordered_pk_ddl = (
-        "CREATE TABLE Albums (SingerId INT64 NOT NULL, AlbumId INT64 NOT NULL) "
-        "PRIMARY KEY (SingerId, AlbumId DESC), INTERLEAVE IN PARENT Singers ON DELETE CASCADE"
-    )
-    ordered_expr = parse_one(ordered_pk_ddl, dialect="spanner")
-    assert isinstance(ordered_expr, exp.Create)
-    assert "PRIMARY KEY (SingerId, AlbumId DESC), INTERLEAVE IN PARENT Singers ON DELETE CASCADE" in ordered_expr.sql(
-        dialect="spanner"
-    )
-
-
-def test_inline_primary_key_style_still_parses() -> None:
-    sql = """
-    CREATE TABLE child (
-        parent_id STRING(36),
-        child_id INT64,
-        PRIMARY KEY (parent_id, child_id)
-    ) INTERLEAVE IN PARENT parent_table ON DELETE CASCADE
-    """
-    rendered = _render(sql)
-    assert "INTERLEAVE IN PARENT parent_table ON DELETE CASCADE" in rendered
-    assert _render(rendered) == rendered
-
-
-def test_interleave_without_on_delete() -> None:
-    sql = """
-    CREATE TABLE child (
-        parent_id STRING(36),
-        child_id INT64,
-    ) PRIMARY KEY (parent_id, child_id),
-      INTERLEAVE IN PARENT parent_table
-    """
-    rendered = _render(sql)
-    assert "INTERLEAVE IN PARENT parent_table" in rendered
-    assert "ON DELETE" not in rendered
-
-
-def test_string_interval_normalizes_to_googlesql_day_form() -> None:
-    sql = """
-    CREATE TABLE logs (
-        id STRING(36),
-        created_at TIMESTAMP,
-    ) PRIMARY KEY (id),
-      ROW DELETION POLICY (OLDER_THAN(created_at, INTERVAL '90 days'))
-    """
-    rendered = _render(sql)
-    assert "ROW DELETION POLICY (OLDER_THAN(created_at, INTERVAL 90 DAY))" in rendered
-
-
-def test_pg_ttl_form_normalizes_to_row_deletion_policy() -> None:
-    sql = """
-    CREATE TABLE ttl_table (
-        id INT64,
-        expires_at TIMESTAMP,
-        PRIMARY KEY (id)
-    ) TTL INTERVAL '5 days' ON expires_at
-    """
-    rendered = _render(sql)
-    assert "TTL INTERVAL" not in rendered
-    assert "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 5 DAY))" in rendered
+    assert expected_substring in expression.sql(dialect="spanner")
 
 
 def test_transpile_googlesql_policies_to_spangres() -> None:
+    """Verify GoogleSQL row deletion policy transpiles to Spangres TTL syntax."""
     rendered = parse_one(COMBINED_DDL, dialect="spanner").sql(dialect="spangres")
     assert "INTERLEAVE IN PARENT parent_table ON DELETE NO ACTION" in rendered
     assert "TTL INTERVAL '7 days' ON expires_at" in rendered
@@ -187,6 +213,7 @@ def test_transpile_googlesql_policies_to_spangres() -> None:
 
 
 def test_spanner_property_moves_after_non_spanner_property() -> None:
+    """Verify post-schema Spanner properties render after non-Spanner properties without mutating the AST."""
     parsed = parse_one(OFFICIAL_INTERLEAVE_DDL, dialect="spanner")
     assert isinstance(parsed, exp.Create)
     properties = parsed.args["properties"]
@@ -229,6 +256,7 @@ def test_spanner_and_spangres_dispatch_overlays_cached(
 
 
 def test_dedup_parsers_import_canonical_helpers() -> None:
+    """Verify parser module reuses canonical helper functions and constants from generators."""
     assert _parsers._normalize_interval_expression is _generators._normalize_interval_expression
     assert _parsers._ROW_DELETION_NAME is _generators._ROW_DELETION_NAME
     assert _parsers._INTERLEAVE_NAME is _generators._INTERLEAVE_NAME
@@ -236,6 +264,7 @@ def test_dedup_parsers_import_canonical_helpers() -> None:
 
 
 def test_brace_hint_inside_string_literal_preserved() -> None:
+    """Verify brace hint syntax inside a string literal is not rewritten as a query hint."""
     sql = "SELECT '@{FORCE_INDEX=Idx}' AS literal"
     parsed = parse_one(sql, dialect="spanner")
     assert parsed.args.get("hint") is None
@@ -409,17 +438,31 @@ def test_approx_cosine_distance_and_pascal_case_matchers() -> None:
     assert seq_node.sql(dialect="spanner") == "GET_NEXT_SEQUENCE_VALUE(SEQUENCE my_seq)"
 
 
-def test_schema_qualified_spanner_ddl_and_graph_table() -> None:
-    """Verify schema-qualified names round-trip in sequences, change streams, property graphs, and GRAPH_TABLE."""
-    statements = [
+@pytest.mark.parametrize(
+    "sql",
+    [
         "CREATE SEQUENCE app.user_seq OPTIONS (sequence_kind = 'bit_reversed_positive')",
         "ALTER SEQUENCE app.user_seq SET OPTIONS (skip_range_min = 1, skip_range_max = 100)",
         "CREATE CHANGE STREAM app.cs_users FOR app.users(name, email)",
         "ALTER CHANGE STREAM app.cs_users SET OPTIONS (retention_period = '36h')",
         "CREATE PROPERTY GRAPH app.fin_graph NODE TABLES (app.Account KEY (id))",
         "SELECT id FROM GRAPH_TABLE(app.fin_graph MATCH (a:Account) WHERE a.id = 'two  spaces' COLUMNS (a.id AS id))",
-    ]
-    for sql in statements:
-        parsed = parse_one(sql, dialect="spanner")
-        assert not isinstance(parsed, exp.Command)
-        assert parsed.sql(dialect="spanner") == sql
+    ],
+    ids=[
+        "create-sequence",
+        "alter-sequence",
+        "create-change-stream",
+        "alter-change-stream",
+        "property-graph",
+        "graph-table-query",
+    ],
+)
+def test_schema_qualified_spanner_ddl_and_graph_table(sql: str) -> None:
+    """Verify schema-qualified names round-trip in sequences, change streams, property graphs, and GRAPH_TABLE."""
+    parsed = parse_one(sql, dialect="spanner")
+    assert not isinstance(parsed, exp.Command)
+    assert parsed.sql(dialect="spanner") == sql
+
+
+def _render(sql: str) -> str:
+    return parse_one(sql, dialect="spanner").sql(dialect="spanner")

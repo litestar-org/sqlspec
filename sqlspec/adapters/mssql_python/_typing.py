@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Any
 
 import mssql_python as _mssql_python  # pyright: ignore[reportMissingImports]
 from mssql_python import Error as MssqlPythonError
-from mssql_python.connection import Connection, TokenProvider  # pyright: ignore
-from mssql_python.cursor import Cursor  # pyright: ignore
+from mssql_python.connection import Connection, TokenProvider
+from mssql_python.cursor import Cursor
 from mssql_python.pooling import PoolingManager as MssqlPythonPoolingManager
 
 from sqlspec.utils.module_loader import import_optional_attr

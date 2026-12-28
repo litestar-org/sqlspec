@@ -20,6 +20,7 @@ from sqlspec.adapters.mysqlconnector.core import default_statement_config as mys
 from sqlspec.adapters.oracledb.core import default_statement_config as oracle_config
 from sqlspec.adapters.spanner.core import default_statement_config as spanner_config
 from sqlspec.core import (
+    DriverParameterProfile,
     ParameterConverter,
     ParameterProcessor,
     ParameterStyle,
@@ -33,20 +34,29 @@ from sqlspec.core.parameters import _validator as _validator_module
 from sqlspec.core.parameters import replace_null_parameters_with_literals, unescape_qmark_operator
 from sqlspec.exceptions import SQLSpecError
 
+asyncpg_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.asyncpg.core import driver_profile as asyncpg_driver_profile
+    from sqlspec.adapters.asyncpg.core import driver_profile as _asyncpg_driver_profile
 except ImportError:
     asyncpg_driver_profile = None
+else:
+    asyncpg_driver_profile = _asyncpg_driver_profile
 
+psycopg_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.psycopg.core import driver_profile as psycopg_driver_profile
+    from sqlspec.adapters.psycopg.core import driver_profile as _psycopg_driver_profile
 except ImportError:
     psycopg_driver_profile = None
+else:
+    psycopg_driver_profile = _psycopg_driver_profile
 
+pymysql_driver_profile: DriverParameterProfile | None
 try:
-    from sqlspec.adapters.pymysql.core import driver_profile as pymysql_driver_profile
+    from sqlspec.adapters.pymysql.core import driver_profile as _pymysql_driver_profile
 except ImportError:
     pymysql_driver_profile = None
+else:
+    pymysql_driver_profile = _pymysql_driver_profile
 
 _ADAPTER_DRIVER_MODULES: "tuple[str, ...]" = (
     "sqlspec.adapters.adbc.driver",

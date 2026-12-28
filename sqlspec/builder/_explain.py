@@ -43,12 +43,12 @@ __all__ = (
 )
 
 
-POSTGRES_DIALECTS = frozenset({"postgres", "postgresql", "redshift"})
-MYSQL_DIALECTS = frozenset({"mysql", "mariadb"})
-SQLITE_DIALECTS = frozenset({"sqlite"})
-DUCKDB_DIALECTS = frozenset({"duckdb"})
-ORACLE_DIALECTS = frozenset({"oracle"})
-BIGQUERY_DIALECTS = frozenset({"bigquery"})
+POSTGRES_DIALECTS: Final = frozenset({"postgres", "postgresql", "redshift"})
+MYSQL_DIALECTS: Final = frozenset({"mysql", "mariadb"})
+SQLITE_DIALECTS: Final = frozenset({"sqlite"})
+DUCKDB_DIALECTS: Final = frozenset({"duckdb"})
+ORACLE_DIALECTS: Final = frozenset({"oracle"})
+BIGQUERY_DIALECTS: Final = frozenset({"bigquery"})
 _MYSQL_FORMAT_MAP: Final[dict[ExplainFormat, str]] = {
     ExplainFormat.JSON: "JSON",
     ExplainFormat.TREE: "TREE",

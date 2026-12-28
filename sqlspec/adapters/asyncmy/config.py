@@ -60,9 +60,9 @@ __all__ = (
 )
 
 
-_ASYNCMY_POOL_ONLY_KEYS = frozenset(("minsize", "maxsize", "pool_recycle"))
+_ASYNCMY_POOL_ONLY_KEYS: Final = frozenset(("minsize", "maxsize", "pool_recycle"))
 _ASYNCMY_POOL_KEYS = _ASYNCMY_POOL_ONLY_KEYS | {"echo"}
-_ASYNCMY_SHARED_POOL_KEYS = frozenset(("echo",))
+_ASYNCMY_SHARED_POOL_KEYS: Final = frozenset(("echo",))
 asyncmy: "AsyncmyModule" = cast("AsyncmyModule", AsyncmyModule)
 
 
@@ -587,7 +587,7 @@ def _connect_parameter_names() -> "frozenset[str]":
     return names or _FALLBACK_ASYNCMY_CONNECT_PARAMS
 
 
-_ASYNCMY_CONNECT_PARAMETER_NAMES = _connect_parameter_names()
+_ASYNCMY_CONNECT_PARAMETER_NAMES: Final = _connect_parameter_names()
 
 
 def _normalize_connection_config(connection_config: "Mapping[str, Any] | None") -> "dict[str, Any]":

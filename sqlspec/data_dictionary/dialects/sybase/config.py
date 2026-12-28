@@ -35,11 +35,13 @@ __all__ = (
     "resolve_sybase_feature_flag",
 )
 
-SYBASE_VERSION_PATTERN = re.compile(r"Adaptive Server Enterprise/(\d+)\.(\d+)(?:\s+SP(\d+)|\.\d+)?", re.IGNORECASE)
+SYBASE_VERSION_PATTERN: Final = re.compile(
+    r"Adaptive Server Enterprise/(\d+)\.(\d+)(?:\s+SP(\d+)|\.\d+)?", re.IGNORECASE
+)
 
-SYBASE_FEATURE_VERSIONS: FeatureVersions = {}
+SYBASE_FEATURE_VERSIONS: Final[FeatureVersions] = {}
 
-SYBASE_FEATURE_FLAGS: FeatureFlags = {
+SYBASE_FEATURE_FLAGS: Final[FeatureFlags] = {
     "supports_clustering": False,
     "supports_returning": False,
     "supports_upsert": False,
@@ -61,7 +63,7 @@ SYBASE_FEATURE_FLAGS: FeatureFlags = {
     "supports_sequences": False,
 }
 
-SYBASE_TYPE_MAPPINGS: dict[str, str] = {
+SYBASE_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "VARCHAR(36)",
     "boolean": "BIT",
     "timestamp": "BIGDATETIME",
@@ -82,7 +84,7 @@ SYBASE_TYPE_MAPPINGS: dict[str, str] = {
     "AutoIncrement": "INT IDENTITY",
 }
 
-SYBASE_CONFIG = DialectConfig(
+SYBASE_CONFIG: Final = DialectConfig(
     name="sybase",
     feature_versions=SYBASE_FEATURE_VERSIONS,
     feature_flags=SYBASE_FEATURE_FLAGS,

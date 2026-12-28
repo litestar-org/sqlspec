@@ -1,6 +1,6 @@
 """Google ADK session, memory, and artifact backend extension for SQLSpec.
 
-Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
 ``google-adk``'s built-in ``DatabaseSessionService``, ``SqliteSessionService``,
 ``SqliteMemoryService``, and ``FsspecArtifactService`` / ``GcsArtifactService``
 / ``FileArtifactService`` instead.

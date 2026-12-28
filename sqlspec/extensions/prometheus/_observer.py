@@ -19,7 +19,7 @@ except ImportError:
 __all__ = ("PrometheusStatementObserver", "enable_metrics")
 
 
-_ALLOWED_LABEL_NAMES = frozenset({
+_ALLOWED_LABEL_NAMES: Final = frozenset({
     "adapter",
     "bind_key",
     "db_system",
@@ -32,7 +32,7 @@ _ALLOWED_LABEL_NAMES = frozenset({
     "storage_backend",
     "transaction_state",
 })
-_MAX_CACHED_LABEL_SETS = 1024
+_MAX_CACHED_LABEL_SETS: Final = 1024
 _DEFAULT_LABEL_NAMES: Final[tuple[str, str]] = ("db_system", "operation")
 
 

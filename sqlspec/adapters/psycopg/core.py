@@ -57,10 +57,8 @@ if TYPE_CHECKING:
 __all__ = (
     "OPEN_TRANSACTION_STATUSES",
     "TRANSACTION_STATUS_ACTIVE",
-    "TRANSACTION_STATUS_IDLE",
     "TRANSACTION_STATUS_INERROR",
     "TRANSACTION_STATUS_INTRANS",
-    "TRANSACTION_STATUS_UNKNOWN",
     "PipelineCursorEntry",
     "PreparedStackOperation",
     "PsycopgAsyncStreamSource",
@@ -117,11 +115,9 @@ _PSYCOPG_OID_TOKENS: Final[dict[int, str]] = {
 }
 
 
-TRANSACTION_STATUS_IDLE = 0
-TRANSACTION_STATUS_ACTIVE = 1
-TRANSACTION_STATUS_INTRANS = 2
-TRANSACTION_STATUS_INERROR = 3
-TRANSACTION_STATUS_UNKNOWN = 4
+TRANSACTION_STATUS_ACTIVE: Final = 1
+TRANSACTION_STATUS_INTRANS: Final = 2
+TRANSACTION_STATUS_INERROR: Final = 3
 OPEN_TRANSACTION_STATUSES: Final[tuple[int, ...]] = (
     TRANSACTION_STATUS_ACTIVE,
     TRANSACTION_STATUS_INTRANS,
@@ -1397,9 +1393,9 @@ def _resolve_exception_mapping(error_type: type[Any]) -> "tuple[str, type[SQLSpe
     return None
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 register_param_wrapper(("json", "jsonb"), PsycopgJson, unwrap=_unwrap_psycopg_json)
 register_param_wrapper(("json", "jsonb"), PsycopgJsonb, unwrap=_unwrap_psycopg_json)

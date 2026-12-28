@@ -104,7 +104,7 @@ _TWO_COLUMN_THRESHOLD: Final[int] = 2
 _THREE_COLUMN_THRESHOLD: Final[int] = 3
 _FOUR_COLUMN_THRESHOLD: Final[int] = 4
 _FIVE_COLUMN_THRESHOLD: Final[int] = 5
-logger = get_logger(_LOGGER_NAME)
+logger: Final = get_logger(_LOGGER_NAME)
 _AsyncResultT = TypeVar("_AsyncResultT")
 _AsyncDriverT = TypeVar("_AsyncDriverT", bound="AsyncDriverAdapterBase")
 

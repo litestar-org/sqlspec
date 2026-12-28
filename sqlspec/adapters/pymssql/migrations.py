@@ -2,7 +2,7 @@
 
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from mypy_extensions import mypyc_attr, trait
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PymssqlSyncMigrationTracker",)
 
-logger = get_logger("sqlspec.migrations.pymssql")
+logger: Final = get_logger("sqlspec.migrations.pymssql")
 
 
 @trait

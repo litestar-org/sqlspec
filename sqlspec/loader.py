@@ -56,23 +56,23 @@ __all__ = (
     "SlotDeclaration",
 )
 
-logger = get_logger("sqlspec.loader")
+logger: Final = get_logger("sqlspec.loader")
 
 MAX_EXPANDED_SQL_BYTES: Final[int] = 1_048_576
 _LOADER_PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator()
 
-SECTION_MARKER_PATTERN = re.compile(
+SECTION_MARKER_PATTERN: Final = re.compile(
     r"^[ \t]*--\s*(?:name\s*:\s*(?P<name>[\w-]+[^\w\s]*)|fragment\s*:\s*(?P<fragment>[\w-]+))[ \t\r]*$",
     re.MULTILINE | re.IGNORECASE,
 )
 
-SLOT_DIRECTIVE_PATTERN = re.compile(
+SLOT_DIRECTIVE_PATTERN: Final = re.compile(
     r"^[ \t]*--\s*slot\s*:\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(?P<default>.*\S))?\s*$", re.IGNORECASE
 )
 
-SLOT_COMMENT_PATTERN = re.compile(r"--\s*slot\s*:", re.IGNORECASE)
+SLOT_COMMENT_PATTERN: Final = re.compile(r"--\s*slot\s*:", re.IGNORECASE)
 
-SQL_LEXEME_PATTERN = re.compile(r"'|\"|--|/\*|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+SQL_LEXEME_PATTERN: Final = re.compile(r"'|\"|--|/\*|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 _CANONICAL_QUERY_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\A[a-z0-9]+(?:_[a-z0-9]+)*(?:\.[a-z0-9]+(?:_[a-z0-9]+)*)*\Z"
 )
@@ -91,21 +91,21 @@ _ORD_0: Final[i64] = 48
 _ORD_9: Final[i64] = 57
 _ORD_UNDERSCORE: Final[i64] = 95
 
-SLOT_MARKER_PATTERN = re.compile(r"/\*\s*slot\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*/")
+SLOT_MARKER_PATTERN: Final = re.compile(r"/\*\s*slot\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*/")
 
-INCLUDE_MARKER_PATTERN = re.compile(r"/\*\s*include\s*:\s*([\w.-]+)\s*\*/")
+INCLUDE_MARKER_PATTERN: Final = re.compile(r"/\*\s*include\s*:\s*([\w.-]+)\s*\*/")
 
-DIALECT_PATTERN = re.compile(
+DIALECT_PATTERN: Final = re.compile(
     r"^[ \t]*--\s*dialect\s*:\s*(?P<dialect>[a-zA-Z0-9_]+)[ \t\r]*$", re.IGNORECASE | re.MULTILINE
 )
 
-PARAM_PATTERN = re.compile(
+PARAM_PATTERN: Final = re.compile(
     r"^[ \t]*--\s*param\s*:\s*(?P<name>\w+)\s+(?P<type>[\w.]+(?:\[[\w., ]+\])?)(?P<optional>\?)?(?:\s+(?P<desc>.*\S))?\s*$",
     re.IGNORECASE,
 )
 
-PARAM_PREFIX_PATTERN = re.compile(r"^[ \t]*--\s*param\s*:", re.IGNORECASE)
-PARAM_OPTIONAL_DESCRIPTION_PATTERN = re.compile(r"(?:^|\s)\(optional\)\s*$", re.IGNORECASE)
+PARAM_PREFIX_PATTERN: Final = re.compile(r"^[ \t]*--\s*param\s*:", re.IGNORECASE)
+PARAM_OPTIONAL_DESCRIPTION_PATTERN: Final = re.compile(r"(?:^|\s)\(optional\)\s*$", re.IGNORECASE)
 
 
 DIALECT_ALIASES: Final = {

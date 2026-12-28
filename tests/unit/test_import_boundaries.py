@@ -11,6 +11,7 @@ deferral in downstream cleanup tasks.
 """
 
 import ast
+import functools
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import pytest
 
 import sqlspec
 
-pytestmark = pytest.mark.repo_meta
+pytestmark = [pytest.mark.repo_meta, pytest.mark.xdist_group("import_boundaries")]
 
 _SOURCE_ROOT: Path = Path(sqlspec.__file__).resolve().parent
 
@@ -132,6 +133,7 @@ def _iter_eager_imports(tree: ast.Module) -> Iterator[ast.Import | ast.ImportFro
     return _iter_import_nodes(tree, skip_function_defs=True)
 
 
+@functools.lru_cache(maxsize=1)
 def _known_submodules() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Return known top-level sqlspec layers, adapter package names, and public extension names."""
     top_layers = frozenset(_PACKAGE_LAYERS)
@@ -165,12 +167,13 @@ def _resolved_import_targets(
     return (node.module,)
 
 
-def _iter_source_asts() -> Iterator[tuple[str, ast.Module]]:
-    """Parse and yield ``(relative_posix_path, ast_tree)`` for every Python file under ``sqlspec/``."""
-    for path in sorted(_SOURCE_ROOT.rglob("*.py")):
-        rel = path.relative_to(_SOURCE_ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        yield rel, tree
+@functools.lru_cache(maxsize=1)
+def _iter_source_asts() -> tuple[tuple[str, ast.Module], ...]:
+    """Parse and cache ``(relative_posix_path, ast_tree)`` for every Python file under ``sqlspec/``."""
+    return tuple(
+        (path.relative_to(_SOURCE_ROOT).as_posix(), ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+        for path in sorted(_SOURCE_ROOT.rglob("*.py"))
+    )
 
 
 def test_all_top_level_sqlspec_packages_have_layer_ranks() -> None:

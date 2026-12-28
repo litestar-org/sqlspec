@@ -177,7 +177,7 @@ class _DeprecatedTestStruct(msgspec.Struct):
 
 
 def test_create_cache_key_emits_0780_deprecation_warning() -> None:
-    """create_cache_key emits a 0.78.0 DeprecationWarning while returning the formatted key."""
+    """create_cache_key emits a 0.80.0 DeprecationWarning while returning the formatted key."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         default_key = create_cache_key("statement", "abc")
@@ -191,11 +191,11 @@ def test_create_cache_key_emits_0780_deprecation_warning() -> None:
         message = str(warning.message)
         assert "create_cache_key" in message
         assert "0.77.0" in message
-        assert "0.78.0" in message
+        assert "0.80.0" in message
 
 
 def test_msgspec_tuple_hydrator_wrappers_emit_0780_deprecation_warning() -> None:
-    """try_hydrate_tuple_row*_to_msgspec emit 0.78.0 DeprecationWarnings while hydrating rows."""
+    """try_hydrate_tuple_row*_to_msgspec emit 0.80.0 DeprecationWarnings while hydrating rows."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         single = try_hydrate_tuple_row_to_msgspec((1, "Ada"), ["id", "name"], _DeprecatedTestStruct)
@@ -208,10 +208,10 @@ def test_msgspec_tuple_hydrator_wrappers_emit_0780_deprecation_warning() -> None
     messages = [str(item.message) for item in deprecations]
     assert "try_hydrate_tuple_row_to_msgspec" in messages[0]
     assert "try_hydrate_tuple_row" in messages[0]
-    assert "0.78.0" in messages[0]
+    assert "0.80.0" in messages[0]
     assert "try_hydrate_tuple_rows_to_msgspec" in messages[1]
     assert "try_hydrate_tuple_rows" in messages[1]
-    assert "0.78.0" in messages[1]
+    assert "0.80.0" in messages[1]
 
 
 @pytest.mark.parametrize(
@@ -260,7 +260,7 @@ def test_msgspec_tuple_hydrator_wrappers_emit_0780_deprecation_warning() -> None
     ],
 )
 def test_deprecated_type_guards_emit_single_0780_warning(name: str, args: tuple[Any, ...], expected: Any) -> None:
-    """Every deprecated type_guards helper emits a single 0.78.0 warning and preserves behavior."""
+    """Every deprecated type_guards helper emits a single 0.80.0 warning and preserves behavior."""
     func = getattr(type_guards, name)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -276,7 +276,7 @@ def test_deprecated_type_guards_emit_single_0780_warning(name: str, args: tuple[
     message = str(deprecations[0].message)
     assert f"'{name}'" in message
     assert "0.77.0" in message
-    assert "0.78.0" in message
+    assert "0.80.0" in message
 
 
 def test_active_type_guards_emit_zero_deprecation_warnings() -> None:

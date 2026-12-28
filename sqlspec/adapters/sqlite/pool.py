@@ -32,8 +32,8 @@ except ImportError:
 
 __all__ = ("SqliteConnectionPool",)
 
-logger = get_logger(POOL_LOGGER_NAME)
-_ADAPTER_NAME = "sqlite"
+logger: Final = get_logger(POOL_LOGGER_NAME)
+_ADAPTER_NAME: Final = "sqlite"
 SQLITE_BUSY_TIMEOUT: Final = 5000
 SQLITE_DEFAULT_ENABLE_FOREIGN_KEYS: Final = False
 SQLITE_DEFAULT_ENABLE_OPTIMIZATIONS: Final = True

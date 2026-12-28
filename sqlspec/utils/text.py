@@ -45,17 +45,17 @@ __all__ = (
 )
 
 
-_SLUGIFY_REMOVE_NON_ALPHANUMERIC = re.compile(r"[^\w]+", re.UNICODE)
-_SLUGIFY_ASCII_REMOVE_NON_ALPHANUMERIC = re.compile(r"[^a-z0-9_]+")
-_SLUGIFY_HYPHEN_COLLAPSE = re.compile(r"-+")
+_SLUGIFY_REMOVE_NON_ALPHANUMERIC: Final = re.compile(r"[^\w]+", re.UNICODE)
+_SLUGIFY_ASCII_REMOVE_NON_ALPHANUMERIC: Final = re.compile(r"[^a-z0-9_]+")
+_SLUGIFY_HYPHEN_COLLAPSE: Final = re.compile(r"-+")
 
-_SNAKE_CASE_LOWER_OR_DIGIT_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.UNICODE)
-_SNAKE_CASE_UPPER_TO_UPPER_LOWER = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.UNICODE)
-_SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.ASCII)
-_SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.ASCII)
-_SNAKE_CASE_HYPHEN_SPACE = re.compile(r"[.\s@-]+", re.UNICODE)
-_SNAKE_CASE_REMOVE_NON_WORD = re.compile(r"[^\w]+", re.UNICODE)
-_SNAKE_CASE_MULTIPLE_UNDERSCORES = re.compile(r"__+", re.UNICODE)
+_SNAKE_CASE_LOWER_OR_DIGIT_TO_UPPER: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.UNICODE)
+_SNAKE_CASE_UPPER_TO_UPPER_LOWER: Final = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.UNICODE)
+_SNAKE_CASE_ASCII_LOWER_OR_DIGIT_TO_UPPER: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])", re.ASCII)
+_SNAKE_CASE_ASCII_UPPER_TO_UPPER_LOWER: Final = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])", re.ASCII)
+_SNAKE_CASE_HYPHEN_SPACE: Final = re.compile(r"[.\s@-]+", re.UNICODE)
+_SNAKE_CASE_REMOVE_NON_WORD: Final = re.compile(r"[^\w]+", re.UNICODE)
+_SNAKE_CASE_MULTIPLE_UNDERSCORES: Final = re.compile(r"__+", re.UNICODE)
 _ORD_UNDERSCORE: Final[int] = 95
 _SNAKE_CASE_ASCII_CLEAN_TRANS: Final[dict[int, str | None]] = str.maketrans({
     chr(code): (

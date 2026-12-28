@@ -9,7 +9,7 @@ notifications into one queue per consumer task.
 
 import asyncio
 import contextlib
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from weakref import WeakKeyDictionary
 
 from sqlspec.adapters.asyncpg._typing import AsyncpgInterfaceError
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncpgListenerHub",)
 
-logger = get_logger("sqlspec.adapters.asyncpg.events.hub")
+logger: Final = get_logger("sqlspec.adapters.asyncpg.events.hub")
 
 
 class AsyncpgListenerHub:

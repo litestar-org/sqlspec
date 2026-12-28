@@ -25,7 +25,7 @@ __all__ = (
 )
 
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 T = TypeVar("T")
 

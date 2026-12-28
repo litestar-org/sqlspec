@@ -172,15 +172,15 @@ __all__ = (
     "not_found_error_handler",
 )
 
-logger = get_logger("sqlspec.extensions.litestar")
+logger: Final = get_logger("sqlspec.extensions.litestar")
 
 CommitMode = Literal["manual", "autocommit", "autocommit_include_redirect"]
-DEFAULT_COMMIT_MODE: CommitMode = "autocommit"
-DEFAULT_CONNECTION_KEY = "db_connection"
-DEFAULT_POOL_KEY = "db_pool"
-DEFAULT_SESSION_KEY = "db_session"
-DEFAULT_CORRELATION_HEADER = "x-request-id"
-TRACE_CONTEXT_FALLBACK_HEADERS: tuple[str, ...] = (
+DEFAULT_COMMIT_MODE: Final[CommitMode] = "autocommit"
+DEFAULT_CONNECTION_KEY: Final = "db_connection"
+DEFAULT_POOL_KEY: Final = "db_pool"
+DEFAULT_SESSION_KEY: Final = "db_session"
+DEFAULT_CORRELATION_HEADER: Final = "x-request-id"
+TRACE_CONTEXT_FALLBACK_HEADERS: Final[tuple[str, ...]] = (
     DEFAULT_CORRELATION_HEADER,
     "x-correlation-id",
     "traceparent",
@@ -190,7 +190,7 @@ TRACE_CONTEXT_FALLBACK_HEADERS: tuple[str, ...] = (
     "x-b3-traceid",
     "x-client-trace-id",
 )
-CORRELATION_STATE_KEY = "sqlspec_correlation_id"
+CORRELATION_STATE_KEY: Final = "sqlspec_correlation_id"
 _ASGI_SCOPE_TYPES: Final[frozenset[Any]] = frozenset({ScopeType.HTTP, ScopeType.WEBSOCKET})
 _NONE_TYPE: Final[type[None]] = type(None)
 _POOL_TYPE_ARG_INDEX: Final[int] = 1

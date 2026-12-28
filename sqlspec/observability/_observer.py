@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Mapping, Sequence
 from time import time
-from typing import TYPE_CHECKING, Any, final
+from typing import TYPE_CHECKING, Any, Final, final
 
 from sqlspec.observability._config import LoggingConfig, StatementObserver
 from sqlspec.utils.logging import SQL_LOGGER_NAME, get_logger
@@ -21,11 +21,11 @@ __all__ = (
 )
 
 
-logger = get_logger("sqlspec.observability")
+logger: Final = get_logger("sqlspec.observability")
 
 sql_logger = get_logger(SQL_LOGGER_NAME)
 
-_DEFAULT_LOGGING_CONFIG = LoggingConfig()
+_DEFAULT_LOGGING_CONFIG: Final = LoggingConfig()
 
 
 @final

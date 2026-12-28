@@ -21,7 +21,7 @@ __all__ = (
     "set_sqlspec_scope_state",
 )
 
-_SCOPE_NAMESPACE = "_sqlspec"
+_SCOPE_NAMESPACE: Final = "_sqlspec"
 
 
 class StoreLease(NamedTuple):
@@ -40,7 +40,7 @@ class StoreLease(NamedTuple):
 
 _OWN_SESSION_LEASE: Final = StoreLease(None, False, False)
 _DISCARD_LEASE: Final = StoreLease(None, False, True)
-_REQUEST_HOLDER: "ContextVar[_RequestSessionHolder | None]" = ContextVar(
+_REQUEST_HOLDER: Final["ContextVar[_RequestSessionHolder | None]"] = ContextVar(
     "sqlspec_litestar_request_session_holder", default=None
 )
 
@@ -71,7 +71,7 @@ def set_sqlspec_scope_state(scope: "Scope", key: str, value: Any) -> None:
         key: Key to set under internal namespace in scope state.
         value: Value for key.
     """
-    scope.setdefault(_SCOPE_NAMESPACE, {})[key] = value  # type: ignore[misc]
+    cast("dict[str, Any]", scope).setdefault(_SCOPE_NAMESPACE, {})[key] = value
 
 
 def delete_sqlspec_scope_state(scope: "Scope", key: str) -> None:

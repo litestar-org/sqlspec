@@ -1,7 +1,7 @@
 """Shared SAP SQL Anywhere database data dictionary implementation."""
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -38,8 +38,8 @@ __all__ = (
     "parse_sqlanywhere_version",
 )
 
-logger = get_logger("sqlspec.data_dictionary.dialects.sqlanywhere.dictionary")
-_VERSION_PARTS_WITH_BUILD = 4
+logger: Final = get_logger("sqlspec.data_dictionary.dialects.sqlanywhere.dictionary")
+_VERSION_PARTS_WITH_BUILD: Final = 4
 
 
 def parse_sqlanywhere_version(row: "dict[str, Any] | None") -> "SqlanywhereVersionInfo | None":

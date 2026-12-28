@@ -2,6 +2,7 @@
 
 import ast
 import concurrent.futures
+import functools
 import importlib
 import importlib.util
 import json
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytestmark = [pytest.mark.repo_meta, pytest.mark.xdist_group("import_time")]
 
 FORBIDDEN = (
     "pandas",
@@ -220,10 +223,22 @@ def _parse_probe_json(stdout: str) -> Any:
 
 
 def _probe_max_workers(task_count: int) -> int:
-    """Return bounded thread concurrency for subprocess probes, avoiding xdist oversubscription."""
-    if task_count <= 1 or os.environ.get("PYTEST_XDIST_WORKER"):
+    """Return bounded thread concurrency for subprocess probes pinned to one xdist worker."""
+    if task_count <= 1:
         return 1
-    return min(task_count, os.cpu_count() or 4, 8)
+    return min(task_count, os.cpu_count() or 4, 6)
+
+
+@functools.cache
+def _read_source_text(path_str: str) -> str:
+    """Read a Python source file once per test process."""
+    return Path(path_str).read_text(encoding="utf-8")
+
+
+@functools.cache
+def _parse_source_ast(path_str: str) -> ast.Module:
+    """Parse a Python source file into an AST once per test process."""
+    return ast.parse(_read_source_text(path_str), filename=path_str)
 
 
 def _probe_adapter_isolation(adapter: str) -> dict[str, Any]:
@@ -742,7 +757,6 @@ assert "sqlspec.adapters.sqlite" not in sys.modules
     subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
 
 
-@pytest.mark.repo_meta
 def test_no_unintended_cross_adapter_imports() -> None:
     """Ensure adapter implementations do not import from other adapter packages."""
     adapters_root = Path("sqlspec/adapters")
@@ -758,10 +772,11 @@ def test_no_unintended_cross_adapter_imports() -> None:
         allowed = allowed_cross_imports.get(adapter_name, set())
 
         for py_file in sorted(adapter_dir.rglob("*.py")):
-            source = py_file.read_text(encoding="utf-8")
+            py_file_str = str(py_file)
+            source = _read_source_text(py_file_str)
             if not any(match.group(1) != adapter_name for match in _ADAPTER_IMPORT_HINT.finditer(source)):
                 continue
-            tree = ast.parse(source, filename=str(py_file))
+            tree = _parse_source_ast(py_file_str)
             pkg_parts = list(py_file.parent.parts)
             rel_path = py_file.relative_to(adapter_dir)
             is_core_module = rel_path == Path("core.py")
@@ -809,7 +824,6 @@ def test_pytest_collect_only_succeeds_without_plugin_registration_errors() -> No
     assert result.returncode == 0, f"pytest --collect-only failed:\n{result.stderr}\n{result.stdout}"
 
 
-@pytest.mark.repo_meta
 def test_every_adapter_package_is_registered() -> None:
     """Every adapter package declares its driver so the import-contract gates cover it."""
     packages = {
@@ -877,12 +891,11 @@ def test_dialect_dictionary_imports_with_all_drivers_blocked(
     assert dialect in _dialect_dictionary_probe_results["dialects"]
 
 
-@pytest.mark.repo_meta
 @pytest.mark.parametrize("module_path", COMPILED_BARREL_FREE_MODULES)
 def test_compiled_modules_avoid_excluded_package_barrels(module_path: str) -> None:
     """Compiled modules import directly from compiled submodules rather than excluded package barrels."""
     source_path = Path(module_path)
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=module_path)
+    tree = _parse_source_ast(module_path)
     pkg_parts = list(source_path.parent.parts)
     violations: list[str] = []
 

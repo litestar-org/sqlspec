@@ -43,9 +43,9 @@ __all__ = (
     "AiosqlitePoolConnectionContext",
 )
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 
-_ADAPTER_NAME = "aiosqlite"
+_ADAPTER_NAME: Final = "aiosqlite"
 SQLITE_BUSY_TIMEOUT: Final = 5000
 SQLITE_DEFAULT_ENABLE_FOREIGN_KEYS: Final = False
 SQLITE_DEFAULT_ENABLE_OPTIMIZATIONS: Final = True

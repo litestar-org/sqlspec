@@ -68,7 +68,7 @@ __all__ = (
 )
 
 DEFAULT_SQLANYWHERE_PORT: Final[int] = 2638
-logger = get_logger("sqlspec.adapters.sqlanywhere")
+logger: Final = get_logger("sqlspec.adapters.sqlanywhere")
 
 _MAX_SQLANYWHERE_PORT: Final[int] = 65535
 _MIN_QUOTED_LEN: Final[int] = 2
@@ -584,5 +584,5 @@ def _create_error(
 
 
 _ = _SQLAnywhereDialect
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

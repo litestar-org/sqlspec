@@ -260,12 +260,11 @@ def test_provide_session_storage_settings_caching() -> None:
 
 def test_version_tuple_parsing() -> None:
     """_parse_duckdb_version parses release and pre-release version strings correctly."""
-    from sqlspec.adapters.duckdb.core import _parse_duckdb_version, duckdb_version_tuple
+    from sqlspec.adapters.duckdb.core import _parse_duckdb_version
 
     assert _parse_duckdb_version("1.2.0") == (1, 2, 0)
     assert _parse_duckdb_version("2.0.0rc1") == (2, 0, 0)
     assert _parse_duckdb_version("v0.9.2") == (0, 9, 2)
-    assert duckdb_version_tuple() >= (0, 0, 0)
 
 
 def test_duckdb_replica_paths_reject_writer_file_and_memory(tmp_path) -> None:

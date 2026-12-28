@@ -35,15 +35,15 @@ __all__ = (
     "resolve_db2_feature_flag",
 )
 
-DB2_VERSION_PATTERN = re.compile(r"(?:v|V)?(\d+)\.(\d+)(?:\.(\d+))?")
+DB2_VERSION_PATTERN: Final = re.compile(r"(?:v|V)?(\d+)\.(\d+)(?:\.(\d+))?")
 
-DB2_FEATURE_VERSIONS: FeatureVersions = {
+DB2_FEATURE_VERSIONS: Final[FeatureVersions] = {
     "supports_cte": VersionInfo(8, 1, 0),
     "supports_window_functions": VersionInfo(8, 1, 0),
     "supports_generated_columns": VersionInfo(8, 1, 0),
 }
 
-DB2_FEATURE_FLAGS: FeatureFlags = {
+DB2_FEATURE_FLAGS: Final[FeatureFlags] = {
     "supports_transactions": True,
     "supports_prepared_statements": True,
     "supports_schemas": True,
@@ -56,7 +56,7 @@ DB2_FEATURE_FLAGS: FeatureFlags = {
     "supports_sequences": True,
 }
 
-DB2_TYPE_MAPPINGS: dict[str, str] = {
+DB2_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "VARCHAR(36)",
     "boolean": "BOOLEAN",
     "timestamp": "TIMESTAMP",
@@ -70,7 +70,7 @@ DB2_TYPE_MAPPINGS: dict[str, str] = {
     "varchar": "VARCHAR(255)",
 }
 
-DB2_CONFIG = DialectConfig(
+DB2_CONFIG: Final = DialectConfig(
     name="db2",
     feature_versions=DB2_FEATURE_VERSIONS,
     feature_flags=DB2_FEATURE_FLAGS,

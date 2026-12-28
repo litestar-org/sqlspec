@@ -938,10 +938,6 @@ class SQLBuilderProtocol(Protocol):
         """Replace literal values in an expression with bound parameters."""
         ...
 
-    def _merge_parameters(self, sql_obj: Any) -> Any:
-        """Merge parameters from SQL objects into the builder."""
-        ...
-
     def _build_final_expression(self, *, copy: bool = False) -> "exp.Expr":
         """Return the expression with attached CTEs."""
         ...

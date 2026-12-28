@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from os import PathLike
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.adapters.sqlite._typing import (
     SqliteConnection,
@@ -46,7 +46,7 @@ __all__ = (
     "SqliteWindowFunctionConfig",
 )
 
-logger = get_logger("sqlspec.adapters.sqlite")
+logger: Final = get_logger("sqlspec.adapters.sqlite")
 
 SQLiteAutocommitMode = bool | Literal[-1]
 
@@ -175,9 +175,9 @@ class SqliteDriverFeatures(TypedDict):
     """Shared-library SQLite extension paths loaded via ``conn.load_extension``."""
 
 
-_ROW_FACTORY_LITERALS = frozenset({"dict", "row", "tuple"})
-_TRANSACTION_MODE_LITERALS = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
-_RUNTIME_FEATURE_KEYS = (
+_ROW_FACTORY_LITERALS: Final = frozenset({"dict", "row", "tuple"})
+_TRANSACTION_MODE_LITERALS: Final = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
+_RUNTIME_FEATURE_KEYS: Final = (
     "authorizer_callback",
     "custom_aggregates",
     "custom_collations",

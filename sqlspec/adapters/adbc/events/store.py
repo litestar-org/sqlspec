@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcEventQueueStore",)
 
-logger = get_logger("sqlspec.adapters.adbc.events.store")
+logger: Final = get_logger("sqlspec.adapters.adbc.events.store")
 
 DIALECT_POSTGRESQL: Final = "postgres"
 DIALECT_SQLITE: Final = "sqlite"

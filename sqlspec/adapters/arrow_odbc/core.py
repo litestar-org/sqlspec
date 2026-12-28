@@ -793,5 +793,5 @@ def _format_connection_value(key: str, value: Any) -> str:
     return text
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

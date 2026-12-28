@@ -81,7 +81,7 @@ __all__ = (
     "validate_follower_read_staleness",
 )
 
-logger = get_logger("sqlspec.adapters.cockroach_asyncpg.core")
+logger: Final = get_logger("sqlspec.adapters.cockroach_asyncpg.core")
 _DEFAULT_MAX_RETRIES: Final[int] = 10
 _DEFAULT_BASE_DELAY_MS: Final[float] = 50.0
 _DEFAULT_MAX_DELAY_MS: Final[float] = 5000.0
@@ -93,7 +93,7 @@ _UNSET: Final[object] = object()
 _PGVECTOR_MISSING_LOGGED = False
 _JSONB_BINARY_VERSION: Final[bytes] = b"\x01"
 _STATUS_REGEX: Final[re.Pattern[str]] = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
-_EXCEPTION_MAPPING_DISPATCHER = TypeDispatcher["tuple[str, type[SQLSpecError], str]"]()
+_EXCEPTION_MAPPING_DISPATCHER: Final = TypeDispatcher["tuple[str, type[SQLSpecError], str]"]()
 _STALENESS_LITERAL: Final[re.Pattern[str]] = re.compile(r"'[^'\\;]+'")
 _STALENESS_FUNCTION: Final[re.Pattern[str]] = re.compile(
     r"(?:follower_read_timestamp|with_max_staleness|with_min_timestamp)"
@@ -517,33 +517,6 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     return _create_postgres_error(error, sqlstate_code, SQLSpecError, "database error")
 
 
-def _cache_hit_timeout(statement_config: "StatementConfig") -> "float | None":
-    """Return the per-statement timeout configured in the statement execution arguments."""
-    options = statement_config.execution_args
-    if not options:
-        return None
-    if "timeout" in options:
-        value = options["timeout"]
-        return float(value) if value is not None else None
-    if "command_timeout" in options:
-        value = options["command_timeout"]
-        return float(value) if value is not None else None
-    return None
-
-
-def _parse_status(status: Any) -> int:
-    """Return the affected-row count carried by a command status string, or 0 when it has none."""
-    if not status or not isinstance(status, str):
-        return 0
-    match = _STATUS_REGEX.fullmatch(status.strip())
-    if match is None:
-        return 0
-    try:
-        return int(match.group(3))
-    except ValueError:
-        return 0
-
-
 async def execute_cache_hit(
     connection: Any,
     sql: str,
@@ -617,6 +590,33 @@ async def execute_cache_hit(
             mapped_error.__cause__ = exc
             raise mapped_error from exc
         raise
+
+
+def _cache_hit_timeout(statement_config: "StatementConfig") -> "float | None":
+    """Return the per-statement timeout configured in the statement execution arguments."""
+    options = statement_config.execution_args
+    if not options:
+        return None
+    if "timeout" in options:
+        value = options["timeout"]
+        return float(value) if value is not None else None
+    if "command_timeout" in options:
+        value = options["command_timeout"]
+        return float(value) if value is not None else None
+    return None
+
+
+def _parse_status(status: Any) -> int:
+    """Return the affected-row count carried by a command status string, or 0 when it has none."""
+    if not status or not isinstance(status, str):
+        return 0
+    match = _STATUS_REGEX.fullmatch(status.strip())
+    if match is None:
+        return 0
+    try:
+        return int(match.group(3))
+    except ValueError:
+        return 0
 
 
 def _convert_datetime_param(value: Any) -> Any:
@@ -812,6 +812,6 @@ _EXCEPTION_MAPPING_DISPATCHER.register(
 )
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()

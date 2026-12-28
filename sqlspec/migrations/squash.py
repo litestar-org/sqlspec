@@ -19,7 +19,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
@@ -52,18 +52,17 @@ __all__ = (
     "MigrationSquasher",
     "SquashPlan",
     "fold_migration_ddl",
-    "group_migrations_by_type",
     "parse_version_range",
     "schema_ddl_statements",
 )
 
-logger = get_logger("sqlspec.migrations.squash")
+logger: Final = get_logger("sqlspec.migrations.squash")
 
-_RENAME_TABLE_COMMAND_RE = re.compile(r"^\s*TABLE\s+([^\s;,]+)\s+TO\s+([^\s;,]+)\s*$", re.IGNORECASE)
-_SQUASH_STRATEGIES = frozenset({"concat", "ddl", "schema"})
-_CONCAT_HINT = "Use --strategy concat to keep the original statements verbatim."
-_SNIPPET_LENGTH = 160
-_TEXT_TOKEN_TYPES = frozenset({
+_RENAME_TABLE_COMMAND_RE: Final = re.compile(r"^\s*TABLE\s+([^\s;,]+)\s+TO\s+([^\s;,]+)\s*$", re.IGNORECASE)
+_SQUASH_STRATEGIES: Final = frozenset({"concat", "ddl", "schema"})
+_CONCAT_HINT: Final = "Use --strategy concat to keep the original statements verbatim."
+_SNIPPET_LENGTH: Final = 160
+_TEXT_TOKEN_TYPES: Final = frozenset({
     TokenType.VAR,
     TokenType.IDENTIFIER,
     TokenType.NUMBER,
@@ -76,7 +75,7 @@ _TEXT_TOKEN_TYPES = frozenset({
     TokenType.BYTE_STRING,
     TokenType.UNICODE_STRING,
 })
-_CASE_SENSITIVE_TOKEN_TYPES = frozenset({
+_CASE_SENSITIVE_TOKEN_TYPES: Final = frozenset({
     TokenType.IDENTIFIER,
     TokenType.STRING,
     TokenType.NATIONAL_STRING,
@@ -84,19 +83,19 @@ _CASE_SENSITIVE_TOKEN_TYPES = frozenset({
     TokenType.RAW_STRING,
     TokenType.UNICODE_STRING,
 })
-_EQUIVALENT_TOKEN_TYPES: dict[TokenType, TokenType] = {
+_EQUIVALENT_TOKEN_TYPES: Final[dict[TokenType, TokenType]] = {
     TokenType.KEY: TokenType.INDEX,
     TokenType.CHARACTER_SET: TokenType.SET,
 }
-_DML_TYPES = (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.TruncateTable)
-_TABLE_CONSTRAINT_TYPES = (exp.Constraint, exp.PrimaryKey, exp.ForeignKey, exp.UniqueColumnConstraint)
-_GENERATED_COLUMN_TYPES = (exp.ComputedColumnConstraint, exp.GeneratedAsIdentityColumnConstraint)
-_SUPPORTED_ALTER_COLUMN_ARGS = frozenset({"this", "dtype", "using", "default", "drop", "allow_null"})
-_MAX_TYPE_TOKENS = 12
-_TYPE_PLACEHOLDER = "__sqlspec_column_type__"
-_ALTER_TYPE_KEYWORDS = frozenset({"SET", "DATA", "TYPE"})
-_MYSQL_FAMILY = frozenset({"mysql", "mariadb", "singlestore", "doris", "starrocks", "tidb"})
-_SEQUENCE_FUNCTIONS = frozenset({"NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL"})
+_DML_TYPES: Final = (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.TruncateTable)
+_TABLE_CONSTRAINT_TYPES: Final = (exp.Constraint, exp.PrimaryKey, exp.ForeignKey, exp.UniqueColumnConstraint)
+_GENERATED_COLUMN_TYPES: Final = (exp.ComputedColumnConstraint, exp.GeneratedAsIdentityColumnConstraint)
+_SUPPORTED_ALTER_COLUMN_ARGS: Final = frozenset({"this", "dtype", "using", "default", "drop", "allow_null"})
+_MAX_TYPE_TOKENS: Final = 12
+_TYPE_PLACEHOLDER: Final = "__sqlspec_column_type__"
+_ALTER_TYPE_KEYWORDS: Final = frozenset({"SET", "DATA", "TYPE"})
+_MYSQL_FAMILY: Final = frozenset({"mysql", "mariadb", "singlestore", "doris", "starrocks", "tidb"})
+_SEQUENCE_FUNCTIONS: Final = frozenset({"NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL"})
 
 
 class DDLStateFolder:
@@ -2284,29 +2283,6 @@ def parse_version_range(range_str: str) -> tuple[str, str]:
     raise ValueError(msg)
 
 
-def group_migrations_by_type(migrations: list[tuple[str, Path]]) -> list[tuple[str, list[tuple[str, Path]]]]:
-    """Group consecutive migrations by file type (sql or py).
-
-    Partitions a list of migrations into groups where each group contains
-    consecutive migrations of the same type. This enables squashing mixed
-    SQL and Python migrations into separate output files.
-
-    Args:
-        migrations: List of (version, path) tuples to group.
-
-    Returns:
-        List of (type, migrations) tuples where type is "sql" or "py"
-        and migrations is the list of (version, path) for that group.
-    """
-    if not migrations:
-        return []
-
-    return [
-        (file_type, [(version, path) for version, path in group])
-        for file_type, group in groupby(migrations, key=_migration_file_type)
-    ]
-
-
 def schema_ddl_statements(create_res: Iterable[object], drop_res: Iterable[object]) -> tuple[list[str], list[str]]:
     """Convert ``get_schema_ddl`` create/drop results into semicolon-terminated UP and DOWN SQL lists.
 
@@ -2437,12 +2413,6 @@ def _coalesce_sql_directives(migrations: list[tuple[str, Path]]) -> tuple[bool |
         )
         raise SquashValidationError(msg)
     return next(iter(tx_values)), next(iter(schema_values))
-
-
-def _migration_file_type(migration: tuple[str, Path]) -> str:
-    """Return the squash file type of one ``(version, path)`` migration entry."""
-    _, path = migration
-    return "py" if path.suffix == ".py" else "sql"
 
 
 def _directive_group_key(migration: tuple[str, Path]) -> tuple[str, bool | None, str | None]:

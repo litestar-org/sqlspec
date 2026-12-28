@@ -1,7 +1,7 @@
 """SQLite dialect static configuration and reflection helpers."""
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import sqlglot
 from sqlglot import exp
@@ -45,13 +45,13 @@ __all__ = (
 )
 
 
-SQLITE_VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
-_SQLITE_UNQUOTED_SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_$-]*$")
-_ASCII_CONTROL_MAX = 32
-_ASCII_DEL = 127
-_MIN_QUOTED_IDENTIFIER_LEN = 2
+SQLITE_VERSION_PATTERN: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_SQLITE_UNQUOTED_SCHEMA_PATTERN: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_$-]*$")
+_ASCII_CONTROL_MAX: Final = 32
+_ASCII_DEL: Final = 127
+_MIN_QUOTED_IDENTIFIER_LEN: Final = 2
 
-SQLITE_FEATURE_VERSIONS: "FeatureVersions" = {
+SQLITE_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(3, 38, 0),
     "supports_returning": VersionInfo(3, 35, 0),
     "supports_upsert": VersionInfo(3, 24, 0),
@@ -59,7 +59,7 @@ SQLITE_FEATURE_VERSIONS: "FeatureVersions" = {
     "supports_cte": VersionInfo(3, 8, 3),
 }
 
-SQLITE_FEATURE_FLAGS: "FeatureFlags" = {
+SQLITE_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_transactions": True,
     "supports_prepared_statements": True,
     "supports_schemas": False,
@@ -71,7 +71,7 @@ SQLITE_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": True,
 }
 
-SQLITE_TYPE_MAPPINGS: dict[str, str] = {
+SQLITE_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "TEXT",
     "boolean": "INTEGER",
     "timestamp": "TIMESTAMP",
@@ -85,7 +85,7 @@ SQLITE_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-SQLITE_CONFIG = DialectConfig(
+SQLITE_CONFIG: Final = DialectConfig(
     name="sqlite",
     feature_versions=SQLITE_FEATURE_VERSIONS,
     feature_flags=SQLITE_FEATURE_FLAGS,

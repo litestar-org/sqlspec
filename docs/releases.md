@@ -27,9 +27,9 @@ At any given time, the Litestar organization actively maintains:
 
 When an existing API, parameter, or driver feature is scheduled for retirement:
 
-1. A deprecation notice and runtime warning (`DeprecationWarning`) is introduced in a **minor** release.
-2. The deprecated feature remains functional throughout the remainder of that major release series.
-3. The feature is removed in the subsequent **major** release.
+1. A deprecation notice and runtime warning (`DeprecationWarning`) is introduced in a **minor** release with an explicit target removal version.
+2. During pre-1.0 (`0.Y.Z`) releases, the deprecated feature stays available until that target minor release.
+3. After `1.0.0`, the deprecated feature stays available for the rest of that major release series and is removed in the next **major** release.
 
 ## Release Workflow and CI/CD Pipeline
 

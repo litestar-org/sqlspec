@@ -2,7 +2,7 @@
 
 import contextlib
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 from sqlspec.exceptions import EventChannelError, with_cause
 from sqlspec.extensions.events._models import EventMessage
@@ -20,7 +20,7 @@ __all__ = (
     "parse_event_timestamp",
 )
 
-MAX_NOTIFY_BYTES = 7999
+MAX_NOTIFY_BYTES: Final = 7999
 
 
 def coerce_dict(value: Any) -> "dict[str, Any]":

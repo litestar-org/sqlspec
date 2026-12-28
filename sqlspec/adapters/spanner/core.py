@@ -40,7 +40,6 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     with_cause,
 )
-from sqlspec.utils.arrow_helpers import convert_dict_to_arrow
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.serializers._json import from_json, to_json
 
@@ -51,7 +50,6 @@ if TYPE_CHECKING:
     from sqlspec.adapters.spanner._typing import SpannerExecuteSqlRequest as ExecuteSqlRequest
     from sqlspec.adapters.spanner._typing import SpannerRequestOptions as RequestOptions
     from sqlspec.adapters.spanner._typing import SpannerRetry as Retry
-    from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowReturnFormat, ArrowTable
 
 __all__ = (
     "SpannerAsyncStreamSource",
@@ -66,7 +64,6 @@ __all__ = (
     "chunk_mutation_rows",
     "coerce_params",
     "collect_rows",
-    "create_arrow_data",
     "create_mapped_exception",
     "default_statement_config",
     "driver_profile",
@@ -91,8 +88,8 @@ __all__ = (
     "supports_write",
 )
 
-COLUMN_CACHE_MAX_SIZE: int = 128
-_MAX_MUTATIONS_PER_COMMIT = 80_000
+COLUMN_CACHE_MAX_SIZE: Final[int] = 128
+_MAX_MUTATIONS_PER_COMMIT: int = 80_000
 _DDL_KEYWORDS: Final[frozenset[str]] = frozenset({"ALTER", "ANALYZE", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE"})
 _LEADING_KEYWORD_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\A(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*([A-Za-z]+)", re.DOTALL
@@ -420,21 +417,6 @@ def collect_rows(
             converted_row[index] = converter(converted_row[index])
         append(tuple(converted_row))
     return data, resolved_column_names
-
-
-def create_arrow_data(
-    data: "list[dict[str, Any]]", return_format: "ArrowReturnFormat"
-) -> "ArrowTable | ArrowRecordBatch | ArrowRecordBatchReader | list[ArrowRecordBatch]":
-    """Create Arrow data from Spanner row dictionaries.
-
-    Args:
-        data: Row dictionaries from Spanner results.
-        return_format: Arrow return format.
-
-    Returns:
-        Arrow data in the requested format.
-    """
-    return convert_dict_to_arrow(data, return_format=return_format)
 
 
 _GRPC_STATUS_CODE_MAP: Final[dict[int, type[SQLSpecError]]] = {
@@ -1164,9 +1146,9 @@ def _sequence_type_signature(value: Any) -> "tuple[Any, ...]":
     return ("nulls",)
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 _DDL_TIMEOUT_SECONDS: Final[float] = 300.0
 

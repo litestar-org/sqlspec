@@ -58,7 +58,7 @@ TypeEncodersMap = Mapping[type, Callable[[Any], Any]]
 StructuralEncoder = Callable[[Any], Any]
 
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 _NEWLINE_BYTE: Final[int] = 10
 _MSGSPEC_ENCODE_LINES_MIN_VERSION: Final[tuple[int, int]] = (0, 23)

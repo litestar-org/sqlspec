@@ -129,7 +129,7 @@ __all__ = (
 )
 
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
 PLAN_STATEMENT_ID_MAX_LENGTH: Final[int] = 30
@@ -142,10 +142,10 @@ PLAN_DISPLAY_SQL: Final[str] = "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.D
 PLAN_CLEANUP_SQL: Final[str] = "DELETE FROM plan_table WHERE statement_id = :statement_id"
 
 
-PIPELINE_MIN_DRIVER_VERSION: "tuple[int, int, int]" = (2, 4, 0)
+PIPELINE_MIN_DRIVER_VERSION: Final["tuple[int, int, int]"] = (2, 4, 0)
 """Lowest python-oracledb version that supports pipelining."""
 
-PIPELINE_MIN_DATABASE_MAJOR: int = 23
+PIPELINE_MIN_DATABASE_MAJOR: Final[int] = 23
 """Lowest Oracle Database major version pipelining is used on.
 
 This is a policy threshold for when pipelining is worth the round trips, not a

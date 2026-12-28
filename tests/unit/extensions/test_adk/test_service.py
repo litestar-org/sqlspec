@@ -1013,12 +1013,12 @@ async def test_session_service_context_manager_and_lock_cleanup() -> None:
     ],
 )
 def test_adk_services_emit_deprecation_warning(factory: Any, expected_name: str) -> None:
-    """Instantiating ADK services emits a DeprecationWarning targeting removal in 0.78.0."""
+    """Instantiating ADK services emits a DeprecationWarning targeting removal in 0.80.0."""
     with pytest.warns(DeprecationWarning, match=expected_name) as record:
         factory()
 
     messages = [str(item.message) for item in record]
-    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg for msg in messages)
+    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.80.0" in msg for msg in messages)
 
 
 @pytest.mark.parametrize(
@@ -1035,7 +1035,7 @@ def test_adk_stores_emit_deprecation_warning(store_cls: Any, expected_name: str)
         store_cls(config)
 
     messages = [str(item.message) for item in record]
-    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg for msg in messages)
+    assert any("Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.80.0" in msg for msg in messages)
 
 
 @pytest.mark.parametrize(
@@ -1050,14 +1050,14 @@ def test_adk_stores_emit_deprecation_warning(store_cls: Any, expected_name: str)
     ],
 )
 def test_adk_config_options_emit_deprecation_warning(config_kwargs: dict[str, Any], expected_fragment: str) -> None:
-    """Configuring ADK on a database config emits a DeprecationWarning targeting 0.78.0."""
+    """Configuring ADK on a database config emits a DeprecationWarning targeting 0.80.0."""
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always", DeprecationWarning)
         SqliteConfig(connection_config={"database": ":memory:"}, **config_kwargs)
 
     messages = [str(item.message) for item in record if item.category is DeprecationWarning]
     assert any(
-        expected_fragment in msg and "Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.78.0" in msg
+        expected_fragment in msg and "Deprecated in SQLSpec 0.77.0" in msg and "removed in 0.80.0" in msg
         for msg in messages
     )
 
@@ -1070,6 +1070,6 @@ def test_adk_lazy_package_export_emits_deprecation_warning(monkeypatch: pytest.M
 
     assert resolved is StoredSession
     assert any(
-        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.78.0" in str(item.message)
+        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.80.0" in str(item.message)
         for item in record
     )

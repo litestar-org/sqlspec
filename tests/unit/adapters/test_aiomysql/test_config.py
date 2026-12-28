@@ -4,7 +4,7 @@ from ssl import PROTOCOL_TLS_CLIENT, SSLContext
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import aiomysql  # pyright: ignore
+import aiomysql
 import pytest
 
 from sqlspec.adapters.aiomysql._typing import AiomysqlCursor, AiomysqlDictCursor, AiomysqlRawCursor

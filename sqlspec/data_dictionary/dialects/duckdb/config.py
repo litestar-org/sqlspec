@@ -1,6 +1,7 @@
 """DuckDB dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import DialectConfig, FeatureFlags, FeatureVersions, VersionInfo
@@ -13,15 +14,15 @@ __all__ = (
     "DUCKDB_VERSION_PATTERN",
 )
 
-DUCKDB_VERSION_PATTERN = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+DUCKDB_VERSION_PATTERN: Final = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
-DUCKDB_FEATURE_VERSIONS: "FeatureVersions" = {
+DUCKDB_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_returning": VersionInfo(0, 8, 0),
     "supports_upsert": VersionInfo(0, 8, 0),
     "supports_vectors": VersionInfo(0, 10, 0),
 }
 
-DUCKDB_FEATURE_FLAGS: "FeatureFlags" = {
+DUCKDB_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_json": True,
     "supports_arrays": True,
     "supports_maps": True,
@@ -38,7 +39,7 @@ DUCKDB_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": True,
 }
 
-DUCKDB_TYPE_MAPPINGS: dict[str, str] = {
+DUCKDB_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "json": "JSON",
     "uuid": "UUID",
     "boolean": "BOOLEAN",
@@ -55,7 +56,7 @@ DUCKDB_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-DUCKDB_CONFIG = DialectConfig(
+DUCKDB_CONFIG: Final = DialectConfig(
     name="duckdb",
     feature_versions=DUCKDB_FEATURE_VERSIONS,
     feature_flags=DUCKDB_FEATURE_FLAGS,

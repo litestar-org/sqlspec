@@ -243,7 +243,7 @@ def has_array_interface(obj: Any) -> "TypeGuard[SupportsArrayProtocol]":
     """Check if an object supports the array interface (like NumPy arrays).
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
     """
     _warn_deprecated_type_guard("has_array_interface")
     return hasattr(obj, "__array__")
@@ -329,7 +329,7 @@ def has_dtype_str(obj: Any) -> "TypeGuard[SupportsDtypeStrProtocol]":
     """Check if a dtype exposes string descriptor.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
     """
     _warn_deprecated_type_guard("has_dtype_str")
     return hasattr(obj, "str")
@@ -344,7 +344,7 @@ def has_typecode(obj: Any) -> "TypeGuard[HasTypecodeProtocol]":
     """Check if an array-like object exposes typecode.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
     """
     _warn_deprecated_type_guard("has_typecode")
     return hasattr(obj, "typecode")
@@ -354,7 +354,7 @@ def has_typecode_and_len(obj: Any) -> "TypeGuard[HasTypecodeSizedProtocol]":
     """Check if an array-like object exposes typecode and length.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
     """
     _warn_deprecated_type_guard("has_typecode_and_len")
     return hasattr(obj, "typecode") and hasattr(obj, "__len__")
@@ -450,7 +450,7 @@ def supports_async_delete(obj: Any) -> "TypeGuard[AsyncDeleteProtocol]":
     """Check if backend supports async delete.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
     """
     _warn_deprecated_type_guard("supports_async_delete")
     try:
@@ -571,7 +571,7 @@ def has_with_method(obj: Any) -> "TypeGuard[WithMethodProtocol]":
     This is a more specific check than hasattr for SQLGlot expressions.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: The object to check
@@ -612,7 +612,7 @@ def is_dataclass_with_field(obj: Any, field_name: str) -> "TypeGuard[DataclassPr
     """Check if an object is a dataclass and has a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -629,7 +629,7 @@ def is_dataclass_without_field(obj: Any, field_name: str) -> "TypeGuard[Dataclas
     """Check if an object is a dataclass and does not have a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -671,7 +671,7 @@ def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseMo
     """Check if a pydantic model has a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -688,7 +688,7 @@ def is_pydantic_model_without_field(obj: Any, field_name: str) -> "TypeGuard[Bas
     """Check if a pydantic model does not have a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -754,7 +754,7 @@ def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct
     trigger runtime evaluation errors.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -775,7 +775,7 @@ def is_msgspec_struct_without_field(obj: Any, field_name: str) -> "TypeGuard[Str
     trigger runtime evaluation errors.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -800,7 +800,7 @@ def get_msgspec_rename_config(schema_type: Any) -> "str | None":
     by comparing field names with their encode_name values.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         schema_type: The msgspec struct type to inspect.
@@ -848,7 +848,7 @@ def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsI
     """Check if an attrs instance has a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -865,7 +865,7 @@ def is_attrs_instance_without_field(obj: Any, field_name: str) -> "TypeGuard[Att
     """Check if an attrs instance does not have a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -896,7 +896,7 @@ def is_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any]]"
     """Check if a dictionary has a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -913,7 +913,7 @@ def is_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any
     """Check if a dictionary does not have a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -930,7 +930,7 @@ def is_schema(obj: Any) -> "TypeGuard[SupportedSchemaModel]":
     """Check if a value is a msgspec Struct, Pydantic model, attrs instance, or schema class.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -946,7 +946,7 @@ def is_schema_or_dict(obj: Any) -> "TypeGuard[SupportedSchemaModel | dict[str, A
     """Check if a value is a msgspec Struct, Pydantic model, or dict.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -962,7 +962,7 @@ def is_schema_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchem
     """Check if a value is a supported schema model with a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -979,7 +979,7 @@ def is_schema_without_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSc
     """Check if a value is a supported schema model without a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -996,7 +996,7 @@ def is_schema_or_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[Suppor
     """Check if a value is a supported schema model or dict with a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -1013,7 +1013,7 @@ def is_schema_or_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[Sup
     """Check if a value is a supported schema model or dict without a specific field.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Value to check.
@@ -1030,7 +1030,7 @@ def is_dto_data(v: Any) -> "TypeGuard[DTODataStub[Any]]":
     """Check if a value is a Litestar DTOData object.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         v: Value to check.
@@ -1080,7 +1080,7 @@ def extract_dataclass_fields(
     """Extract dataclass fields.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: A dataclass instance.
@@ -1109,7 +1109,7 @@ def extract_dataclass_items(
     """Extract name-value pairs from a dataclass instance.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: A dataclass instance.
@@ -1156,7 +1156,7 @@ def get_node_this(node: "exp.Expr", default: Any | None = None) -> Any:
     """Safely get the 'this' attribute from a SQLGlot node.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         node: The SQLGlot expression node
@@ -1176,7 +1176,7 @@ def has_this_attribute(node: "exp.Expr") -> bool:
     """Check if a node has the 'this' attribute without using hasattr().
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         node: The SQLGlot expression node
@@ -1196,7 +1196,7 @@ def get_node_expressions(node: "exp.Expression", default: Any | None = None) -> 
     """Safely get the 'expressions' attribute from a SQLGlot node.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         node: The SQLGlot expression node
@@ -1216,7 +1216,7 @@ def has_expressions_attribute(node: "exp.Expression") -> bool:
     """Check if a node has the 'expressions' attribute without using hasattr().
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         node: The SQLGlot expression node
@@ -1236,7 +1236,7 @@ def get_literal_parent(literal: "exp.Expression", default: Any | None = None) ->
     """Safely get the 'parent' attribute from a SQLGlot literal.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         literal: The SQLGlot expression
@@ -1256,7 +1256,7 @@ def has_parent_attribute(literal: "exp.Expression") -> bool:
     """Check if a literal has the 'parent' attribute without using hasattr().
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         literal: The SQLGlot expression
@@ -1276,7 +1276,7 @@ def is_string_literal(literal: "exp.Literal") -> bool:
     """Check if a literal is a string literal without using hasattr().
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         literal: The SQLGlot Literal expression
@@ -1298,7 +1298,7 @@ def is_number_literal(literal: "exp.Literal") -> bool:
     """Check if a literal is a number literal without using hasattr().
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         literal: The SQLGlot Literal expression
@@ -1323,7 +1323,7 @@ def get_initial_expression(context: Any) -> "exp.Expr | None":
     """Safely get initial_expression from context.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         context: SQL processing context
@@ -1342,7 +1342,7 @@ def expression_has_limit(expr: "exp.Expression | None") -> bool:
     """Check if an expression has a limit clause.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         expr: SQLGlot expression to check
@@ -1377,7 +1377,7 @@ def get_param_style_and_name(param: Any) -> "tuple[str | None, str | None]":
     """Safely get style and name attributes from a parameter.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         param: Parameter object
@@ -1398,7 +1398,7 @@ def is_copy_statement(expression: Any) -> "TypeGuard[exp.Expr]":
     """Check if the SQL expression is a PostgreSQL COPY statement.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         expression: The SQL expression to check
@@ -1432,7 +1432,7 @@ def is_typed_parameter(obj: Any) -> "TypeGuard[TypedParameter]":
     """Check if an object is a typed parameter.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: The object to check
@@ -1524,7 +1524,7 @@ def supports_arrow_results(obj: Any) -> "TypeGuard[SupportsArrowResults]":
     query results in Apache Arrow format via select_to_arrow() method.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         obj: Object to check for Arrow results support.
@@ -1818,7 +1818,7 @@ def _warn_deprecated_type_guard(deprecated_name: str, *, alternative: "str | Non
     from sqlspec.utils.deprecation import warn_deprecation
 
     warn_deprecation(
-        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.80.0", alternative=alternative
     )
 
 

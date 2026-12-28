@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PyMysqlCursor", "PyMysqlDriver", "PyMysqlExceptionHandler", "PyMysqlSessionContext")
 
-logger = get_logger("sqlspec.adapters.pymysql")
+logger: Final = get_logger("sqlspec.adapters.pymysql")
 
 json_type_value = PyMysqlFieldType.JSON if supports_json_type(PyMysqlFieldType) else None
 PYMYSQL_JSON_TYPE_CODES: Final[set[int]] = {json_type_value} if json_type_value is not None else set()

@@ -20,10 +20,7 @@ from sqlspec.adapters.aiosqlite.core import (
     build_statement_config,
     default_statement_config,
     driver_profile,
-    execute_and_resolve_rowcount,
-    execute_fetchall_with_description,
     resolve_lastrowid,
-    run_on_worker_thread,
 )
 from sqlspec.adapters.aiosqlite.data_dictionary import AiosqliteDataDictionary
 from sqlspec.adapters.aiosqlite.driver import AiosqliteDriver
@@ -57,27 +54,24 @@ def test_rowid_eligibility_falls_back_when_table_list_is_unavailable() -> None:
         connection.close()
 
 
-async def test_execute_fetchall_with_description_preserves_exported_contract() -> None:
+async def test_execute_select_returns_rows_and_column_names() -> None:
     connection = await aiosqlite.connect(":memory:")
     try:
-        result = await run_on_worker_thread(
-            connection, execute_fetchall_with_description, connection, "SELECT 1 AS value", ()
-        )
-        rows, description = result
-        assert rows == [(1,)]
-        assert description[0][0] == "value"
+        driver = AiosqliteDriver(connection)
+        result = await driver.execute("SELECT 1 AS value")
+        assert result.get_data() == [{"value": 1}]
+        assert result.column_names == ["value"]
     finally:
         await connection.close()
 
 
-async def test_execute_and_resolve_rowcount_preserves_exported_contract() -> None:
+async def test_execute_insert_resolves_rowcount() -> None:
     connection = await aiosqlite.connect(":memory:")
     try:
         await connection.execute("CREATE TABLE helper_contract (id INTEGER PRIMARY KEY)")
-        result = await run_on_worker_thread(
-            connection, execute_and_resolve_rowcount, connection, "INSERT INTO helper_contract (id) VALUES (?)", (1,)
-        )
-        assert result == 1
+        driver = AiosqliteDriver(connection)
+        result = await driver.execute("INSERT INTO helper_contract (id) VALUES (?)", (1,))
+        assert result.rows_affected == 1
     finally:
         await connection.close()
 

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PydrdaAsyncConnectionPool", "PydrdaAsyncPoolConnectionContext", "PydrdaSyncConnectionPool")
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pydrda"
 _MISSING: Final[object] = object()
 

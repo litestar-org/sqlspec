@@ -400,7 +400,7 @@ def test_sql_file_without_named_statements_skipped(tmp_path: Path) -> None:
     loader.load_sql(str(sql_file))
 
     assert len(loader.list_queries()) == 0
-    assert str(sql_file) not in loader._files  # pyright: ignore
+    assert str(sql_file) not in loader._files  # pyright: ignore[reportPrivateUsage]
 
 
 def test_duplicate_queries_across_files_error(tmp_path: Path) -> None:

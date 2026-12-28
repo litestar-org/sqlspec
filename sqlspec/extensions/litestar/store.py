@@ -55,7 +55,7 @@ ConfigT = TypeVar("ConfigT")
 ReturnT = TypeVar("ReturnT")
 
 
-logger = get_logger("sqlspec.extensions.litestar.store")
+logger: Final = get_logger("sqlspec.extensions.litestar.store")
 
 
 VALID_TABLE_NAME_PATTERN: Final = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
@@ -70,7 +70,7 @@ _STANDALONE_CREATE_INDEX_PATTERN: Final = re.compile(
 _INLINE_MYSQL_INDEX_PATTERN: Final = re.compile(
     r"\bINDEX\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*expires_at\s*\)", re.IGNORECASE
 )
-_PINNED_LEASE: "ContextVar[StoreLease | None]" = ContextVar("sqlspec_litestar_store_lease", default=None)
+_PINNED_LEASE: Final["ContextVar[StoreLease | None]"] = ContextVar("sqlspec_litestar_store_lease", default=None)
 
 
 class CompanionIndex(NamedTuple):

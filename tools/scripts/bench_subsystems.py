@@ -55,16 +55,23 @@ LIMIT 25
 class SubsystemBenchmark:
     """Container for a single subsystem benchmark."""
 
-    __slots__ = ("bench_fn", "description", "iterations", "name", "setup_fn")
+    __slots__ = ("bench_fn", "description", "iterations", "name", "setup_fn", "teardown_fn")
 
     def __init__(
-        self, name: str, bench_fn: Any, iterations: int = 10_000, setup_fn: Any = None, description: str = ""
+        self,
+        name: str,
+        bench_fn: Any,
+        iterations: int = 10_000,
+        setup_fn: Any = None,
+        description: str = "",
+        teardown_fn: Any = None,
     ) -> None:
         self.name = name
         self.bench_fn = bench_fn
         self.iterations = iterations
         self.setup_fn = setup_fn
         self.description = description
+        self.teardown_fn = teardown_fn
 
 
 def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = False) -> list[dict[str, Any]]:
@@ -88,18 +95,31 @@ def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = 
         else:
             active_benchmarks.append(bench)
 
+    gc_frozen = False
     try:
         for bench in active_benchmarks:
-            for _ in range(warmup):
-                bench.bench_fn()
+            if bench.setup_fn:
+                bench.setup_fn()
+            try:
+                for _ in range(warmup):
+                    bench.bench_fn()
+            finally:
+                if bench.teardown_fn:
+                    bench.teardown_fn()
 
         results: list[dict[str, Any]] = []
         if profile:
             hot_path_profiler = _load_hot_path_profiler()
             for bench in active_benchmarks:
                 click.echo(f"  Benchmarking: {bench.name}...")
-                with hot_path_profiler() as prof:
-                    elapsed = timeit.timeit(bench.bench_fn, number=bench.iterations)
+                if bench.setup_fn:
+                    bench.setup_fn()
+                try:
+                    with hot_path_profiler() as prof:
+                        elapsed = timeit.timeit(bench.bench_fn, number=bench.iterations)
+                finally:
+                    if bench.teardown_fn:
+                        bench.teardown_fn()
                 click.echo(f"  Profile results for {bench.name}:")
                 prof.print_report(limit=10)
                 click.echo()
@@ -120,10 +140,14 @@ def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = 
         total_elapsed: dict[str, float] = dict.fromkeys((bench.name for bench in active_benchmarks), 0.0)
         total_iters: dict[str, int] = dict.fromkeys((bench.name for bench in active_benchmarks), 0)
 
+        gc.collect()
+        gc.freeze()
+        gc_frozen = True
         for _ in range(rounds):
             for bench in active_benchmarks:
                 batch_size = max(1, bench.iterations // rounds)
-                gc.collect()
+                if bench.setup_fn:
+                    bench.setup_fn()
                 gc_was_enabled = gc.isenabled()
                 if gc_was_enabled:
                     gc.disable()
@@ -132,6 +156,8 @@ def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = 
                 finally:
                     if gc_was_enabled:
                         gc.enable()
+                    if bench.teardown_fn:
+                        bench.teardown_fn()
                 per_round_us[bench.name].append((elapsed / batch_size) * 1_000_000)
                 total_elapsed[bench.name] += elapsed
                 total_iters[bench.name] += batch_size
@@ -152,6 +178,8 @@ def run_benchmarks(db_path: Path, iterations: int, warmup: int, profile: bool = 
 
         return results
     finally:
+        if gc_frozen:
+            gc.unfreeze()
         for bench in cleanup_benchmarks:
             if bench.setup_fn:
                 bench.setup_fn()
@@ -739,6 +767,37 @@ def _build_sqlite_hotpath_benchmarks(spec: Any, config: Any, session: Any, itera
     ]
 
 
+def _build_sqlite_batch_hooks(connection: sqlite3.Connection) -> tuple[Any, Any]:
+    """Return begin/commit batch hooks for a SQLite connection."""
+
+    def begin_batch() -> None:
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
+
+    def commit_batch() -> None:
+        if connection.in_transaction:
+            connection.commit()
+
+    return begin_batch, commit_batch
+
+
+def _build_raw_execute_benchmark(raw_conn: sqlite3.Connection, iterations: int) -> SubsystemBenchmark:
+    """Build the transactional raw sqlite3 INSERT baseline benchmark."""
+    begin_raw_execute_batch, commit_raw_execute_batch = _build_sqlite_batch_hooks(raw_conn)
+
+    def bench_raw_execute() -> None:
+        raw_conn.execute("INSERT INTO test (value) VALUES (?)", ("bench_raw",))
+
+    return SubsystemBenchmark(
+        name="raw sqlite3 conn.execute()",
+        bench_fn=bench_raw_execute,
+        iterations=iterations,
+        setup_fn=begin_raw_execute_batch,
+        teardown_fn=commit_raw_execute_batch,
+        description="Raw sqlite3 execute inside a single transaction per batch for comparison baseline",
+    )
+
+
 def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark]:
     """Build the list of subsystem benchmarks.
 
@@ -891,6 +950,8 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
         )
     )
 
+    begin_session_batch, commit_session_batch = _build_sqlite_batch_hooks(session.connection)
+
     def bench_cached_execution() -> None:
         run_cached_execution(session, "INSERT INTO test (value) VALUES (?)", ("bench_val",))
 
@@ -899,6 +960,8 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
             name="QC _cached_execution() - full cycle",
             bench_fn=bench_cached_execution,
             iterations=iterations,
+            setup_fn=begin_session_batch,
+            teardown_fn=commit_session_batch,
             description="Full stmt_cache lookup -> prepare -> execute cycle",
         )
     )
@@ -1093,21 +1156,13 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
             name="session.execute() - full path",
             bench_fn=bench_full_execute,
             iterations=iterations,
+            setup_fn=begin_session_batch,
+            teardown_fn=commit_session_batch,
             description="Full sqlspec execute() including QC, dispatch, result",
         )
     )
 
-    def bench_raw_execute() -> None:
-        raw_conn.execute("INSERT INTO test (value) VALUES (?)", ("bench_raw",))
-
-    benchmarks.append(
-        SubsystemBenchmark(
-            name="raw sqlite3 conn.execute()",
-            bench_fn=bench_raw_execute,
-            iterations=iterations,
-            description="Raw sqlite3 execute for comparison baseline",
-        )
-    )
+    benchmarks.append(_build_raw_execute_benchmark(raw_conn, iterations))
 
     benchmarks.extend(_build_sqlite_hotpath_benchmarks(spec, config, session, iterations))
     benchmarks.extend(_build_stub_driver_benchmarks(iterations))
@@ -1116,7 +1171,7 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
     def cleanup_benchmarks() -> None:
         _session_ctx.__exit__(None, None, None)
         config.close_pool()
-        raw_conn.close()
+        _commit_and_close_raw(raw_conn)
         storage_path.unlink(missing_ok=True)
         with suppress(OSError):
             storage_root.rmdir()
@@ -1126,6 +1181,13 @@ def _build_benchmarks(db_path: Path, iterations: int) -> list[SubsystemBenchmark
     )
 
     return benchmarks
+
+
+def _commit_and_close_raw(raw_conn: sqlite3.Connection) -> None:
+    """Commit any open transaction on the raw sqlite3 connection and close it."""
+    if raw_conn.in_transaction:
+        raw_conn.commit()
+    raw_conn.close()
 
 
 def _detect_compiled() -> bool:

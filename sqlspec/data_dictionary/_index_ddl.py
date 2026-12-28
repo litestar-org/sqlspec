@@ -23,7 +23,7 @@ __all__ = (
     "filter_droppable_table_indexes",
 )
 
-logger = get_logger("sqlspec.data_dictionary.index_ddl")
+logger: Final = get_logger("sqlspec.data_dictionary.index_ddl")
 _MYSQL_FAMILY_DIALECTS: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
 _BACKTICK_INDEX_DIALECTS: Final[frozenset[str]] = _MYSQL_FAMILY_DIALECTS | frozenset({"spanner"})
 _SAP_DIALECTS: Final[frozenset[str]] = frozenset({"sybase", "sqlanywhere"})

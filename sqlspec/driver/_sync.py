@@ -101,7 +101,7 @@ _TWO_COLUMN_THRESHOLD: Final[int] = 2
 _THREE_COLUMN_THRESHOLD: Final[int] = 3
 _FOUR_COLUMN_THRESHOLD: Final[int] = 4
 _FIVE_COLUMN_THRESHOLD: Final[int] = 5
-logger = get_logger(_LOGGER_NAME)
+logger: Final = get_logger(_LOGGER_NAME)
 _SyncResultT = TypeVar("_SyncResultT")
 _SyncDriverT = TypeVar("_SyncDriverT", bound="SyncDriverAdapterBase")
 

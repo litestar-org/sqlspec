@@ -1296,7 +1296,7 @@ class _SerializerCacheMetrics:
 
 _SERIALIZER_LOCK: RLock = RLock()
 _SCHEMA_SERIALIZERS: "dict[tuple[type[Any] | None, bool, bool], SchemaSerializer]" = {}
-_SERIALIZER_METRICS = _SerializerCacheMetrics()
+_SERIALIZER_METRICS: Final = _SerializerCacheMetrics()
 _SERIALIZER_RESET_GENERATION: int = 0
 _METRICS_ENABLED: Final[bool] = (os.getenv(DEBUG_ENV_FLAG) or "").strip().lower() in {"1", "true", "yes", "on"}
 

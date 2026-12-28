@@ -706,7 +706,6 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         _output_error(
             use_logger,
             echo,
-            summary_only,
             "Verification failed: %s",
             summary_text,
             rich_message=f"[red]✗ Verification failed: {summary_text}[/]",
@@ -860,7 +859,6 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         _output_error(
             use_logger,
             echo,
-            summary_only,
             "Verification against %s failed: %s",
             git_ref,
             summary_text,
@@ -1374,7 +1372,6 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         _output_error(
             use_logger,
             echo,
-            summary_only,
             "Migration %s failed%s",
             version,
             rollback_msg,
@@ -1871,13 +1868,12 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
     @staticmethod
     def _report_reconciler_failure(
-        descriptor_name: str, exc: Exception, *, downgrade: bool, use_logger: bool, echo: bool, summary_only: bool
+        descriptor_name: str, exc: Exception, *, downgrade: bool, use_logger: bool, echo: bool
     ) -> None:
         status_label = "downgrade failed" if downgrade else "failed"
         _output_error(
             use_logger,
             echo,
-            summary_only,
             "Reconciler %s (mode=%s) %s",
             descriptor_name,
             "reconcile",
@@ -1906,7 +1902,6 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         _output_error(
             use_logger,
             echo,
-            summary_only,
             "Migration file not found for %s",
             version,
             rich_message=f"[red]Migration file not found for {version}[/]",
@@ -1919,14 +1914,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         self, version: str, *, use_logger: bool, echo: bool, summary_only: bool
     ) -> None:
         missing_exc = MigrationError(f"Migration {version} does not support downgrade")
-        _output_error(
-            use_logger,
-            echo,
-            summary_only,
-            "Migration %s failed",
-            version,
-            rich_message=f"[red]✗ Failed: {missing_exc}[/]",
-        )
+        _output_error(use_logger, echo, "Migration %s failed", version, rich_message=f"[red]✗ Failed: {missing_exc}[/]")
         self._last_command_error = missing_exc
 
     @staticmethod
@@ -3019,9 +3007,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             try:
                 execution_time = self.runner.execute_reconciliation(driver, descriptor)
             except Exception as exc:
-                self._report_reconciler_failure(
-                    descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo, summary_only=summary_only
-                )
+                self._report_reconciler_failure(descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo)
                 raise
             invoked.append(descriptor.name)
             self._report_reconciler_outcome(
@@ -3049,9 +3035,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             try:
                 execution_time = self.runner.execute_reconciliation_downgrade(driver, descriptor)
             except Exception as exc:
-                self._report_reconciler_failure(
-                    descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo, summary_only=summary_only
-                )
+                self._report_reconciler_failure(descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo)
                 raise
             invoked.append(descriptor.name)
             self._report_reconciler_outcome(
@@ -4308,9 +4292,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             try:
                 execution_time = await self.runner.execute_reconciliation(driver, descriptor)
             except Exception as exc:
-                self._report_reconciler_failure(
-                    descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo, summary_only=summary_only
-                )
+                self._report_reconciler_failure(descriptor.name, exc, downgrade=False, use_logger=use_logger, echo=echo)
                 raise
             invoked.append(descriptor.name)
             self._report_reconciler_outcome(
@@ -4338,9 +4320,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             try:
                 execution_time = await self.runner.execute_reconciliation_downgrade(driver, descriptor)
             except Exception as exc:
-                self._report_reconciler_failure(
-                    descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo, summary_only=summary_only
-                )
+                self._report_reconciler_failure(descriptor.name, exc, downgrade=True, use_logger=use_logger, echo=echo)
                 raise
             invoked.append(descriptor.name)
             self._report_reconciler_outcome(
@@ -4878,9 +4858,7 @@ def _output_info(
         console.print(rich_message or (message % args if args else message))
 
 
-def _output_error(
-    use_logger: bool, echo: bool, summary_only: bool, message: str, *args: Any, rich_message: str | None = None
-) -> None:
+def _output_error(use_logger: bool, echo: bool, message: str, *args: Any, rich_message: str | None = None) -> None:
     """Output an error message to logger or console."""
     if use_logger:
         logger.error(message, *args)

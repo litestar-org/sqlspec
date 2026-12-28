@@ -257,7 +257,7 @@ _BASE_CACHE_KEY_LEN: Final[int] = 3
 _GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
 _IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 
-logger: "logging.Logger" = get_logger("sqlspec.core.compiler")
+logger: Final["logging.Logger"] = get_logger("sqlspec.core.compiler")
 suppress_erroneous_sqlglot_log_messages()
 OperationType = Literal[
     "SELECT",
@@ -1659,24 +1659,6 @@ class SQLProcessor:
             return value_fingerprint(parameters)
         return structural_fingerprint(parameters, is_many)
 
-    def _make_cache_key(
-        self, sql: str, param_fingerprint: Any, is_many: bool = False, expression: "exp.Expr | None" = None
-    ) -> tuple[Any, ...]:
-        """Generate cache key.
-
-        Args:
-            sql: SQL string
-            param_fingerprint: Precomputed parameter fingerprint
-            is_many: Whether this is for execute_many operation
-            expression: Optional pre-parsed SQLGlot expression override
-
-        Returns:
-            Cache key tuple
-        """
-        if expression is None:
-            return (sql, param_fingerprint, is_many)
-        return (sql, param_fingerprint, is_many, hash(expression))
-
     @staticmethod
     def _operation_type(expression: "exp.Expr") -> "OperationType":
         """Detect operation type from AST.
@@ -1690,7 +1672,7 @@ class SQLProcessor:
 
         expr_type = type(expression)
         if expr_type in OPERATION_TYPE_MAP:
-            return OPERATION_TYPE_MAP[expr_type]  # pyright: ignore
+            return OPERATION_TYPE_MAP[expr_type]
 
         if isinstance(expression, exp.Copy):
             copy_kind = expression.args.get("kind")

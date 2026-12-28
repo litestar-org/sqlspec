@@ -73,9 +73,7 @@ __all__ = (
     "driver_profile",
     "end_transaction",
     "execute_and_resolve_metadata",
-    "execute_and_resolve_rowcount",
     "execute_cache_hit",
-    "execute_fetchall_with_description",
     "execute_fetchall_with_metadata",
     "execute_many_cache_hit",
     "execute_many_on_worker_thread",
@@ -95,46 +93,46 @@ __all__ = (
 )
 
 
-_TIME_TO_ISO = time_iso_convert
-_DECIMAL_TO_STRING = build_decimal_converter(mode="string")
-_PRAGMA_NAME_PATTERN = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-_PRAGMA_VALUE_PATTERN = re.compile(r"\A[A-Za-z0-9_.\-]+\Z")
-_EXTENSION_PRAGMA_PROFILE = (
+_TIME_TO_ISO: Final = time_iso_convert
+_DECIMAL_TO_STRING: Final = build_decimal_converter(mode="string")
+_PRAGMA_NAME_PATTERN: Final = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_PRAGMA_VALUE_PATTERN: Final = re.compile(r"\A[A-Za-z0-9_.\-]+\Z")
+_EXTENSION_PRAGMA_PROFILE: Final = (
     "PRAGMA foreign_keys = ON",
     "PRAGMA cache_size = -64000",
     "PRAGMA mmap_size = 30000000",
     "PRAGMA journal_size_limit = 67108864",
 )
 
-JULIAN_EPOCH = 2440587.5
+JULIAN_EPOCH: Final = 2440587.5
 ROWID_SAFE_OPERATIONS: Final[frozenset[str]] = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"})
-SECONDS_PER_DAY = 86400.0
-SQLITE_CONSTRAINT_UNIQUE_CODE = 2067
-SQLITE_CONSTRAINT_PRIMARYKEY_CODE = 1555
-SQLITE_CONSTRAINT_ROWID_CODE = 2579
-SQLITE_CONSTRAINT_FOREIGNKEY_CODE = 787
-SQLITE_CONSTRAINT_NOTNULL_CODE = 1299
-SQLITE_CONSTRAINT_CHECK_CODE = 275
-SQLITE_CONSTRAINT_DATATYPE_CODE = 3091
-SQLITE_CONSTRAINT_CODE = 19
-SQLITE_CANTOPEN_CODE = 14
-SQLITE_IOERR_CODE = 10
-SQLITE_CORRUPT_CODE = 11
-SQLITE_MISMATCH_CODE = 20
-SQLITE_BUSY_CODE = 5
-SQLITE_LOCKED_CODE = 6
-SQLITE_INTERRUPT_CODE = 9
-SQLITE_PERM_CODE = 3
-SQLITE_TOOBIG_CODE = 18
-SQLITE_AUTH_CODE = 23
-SQLITE_MISUSE_CODE = 21
-SQLITE_RANGE_CODE = 25
-SQLITE_NOTADB_CODE = 26
+SECONDS_PER_DAY: Final = 86400.0
+SQLITE_CONSTRAINT_UNIQUE_CODE: Final = 2067
+SQLITE_CONSTRAINT_PRIMARYKEY_CODE: Final = 1555
+SQLITE_CONSTRAINT_ROWID_CODE: Final = 2579
+SQLITE_CONSTRAINT_FOREIGNKEY_CODE: Final = 787
+SQLITE_CONSTRAINT_NOTNULL_CODE: Final = 1299
+SQLITE_CONSTRAINT_CHECK_CODE: Final = 275
+SQLITE_CONSTRAINT_DATATYPE_CODE: Final = 3091
+SQLITE_CONSTRAINT_CODE: Final = 19
+SQLITE_CANTOPEN_CODE: Final = 14
+SQLITE_IOERR_CODE: Final = 10
+SQLITE_CORRUPT_CODE: Final = 11
+SQLITE_MISMATCH_CODE: Final = 20
+SQLITE_BUSY_CODE: Final = 5
+SQLITE_LOCKED_CODE: Final = 6
+SQLITE_INTERRUPT_CODE: Final = 9
+SQLITE_PERM_CODE: Final = 3
+SQLITE_TOOBIG_CODE: Final = 18
+SQLITE_AUTH_CODE: Final = 23
+SQLITE_MISUSE_CODE: Final = 21
+SQLITE_RANGE_CODE: Final = 25
+SQLITE_NOTADB_CODE: Final = 26
 SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT = sys.version_info >= (3, 12)
-SQLITE_DATABASE_LIST_MIN_COLUMNS = 2
-SQLITE_TABLE_LIST_MIN_COLUMNS = 5
-SQLITE_TABLE_INFO_MIN_COLUMNS = 2
-SQLITE_ROWID_ALIASES = ("rowid", "_rowid_", "oid")
+SQLITE_DATABASE_LIST_MIN_COLUMNS: Final = 2
+SQLITE_TABLE_LIST_MIN_COLUMNS: Final = 5
+SQLITE_TABLE_INFO_MIN_COLUMNS: Final = 2
+SQLITE_ROWID_ALIASES: Final = ("rowid", "_rowid_", "oid")
 _UNIX_EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -276,22 +274,6 @@ def execute_many_on_worker_thread(connection: "AiosqliteConnection", sql: str, p
         )
     finally:
         _close_cursor(cursor)
-
-
-def execute_fetchall_with_description(
-    connection: "AiosqliteConnection", sql: str, parameters: Any
-) -> "tuple[list[Any], Any]":
-    """Execute a query and return raw rows plus description on the worker thread."""
-    fetched_data, description, _rowcount, _last_inserted_id = execute_fetchall_with_metadata(
-        connection, sql, parameters, "SELECT", None, {}
-    )
-    return fetched_data, description
-
-
-def execute_and_resolve_rowcount(connection: "AiosqliteConnection", sql: str, parameters: Any) -> int:
-    """Execute a statement and resolve rowcount on the worker thread."""
-    rowcount, _last_inserted_id = execute_and_resolve_metadata(connection, sql, parameters, "COMMAND", None, {})
-    return rowcount
 
 
 async def execute_cache_hit(
@@ -646,7 +628,7 @@ def normalize_execute_many_parameters(parameters: Any) -> Any:
 
 _INSERT_TARGET_CACHE_SIZE: Final[int] = 512
 _ROWID_ELIGIBILITY_CACHE_SIZE: Final[int] = 512
-_INSERT_TARGET_CACHE: "dict[int, tuple[Any, tuple[str | None, str] | None]]" = {}
+_INSERT_TARGET_CACHE: Final["dict[int, tuple[Any, tuple[str | None, str] | None]]"] = {}
 _EXCLUDED_CONNECTION_KEYS: Final[frozenset[str]] = frozenset({
     "query_only",
     "enable_foreign_keys",
@@ -936,9 +918,9 @@ def _filter_connection_params(mapping: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 
 def _close_cursor(cursor: Any) -> None:

@@ -6,7 +6,7 @@ import math
 import ssl
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.adapters.pymysql._typing import PyMysqlCloudSqlConnector as Connector
 from sqlspec.adapters.pymysql._typing import (
@@ -65,7 +65,7 @@ __all__ = (
 )
 
 
-logger = get_logger("sqlspec.adapters.pymysql")
+logger: Final = get_logger("sqlspec.adapters.pymysql")
 
 PyMysqlConverter = Mapping[int | type[Any], Callable[..., Any]]
 PyMysqlTimeout = int | float
@@ -232,7 +232,7 @@ class PyMysqlDriverFeatures(TypedDict):
     """Upper bound in seconds on the delay between connector retry attempts (defaults to ``5.0``)."""
 
 
-_CLOUD_SQL_DIRECT_CONNECTION_KEYS = frozenset((
+_CLOUD_SQL_DIRECT_CONNECTION_KEYS: Final = frozenset((
     "bind_address",
     "database",
     "host",

@@ -46,7 +46,7 @@ __all__ = (
     "OracleSyncEventQueueStore",
 )
 
-logger = get_logger("sqlspec.adapters.oracledb.events.store")
+logger: Final = get_logger("sqlspec.adapters.oracledb.events.store")
 
 _ORACLE_NATIVE_BACKENDS: Final[frozenset[str]] = frozenset({"aq", "txeventq"})
 _ORACLE_JSON_QUEUE_MIN_MAJOR: Final[int] = 21
@@ -160,10 +160,6 @@ class _OracleEventQueueStoreMixin:
     })
     string_type_template = "VARCHAR2({length})"
 
-    def _validate_table_name_parts(self) -> None:
-        for part in self.table_name.split("."):
-            validate_oracle_identifier(part, "table name")
-
     def create_statements(self) -> "list[str]":
         """Return single PL/SQL script for table and index creation.
 
@@ -192,6 +188,10 @@ class _OracleEventQueueStoreMixin:
     ) -> None:
         """Provision missing or stopped Oracle AQ or TxEventQ queues on an asynchronous driver."""
         await _reconcile_oracle_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
+
+    def _validate_table_name_parts(self) -> None:
+        for part in self.table_name.split("."):
+            validate_oracle_identifier(part, "table name")
 
     def _schema_target(self) -> SchemaTarget:
         """Build the Oracle queue table SchemaTarget using cached version storage when resolved."""

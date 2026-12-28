@@ -88,8 +88,8 @@ __all__ = (
     "build_connection_config",
 )
 
-default_statement_config = build_statement_config()
-logger = get_logger("sqlspec.adapters.cockroach_psycopg")
+default_statement_config: Final = build_statement_config()
+logger: Final = get_logger("sqlspec.adapters.cockroach_psycopg")
 _ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
 _FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
 _free_threaded_runtime_logged = False
@@ -252,54 +252,6 @@ class CockroachPsycopgDriverFeatures(TypedDict):
     """Event channel backend (``poll_queue`` for CockroachDB table-backed polling)."""
     enable_free_threaded_pool_tuning: NotRequired[bool]
     """Scale unset sync pool ``max_size`` and ``num_workers`` for the host CPU count when running without the GIL (defaults to ``True``)."""
-
-
-def _build_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
-    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
-
-    Args:
-        user_reset: Optional callback supplied through the pool configuration.
-
-    Returns:
-        Callback that resets the session and then runs the user callback.
-    """
-
-    def reset(connection: Any) -> None:
-        autocommit = connection.autocommit
-        connection.autocommit = True
-        try:
-            connection.execute("DISCARD ALL")
-        finally:
-            connection.autocommit = autocommit
-        if user_reset is not None:
-            user_reset(connection)
-
-    return reset
-
-
-def _build_async_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
-    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
-
-    Args:
-        user_reset: Optional callback supplied through the pool configuration.
-
-    Returns:
-        Coroutine function that resets the session and then runs the user callback.
-    """
-
-    async def reset(connection: Any) -> None:
-        autocommit = connection.autocommit
-        await connection.set_autocommit(True)
-        try:
-            await connection.execute("DISCARD ALL")
-        finally:
-            await connection.set_autocommit(autocommit)
-        if user_reset is not None:
-            result = user_reset(connection)
-            if inspect.isawaitable(result):
-                await result
-
-    return reset
 
 
 class CockroachPsycopgSyncConnectionContext(SyncPoolConnectionContext):
@@ -532,9 +484,6 @@ class CockroachPsycopgSyncConfig(
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     def provide_replica_session(
         self,
         *args: Any,
@@ -602,6 +551,9 @@ class CockroachPsycopgSyncConfig(
 
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         return EventRuntimeHints(poll_interval=0.5, select_for_update=True, skip_locked=True)
+
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
@@ -941,9 +893,6 @@ class CockroachPsycopgAsyncConfig(
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     def provide_replica_session(
         self,
         *args: Any,
@@ -1011,6 +960,9 @@ class CockroachPsycopgAsyncConfig(
 
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         return EventRuntimeHints(poll_interval=0.5, select_for_update=True, skip_locked=True)
+
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
@@ -1113,6 +1065,54 @@ class CockroachPsycopgAsyncConfig(
             self.connection_instance = None
 
 
+def _build_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
+    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
+
+    Args:
+        user_reset: Optional callback supplied through the pool configuration.
+
+    Returns:
+        Callback that resets the session and then runs the user callback.
+    """
+
+    def reset(connection: Any) -> None:
+        autocommit = connection.autocommit
+        connection.autocommit = True
+        try:
+            connection.execute("DISCARD ALL")
+        finally:
+            connection.autocommit = autocommit
+        if user_reset is not None:
+            user_reset(connection)
+
+    return reset
+
+
+def _build_async_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
+    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
+
+    Args:
+        user_reset: Optional callback supplied through the pool configuration.
+
+    Returns:
+        Coroutine function that resets the session and then runs the user callback.
+    """
+
+    async def reset(connection: Any) -> None:
+        autocommit = connection.autocommit
+        await connection.set_autocommit(True)
+        try:
+            await connection.execute("DISCARD ALL")
+        finally:
+            await connection.set_autocommit(autocommit)
+        if user_reset is not None:
+            result = user_reset(connection)
+            if inspect.isawaitable(result):
+                await result
+
+    return reset
+
+
 _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "check",
     "close_returns",
@@ -1149,7 +1149,7 @@ def _standalone_connection_kwargs(connection_config: "dict[str, Any]") -> "tuple
     return str(conninfo or ""), all_config
 
 
-_CLUSTER_NAME_PATTERN: "re.Pattern[str]" = re.compile(r"[A-Za-z0-9._-]+")
+_CLUSTER_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def _apply_cluster_option(connection_kwargs: "dict[str, Any]") -> None:

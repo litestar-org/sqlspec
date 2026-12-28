@@ -11,7 +11,7 @@ from sqlspec.exceptions import DatabaseConnectionError, OperationalError
 
 pytest.importorskip("aiomysql", reason="aiomysql adapter requires the aiomysql package")
 
-import aiomysql  # pyright: ignore
+import aiomysql
 
 
 class _FakeConnection:

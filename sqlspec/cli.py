@@ -3,9 +3,9 @@
 
 import inspect
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
 import rich_click as click
 from rich import get_console
@@ -102,10 +102,10 @@ def get_sqlspec_group() -> "Group":
                 if not config_path:
                     continue
                 config_result = resolve_config_sync(config_path)
-                if isinstance(config_result, Sequence) and not isinstance(config_result, str):
+                if isinstance(config_result, list):
                     all_configs.extend(config_result)
                 else:
-                    all_configs.append(config_result)  # pyright: ignore
+                    all_configs.append(config_result)
 
             configs_list: list[AnyDatabaseConfig] = []
             seen_bind_keys: dict[str, int] = {}
@@ -1344,16 +1344,16 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
     @database_group.group(name="adk", help="[Deprecated] ADK extension commands")
     def adk_group() -> None:  # pyright: ignore[reportUnusedFunction]
-        """ADK extension commands (deprecated in SQLSpec 0.77.0, removed in 0.78.0)."""
+        """ADK extension commands (deprecated in SQLSpec 0.77.0, removed in 0.80.0)."""
         warn_deprecation(
             version="0.77.0",
             deprecated_name="sqlspec adk",
             kind="function",
-            removal_in="0.78.0",
+            removal_in="0.80.0",
             info="The Google ADK CLI commands are deprecated in SQLSpec.",
         )
         console.print(
-            "[yellow]Warning: 'sqlspec adk' commands are deprecated in SQLSpec 0.77.0 and will be removed in 0.78.0.[/]"
+            "[yellow]Warning: 'sqlspec adk' commands are deprecated in SQLSpec 0.77.0 and will be removed in 0.80.0.[/]"
         )
 
     @adk_group.group(name="memory", help="[Deprecated] ADK memory store commands")
@@ -1448,10 +1448,10 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-_BACKTICK_QUOTE_DIALECTS: frozenset[str] = frozenset({"mysql", "mariadb", "bigquery", "spanner"})
-_BRACKET_QUOTE_DIALECTS: frozenset[str] = frozenset({"tsql", "mssql", "sybase"})
-_UPPERCASE_QUOTE_DIALECTS: frozenset[str] = frozenset({"oracle", "db2", "snowflake", "teradata", "vantage"})
-_LOWERCASE_QUOTE_DIALECTS: frozenset[str] = frozenset({
+_BACKTICK_QUOTE_DIALECTS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "spanner"})
+_BRACKET_QUOTE_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql", "sybase"})
+_UPPERCASE_QUOTE_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2", "snowflake", "teradata", "vantage"})
+_LOWERCASE_QUOTE_DIALECTS: Final[frozenset[str]] = frozenset({
     "postgres",
     "postgresql",
     "pgvector",
@@ -1462,9 +1462,9 @@ _LOWERCASE_QUOTE_DIALECTS: frozenset[str] = frozenset({
     "cockroachdb",
     "spangres",
 })
-_DBO_DEFAULT_SCHEMA_ADAPTERS: frozenset[str] = frozenset({"mssql_python", "pymssql", "sybase"})
-_TSQL_DIALECTS: frozenset[str] = frozenset({"tsql", "mssql"})
-_MIN_QUOTED_TOKEN_LEN: int = 2
+_DBO_DEFAULT_SCHEMA_ADAPTERS: Final[frozenset[str]] = frozenset({"mssql_python", "pymssql", "sybase"})
+_TSQL_DIALECTS: Final[frozenset[str]] = frozenset({"tsql", "mssql"})
+_MIN_QUOTED_TOKEN_LEN: Final[int] = 2
 
 
 def _normalize_verify_dialect(dialect: Any) -> str | None:

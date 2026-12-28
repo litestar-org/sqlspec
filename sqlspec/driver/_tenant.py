@@ -21,30 +21,10 @@ __all__ = (
     "await_owned_release",
 )
 
-logger = get_logger("sqlspec.driver")
+logger: Final = get_logger("sqlspec.driver")
 DEFAULT_TENANT_CLEANUP_TIMEOUT: Final = 5.0
 _EAGER_TASKS: Final = sys.version_info >= (3, 12)
-_TASK_TYPE: Any = asyncio.Task
-
-
-def _lease_state(payload: TenantContextPayload, state: TenantLeaseState | Mapping[str, str | None]) -> TenantLeaseState:
-    if isinstance(state, TenantLeaseState):
-        return state if state.payload is payload else TenantLeaseState(payload, state.baseline)
-    return TenantLeaseState(payload, state)
-
-
-def _report_cleanup_failure(
-    cause: BaseException, body_error: BaseException | None, invalidation_error: BaseException | None
-) -> None:
-    error = body_error if body_error is not None else TenantCleanupError("Tenant lease cleanup failed")
-    if body_error is not None:
-        error.add_note(f"Tenant lease cleanup failed: {cause!r}")
-        logger.warning("Tenant lease cleanup failed while handling an existing exception")
-    if invalidation_error is not None:
-        error.add_note(f"Tenant connection invalidation failed: {invalidation_error!r}")
-    if body_error is None:
-        error.__cause__ = cause
-        raise error
+_TASK_TYPE: Final[Any] = asyncio.Task
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -61,22 +41,6 @@ class SyncTenantLease:
         self._connection: Any = None
         self._state: TenantLeaseState | None = None
         self.tenant_key: Any = None
-
-    def _acquire(self) -> Any:
-        """Return one connection from the adapter pool."""
-        raise NotImplementedError
-
-    def _release(self, connection: Any) -> None:
-        """Return a verified connection to the adapter pool."""
-        raise NotImplementedError
-
-    def _invalidate(self, connection: Any) -> None:
-        """Physically dispose of a connection that cannot be reused."""
-        raise NotImplementedError
-
-    def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
-        """Finish application work before tenant state is restored."""
-        raise NotImplementedError
 
     def acquire(self) -> Any:
         """Acquire and initialize one connection using the caller's tenant snapshot."""
@@ -122,6 +86,22 @@ class SyncTenantLease:
                 invalidation_error = exc
             _report_cleanup_failure(cause, kwargs.get("exc_val"), invalidation_error)
 
+    def _acquire(self) -> Any:
+        """Return one connection from the adapter pool."""
+        raise NotImplementedError
+
+    def _release(self, connection: Any) -> None:
+        """Return a verified connection to the adapter pool."""
+        raise NotImplementedError
+
+    def _invalidate(self, connection: Any) -> None:
+        """Physically dispose of a connection that cannot be reused."""
+        raise NotImplementedError
+
+    def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
+        """Finish application work before tenant state is restored."""
+        raise NotImplementedError
+
 
 class _Owned:
     """Owned work and the waiter its caller awaits instead of the work itself.
@@ -147,12 +127,6 @@ class _Owned:
             self.task = _TASK_TYPE(runner, loop=loop, eager_start=True)
         else:
             self.task = loop.create_task(runner)
-
-    async def _run(self, operation: Awaitable[Any]) -> Any:
-        try:
-            return await operation
-        finally:
-            self.wake()
 
     def wake(self, _task: object = None) -> None:
         waiter = self.waiter
@@ -207,6 +181,12 @@ class _Owned:
             return TimeoutError(), cancellation
         return self.outcome(), cancellation
 
+    async def _run(self, operation: Awaitable[Any]) -> Any:
+        try:
+            return await operation
+        finally:
+            self.wake()
+
 
 async def await_owned_release(operation: Awaitable[Any]) -> None:
     """Join adapter-owned release work before reporting its error or the caller's cancellation.
@@ -256,22 +236,6 @@ class AsyncTenantLease:
         self._state: TenantLeaseState | None = None
         self.tenant_key: Any = None
 
-    async def _acquire(self) -> Any:
-        """Return one connection from the adapter pool."""
-        raise NotImplementedError
-
-    async def _release(self, connection: Any) -> None:
-        """Return a verified connection to the adapter pool."""
-        raise NotImplementedError
-
-    async def _invalidate(self, connection: Any) -> None:
-        """Physically dispose of a connection that cannot be reused."""
-        raise NotImplementedError
-
-    async def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
-        """Finish application work before tenant state is restored."""
-        raise NotImplementedError
-
     async def acquire(self) -> Any:
         """Acquire a connection and apply a captured tenant or explicit bypass."""
         if self._state is not None:
@@ -295,17 +259,6 @@ class AsyncTenantLease:
             checkout_error.add_note(f"Tenant connection invalidation failed: {invalidation_error!r}")
         raise checkout_error
 
-    async def _cleanup(self, connection: Any, state: TenantLeaseState, exc_type: type[BaseException] | None) -> None:
-        await self._finish_transaction(connection, exc_type)
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
-            raise asyncio.CancelledError
-        if not state.payload.is_bypass:
-            await self._strategy.checkin(connection, state)
-        if task is not None and task.cancelling():
-            raise asyncio.CancelledError
-        await self._release(connection)
-
     async def release(self, _conn: Any = None, **kwargs: Any) -> None:
         """Complete bounded cleanup, waiting for owned tasks even after cancellation."""
         connection, state = self._connection, self._state
@@ -324,3 +277,50 @@ class AsyncTenantLease:
             _report_cleanup_failure(cause, cancellation or kwargs.get("exc_val"), invalidation_error)
         if cancellation is not None:
             raise cancellation
+
+    async def _acquire(self) -> Any:
+        """Return one connection from the adapter pool."""
+        raise NotImplementedError
+
+    async def _release(self, connection: Any) -> None:
+        """Return a verified connection to the adapter pool."""
+        raise NotImplementedError
+
+    async def _invalidate(self, connection: Any) -> None:
+        """Physically dispose of a connection that cannot be reused."""
+        raise NotImplementedError
+
+    async def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
+        """Finish application work before tenant state is restored."""
+        raise NotImplementedError
+
+    async def _cleanup(self, connection: Any, state: TenantLeaseState, exc_type: type[BaseException] | None) -> None:
+        await self._finish_transaction(connection, exc_type)
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        if not state.payload.is_bypass:
+            await self._strategy.checkin(connection, state)
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        await self._release(connection)
+
+
+def _lease_state(payload: TenantContextPayload, state: TenantLeaseState | Mapping[str, str | None]) -> TenantLeaseState:
+    if isinstance(state, TenantLeaseState):
+        return state if state.payload is payload else TenantLeaseState(payload, state.baseline)
+    return TenantLeaseState(payload, state)
+
+
+def _report_cleanup_failure(
+    cause: BaseException, body_error: BaseException | None, invalidation_error: BaseException | None
+) -> None:
+    error = body_error if body_error is not None else TenantCleanupError("Tenant lease cleanup failed")
+    if body_error is not None:
+        error.add_note(f"Tenant lease cleanup failed: {cause!r}")
+        logger.warning("Tenant lease cleanup failed while handling an existing exception")
+    if invalidation_error is not None:
+        error.add_note(f"Tenant connection invalidation failed: {invalidation_error!r}")
+    if body_error is None:
+        error.__cause__ = cause
+        raise error

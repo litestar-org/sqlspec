@@ -3,7 +3,7 @@
 import contextlib
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.adapters.oracledb._typing import DEQ_IMMEDIATE, DEQ_ON_COMMIT
 from sqlspec.adapters.oracledb.events._hub import OracleAsyncAQHub, OracleSyncAQHub, format_aq_correlation
@@ -25,11 +25,11 @@ __all__ = (
     "create_event_backend",
 )
 
-logger = get_logger("sqlspec.events.oracle")
+logger: Final = get_logger("sqlspec.events.oracle")
 
 
-_DEFAULT_QUEUE_NAME = "SQLSPEC_EVENTS_QUEUE"
-_VISIBILITY_LOOKUP = {"DEQ_IMMEDIATE": DEQ_IMMEDIATE, "DEQ_ON_COMMIT": DEQ_ON_COMMIT}
+_DEFAULT_QUEUE_NAME: Final = "SQLSPEC_EVENTS_QUEUE"
+_VISIBILITY_LOOKUP: Final = {"DEQ_IMMEDIATE": DEQ_IMMEDIATE, "DEQ_ON_COMMIT": DEQ_ON_COMMIT}
 
 
 class OracleSyncAQEventBackend:

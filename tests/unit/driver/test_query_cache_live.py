@@ -1,46 +1,19 @@
 """Tests for SQL query caching functionality."""
 
 from collections.abc import Awaitable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlglot import parse_one
 
 from sqlspec.adapters.aiosqlite import AiosqliteDriver
-from sqlspec.adapters.sqlite import SqliteDriver
-from sqlspec.core import SQL, OperationProfile, OperationType, ParameterProfile, ProcessedState
-from sqlspec.core.cache import CachedQuery
+from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
+from sqlspec.core import SQL, OperationProfile
 from sqlspec.core.filters import LimitOffsetFilter
 from sqlspec.core.result import DMLResult
 from tests.conftest import is_compiled
-
-
-def _make_cached(
-    compiled_sql: str = "SELECT 1",
-    param_count: int = 0,
-    operation_type: OperationType = "SELECT",
-    operation_profile: OperationProfile | None = None,
-    parameter_profile: ParameterProfile | None = None,
-    processed_state: ProcessedState | None = None,
-    input_named_parameters: tuple[str, ...] = (),
-) -> CachedQuery:
-    if operation_profile is None:
-        operation_profile = OperationProfile(returns_rows=True, modifies_rows=False)
-    if processed_state is None:
-        processed_state = ProcessedState(
-            compiled_sql=compiled_sql, execution_parameters=[], operation_type=operation_type
-        )
-    return CachedQuery(
-        compiled_sql=compiled_sql,
-        parameter_profile=parameter_profile or ParameterProfile(),
-        input_named_parameters=input_named_parameters,
-        applied_wrap_types=False,
-        parameter_casts={},
-        operation_type=operation_type,
-        operation_profile=operation_profile,
-        param_count=param_count,
-        processed_state=processed_state,
-    )
+from tests.unit.driver._query_cache_helpers import make_cached as _make_cached
 
 
 def test_cache_statement_and_prepare_from_sql_avoid_shared_expression_copies(
@@ -371,3 +344,90 @@ async def test_high_traffic_adapter_raw_select_and_many_executor_registration_an
         assert raw_declined is None
         assert many_declined_rows is None
         assert many_declined_empty is None
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb", "adbc_sqlite"])
+def test_first_vs_later_call_parity_across_embedded_backends(backend: str, tmp_path: Path) -> None:
+    """First, second, and third calls agree on rows, DML metadata, rebinding, and Arrow types across embedded backends."""
+    pytest.importorskip("pyarrow")
+    config = _make_parity_config(backend, tmp_path)
+    try:
+        with config.provide_session() as session:
+            session.execute("CREATE TABLE parity_items (id INTEGER PRIMARY KEY, name TEXT, score REAL)")
+
+            expected_rows_affected = -1 if backend == "adbc_sqlite" else 1
+            insert_sql = "INSERT INTO parity_items (id, name, score) VALUES (?, ?, ?)"
+            ins_1 = session.execute(insert_sql, (1, "alpha", 1.5))
+            ins_2 = session.execute(insert_sql, (2, "beta", 2.5))
+            ins_3 = session.execute(insert_sql, (3, "gamma", 3.5))
+            assert ins_1.rows_affected == ins_2.rows_affected == ins_3.rows_affected == expected_rows_affected
+            assert ins_1.is_success() is ins_2.is_success() is ins_3.is_success() is True
+            assert ins_1.statement.raw_sql == ins_2.statement.raw_sql == ins_3.statement.raw_sql == insert_sql
+            assert session.select_value("SELECT COUNT(*) FROM parity_items") == 3
+
+            select_pos = "SELECT id, name FROM parity_items WHERE id = ? OR name = ? ORDER BY id"
+            assert session.select(select_pos, (1, "beta")) == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+            assert session.select(select_pos, (2, "gamma")) == [{"id": 2, "name": "beta"}, {"id": 3, "name": "gamma"}]
+            assert session.select(select_pos, (1, "gamma")) == [{"id": 1, "name": "alpha"}, {"id": 3, "name": "gamma"}]
+
+            select_one_pos = "SELECT id, name FROM parity_items WHERE id = ?"
+            assert session.select_one(select_one_pos, (1,)) == {"id": 1, "name": "alpha"}
+            assert session.select_one(select_one_pos, (2,)) == {"id": 2, "name": "beta"}
+            assert session.select_one(select_one_pos, (3,)) == {"id": 3, "name": "gamma"}
+
+            select_named = "SELECT id, name FROM parity_items WHERE id = :target AND id <= :target"
+            assert session.select_one(select_named, {"target": 1}) == {"id": 1, "name": "alpha"}
+            assert session.select_one(select_named, {"target": 2}) == {"id": 2, "name": "beta"}
+            assert session.select_one(select_named, {"target": 3}) == {"id": 3, "name": "gamma"}
+
+            select_named_list = "SELECT id, name FROM parity_items WHERE id = :target OR id = :target ORDER BY id"
+            assert session.select(select_named_list, {"target": 1}) == [{"id": 1, "name": "alpha"}]
+            assert session.select(select_named_list, {"target": 2}) == [{"id": 2, "name": "beta"}]
+            assert session.select(select_named_list, {"target": 3}) == [{"id": 3, "name": "gamma"}]
+
+            arrow_sql = "SELECT id, name, score FROM parity_items WHERE id >= ? ORDER BY id"
+            arrow_1 = session.select_to_arrow(arrow_sql, (1,))
+            arrow_2 = session.select_to_arrow(arrow_sql, (2,))
+            arrow_3 = session.select_to_arrow(arrow_sql, (1,))
+            schema_1 = [(field.name, field.type) for field in arrow_1.data.schema]
+            schema_2 = [(field.name, field.type) for field in arrow_2.data.schema]
+            schema_3 = [(field.name, field.type) for field in arrow_3.data.schema]
+            assert schema_1 == schema_2 == schema_3
+            assert arrow_1.to_dict() == arrow_3.to_dict()
+            assert arrow_2.to_dict() == [
+                {"id": 2, "name": "beta", "score": 2.5},
+                {"id": 3, "name": "gamma", "score": 3.5},
+            ]
+
+            update_sql = "UPDATE parity_items SET name = ? WHERE id = ?"
+            upd_1 = session.execute(update_sql, ("alpha_2", 1))
+            upd_2 = session.execute(update_sql, ("beta_2", 2))
+            upd_3 = session.execute(update_sql, ("gamma_2", 3))
+            assert upd_1.rows_affected == upd_2.rows_affected == upd_3.rows_affected == expected_rows_affected
+            assert upd_1.is_success() is upd_2.is_success() is upd_3.is_success() is True
+            assert upd_1.statement.raw_sql == upd_2.statement.raw_sql == upd_3.statement.raw_sql == update_sql
+
+            delete_sql = "DELETE FROM parity_items WHERE id = ?"
+            del_1 = session.execute(delete_sql, (1,))
+            del_2 = session.execute(delete_sql, (2,))
+            del_3 = session.execute(delete_sql, (3,))
+            assert del_1.rows_affected == del_2.rows_affected == del_3.rows_affected == expected_rows_affected
+            assert del_1.is_success() is del_2.is_success() is del_3.is_success() is True
+            assert del_1.statement.raw_sql == del_2.statement.raw_sql == del_3.statement.raw_sql == delete_sql
+            assert session.select_value("SELECT COUNT(*) FROM parity_items") == 0
+    finally:
+        config.close_pool()
+
+
+def _make_parity_config(backend: str, tmp_path: Path) -> Any:
+    if backend == "sqlite":
+        return SqliteConfig(connection_config={"database": str(tmp_path / "parity.sqlite")})
+    if backend == "duckdb":
+        pytest.importorskip("duckdb")
+        from sqlspec.adapters.duckdb import DuckDBConfig
+
+        return DuckDBConfig(connection_config={"database": str(tmp_path / "parity.duckdb")})
+    pytest.importorskip("adbc_driver_sqlite")
+    from sqlspec.adapters.adbc import AdbcConfig
+
+    return AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": str(tmp_path / "adbc.sqlite")})

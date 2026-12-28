@@ -698,16 +698,6 @@ async def test_autocommit_handler_forwards_exception_after_rollback() -> None:
     assert get_sqlspec_scope_state(scope, f"{connection_key}_ctx") is None
 
 
-def test_session_terminus_events_excludes_http_disconnect() -> None:
-    """SESSION_TERMINUS_ASGI_EVENTS only contains ASGI send events observed by before_send."""
-    from litestar.constants import HTTP_DISCONNECT, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT
-
-    from sqlspec.extensions.litestar.handlers import SESSION_TERMINUS_ASGI_EVENTS
-
-    assert HTTP_DISCONNECT not in SESSION_TERMINUS_ASGI_EVENTS
-    assert SESSION_TERMINUS_ASGI_EVENTS == {HTTP_RESPONSE_START, WEBSOCKET_DISCONNECT, WEBSOCKET_CLOSE}
-
-
 async def test_autocommit_handler_rolls_back_when_exception_recorded_despite_200_status() -> None:
     """Autocommit handler must roll back rather than commit when an exception is mapped to HTTP 200."""
     from sqlspec.extensions.litestar.handlers import record_request_exception
@@ -1514,14 +1504,6 @@ def test_litestar_commit_mode_redirect_and_manual_rollback_behavior(
     finally:
         reader.close()
     assert rows == ([("written",)] if expect_persisted else [])
-
-
-def test_handlers_lazy_begin_adapters_alias_matches_web_common() -> None:
-    """Litestar handlers._LAZY_BEGIN_ADAPTERS directly aliases _web_common.LAZY_BEGIN_ADAPTERS."""
-    from sqlspec.extensions import _web_common
-    from sqlspec.extensions.litestar import handlers
-
-    assert handlers._LAZY_BEGIN_ADAPTERS is _web_common.LAZY_BEGIN_ADAPTERS
 
 
 @pytest.mark.parametrize("is_async", [False, True])

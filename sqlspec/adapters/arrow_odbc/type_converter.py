@@ -61,7 +61,7 @@ _ODBC_ARROW_TYPE_SPECS: Final[dict[str, tuple[str, tuple[Any, ...], dict[str, An
     "uniqueidentifier": ("string", (), {}),
 }
 
-_ARROW_TYPE_CACHE: "dict[tuple[str, tuple[Any, ...], tuple[tuple[str, Any], ...]], Any]" = {}
+_ARROW_TYPE_CACHE: Final["dict[tuple[str, tuple[Any, ...], tuple[tuple[str, Any], ...]], Any]"] = {}
 
 
 def odbc_type_to_arrow(sql_type: str, *, precision: int | None = None, scale: int | None = None) -> "DataType":

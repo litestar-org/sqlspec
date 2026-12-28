@@ -704,5 +704,5 @@ def _with_server_tuple_bindings(statement_config: StatementConfig, serializer: C
     )
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

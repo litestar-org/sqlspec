@@ -2,7 +2,7 @@
 
 import importlib
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse, urlunparse
 
 from sqlspec.utils import module_loader
@@ -24,8 +24,8 @@ __all__ = (
     "sanitize_uri_for_log",
 )
 
-logger = get_logger(__name__)
-_MODULE_CACHE: "dict[str, tuple[int, Any]]" = {}
+logger: Final = get_logger(__name__)
+_MODULE_CACHE: Final["dict[str, tuple[int, Any]]"] = {}
 
 
 def import_fsspec() -> "Any":

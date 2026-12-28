@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PyMysqlConnectionPool",)
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pymysql"
 _pymysql_connect: "PyMysqlConnect" = cast("PyMysqlConnect", PyMysqlConnect)
 _SERVER_STATUS_IN_TRANS: Final[int] = 1

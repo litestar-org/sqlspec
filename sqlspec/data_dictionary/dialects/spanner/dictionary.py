@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = ("SpannerAsyncDataDictionary", "SpannerSyncDataDictionary")
 
-_DEFAULT_METADATA_DOMAINS = (
+_DEFAULT_METADATA_DOMAINS: Final = (
     "schemas",
     "objects",
     "tables",
@@ -57,18 +57,20 @@ _DEFAULT_METADATA_DOMAINS = (
     "database",
 )
 
-_SPANNER_INFORMATION_SCHEMA_WARNINGS = (
+_SPANNER_INFORMATION_SCHEMA_WARNINGS: Final = (
     "Spanner information schema rows are filtered by IAM and database role privileges.",
 )
 
-_SPANNER_POSTGRESQL_WARNING = "PostgreSQL-dialect Spanner metadata requires live runtime coverage before enablement."
+_SPANNER_POSTGRESQL_WARNING: Final = (
+    "PostgreSQL-dialect Spanner metadata requires live runtime coverage before enablement."
+)
 
-_SPANNER_DDL_WARNINGS = (
+_SPANNER_DDL_WARNINGS: Final = (
     "Spanner DDL metadata uses the Database Admin API and requires database DDL permissions.",
     "Pending schema updates might not be reflected in the returned DDL.",
 )
 
-_SPANNER_SYSTEM_WARNINGS = (
+_SPANNER_SYSTEM_WARNINGS: Final = (
     "Spanner SPANNER_SYS metadata is opt-in, permission-aware, and intended for operational diagnostics.",
 )
 

@@ -4,7 +4,7 @@
 
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.adapters.psqlpy.events._hub import PsqlpyListenerHub
 from sqlspec.core import SQL
@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 __all__ = ("PsqlpyEventsBackend", "PsqlpyHybridEventsBackend", "create_event_backend")
 
 
-logger = get_logger("sqlspec.adapters.psqlpy.events.backend")
-_MIN_LISTENER_POOL_SIZE = 2
-_MAX_SEEN_MARKERS = 1_024
+logger: Final = get_logger("sqlspec.adapters.psqlpy.events.backend")
+_MIN_LISTENER_POOL_SIZE: Final = 2
+_MAX_SEEN_MARKERS: Final = 1_024
 
 
 class _MarkerDrainState:

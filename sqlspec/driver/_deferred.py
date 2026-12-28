@@ -7,7 +7,7 @@ resolution and commit or rollback bookkeeping are the same as for the asynchrono
 """
 
 import inspect
-from typing import TYPE_CHECKING, Any, NoReturn, final
+from typing import TYPE_CHECKING, Any, Final, NoReturn, final
 
 from mypy_extensions import mypyc_attr
 
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = ("DeferredAsyncSession", "raise_async_connection_required")
 
-_CONFIG_ATTRIBUTES = frozenset({"driver_features", "statement_config"})
+_CONFIG_ATTRIBUTES: Final = frozenset({"driver_features", "statement_config"})
 
 
 class DeferredAsyncSession:

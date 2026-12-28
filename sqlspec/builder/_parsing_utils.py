@@ -56,8 +56,8 @@ __all__ = (
     "unwrap_expression_source",
 )
 
-ALIAS_PARTS_EXPECTED_COUNT = 2
-QUALIFIED_IDENTIFIER_PARTS = 2
+ALIAS_PARTS_EXPECTED_COUNT: Final = 2
+QUALIFIED_IDENTIFIER_PARTS: Final = 2
 _SIMPLE_IDENTIFIER_RE: Final["re.Pattern[str]"] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$"
 )

@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcDataDictionary",)
 
-logger = get_logger("sqlspec.adapters.adbc")
+logger: Final = get_logger("sqlspec.adapters.adbc")
 
 _NATIVE_TABLE_TYPES: Final = frozenset({"table", "base table"})
 _NATIVE_FALLBACK_ERRORS: Final = (AdbcNotSupportedError, AdbcOperationalError, AdbcProgrammingError, AttributeError)
@@ -105,7 +105,7 @@ _SNOWFLAKE_IDENTIFIER_PART: Final = re.compile(r'[ \t]*("(?:[^"]|"")*"|[A-Za-z_]
 _PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator()
 
 
-_ADBC_STATISTIC_NAMES: dict[int, str] = {
+_ADBC_STATISTIC_NAMES: Final[dict[int, str]] = {
     0: "adbc.statistic.byte_width",
     1: "adbc.statistic.distinct_count",
     2: "adbc.statistic.max_byte_width",
@@ -478,34 +478,6 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
         """Get routine metadata from the dialect catalog pack."""
         return self._select_catalog_domain(driver, "routines", schema=schema)
 
-    def _select_catalog_domain(self, driver: "AdbcDriver", domain: str, *, schema: str | None) -> "MetadataResult":
-        dialect = self._normalize_dialect(driver)
-        query = self._schema_scoped_query(dialect, domain)
-        if query is None:
-            return self._unsupported_metadata(domain)
-        if dialect == "snowflake" and domain != "schemas":
-            database_name, schema_name, _ = self._resolve_snowflake_scope(driver, schema, None)
-            query = query.copy(qualify_snowflake_information_schema(query.raw_sql, database_name))
-        else:
-            schema_name = self._resolve_schema(dialect, schema)
-        self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation=domain)
-        if "schema_name" in _query_parameter_names(query.raw_sql, dialect):
-            rows = driver.select(query, schema_name=schema_name)
-        else:
-            rows = driver.select(query)
-        items = _lowercase_dict_rows(rows)
-        if dialect == "snowflake" and domain != "schemas":
-            items = match_snowflake_catalog_rows(
-                items, schema_name=schema_name, schema_exact=snowflake_scope_exactness(schema, None)[0]
-            )
-        capability = MetadataCapability(
-            domain=domain,
-            support=MetadataSupport.SUPPORTED,
-            fidelity=MetadataFidelity.NATIVE,
-            source=MetadataSource.CATALOG,
-        )
-        return MetadataResult(domain=domain, capability=capability, items=tuple(items))
-
     def get_constraints(
         self, driver: "AdbcDriver", table: "str | None" = None, schema: "str | None" = None
     ) -> "MetadataResult":
@@ -614,6 +586,34 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
         return SystemMetadataResult.from_rows(
             metadata_request, capability, rows=rows, source=MetadataSource.DRIVER_METADATA
         )
+
+    def _select_catalog_domain(self, driver: "AdbcDriver", domain: str, *, schema: str | None) -> "MetadataResult":
+        dialect = self._normalize_dialect(driver)
+        query = self._schema_scoped_query(dialect, domain)
+        if query is None:
+            return self._unsupported_metadata(domain)
+        if dialect == "snowflake" and domain != "schemas":
+            database_name, schema_name, _ = self._resolve_snowflake_scope(driver, schema, None)
+            query = query.copy(qualify_snowflake_information_schema(query.raw_sql, database_name))
+        else:
+            schema_name = self._resolve_schema(dialect, schema)
+        self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation=domain)
+        if "schema_name" in _query_parameter_names(query.raw_sql, dialect):
+            rows = driver.select(query, schema_name=schema_name)
+        else:
+            rows = driver.select(query)
+        items = _lowercase_dict_rows(rows)
+        if dialect == "snowflake" and domain != "schemas":
+            items = match_snowflake_catalog_rows(
+                items, schema_name=schema_name, schema_exact=snowflake_scope_exactness(schema, None)[0]
+            )
+        capability = MetadataCapability(
+            domain=domain,
+            support=MetadataSupport.SUPPORTED,
+            fidelity=MetadataFidelity.NATIVE,
+            source=MetadataSource.CATALOG,
+        )
+        return MetadataResult(domain=domain, capability=capability, items=tuple(items))
 
     def _get_native_object_ddl(
         self,

@@ -1452,5 +1452,5 @@ def _escape_spark_sql_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

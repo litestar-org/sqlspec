@@ -1,6 +1,7 @@
 """Cloud Spanner dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import DialectConfig, FeatureFlags, FeatureVersions
@@ -13,11 +14,11 @@ __all__ = (
     "SPANNER_VERSION_PATTERN",
 )
 
-SPANNER_VERSION_PATTERN = re.compile(r".*")
+SPANNER_VERSION_PATTERN: Final = re.compile(r".*")
 
-SPANNER_FEATURE_VERSIONS: "FeatureVersions" = {}
+SPANNER_FEATURE_VERSIONS: Final["FeatureVersions"] = {}
 
-SPANNER_FEATURE_FLAGS: "FeatureFlags" = {
+SPANNER_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_schemas": True,
     "supports_returning": True,
     "supports_upsert": True,
@@ -36,7 +37,7 @@ SPANNER_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": False,
 }
 
-SPANNER_TYPE_MAPPINGS: dict[str, str] = {
+SPANNER_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "json": "JSON",
     "uuid": "BYTES(16)",
     "boolean": "BOOL",
@@ -55,7 +56,7 @@ SPANNER_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-SPANNER_CONFIG = DialectConfig(
+SPANNER_CONFIG: Final = DialectConfig(
     name="spanner",
     feature_versions=SPANNER_FEATURE_VERSIONS,
     feature_flags=SPANNER_FEATURE_FLAGS,

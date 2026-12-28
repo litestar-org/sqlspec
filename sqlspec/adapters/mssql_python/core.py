@@ -2,7 +2,6 @@
 
 import re
 from collections.abc import Mapping, Sized
-from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from sqlspec.adapters.mssql_python._typing import MssqlPythonError
@@ -44,7 +43,6 @@ if TYPE_CHECKING:
     from sqlspec.core.statement import StatementConfig
 
 __all__ = (
-    "MSSQL_PYTHON_VERSION",
     "apply_driver_features",
     "build_connection_config",
     "build_insert_statement",
@@ -71,7 +69,7 @@ __all__ = (
     "validate_bulk_identifier",
 )
 
-logger = get_logger("sqlspec.adapters.mssql_python")
+logger: Final = get_logger("sqlspec.adapters.mssql_python")
 
 _ODBC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z")
 _ODBC_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({";", "{", "}", "="})
@@ -86,8 +84,6 @@ _ODBC_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
 _MSSQL_CONSTRAINT_547: Final[int] = 547
 _REPLICA_UNAVAILABLE_CODE: Final[int] = 976
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
-_VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"(\d+)")
-_VERSION_PART_COUNT: Final[int] = 3
 _SERVER_ALIASES: Final[tuple[str, ...]] = ("server", "address", "addr", "host")
 _CONNECTION_STRING_KEYS: Final[tuple[tuple[tuple[str, ...], str, bool], ...]] = (
     (_SERVER_ALIASES, "Server", False),
@@ -699,17 +695,6 @@ def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     return {bool: _identity, int: _identity, float: _identity, bytes: _identity, **build_uuid_coercions(native=True)}
 
 
-def _parse_version() -> tuple[int, int, int]:
-    try:
-        raw_version = version("mssql-python")
-    except PackageNotFoundError:
-        return 0, 0, 0
-    parts = [int(value) for value in _VERSION_PATTERN.findall(raw_version)]
-    while len(parts) < _VERSION_PART_COUNT:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
-
-
 def _identity(value: Any) -> Any:
     return value
 
@@ -862,6 +847,5 @@ def _append_port(server: str, port: Any) -> str:
     return f"{server},{port}"
 
 
-MSSQL_PYTHON_VERSION: Final[tuple[int, int, int]] = _parse_version()
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

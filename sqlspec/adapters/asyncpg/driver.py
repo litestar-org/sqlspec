@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext, suppress
 from io import BytesIO
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp, parse_one
@@ -65,12 +65,12 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncpgCursor", "AsyncpgDriver", "AsyncpgExceptionHandler", "AsyncpgSessionContext")
 
-_COPY_FROM_STDIN_RE: re.Pattern[str] = re.compile(
+_COPY_FROM_STDIN_RE: Final[re.Pattern[str]] = re.compile(
     r'COPY\s+(?:ONLY\s+)?((?:"(?:[^"]|"")+"|\w+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|\w+))?)(?:\s*\([^)]*\))?\s+FROM\s+STDIN',
     re.IGNORECASE,
 )
 
-logger = get_logger("sqlspec.adapters.asyncpg")
+logger: Final = get_logger("sqlspec.adapters.asyncpg")
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)

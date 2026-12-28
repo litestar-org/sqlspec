@@ -4,7 +4,7 @@ import asyncio
 import sys
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -73,7 +73,7 @@ __all__ = (
     "CockroachPsycopgSyncStreamSource",
 )
 
-logger = get_logger("sqlspec.adapters.cockroach_psycopg")
+logger: Final = get_logger("sqlspec.adapters.cockroach_psycopg")
 _T = TypeVar("_T")
 
 

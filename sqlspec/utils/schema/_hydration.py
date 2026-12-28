@@ -49,7 +49,6 @@ __all__ = (
     "SchemaConverterRegistry",
     "TupleHydrator",
     "ValueT",
-    "_get_schema_converter",
     "_reset_schema_caches",
     "to_schema",
     "to_value_type",
@@ -412,7 +411,7 @@ def try_hydrate_tuple_rows_to_msgspec(
     """Directly hydrate tuple rows into flat ``msgspec.Struct`` instances without temporary dicts.
 
     .. deprecated:: 0.77.0
-        Use :func:`try_hydrate_tuple_rows` instead. Will be removed in SQLSpec 0.78.0.
+        Use :func:`try_hydrate_tuple_rows` instead. Will be removed in SQLSpec 0.80.0.
 
     Returns ``None`` when direct hydration is not applicable or structural preconditions fail
     so the caller falls back to :func:`to_schema`.
@@ -430,7 +429,7 @@ def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema
     """Directly hydrate one tuple row into a flat ``msgspec.Struct`` instance.
 
     .. deprecated:: 0.77.0
-        Use :func:`try_hydrate_tuple_row` instead. Will be removed in SQLSpec 0.78.0.
+        Use :func:`try_hydrate_tuple_row` instead. Will be removed in SQLSpec 0.80.0.
 
     Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not applicable or fails validation.
     """
@@ -447,13 +446,8 @@ def _warn_deprecated_msgspec_hydrator(deprecated_name: str, alternative: str) ->
     from sqlspec.utils.deprecation import warn_deprecation
 
     warn_deprecation(
-        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.80.0", alternative=alternative
     )
-
-
-def _get_schema_converter(schema_type: Any) -> "Callable[[Any, Any], Any] | None":
-    """Get the cached converter function for a schema type."""
-    return SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
 
 
 def _reset_schema_caches() -> None:

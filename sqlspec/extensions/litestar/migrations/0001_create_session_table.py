@@ -1,6 +1,6 @@
 """Create Litestar session table migration using store DDL definitions."""
 
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Final, NoReturn
 
 from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 __all__ = ("down", "up")
 
-logger = get_logger("sqlspec.migrations.litestar.session")
+logger: Final = get_logger("sqlspec.migrations.litestar.session")
 
 
 async def up(context: "MigrationContext | None" = None) -> "list[str]":

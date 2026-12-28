@@ -3,7 +3,7 @@
 import datetime as dt
 import logging
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, cast, overload
+from typing import TYPE_CHECKING, Any, Final, cast, overload
 
 from starlette.middleware import Middleware
 
@@ -53,12 +53,12 @@ if TYPE_CHECKING:
 
 __all__ = ("SQLSpecPlugin",)
 
-logger = get_logger("sqlspec.extensions.starlette")
+logger: Final = get_logger("sqlspec.extensions.starlette")
 
-DEFAULT_COMMIT_MODE: CommitMode = "autocommit"
-DEFAULT_CONNECTION_KEY = "db_connection"
-DEFAULT_POOL_KEY = "db_pool"
-DEFAULT_SESSION_KEY = "db_session"
+DEFAULT_COMMIT_MODE: Final[CommitMode] = "autocommit"
+DEFAULT_CONNECTION_KEY: Final = "db_connection"
+DEFAULT_POOL_KEY: Final = "db_pool"
+DEFAULT_SESSION_KEY: Final = "db_session"
 
 
 class SQLSpecPlugin:

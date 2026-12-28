@@ -61,7 +61,7 @@ _INVALID_CURSOR_VALUE_MESSAGE: Final[str] = "Invalid pagination cursor: value do
 _EXISTS_LIMIT_FILTER: Final[LimitOffsetFilter] = LimitOffsetFilter(limit=1, offset=0)
 _MISSING_SESSION_MESSAGE: Final[str] = "No session context or driver was provided."
 
-logger = get_logger("sqlspec.service")
+logger: Final = get_logger("sqlspec.service")
 
 
 @final
@@ -74,7 +74,7 @@ class _TransactionState:
         self.origin = _owner_identity(self.owner)
 
 
-_TRANSACTIONS: ContextVar[dict[object, _TransactionState] | None] = ContextVar(
+_TRANSACTIONS: Final[ContextVar[dict[object, _TransactionState] | None]] = ContextVar(
     "sqlspec_service_transactions", default=None
 )
 

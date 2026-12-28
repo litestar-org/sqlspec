@@ -3,7 +3,7 @@
 import contextlib
 import gzip
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pytest
 
@@ -452,7 +452,7 @@ def test_fsspec_operations_without_fsspec() -> None:
         pytest.skip("fsspec is installed")
 
     with pytest.raises(MissingDependencyError, match="fsspec"):
-        FSSpecBackend("file")  # type: ignore
+        FSSpecBackend("file")
 
 
 @pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
@@ -469,7 +469,7 @@ def test_arrow_operations_without_pyarrow(tmp_path: Path) -> None:
         store.read_arrow_sync("test.parquet")
 
     with pytest.raises(MissingDependencyError, match="pyarrow"):
-        store.write_arrow_sync("test.parquet", None)  # type: ignore
+        store.write_arrow_sync("test.parquet", cast("Any", None))
 
     with pytest.raises(MissingDependencyError, match="pyarrow"):
         list(store.stream_arrow_sync("*.parquet"))

@@ -139,7 +139,7 @@ _ASYNCPG_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "target_session_attrs",
 )
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
 AsyncpgTargetSessionAttrs = Literal["any", "primary", "standby", "read-write", "read-only", "prefer-standby"]

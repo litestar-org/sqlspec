@@ -7,7 +7,7 @@ The optional pgvector.psycopg module is cached at import time so registration
 does not pay importlib dispatch cost per connection.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.psycopg._typing import PsycopgProgrammingError as ProgrammingError
 from sqlspec.adapters.psycopg._typing import psycopg_errors as errors
@@ -21,12 +21,7 @@ if TYPE_CHECKING:
 __all__ = ("register_pgvector_async", "register_pgvector_sync")
 
 
-logger = get_logger(__name__)
-
-
-def _pgvector_psycopg_module() -> Any:
-    """Return the ``pgvector.psycopg`` module when installed, otherwise ``None``."""
-    return import_optional("pgvector.psycopg")
+logger: Final = get_logger(__name__)
 
 
 def register_pgvector_sync(connection: "Connection[Any]") -> None:
@@ -74,6 +69,11 @@ async def register_pgvector_async(connection: "AsyncConnection[Any]") -> None:
         logger.warning("Unexpected error during pgvector registration: %s", error)
     except Exception:
         logger.exception("Failed to register pgvector for psycopg async")
+
+
+def _pgvector_psycopg_module() -> Any:
+    """Return the ``pgvector.psycopg`` module when installed, otherwise ``None``."""
+    return import_optional("pgvector.psycopg")
 
 
 def _is_missing_vector_error(error: Exception) -> bool:

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = ("Pg8000ConnectionPool",)
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pg8000"
 _POOL_ONLY_KEYS: Final[frozenset[str]] = frozenset({
     "pool_recycle_seconds",

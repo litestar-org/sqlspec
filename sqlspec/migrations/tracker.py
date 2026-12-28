@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncMigrationTracker", "SyncMigrationTracker")
 
-logger = get_logger("sqlspec.migrations.tracker")
+logger: Final = get_logger("sqlspec.migrations.tracker")
 _console: "Console | None" = None
 _MILLISECONDS_PER_SECOND: Final[int] = 1000
 _POSTGRES_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.05

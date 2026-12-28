@@ -44,9 +44,9 @@ __all__ = (
     "UpdateTableClauseMixin",
 )
 
-ARG_PAIR_COUNT = 2
-SINGLE_VALUE_COUNT = 1
-_RETURNING_WORD_PART = r"[A-Za-z0-9_$]*[A-Za-z_$][A-Za-z0-9_$]*"
+ARG_PAIR_COUNT: Final = 2
+SINGLE_VALUE_COUNT: Final = 1
+_RETURNING_WORD_PART: Final = r"[A-Za-z0-9_$]*[A-Za-z_$][A-Za-z0-9_$]*"
 _RETURNING_WORD_RE: Final["re.Pattern[str]"] = re.compile(rf"{_RETURNING_WORD_PART}(?:\.{_RETURNING_WORD_PART}){{0,2}}")
 _SQL_VALUE_CARRIER_TYPES: Final[tuple[type[Any], ...]] = (
     exp.Expr,

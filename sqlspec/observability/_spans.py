@@ -1,7 +1,7 @@
 """Optional OpenTelemetry span helpers."""
 
 from importlib import import_module
-from typing import Any, final
+from typing import Any, Final, final
 
 from sqlspec.exceptions import MissingDependencyError
 from sqlspec.observability._common import redact_sql_literals, resolve_db_system, resolve_effective_db_system
@@ -18,7 +18,7 @@ except ImportError:
 __all__ = ("SpanManager", "resolve_db_system")
 
 
-logger = get_logger("sqlspec.observability.spans")
+logger: Final = get_logger("sqlspec.observability.spans")
 
 
 @final

@@ -127,7 +127,7 @@ _MAX_TCP_PORT: Final = 65535
 _MIN_BRACED_VALUE_LEN: Final = 2
 _FLIGHTSQL_HEADER_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _URI_HOST_FORBIDDEN_CHARS: Final[frozenset[str]] = frozenset({"/", "?", "#", "@", " ", "\t", "\r", "\n", "\x00"})
-COLUMN_CACHE_MAX_SIZE: int = 256
+COLUMN_CACHE_MAX_SIZE: Final[int] = 256
 RECONCILE_ADBC_DIALECTS: Final = frozenset({
     "bigquery",
     "db2",
@@ -161,7 +161,7 @@ _STRICT_COERCION_ALLOWED_TYPES: Final[tuple[type[Any], ...]] = (
     *_UUID_TYPES,
 )
 
-DIALECT_PATTERNS: "dict[str, tuple[str, ...]]" = {
+DIALECT_PATTERNS: Final["dict[str, tuple[str, ...]]"] = {
     "postgres": ("postgres", "postgresql"),
     "bigquery": ("bigquery",),
     "teradata": ("teradata", "vantage"),
@@ -175,7 +175,7 @@ DIALECT_PATTERNS: "dict[str, tuple[str, ...]]" = {
 }
 
 
-DIALECT_PARAMETER_STYLES: "dict[str, tuple[ParameterStyle, list[ParameterStyle]]]" = {
+DIALECT_PARAMETER_STYLES: Final["dict[str, tuple[ParameterStyle, list[ParameterStyle]]]"] = {
     "postgres": (ParameterStyle.NUMERIC, [ParameterStyle.NUMERIC]),
     "postgresql": (ParameterStyle.NUMERIC, [ParameterStyle.NUMERIC]),
     "bigquery": (ParameterStyle.NAMED_AT, [ParameterStyle.NAMED_AT]),
@@ -198,7 +198,7 @@ DIALECT_PARAMETER_STYLES: "dict[str, tuple[ParameterStyle, list[ParameterStyle]]
     "tsql": (ParameterStyle.QMARK, [ParameterStyle.QMARK, ParameterStyle.NAMED_COLON, ParameterStyle.NAMED_AT]),
 }
 
-_DRIVER_ALIASES: "dict[str, str]" = {
+_DRIVER_ALIASES: Final["dict[str, str]"] = {
     "sqlite": "adbc_driver_sqlite.dbapi.connect",
     "sqlite3": "adbc_driver_sqlite.dbapi.connect",
     "duckdb": "adbc_driver_duckdb.dbapi.connect",
@@ -220,7 +220,7 @@ _DRIVER_ALIASES: "dict[str, str]" = {
     "quack": "adbc_driver_quack.dbapi.connect",
 }
 
-_URI_PREFIX_DRIVER: "tuple[tuple[str, str], ...]" = (
+_URI_PREFIX_DRIVER: Final["tuple[tuple[str, str], ...]"] = (
     ("postgresql://", "adbc_driver_postgresql.dbapi.connect"),
     ("postgres://", "adbc_driver_postgresql.dbapi.connect"),
     ("sqlite://", "adbc_driver_sqlite.dbapi.connect"),
@@ -235,7 +235,7 @@ _URI_PREFIX_DRIVER: "tuple[tuple[str, str], ...]" = (
     ("quack+tls://", "adbc_driver_quack.dbapi.connect"),
 )
 
-_DRIVER_PATH_KEYWORDS_TO_DIALECT: "tuple[tuple[str, str], ...]" = (
+_DRIVER_PATH_KEYWORDS_TO_DIALECT: Final["tuple[tuple[str, str], ...]"] = (
     ("postgresql", "postgres"),
     ("sqlite", "sqlite"),
     ("duckdb", "duckdb"),
@@ -253,19 +253,19 @@ _DRIVER_PATH_KEYWORDS_TO_DIALECT: "tuple[tuple[str, str], ...]" = (
     ("grpc", "sqlite"),
 )
 
-_BIGQUERY_DB_KWARGS_OPTIONS: "tuple[tuple[str, str], ...]" = (
+_BIGQUERY_DB_KWARGS_OPTIONS: Final["tuple[tuple[str, str], ...]"] = (
     ("project_id", "adbc.bigquery.sql.project_id"),
     ("dataset_id", "adbc.bigquery.sql.dataset_id"),
     ("token", "adbc.bigquery.sql.auth.refresh_token"),
 )
-_SHARED_OBJECT_SUFFIXES: "tuple[str, ...]" = (".so", ".dylib", ".dll")
+_SHARED_OBJECT_SUFFIXES: Final["tuple[str, ...]"] = (".so", ".dylib", ".dll")
 _DRIVER_MANAGER_CONNECT: Final[str] = "adbc_driver_manager.dbapi.connect"
 _GIZMOSQL_NATIVE_CONNECT: Final[str] = "adbc_driver_gizmosql.dbapi.connect"
 _FLIGHTSQL_CONNECT: Final[str] = "adbc_driver_flightsql.dbapi.connect"
 _MSSQL_NATIVE_CONNECT: Final[str] = "adbc_driver_mssql.dbapi.connect"
 _QUACK_AUTH_KEY: Final[str] = "adbc.quack.token"
 _GIZMOSQL_AUTH_TYPE_KEY: Final[str] = "adbc.gizmosql.auth_type"
-_FLIGHTSQL_DB_KWARGS_FIELDS: "tuple[str, ...]" = ("username", "password")
+_FLIGHTSQL_DB_KWARGS_FIELDS: Final["tuple[str, ...]"] = ("username", "password")
 _FLIGHTSQL_TLS_SKIP_VERIFY_KEY: Final[str] = "adbc.flight.sql.client_option.tls_skip_verify"
 _FLIGHTSQL_AUTHORIZATION_HEADER_KEY: Final[str] = "adbc.flight.sql.authorization_header"
 _FLIGHTSQL_STRING_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
@@ -278,8 +278,8 @@ _FLIGHTSQL_STRING_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 )
 _FLIGHTSQL_WITH_COOKIE_MIDDLEWARE_KEY: Final[str] = "adbc.flight.sql.rpc.with_cookie_middleware"
 _FLIGHTSQL_RPC_CALL_HEADER_PREFIX: Final[str] = "adbc.flight.sql.rpc.call_header."
-_SQLSTATE_CLASS_CODE_LEN = 2
-_SQLSTATE_DESCRIPTIONS: dict[str, str] = {
+_SQLSTATE_CLASS_CODE_LEN: Final = 2
+_SQLSTATE_DESCRIPTIONS: Final[dict[str, str]] = {
     "23": "integrity constraint violation",
     "40": "transaction error",
     "42": "SQL syntax error",
@@ -2068,7 +2068,7 @@ _BASE_TYPE_COERCION_MAP: Final[dict[type, Any]] = {
     UUID: _identity,
     **build_uuid_coercions(native=True),
 }
-_DECIMAL_TO_STRING = build_decimal_converter(mode="string")
+_DECIMAL_TO_STRING: Final = build_decimal_converter(mode="string")
 _SQLITE_TYPE_COERCION_MAP: Final[dict[type, Any]] = {
     **_BASE_TYPE_COERCION_MAP,
     dt.time: time_iso_convert,
