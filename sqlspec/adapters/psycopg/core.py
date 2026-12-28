@@ -527,7 +527,7 @@ def execute_cache_hit(
         return None
     cursor: Any = None
     try:
-        if cached.parameter_casts and params:
+        if cached.has_json_cast and params:
             params = _coerce_parameters_with_casts(
                 params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
             )
@@ -594,7 +594,7 @@ async def execute_cache_hit_async(
     error: BaseException | None = None
     result: SQLResult | None = None
     try:
-        if cached.parameter_casts and params:
+        if cached.has_json_cast and params:
             params = _coerce_parameters_with_casts(
                 params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
             )
@@ -666,7 +666,7 @@ def execute_raw_select_hit(
         return None
     cursor: Any = None
     try:
-        if cached.parameter_casts and params:
+        if cached.has_json_cast and params:
             params = _coerce_parameters_with_casts(
                 params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
             )
@@ -722,7 +722,7 @@ async def execute_raw_select_hit_async(
     error: BaseException | None = None
     outcome: tuple[list[Any], list[str], RowFormat] | None = None
     try:
-        if cached.parameter_casts and params:
+        if cached.has_json_cast and params:
             params = _coerce_parameters_with_casts(
                 params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
             )
@@ -783,7 +783,7 @@ def execute_many_cache_hit(
     param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
     if not param_list:
         return None
-    if cached.parameter_casts:
+    if cached.has_json_cast:
         param_list = _coerce_many_parameters_with_casts(
             param_list, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
         )
@@ -836,7 +836,7 @@ async def execute_many_cache_hit_async(
     param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
     if not param_list:
         return None
-    if cached.parameter_casts:
+    if cached.has_json_cast:
         param_list = _coerce_many_parameters_with_casts(
             param_list, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
         )
@@ -1191,32 +1191,50 @@ def _coerce_parameters_with_casts(
     """Wrap JSON and JSONB cast-target container values in psycopg JSON adapters."""
     if not parameter_casts or not parameters:
         return parameters
-    if isinstance(parameters, (list, tuple)):
+    params_type = type(parameters)
+    if params_type is list or params_type is tuple or isinstance(parameters, (list, tuple)):
         coerced: list[Any] | None = None
-        for idx, value in enumerate(parameters, start=1):
-            cast_type = parameter_casts.get(idx)
-            if cast_type is None or cast_type not in _JSON_CAST_TYPES:
-                if coerced is not None:
-                    coerced.append(value)
+        param_len = len(parameters)
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1 or idx > param_len:
                 continue
-            if isinstance(value, (dict, list, tuple)):
-                wrapped = PsycopgJsonb(value) if cast_type in _JSONB_CAST_TYPES else PsycopgJson(value)
+            value = parameters[idx - 1]
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
                 if coerced is None:
-                    coerced = list(parameters[: idx - 1])
-                coerced.append(wrapped)
-            elif coerced is not None:
-                coerced.append(value)
+                    coerced = list(parameters)
+                coerced[idx - 1] = PsycopgJsonb(value) if cast_type in _JSONB_CAST_TYPES else PsycopgJson(value)
         if coerced is None:
             return parameters
-        return tuple(coerced) if isinstance(parameters, tuple) else coerced
-    if isinstance(parameters, dict) and named_parameters:
+        return tuple(coerced) if params_type is tuple or isinstance(parameters, tuple) else coerced
+    if (params_type is dict or isinstance(parameters, dict)) and named_parameters:
         coerced_dict: dict[str, Any] | None = None
-        for idx, name in enumerate(dict.fromkeys(named_parameters), start=1):
-            cast_type = parameter_casts.get(idx)
-            if cast_type is None or cast_type not in _JSON_CAST_TYPES or name not in parameters:
+        unique_names: tuple[str, ...] | None = None
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1:
+                continue
+            if unique_names is None:
+                unique_names = (
+                    named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters))
+                )
+            if idx > len(unique_names):
+                continue
+            name = unique_names[idx - 1]
+            if name not in parameters:
                 continue
             value = parameters[name]
-            if isinstance(value, (dict, list, tuple)):
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
                 if coerced_dict is None:
                     coerced_dict = dict(parameters)
                 coerced_dict[name] = PsycopgJsonb(value) if cast_type in _JSONB_CAST_TYPES else PsycopgJson(value)
@@ -1230,9 +1248,17 @@ def _coerce_many_parameters_with_casts(
     """Apply cast-aware JSON wrapping across a batch of parameter sets."""
     if not parameter_casts or not parameter_sets:
         return parameter_sets
+    json_casts = {idx: cast_type for idx, cast_type in parameter_casts.items() if cast_type in _JSON_CAST_TYPES}
+    if not json_casts:
+        return parameter_sets
+    unique_names: tuple[str, ...] | None = (
+        (named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters)))
+        if named_parameters
+        else None
+    )
     copied_rows: list[Any] | None = None
     for idx, row in enumerate(parameter_sets):
-        coerced_row = _coerce_parameters_with_casts(row, parameter_casts, named_parameters=named_parameters)
+        coerced_row = _coerce_parameters_with_casts(row, json_casts, named_parameters=unique_names)
         if coerced_row is not row:
             if copied_rows is None:
                 copied_rows = list(parameter_sets[:idx])

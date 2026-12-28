@@ -81,21 +81,20 @@ def route_tenant_plan(route_handler: Any) -> RouteTenantPlan:
     """
     if route_handler is None:
         return _NO_ROUTE_PLAN
-    weakrefable = True
     try:
         cached = _ROUTE_PLANS.get(route_handler)
     except TypeError:
-        weakrefable = False
-        cached = None
-    if cached is not None:
-        return cached
-    if not weakrefable:
         handler_id = id(route_handler)
         with _ROUTE_PLANS_FALLBACK_LOCK:
             entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
             if entry is not None and entry[0] is route_handler:
                 _ROUTE_PLANS_FALLBACK.move_to_end(handler_id)
                 return entry[1]
+        weakrefable = False
+    else:
+        if cached is not None:
+            return cached
+        weakrefable = True
     plan = RouteTenantPlan(
         bypass=scope_value(getattr(route_handler, "opt", None), "tenant_bypass") is True
         or is_tenant_bypass_route(route_handler),

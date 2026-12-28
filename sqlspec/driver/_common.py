@@ -2483,9 +2483,8 @@ class CommonDriverAttributesMixin:
             else:
                 sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
 
-        _check_declared_parameters(
-            sql_statement, declared_json_coercer=statement_config.parameter_config.declared_json_coercer
-        )
+        if sql_statement._declared_parameters:
+            _check_declared_parameters(sql_statement, statement_config.parameter_config.declared_json_coercer)
         return self._apply_filters(sql_statement, filters)
 
     def split_script_statements(
@@ -4974,7 +4973,7 @@ def _callable_cache_key(func: Any) -> Any:
     return (module, qualname, hash(func))
 
 
-_JSON_TYPE_NAMES: Final[frozenset[str]] = frozenset({"json", "jsonb"})
+_PLAIN_JSON_COERCE_TYPES: Final[frozenset[type]] = frozenset((dict, list, tuple, int, float, bool))
 
 
 def _validate_declared_row(
@@ -5009,23 +5008,22 @@ def _validate_declared_row(
         value = row[name]
         if value is None:
             continue
-        if not matches_param_type(declaration.type_str, value):
+        if not matches_param_type(declaration._normalized_type, value):
             msg = f"Parameter '{name}' expected type '{declaration.type_str}' but got {type(value).__name__}."
             raise SQLSpecError(msg)
         if declared_json_coercer is not None:
-            raw_type = declaration.type_str
-            norm = raw_type if raw_type in _JSON_TYPE_NAMES else raw_type.strip().lower()
-            if (
-                norm in _JSON_TYPE_NAMES
-                and type(value) is not str
-                and not isinstance(value, (str, TypedParameter))
-                and not is_registered_json_wrapper(value)
-            ):
-                coerced = declared_json_coercer(value, norm)
-                if coerced is not value:
-                    if copied is None:
-                        copied = dict(row)
-                    copied[name] = coerced
+            norm = declaration._json_type
+            if norm is not None:
+                value_type = type(value)
+                if value_type is not str and (
+                    value_type in _PLAIN_JSON_COERCE_TYPES
+                    or (not isinstance(value, (str, TypedParameter)) and not is_registered_json_wrapper(value))
+                ):
+                    coerced = declared_json_coercer(value, norm)
+                    if coerced is not value:
+                        if copied is None:
+                            copied = dict(row)
+                        copied[name] = coerced
     return copied
 
 
@@ -5048,7 +5046,7 @@ def _check_declared_parameters(
             copied_rows: list[Any] | None = None
             for idx, row in enumerate(rows):
                 if type(row) is dict or isinstance(row, Mapping):
-                    row_copy = _validate_declared_row(declared, row, declared_json_coercer=declared_json_coercer)
+                    row_copy = _validate_declared_row(declared, row, declared_json_coercer)
                     if row_copy is not None:
                         if copied_rows is None:
                             copied_rows = list(rows[:idx])
@@ -5061,9 +5059,7 @@ def _check_declared_parameters(
         return
     if sql_statement._positional_parameters:
         return
-    named_copy = _validate_declared_row(
-        declared, sql_statement._named_parameters, declared_json_coercer=declared_json_coercer
-    )
+    named_copy = _validate_declared_row(declared, sql_statement._named_parameters, declared_json_coercer)
     if named_copy is not None:
         sql_statement._named_parameters = named_copy
 

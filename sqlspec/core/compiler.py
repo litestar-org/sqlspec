@@ -8,6 +8,7 @@ Components:
 
 import logging
 import re
+import sys
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, final
@@ -253,6 +254,8 @@ _DIALECT_CACHE_LOCK: Final = _Lock()
 _DIALECT_CACHE_LIMIT: Final[int] = 128
 _POSITIONAL_NON_INDEXED_STYLES: Final[frozenset[str]] = frozenset({"qmark", "pyformat_positional"})
 _BASE_CACHE_KEY_LEN: Final[int] = 3
+_GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
+_IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 
 logger: "logging.Logger" = get_logger("sqlspec.core.compiler")
 suppress_erroneous_sqlglot_log_messages()
@@ -784,7 +787,11 @@ class SQLProcessor:
             None if expression is None else (sql, param_fingerprint, is_many, hash(expression))
         )
 
-        with self._cache_lock:
+        if _IS_FREE_THREADED:
+            hit_result, cache_key = self._lookup_compiled_locked(sql, param_fingerprint, is_many, cache_key)
+            if hit_result is not None:
+                return hit_result, True, param_fingerprint
+        else:
             last = self._last_mru
             if cache_key is None:
                 if last is not None:
@@ -805,7 +812,10 @@ class SQLProcessor:
             if cached_result is not None:
                 self._cache_hits += 1
                 if len(self._cache) >= self._max_cache_size:
-                    self._cache.move_to_end(cache_key)
+                    try:
+                        self._cache.move_to_end(cache_key)
+                    except KeyError:
+                        return cached_result, True, param_fingerprint
                 self._last_mru = (cache_key, cached_result)
                 return cached_result, True, param_fingerprint
             self._cache_misses += 1
@@ -913,19 +923,9 @@ class SQLProcessor:
         dialect_str = dialect if dialect is not None else self._dialect_str
         if self._parse_cache_max_size > 0:
             parse_cache_key = SQLProcessor._make_parse_cache_key(sql, dialect_str)
-            cached_expr: exp.Expr | None = None
-            cache_hit = False
-            with self._cache_lock:
-                parse_cache_entry = self._parse_cache.get(parse_cache_key)
-                if parse_cache_entry is not None:
-                    cache_hit = True
-                    self._parse_cache_hits += 1
-                    if len(self._parse_cache) >= self._parse_cache_max_size:
-                        self._parse_cache.move_to_end(parse_cache_key)
-                    cached_expr = parse_cache_entry[0]
-                else:
-                    self._parse_cache_misses += 1
-            if cache_hit:
+            parse_cache_entry = self._lookup_parse_cache(parse_cache_key)
+            if parse_cache_entry is not None:
+                cached_expr = parse_cache_entry[0]
                 return cached_expr.copy() if cached_expr is not None else None
             expression, operation_type, operation_profile, _ = self._parse_expression_uncached(
                 sql, dialect_str, None, collect_casts=False
@@ -946,6 +946,61 @@ class SQLProcessor:
             self._parse_cache_hits = 0
             self._parse_cache_misses = 0
         self._parameter_processor.clear_cache()
+
+    def _lookup_compiled_locked(
+        self, sql: str, param_fingerprint: Any, is_many: bool, cache_key: tuple[Any, ...] | None
+    ) -> "tuple[CompiledSQL | None, tuple[Any, ...]]":
+        with self._cache_lock:
+            last = self._last_mru
+            if cache_key is None:
+                if last is not None:
+                    last_key = last[0]
+                    if (
+                        len(last_key) == _BASE_CACHE_KEY_LEN
+                        and last_key[0] == sql
+                        and last_key[1] == param_fingerprint
+                        and last_key[2] == is_many
+                    ):
+                        self._cache_hits += 1
+                        return last[1], last_key
+                cache_key = (sql, param_fingerprint, is_many)
+            elif last is not None and last[0] == cache_key:
+                self._cache_hits += 1
+                return last[1], cache_key
+            cached_result = self._cache.get(cache_key)
+            if cached_result is not None:
+                self._cache_hits += 1
+                if len(self._cache) >= self._max_cache_size:
+                    self._cache.move_to_end(cache_key)
+                self._last_mru = (cache_key, cached_result)
+                return cached_result, cache_key
+            self._cache_misses += 1
+        return None, cache_key
+
+    def _lookup_parse_cache(
+        self, parse_cache_key: Any
+    ) -> "tuple[exp.Expr | None, OperationType, OperationProfile] | None":
+        if _IS_FREE_THREADED:
+            with self._cache_lock:
+                entry = self._parse_cache.get(parse_cache_key)
+                if entry is not None:
+                    self._parse_cache_hits += 1
+                    if len(self._parse_cache) >= self._parse_cache_max_size:
+                        self._parse_cache.move_to_end(parse_cache_key)
+                    return entry
+                self._parse_cache_misses += 1
+            return None
+        entry = self._parse_cache.get(parse_cache_key)
+        if entry is not None:
+            self._parse_cache_hits += 1
+            if len(self._parse_cache) >= self._parse_cache_max_size:
+                try:
+                    self._parse_cache.move_to_end(parse_cache_key)
+                except KeyError:
+                    return entry
+            return entry
+        self._parse_cache_misses += 1
+        return None
 
     def _store_compiled_cache(
         self, cache_key: tuple[Any, ...], result: CompiledSQL, cached_expression: "exp.Expr | None"
@@ -1203,17 +1258,13 @@ class SQLProcessor:
         parse_cache_entry = None
         if cache_parse and self._parse_cache_max_size > 0 and expression_override is None:
             parse_cache_key = SQLProcessor._make_parse_cache_key(sqlglot_sql, dialect_str)
-            with self._cache_lock:
-                parse_cache_entry = self._parse_cache.get(parse_cache_key)
-                if parse_cache_entry is not None:
-                    self._parse_cache_hits += 1
-                    if len(self._parse_cache) >= self._parse_cache_max_size:
-                        self._parse_cache.move_to_end(parse_cache_key)
-                else:
-                    self._parse_cache_misses += 1
+            parse_cache_entry = self._lookup_parse_cache(parse_cache_key)
         if parse_cache_entry is None:
             if parse_cache_key is None:
-                with self._cache_lock:
+                if _IS_FREE_THREADED:
+                    with self._cache_lock:
+                        self._parse_cache_misses += 1
+                else:
                     self._parse_cache_misses += 1
             expression, operation_type, operation_profile, parameter_casts = self._parse_expression_uncached(
                 sqlglot_sql, dialect_str, expression_override, collect_casts=collect_casts

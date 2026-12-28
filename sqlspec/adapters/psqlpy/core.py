@@ -118,6 +118,7 @@ _UUID_CASTS: Final[frozenset[str]] = frozenset({"UUID"})
 _DECIMAL_NORMALIZER = build_nested_decimal_normalizer(mode="float")
 PSQLPY_STATUS_REGEX: "re.Pattern[str]" = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
 _DML_COUNT_CTE_ALIAS: Final = "_sqlspec_affected"
+_encoded_json_emitted: bool = False
 _DML_COUNT_COLUMN: Final = "_sqlspec_rows_affected"
 _DML_COUNT_QUERY_CACHE_SIZE: Final = 1024
 _CAST_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pgvector", "paradedb", "pg_textsearch"})
@@ -502,35 +503,56 @@ def prepare_parameters_with_casts(
     parameters: Any, parameter_casts: "Mapping[int, str]", statement_config: "StatementConfig"
 ) -> Any:
     """Prepare parameters with cast-aware type coercion."""
-    if isinstance(parameters, (list, tuple)):
-        serializer = statement_config.parameter_config.json_serializer or to_json
-        type_map = statement_config.parameter_config.type_coercion_map
+    params_type = type(parameters)
+    if params_type is list or params_type is tuple or isinstance(parameters, (list, tuple)):
+        if not parameters:
+            return parameters
+        param_config = statement_config.parameter_config
+        type_map = param_config.type_coercion_map
         fallbacks = type_coercion_fallbacks(type_map) if type_map else ()
         dispatcher = type_coercion_dispatcher(fallbacks) if fallbacks else None
+        unwrap_markers = _encoded_json_emitted
         coerced: list[Any] | None = None
-
-        for idx, param in enumerate(parameters, start=1):
-            cast_type = parameter_casts.get(idx, "")
-            prepared_value = param
-            if type_map and dispatcher is not None:
-                exact_converter = type_map.get(type(prepared_value))
+        if not parameter_casts:
+            if not type_map or dispatcher is None:
+                return unwrap_encoded_json_parameters(parameters) if unwrap_markers else parameters
+            for idx, param in enumerate(parameters):
+                exact_converter = type_map.get(type(param))
                 if exact_converter is not None:
-                    prepared_value = exact_converter(prepared_value)
+                    prepared_value = exact_converter(param)
                 else:
-                    fallback_converter = dispatcher.get(prepared_value)
-                    if fallback_converter is not None:
-                        prepared_value = fallback_converter(prepared_value)
-            if cast_type:
-                prepared_value = _coerce_parameter_for_cast(prepared_value, cast_type, serializer)
-            elif type(prepared_value) is _EncodedJsonStr:
-                prepared_value = str(prepared_value)
-            if prepared_value is not param and coerced is None:
-                coerced = list(parameters[: idx - 1])
-            if coerced is not None:
-                coerced.append(prepared_value)
+                    fallback_converter = dispatcher.get(param)
+                    prepared_value = fallback_converter(param) if fallback_converter is not None else param
+                if unwrap_markers and type(prepared_value) is _EncodedJsonStr:
+                    prepared_value = str(prepared_value)
+                if prepared_value is not param and coerced is None:
+                    coerced = list(parameters[:idx])
+                if coerced is not None:
+                    coerced.append(prepared_value)
+        else:
+            serializer = param_config.json_serializer or to_json
+            for idx, param in enumerate(parameters, start=1):
+                cast_type = parameter_casts.get(idx, "")
+                prepared_value = param
+                if type_map and dispatcher is not None:
+                    exact_converter = type_map.get(type(prepared_value))
+                    if exact_converter is not None:
+                        prepared_value = exact_converter(prepared_value)
+                    else:
+                        fallback_converter = dispatcher.get(prepared_value)
+                        if fallback_converter is not None:
+                            prepared_value = fallback_converter(prepared_value)
+                if cast_type:
+                    prepared_value = _coerce_parameter_for_cast(prepared_value, cast_type, serializer)
+                elif unwrap_markers and type(prepared_value) is _EncodedJsonStr:
+                    prepared_value = str(prepared_value)
+                if prepared_value is not param and coerced is None:
+                    coerced = list(parameters[: idx - 1])
+                if coerced is not None:
+                    coerced.append(prepared_value)
 
         if coerced is not None:
-            return tuple(coerced) if isinstance(parameters, tuple) else coerced
+            return tuple(coerced) if params_type is tuple or isinstance(parameters, tuple) else coerced
         return parameters
     return parameters
 
@@ -629,19 +651,36 @@ def format_table_identifier(identifier: str) -> str:
 
 def unwrap_encoded_json_parameters(parameters: Any, *, is_many: bool = False) -> Any:
     """Convert internal pre-encoded JSON scalar wrappers back into plain ``str`` values."""
-    if not isinstance(parameters, (list, tuple)):
+    if not _encoded_json_emitted:
+        return parameters
+    params_type = type(parameters)
+    if params_type is not list and params_type is not tuple and not isinstance(parameters, (list, tuple)):
         return parameters
     if is_many:
         coerced_sets: list[Any] | None = None
         for idx, param_set in enumerate(parameters):
-            unwrapped_set = unwrap_encoded_json_parameters(param_set)
-            if unwrapped_set is not param_set and coerced_sets is None:
-                coerced_sets = list(parameters[:idx])
+            row_type = type(param_set)
+            if row_type is list or row_type is tuple or isinstance(param_set, (list, tuple)):
+                coerced_row: list[Any] | None = None
+                for col_idx, item in enumerate(param_set):
+                    if type(item) is _EncodedJsonStr:
+                        if coerced_row is None:
+                            coerced_row = list(param_set[:col_idx])
+                        coerced_row.append(str(item))
+                    elif coerced_row is not None:
+                        coerced_row.append(item)
+                if coerced_row is not None:
+                    if coerced_sets is None:
+                        coerced_sets = list(parameters[:idx])
+                    coerced_sets.append(
+                        tuple(coerced_row) if row_type is tuple or isinstance(param_set, tuple) else coerced_row
+                    )
+                    continue
             if coerced_sets is not None:
-                coerced_sets.append(unwrapped_set)
+                coerced_sets.append(param_set)
         if coerced_sets is None:
             return parameters
-        return tuple(coerced_sets) if isinstance(parameters, tuple) else coerced_sets
+        return tuple(coerced_sets) if params_type is tuple or isinstance(parameters, tuple) else coerced_sets
     coerced: list[Any] | None = None
     for idx, item in enumerate(parameters):
         if type(item) is _EncodedJsonStr:
@@ -652,7 +691,7 @@ def unwrap_encoded_json_parameters(parameters: Any, *, is_many: bool = False) ->
             coerced.append(item)
     if coerced is None:
         return parameters
-    return tuple(coerced) if isinstance(parameters, tuple) else coerced
+    return tuple(coerced) if params_type is tuple or isinstance(parameters, tuple) else coerced
 
 
 def format_execute_many_parameters(parameters: Any, *, coerce_numeric: bool) -> "list[list[Any]]":
@@ -906,7 +945,7 @@ async def execute_many_cache_hit(
                 for param_set in param_list
             ]
             if cached.parameter_casts
-            else unwrap_encoded_json_parameters(param_list, is_many=True)
+            else param_list
         )
         if cached.operation_type != "SELECT":
             prepared_sets = coerce_numeric_for_write(prepared_sets)
@@ -1043,6 +1082,9 @@ class _PsqlpyDeclaredJsonCoercer:
         except Exception as error:
             msg = "Failed to serialize JSON parameter for psqlpy."
             raise with_cause(SQLSpecError(msg), error) from error
+        global _encoded_json_emitted
+        if not _encoded_json_emitted:
+            _encoded_json_emitted = True
         return _EncodedJsonStr(serialized)
 
     def __eq__(self, other: object) -> bool:

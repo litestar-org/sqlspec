@@ -585,10 +585,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 declared_parameters=statement.declared_parameters,
                 kwargs=kwargs,
             )
-            if sql_statement.declared_parameters:
-                _check_declared_parameters(
-                    sql_statement, declared_json_coercer=config.parameter_config.declared_json_coercer
-                )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
             sql_statement = _build_sql_from_statement_seed(
@@ -599,10 +597,8 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 declared_parameters=base_statement.declared_parameters,
                 kwargs=kwargs,
             )
-            if sql_statement.declared_parameters:
-                _check_declared_parameters(
-                    sql_statement, declared_json_coercer=config.parameter_config.declared_json_coercer
-                )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
 
         return self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 

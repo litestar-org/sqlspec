@@ -1921,3 +1921,33 @@ def test_processed_state_reset_preserves_shared_cached_parameter_casts_and_valid
     assert shared_errors == ["parse warning"]
     assert error_state.parameter_casts is compiler_module._EMPTY_PARAMETER_CASTS
     assert error_state.validation_errors is compiler_module._EMPTY_VALIDATION_ERRORS
+
+
+def test_sql_processor_locked_and_unlocked_cache_paths(
+    basic_statement_config: "StatementConfig", monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Locked and unlocked SQLProcessor lookup helpers preserve MRU/LRU hit and miss semantics."""
+    processor = SQLProcessor(basic_statement_config, max_cache_size=2, parse_cache_size=2)
+    compiled_a = processor.compile("SELECT 1", ())
+    compiled_b = processor.compile("SELECT 2", ())
+    fp = processor._parameter_fingerprint((), False)
+
+    hit_b, key_b = processor._lookup_compiled_locked("SELECT 2", fp, False, None)
+    assert hit_b is not None
+    assert hit_b.compiled_sql == compiled_b.compiled_sql
+    assert key_b == ("SELECT 2", fp, False)
+
+    hit_a, key_a = processor._lookup_compiled_locked("SELECT 1", fp, False, None)
+    assert hit_a is not None
+    assert hit_a.compiled_sql == compiled_a.compiled_sql
+    assert key_a == ("SELECT 1", fp, False)
+
+    miss, _ = processor._lookup_compiled_locked("SELECT 3", fp, False, None)
+    assert miss is None
+
+    parse_key = SQLProcessor._make_parse_cache_key("SELECT 1", processor._dialect_str)
+    if (compiler_module.__file__ or "").endswith(".py"):
+        monkeypatch.setattr(compiler_module, "_IS_FREE_THREADED", True)
+        assert processor.compile("SELECT 1", ()).compiled_sql == compiled_a.compiled_sql
+        assert processor._lookup_parse_cache(parse_key) is not None
+        assert processor.get_parsed_expression("SELECT 1") is not None

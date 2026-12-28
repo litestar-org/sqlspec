@@ -37,11 +37,15 @@ ParamTypeMatcher: TypeAlias = type | tuple[type, ...] | Callable[[object], bool]
 _WrapperEntry: TypeAlias = tuple[type[Any], Callable[[Any], Any] | None]
 
 _JSON_VALUE_TYPES: Final[tuple[type, ...]] = (dict, list, tuple, str, int, float, bool)
+_JSON_VALUE_TYPES_SET: Final[frozenset[type]] = frozenset(_JSON_VALUE_TYPES)
+_FAST_BUILTIN_TYPES: Final[frozenset[type]] = frozenset((str, int, float, bool, bytes, dict, list, tuple))
 _JSON_TYPE_NAMES: Final[frozenset[str]] = frozenset({"json", "jsonb"})
 _REGISTRY_LOCK: Final = _Lock()
 _WRAPPER_REGISTRY: dict[str, tuple[_WrapperEntry, ...]] = {}
 _JSON_WRAPPER_TYPES: tuple[_WrapperEntry, ...] = ()
 _JSON_WRAPPER_CLASSES: tuple[type[Any], ...] = ()
+_has_builtin_wrapper: bool = False
+_has_wrapper_type_collision: bool = False
 
 
 @final
@@ -49,13 +53,16 @@ _JSON_WRAPPER_CLASSES: tuple[type[Any], ...] = ()
 class ParameterDeclaration:
     """A single parameter declared in a SQL file header."""
 
-    __slots__ = ("description", "name", "required", "type_str")
+    __slots__ = ("_json_type", "_normalized_type", "description", "name", "required", "type_str")
 
     def __init__(self, name: str, type_str: str, description: "str | None" = None, *, required: bool = True) -> None:
         self.name = name
         self.type_str = type_str
         self.description = description
         self.required = required
+        normalized = type_str if type_str in _TYPE_REGISTRY else _normalize_type_key(type_str)
+        self._normalized_type = normalized
+        self._json_type: str | None = normalized if normalized in _JSON_TYPE_NAMES else None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ParameterDeclaration):
@@ -88,9 +95,16 @@ def register_param_type(name: str, py_type: ParamTypeMatcher) -> None:
         name: The declared type string as written in ``-- param:`` (case-insensitive).
         py_type: The Python type, tuple of types, or predicate used for validation.
     """
+    global _has_wrapper_type_collision
     key = _normalize_type_key(name)
     with _REGISTRY_LOCK:
         _TYPE_REGISTRY[key] = py_type
+        if not _has_wrapper_type_collision and isinstance(py_type, type):
+            for entries in _WRAPPER_REGISTRY.values():
+                for wrapper_type, _ in entries:
+                    if wrapper_type is py_type:
+                        _has_wrapper_type_collision = True
+                        break
 
 
 def register_param_wrapper(
@@ -104,7 +118,12 @@ def register_param_wrapper(
         unwrap: Optional callable returning the wrapped payload, or ``None`` for
             opaque wrappers accepted directly without inner validation.
     """
-    global _JSON_WRAPPER_CLASSES, _JSON_WRAPPER_TYPES, _WRAPPER_REGISTRY
+    global \
+        _JSON_WRAPPER_CLASSES, \
+        _JSON_WRAPPER_TYPES, \
+        _WRAPPER_REGISTRY, \
+        _has_builtin_wrapper, \
+        _has_wrapper_type_collision
     names = (type_names,) if isinstance(type_names, str) else type_names
     normalized_names = tuple(_normalize_type_key(name) for name in names)
     with _REGISTRY_LOCK:
@@ -115,6 +134,14 @@ def register_param_wrapper(
             filtered.append((wrapper_type, unwrap))
             updated[key] = tuple(filtered)
         _WRAPPER_REGISTRY = updated
+        if wrapper_type in _FAST_BUILTIN_TYPES:
+            _has_builtin_wrapper = True
+            _has_wrapper_type_collision = True
+        elif not _has_wrapper_type_collision:
+            for matcher in _TYPE_REGISTRY.values():
+                if matcher is wrapper_type:
+                    _has_wrapper_type_collision = True
+                    break
         json_entries_map: dict[type[Any], Callable[[Any], Any] | None] = {}
         for json_key in _JSON_TYPE_NAMES:
             json_entries_map.update(updated.get(json_key, ()))
@@ -128,6 +155,8 @@ def is_registered_json_wrapper(value: object) -> bool:
     Also recognizes loaded ``psycopg.types.json`` wrapper instances without
     importing ``psycopg`` when it is not already present in ``sys.modules``.
     """
+    if type(value) in _JSON_VALUE_TYPES_SET and not _has_builtin_wrapper:
+        return False
     wrapper_classes = _JSON_WRAPPER_CLASSES
     if wrapper_classes and isinstance(value, wrapper_classes):
         return True
@@ -166,27 +195,41 @@ def matches_param_type(type_str: str, value: object) -> bool:
     ``TypedParameter`` wrappers and registered driver wrappers are unwrapped
     before matching unless registered as opaque.
     """
+    resolved = _TYPE_REGISTRY.get(type_str)
+    if resolved is None:
+        key = _normalize_type_key(type_str)
+        resolved = _TYPE_REGISTRY.get(key)
+        if resolved is None:
+            return True
+    else:
+        key = type_str
+    if type(value) is resolved and not _has_wrapper_type_collision:
+        return True
     if type(value) is TypedParameter:
         value = value.value
         if value is None:
             return True
-    key = type_str if type_str in _TYPE_REGISTRY else _normalize_type_key(type_str)
-    wrappers = _WRAPPER_REGISTRY.get(key)
-    if wrappers is not None:
-        for wrapper_type, unwrap in wrappers:
-            if isinstance(value, wrapper_type):
-                if unwrap is None:
-                    return True
-                inner = unwrap(value)
-                if inner is None:
-                    return True
-                return matches_param_type(key, inner)
-    resolved = _TYPE_REGISTRY.get(key)
-    if resolved is None:
-        return True
-    if isinstance(resolved, type):
-        return isinstance(value, resolved)
-    if isinstance(resolved, tuple):
+        if type(value) is resolved and not _has_wrapper_type_collision:
+            return True
+    value_type = type(value)
+    if value_type in _FAST_BUILTIN_TYPES and not _has_builtin_wrapper:
+        if resolved is _is_json_value:
+            return _is_json_value(value)
+        if isinstance(resolved, (type, tuple)):
+            return isinstance(value, resolved)
+        return resolved(value)
+    if _WRAPPER_REGISTRY:
+        wrappers = _WRAPPER_REGISTRY.get(key)
+        if wrappers is not None:
+            for wrapper_type, unwrap in wrappers:
+                if isinstance(value, wrapper_type):
+                    if unwrap is None:
+                        return True
+                    inner = unwrap(value)
+                    if inner is None:
+                        return True
+                    return matches_param_type(key, inner)
+    if isinstance(resolved, (type, tuple)):
         return isinstance(value, resolved)
     return resolved(value)
 

@@ -515,7 +515,8 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                 prepared = prepare_parameters_with_casts(parameters, parameter_casts, statement_config)
         else:
             prepared = super().prepare_driver_parameters(parameters, statement_config, is_many, prepared_statement)
-            prepared = unwrap_encoded_json_parameters(prepared, is_many=is_many)
+            if prepared_statement is not None and prepared_statement._declared_parameters:
+                prepared = unwrap_encoded_json_parameters(prepared, is_many=is_many)
 
         if getattr(prepared_statement, "operation_type", None) != "SELECT":
             prepared = coerce_numeric_for_write(prepared)

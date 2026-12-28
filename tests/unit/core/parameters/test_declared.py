@@ -12,6 +12,7 @@ from sqlspec.core.parameters._declared import (
     _TYPE_REGISTRY,
     ParameterDeclaration,
     ParamTypeMatcher,
+    is_registered_json_wrapper,
     matches_param_type,
     register_param_type,
     resolve_param_type,
@@ -378,3 +379,27 @@ async def test_execute_many_validates_and_coerces_declared_json_parameters(is_as
 
     assert row_dict["arg"] == [1, 2]
     assert len(coerced_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("type_str", "expected_norm", "expected_json"),
+    [
+        ("int", "int", None),
+        ("INT", "int", None),
+        ("  list[ int ] ", "list[int]", None),
+        ("json", "json", "json"),
+        ("  JSONB  ", "jsonb", "jsonb"),
+    ],
+)
+def test_declaration_precomputes_normalized_and_json_type(
+    type_str: str, expected_norm: str, expected_json: str | None
+) -> None:
+    decl = ParameterDeclaration("p", type_str)
+    assert decl._normalized_type == expected_norm  # pyright: ignore[reportPrivateUsage]
+    assert decl._json_type == expected_json  # pyright: ignore[reportPrivateUsage]
+    assert decl.type_str == type_str
+
+
+@pytest.mark.parametrize("value", [{}, [], (), "text", 1, 1.5, True, False])
+def test_is_registered_json_wrapper_rejects_plain_builtins(value: object) -> None:
+    assert is_registered_json_wrapper(value) is False

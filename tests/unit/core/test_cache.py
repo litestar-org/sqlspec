@@ -2111,3 +2111,31 @@ class _CountingLock:
 
     def __exit__(self, *args: Any) -> None:
         self._inner.__exit__(*args)
+
+
+@pytest.mark.parametrize(
+    ("parameter_casts", "expected"),
+    [
+        ({}, False),
+        ({1: "INT"}, False),
+        ({1: "TEXT", 2: "UUID"}, False),
+        ({1: "JSON"}, True),
+        ({1: "INT", 2: "JSONB"}, True),
+        ({1: "TYPE.JSON"}, True),
+        ({1: "TYPE.JSONB"}, True),
+    ],
+)
+def test_cached_query_has_json_cast(parameter_casts: dict[int, str], expected: bool) -> None:
+    sql = "SELECT $1"
+    entry = cache_module.CachedQuery(
+        compiled_sql=sql,
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts=parameter_casts,
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+        param_count=len(parameter_casts),
+        processed_state=ProcessedState(compiled_sql=sql, execution_parameters=[], operation_type="SELECT"),
+    )
+    assert entry.has_json_cast is expected

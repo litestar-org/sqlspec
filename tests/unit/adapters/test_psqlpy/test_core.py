@@ -24,6 +24,7 @@ from sqlspec.adapters.psqlpy.core import (
 )
 from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
 from sqlspec.core import SQL
+from sqlspec.core.parameters._declared import ParameterDeclaration
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import CachedQuery
 from sqlspec.exceptions import (
@@ -509,7 +510,7 @@ def test_psqlpy_unwraps_encoded_json_scalar_when_cast_detection_disabled(is_many
         statement_config=stmt_config,
         driver_features={"enable_cast_detection": False},
     )
-    stmt = SQL("SELECT $1", statement_config=stmt_config)
+    stmt = SQL("SELECT $1", statement_config=stmt_config, declared_parameters=(ParameterDeclaration("arg", "jsonb"),))
     payload: Any = [[coerced]] if is_many else [coerced]
     prepared = driver.prepare_driver_parameters(payload, stmt_config, is_many=is_many, prepared_statement=stmt)
     bound = prepared[0][0] if is_many else prepared[0]

@@ -93,6 +93,7 @@ _POSITIONAL_NUMBERED_STYLES: Final[frozenset[str]] = frozenset((
     ParameterStyle.POSITIONAL_COLON.value,
 ))
 _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, bytes, type(None))
+_JSON_CAST_NAMES: Final[frozenset[str]] = frozenset(("JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"))
 _GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
 _IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 _V = TypeVar("_V")
@@ -1240,6 +1241,7 @@ class CachedQuery:
     input_named_parameters: "Final[tuple[str, ...]]"
     applied_wrap_types: Final[bool]
     parameter_casts: "Final[dict[int, str]]"
+    has_json_cast: Final[bool]
     operation_type: "Final[OperationType]"
     operation_profile: "Final[OperationProfile]"
     param_count: Final[int]
@@ -1253,6 +1255,7 @@ class CachedQuery:
         "_sql_hash",
         "applied_wrap_types",
         "compiled_sql",
+        "has_json_cast",
         "input_named_parameters",
         "needs_style_remap",
         "operation_profile",
@@ -1285,6 +1288,13 @@ class CachedQuery:
         self.input_named_parameters = input_named_parameters
         self.applied_wrap_types = applied_wrap_types
         self.parameter_casts = parameter_casts
+        found_json_cast = False
+        if parameter_casts:
+            for cast_name in parameter_casts.values():
+                if cast_name in _JSON_CAST_NAMES:
+                    found_json_cast = True
+                    break
+        self.has_json_cast = found_json_cast
         self.operation_type = operation_type
         self.operation_profile = operation_profile
         self.param_count = param_count

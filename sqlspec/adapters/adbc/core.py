@@ -22,7 +22,7 @@ from sqlglot.errors import ParseError
 
 from sqlspec.adapters.adbc._typing import AdbcNativeError, AdbcStatusCode
 from sqlspec.adapters.adbc.type_converter import ADBCOutputConverter, get_adbc_type_converter
-from sqlspec.core.parameters._processor import type_coercion_dispatcher
+from sqlspec.core.parameters._processor import type_coercion_dispatcher, type_coercion_fallbacks
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._transformers import build_null_pruning_transform
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, TypedParameter
@@ -1004,15 +1004,43 @@ def prepare_postgres_parameters(
 ) -> Any:
     """Prepare Postgres parameters with cast-aware coercion."""
     postgres_compatible = normalize_postgres_empty_parameters(dialect, parameters)
-    converter = get_adbc_type_converter(dialect, json_serializer=json_serializer)
-    if isinstance(postgres_compatible, (list, tuple)):
-        seq = [
-            converter.convert_sequence(item, json_serializer=json_serializer)
-            if isinstance(item, (list, tuple)) and parameter_casts.get(idx, "").upper() not in _JSON_CAST_TYPES
-            else item
-            for idx, item in enumerate(postgres_compatible, start=1)
-        ]
-        postgres_compatible = tuple(seq) if isinstance(postgres_compatible, tuple) else seq
+    compat_type = type(postgres_compatible)
+    if compat_type is list or compat_type is tuple or isinstance(postgres_compatible, (list, tuple)):
+        converter: ADBCOutputConverter | None = None
+        coerced: list[Any] | None = None
+        if parameter_casts:
+            for idx, item in enumerate(postgres_compatible, start=1):
+                item_type = type(item)
+                if item_type is list or item_type is tuple or isinstance(item, (list, tuple)):
+                    cast_type = parameter_casts.get(idx)
+                    if cast_type is None or (
+                        cast_type not in _JSON_CAST_TYPES and cast_type.upper() not in _JSON_CAST_TYPES
+                    ):
+                        if converter is None:
+                            converter = get_adbc_type_converter(dialect, json_serializer=json_serializer)
+                        converted = converter.convert_sequence(item, json_serializer=json_serializer)
+                        if coerced is None:
+                            coerced = list(postgres_compatible[: idx - 1])
+                        coerced.append(converted)
+                        continue
+                if coerced is not None:
+                    coerced.append(item)
+        else:
+            for idx, item in enumerate(postgres_compatible):
+                item_type = type(item)
+                if item_type is list or item_type is tuple or isinstance(item, (list, tuple)):
+                    if converter is None:
+                        converter = get_adbc_type_converter(dialect, json_serializer=json_serializer)
+                    converted = converter.convert_sequence(item, json_serializer=json_serializer)
+                    if coerced is None:
+                        coerced = list(postgres_compatible[:idx])
+                    coerced.append(converted)
+                elif coerced is not None:
+                    coerced.append(item)
+        if coerced is not None:
+            postgres_compatible = (
+                tuple(coerced) if compat_type is tuple or isinstance(postgres_compatible, tuple) else coerced
+            )
     if not parameter_casts:
         return postgres_compatible
     return prepare_parameters_with_casts(
@@ -1731,11 +1759,9 @@ def prepare_parameters_with_casts(
     json_encoder = statement_config.parameter_config.json_serializer or json_serializer
 
     if isinstance(parameters, (list, tuple)):
-        converter = get_adbc_type_converter(dialect)
         type_map = statement_config.parameter_config.type_coercion_map
-        dispatcher = type_coercion_dispatcher(tuple(type_map.items())) if type_map else None
         return _prepare_parameter_sequence_with_casts(
-            parameters, parameter_casts, type_map, dispatcher, converter, json_encoder
+            parameters, parameter_casts, type_map, None, None, json_encoder, dialect=dialect
         )
     return parameters
 
@@ -1759,7 +1785,8 @@ def prepare_batch_with_casts(
     json_encoder = statement_config.parameter_config.json_serializer or json_serializer
     converter = get_adbc_type_converter(dialect)
     type_map = statement_config.parameter_config.type_coercion_map
-    dispatcher = type_coercion_dispatcher(tuple(type_map.items())) if type_map else None
+    fallbacks = type_coercion_fallbacks(type_map) if type_map else ()
+    dispatcher = type_coercion_dispatcher(fallbacks) if fallbacks else None
     return [
         _prepare_parameter_sequence_with_casts(row, parameter_casts, type_map, dispatcher, converter, json_encoder)
         if isinstance(row, (list, tuple))
@@ -2510,30 +2537,49 @@ def _prepare_parameter_sequence_with_casts(
     parameter_casts: "dict[int, str]",
     type_map: "dict[type, Callable[[Any], Any]]",
     dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None",
-    converter: ADBCOutputConverter,
+    converter: "ADBCOutputConverter | None",
     json_encoder: "Callable[[Any], str]",
+    *,
+    dialect: str = "",
 ) -> "list[Any] | tuple[Any, ...]":
     result: list[Any] = []
+    dispatcher_resolved = dispatcher is not None or not type_map
     for idx, param in enumerate(parameters, start=1):
-        if type(param) is TypedParameter:
+        param_type = type(param)
+        if param_type is TypedParameter:
             param = param.value
-        cast_type = parameter_casts.get(idx, "").upper()
-        if cast_type in _JSON_CAST_TYPES:
-            if isinstance(param, (dict, list, tuple)):
+            param_type = type(param)
+        raw_cast = parameter_casts.get(idx)
+        if raw_cast is not None and (raw_cast in _JSON_CAST_TYPES or raw_cast.upper() in _JSON_CAST_TYPES):
+            if (
+                param_type is dict
+                or param_type is list
+                or param_type is tuple
+                or isinstance(param, (dict, list, tuple))
+            ):
                 result.append(json_encoder(param))
             else:
                 result.append(param)
-        elif isinstance(param, dict):
+        elif param_type is dict or isinstance(param, dict):
+            if converter is None:
+                converter = get_adbc_type_converter(dialect)
             result.append(converter.convert_dict(param, json_serializer=json_encoder))
         else:
             coercer: Callable[[Any], Any] | None = None
-            if type_map and dispatcher is not None:
-                coercer = type_map.get(type(param))
+            if type_map:
+                coercer = type_map.get(param_type)
                 if coercer is None:
-                    coercer = dispatcher.get(param)
+                    if not dispatcher_resolved:
+                        fallbacks = type_coercion_fallbacks(type_map)
+                        dispatcher = type_coercion_dispatcher(fallbacks) if fallbacks else None
+                        dispatcher_resolved = True
+                    if dispatcher is not None:
+                        coercer = dispatcher.get(param)
             if coercer is not None and coercer is not _identity and coercer is not _convert_array_for_postgres_adbc:
                 param = coercer(param)
-            elif isinstance(param, (list, tuple)):
+            elif param_type is list or param_type is tuple or isinstance(param, (list, tuple)):
+                if converter is None:
+                    converter = get_adbc_type_converter(dialect)
                 param = converter.convert_sequence(param, json_serializer=json_encoder)
             result.append(param)
     return tuple(result) if isinstance(parameters, tuple) else result
