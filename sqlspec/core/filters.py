@@ -20,6 +20,7 @@ Features:
 """
 
 import datetime as dt
+import hashlib
 import re
 from abc import abstractmethod
 from collections import abc
@@ -40,7 +41,6 @@ from sqlspec.core.query_modifiers import (
 )
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
 from sqlspec.utils.type_guards import has_field_name
-from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
     from sqlglot.expressions import Condition
@@ -80,7 +80,8 @@ __all__ = (
 )
 
 LIKE_ESCAPE_CHAR: Final[str] = "/"
-_MAX_QUALIFIED_PARTS = 4
+_MAX_QUALIFIED_PARTS: Final[int] = 4
+_CURSOR_KEY_PAIR_LENGTH: Final[int] = 2
 _CURSOR_KEY_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 T = TypeVar("T")
@@ -162,15 +163,24 @@ class StatementFilter:
 
         resolved_names: list[str] = []
         for name in proposed_names:
-            if name in existing_params:
-                unique_suffix = uuid4().hex[:8]
-                resolved_name = f"{name}_{unique_suffix}"
-            else:
-                resolved_name = name
+            resolved_name = name
+            suffix = 0
+            while resolved_name in existing_params:
+                suffix += 1
+                resolved_name = f"{name}_{suffix}"
             resolved_names.append(resolved_name)
             existing_params.add(resolved_name)
 
         return resolved_names
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        """Return a hashable key for the SQL this filter produces, ignoring its bound values.
+
+        Returns:
+            Key shared by every filter that renders the same SQL, or None when the SQL cannot
+            be reused.
+        """
+        return None
 
     def _get_column_expression(self, field_name: "str | exp.Expression") -> exp.Expr:
         """Parse field name into a qualified column if dotted, else bare column.
@@ -193,7 +203,8 @@ class StatementFilter:
             str: Sanitized parameter name
         """
         if isinstance(name, exp.Expression):
-            return f"expr_{str(hash(name)).replace('-', '')[:8]}"
+            digest = hashlib.blake2b(name.sql(copy=False).encode("utf-8"), digest_size=4).hexdigest()
+            return f"expr_{digest}"
         return sanitize_parameter_name(name)
 
     def _reconstruction_args(self) -> "tuple[Any, ...]":
@@ -297,6 +308,11 @@ class _DatetimeBoundFilter(StatementFilter):
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
         return (self._cache_key_name, self.field_name, self._upper_value, self._lower_value)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        if type(self._field_name) is not str:
+            return None
+        return (self._cache_key_name, self._field_name, bool(self._upper_value), bool(self._lower_value))
 
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._field_name, self._upper_value, self._lower_value)
@@ -425,6 +441,11 @@ class InAnyFilter(StatementFilter, Generic[T]):
         """Return cache key for this filter configuration."""
         values_tuple = tuple(self.values) if self.values is not None else None
         return (self._cache_key_name, self.field_name, values_tuple)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        if type(self._field_name) is not str:
+            return None
+        return (self._cache_key_name, self._field_name, None if self._values is None else len(self._values))
 
     def _build_collection_condition(self, col_expr: exp.Expr, placeholders: "list[exp.Expr]") -> exp.Expr:
         condition_type = self._condition_type
@@ -579,6 +600,9 @@ class LimitOffsetFilter(PaginationFilter):
         """Return cache key for this filter configuration."""
         return ("LimitOffsetFilter", self.limit, self.offset)
 
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        return ("LimitOffsetFilter",)
+
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._limit, self._offset)
 
@@ -668,8 +692,6 @@ class CursorKey:
     def _identity(self) -> tuple[str, str, str | None, str]:
         return self._field_name, self._sort_order, self._nulls, self._result_name
 
-
-_CURSOR_KEY_PAIR_LENGTH = 2
 
 CursorKeys: TypeAlias = str | abc.Sequence[CursorKey | str | tuple[str, Literal["asc", "desc"]]]
 
@@ -831,8 +853,15 @@ class CursorFilter(PaginationFilter):
             A query with cursor values bound as named parameters.
         """
         current = statement._filter_expression()
+        has_window = isinstance(current, exp.Select) and any(
+            isinstance(node, exp.Window) for select_expr in current.expressions for node in select_expr.walk()
+        )
         wrap = not isinstance(current, exp.Select) or bool(
-            current.args.get("group") or current.args.get("having") or current.args.get("distinct")
+            current.args.get("group")
+            or current.args.get("having")
+            or current.args.get("distinct")
+            or current.args.get("qualify")
+            or has_window
         )
         target = (
             current if isinstance(current, exp.Select) and not wrap else wrap_as_subquery(current, alias="cursor_page")
@@ -938,6 +967,10 @@ class CursorFilter(PaginationFilter):
             })
         return [], parameters
 
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        null_flags = None if self._values is None else tuple(value is None for value in self._values)
+        return ("CursorFilter", self._keys, self._backward, null_flags)
+
     def _row_values(self, row: abc.Mapping[str, Any]) -> list[Any]:
         values = []
         for key in self._keys:
@@ -1018,6 +1051,11 @@ class OrderByFilter(StatementFilter):
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
         return ("OrderByFilter", self.field_name, self.sort_order, self._nulls)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        if type(self._field_name) is not str:
+            return None
+        return ("OrderByFilter", self._field_name, self._sort_order, self._nulls)
 
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._field_name, self._sort_order, self._nulls)
@@ -1108,6 +1146,8 @@ class _TextSearchFilter(StatementFilter):
             return f"{sanitized_field}_{self._param_suffix}"
         if isinstance(self.field_name, exp.Expression):
             return f"{self._sanitize_param_name(self.field_name)}_{self._param_suffix}"
+        if isinstance(self.field_name, set) and not self.field_name:
+            return None
         return self._set_param_name
 
     def extract_parameters(self) -> "tuple[list[Any], dict[str, Any]]":
@@ -1129,7 +1169,10 @@ class _TextSearchFilter(StatementFilter):
         if isinstance(self.field_name, (str, exp.Expression)):
             condition: Condition = self._build_search_condition(self.field_name, param_name)
         elif isinstance(self.field_name, set) and self.field_name:
-            field_conditions = [self._build_search_condition(field, param_name) for field in self.field_name]
+            ordered_fields = sorted(
+                self.field_name, key=lambda item: item.sql(copy=False) if isinstance(item, exp.Expression) else item
+            )
+            field_conditions = [self._build_search_condition(field, param_name) for field in ordered_fields]
             condition = field_conditions[0]
             for cond in field_conditions[1:]:
                 if self._combine_operator == "and":
@@ -1159,6 +1202,18 @@ class _TextSearchFilter(StatementFilter):
         else:
             field_names = self.field_name
         return (self._cache_key_name, field_names, self.value, self.ignore_case, self.escape_wildcards)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        field_name = self._field_name
+        if isinstance(field_name, set):
+            if any(type(item) is not str for item in field_name):
+                return None
+            names: Any = tuple(sorted(cast("set[str]", field_name)))
+        elif type(field_name) is str:
+            names = field_name
+        else:
+            return None
+        return (self._cache_key_name, names, bool(self._value), self._ignore_case, self._escape_wildcards)
 
     def _build_search_condition(self, field_name: "str | exp.Expression", param_name: str) -> "Condition":
         like_op = exp.ILike if self.ignore_case else exp.Like
@@ -1231,6 +1286,9 @@ class NullFilter(StatementFilter):
         """Return cache key for this filter configuration."""
         return ("NullFilter", self.field_name)
 
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        return ("NullFilter", self._field_name) if type(self._field_name) is str else None
+
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._field_name,)
 
@@ -1261,6 +1319,9 @@ class NotNullFilter(StatementFilter):
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
         return ("NotNullFilter", self.field_name)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        return ("NotNullFilter", self._field_name) if type(self._field_name) is str else None
 
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._field_name,)
@@ -1310,6 +1371,9 @@ class BooleanFilter(StatementFilter):
     def get_cache_key(self) -> "tuple[Any, ...]":
         """Return cache key for this filter configuration."""
         return ("BooleanFilter", self.field_name, self.value)
+
+    def _shape_key(self) -> "tuple[Any, ...] | None":
+        return ("BooleanFilter", self._field_name) if type(self._field_name) is str else None
 
     def _reconstruction_args(self) -> "tuple[Any, ...]":
         return (self._field_name, self._value)
@@ -1378,6 +1442,26 @@ def canonicalize_filters(filters: "abc.Sequence[StatementFilter]") -> "tuple[Sta
     return tuple(sorted(unique_filters.values(), key=_filter_sort_key))
 
 
+def filter_shapes(filters: "abc.Sequence[StatementFilter]") -> "tuple[Any, ...] | None":
+    """Return the combined SQL shape of built-in filters, or None when any filter is custom.
+
+    Args:
+        filters: Ordered statement filters.
+
+    Returns:
+        Hashable shape that is equal for filters rendering the same SQL.
+    """
+    shapes: list[Any] = []
+    for filter_obj in filters:
+        if type(filter_obj) not in _SHAPED_FILTER_TYPES:
+            return None
+        shape = filter_obj._shape_key()
+        if shape is None:
+            return None
+        shapes.append(shape)
+    return tuple(shapes)
+
+
 def _fold_or(a: exp.Expr | bool, b: exp.Expr | bool) -> exp.Expr | bool:
     if a is True or b is True:
         return True
@@ -1440,3 +1524,22 @@ def _rebuild_cursor_filter(
     encrypted: bool,
 ) -> CursorFilter:
     return CursorFilter(keys, limit, cursor, secret, ttl=ttl, encrypted=encrypted)
+
+
+_SHAPED_FILTER_TYPES: Final[frozenset[type]] = frozenset({
+    AnyCollectionFilter,
+    BeforeAfterFilter,
+    BooleanFilter,
+    ChoicesFilter,
+    CursorFilter,
+    InCollectionFilter,
+    LimitOffsetFilter,
+    NotAnyCollectionFilter,
+    NotInCollectionFilter,
+    NotInSearchFilter,
+    NotNullFilter,
+    NullFilter,
+    OnBeforeAfterFilter,
+    OrderByFilter,
+    SearchFilter,
+})

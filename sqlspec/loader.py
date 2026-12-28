@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, final
 from urllib.parse import unquote, urlparse
 
 from mypy_extensions import i64, mypyc_attr
-from sqlglot import exp
+from sqlglot import exp, parse_one
 
 from sqlspec.core.cache import get_cache, get_cache_config
 from sqlspec.core.parameters._declared import ParameterDeclaration
@@ -727,7 +727,16 @@ class SQLFileLoader:
         except Exception as exc:
             raise with_cause(SQLFileParseError(name=name, path="<statement>", original_error=exc), exc) from exc
         if slot_parameters:
-            return SQL(sql, slot_parameters, dialect=sqlglot_dialect, declared_parameters=parsed_statement.parameters)
+            result = SQL(sql, slot_parameters, dialect=sqlglot_dialect, declared_parameters=parsed_statement.parameters)
+            if sql._get_shared_expression() is not None:
+                try:
+                    parsed_expr = parse_one(statement_text, read=sqlglot_dialect)
+                except Exception:
+                    parsed_expr = None
+                if parsed_expr is not None:
+                    result._raw_expression = parsed_expr
+                    result._raw_expression_is_shared = True
+            return result
         if not slots:
             self._compiled_statements[safe_name] = sql
         return sql

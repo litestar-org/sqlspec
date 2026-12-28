@@ -21,6 +21,8 @@ from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, 
 
 __all__ = (
     "test_all_twelve_sync_adapter_pools_inherit_base_with_zero_cross_adapter_imports",
+    "test_async_bounded_pool_checkout_evicts_when_health_check_raises",
+    "test_async_bounded_pool_release_and_discard_preserve_semaphore_during_close",
     "test_sync_bounded_pool_acquire_recovers_when_health_check_raises",
     "test_sync_bounded_pool_close_drains_active_and_rejects_new_acquires",
     "test_sync_bounded_pool_concurrent_checkout_and_exhaustion_timeout",
@@ -34,6 +36,7 @@ __all__ = (
     "test_sync_bounded_pool_supports_weakrefs",
     "test_sync_bounded_pool_validation_rejects_invalid_bounds",
     "test_sync_pool_import_defers_asyncio",
+    "test_sync_task_pool_acquire_retries_when_close_advances_generation",
     "test_sync_task_pool_concurrency_timeout_recycle_drop_and_close",
     "test_sync_task_pool_nested_discard_releases_depth_and_permit",
 )
@@ -702,3 +705,152 @@ def test_sync_pool_import_defers_asyncio() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_sync_task_pool_acquire_retries_when_close_advances_generation() -> None:
+    """SyncTaskConnectionPool.acquire re-acquires from the new limiter when close advances _generation."""
+    pool = _DirectTaskPool(max_size=1, acquire_timeout=1.0, use_permit_limiter=True)
+    pool.acquire()
+    acquired_from_waiter: list[_DummyConnection] = []
+    errors: list[BaseException] = []
+    waiter_started = threading.Event()
+    old_limiter = pool._limiter
+    assert old_limiter is not None
+
+    class _SignalingLimiter:
+        def __init__(self, inner: threading.BoundedSemaphore) -> None:
+            self._inner = inner
+
+        def acquire(self, timeout: float = -1) -> bool:
+            waiter_started.set()
+            return self._inner.acquire(timeout=timeout)
+
+        def release(self) -> None:
+            self._inner.release()
+
+    pool._limiter = _SignalingLimiter(old_limiter)  # type: ignore[assignment]
+
+    def _waiter() -> None:
+        try:
+            acquired_from_waiter.append(pool.acquire())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_waiter)
+    thread.start()
+    assert waiter_started.wait(timeout=2.0)
+    time.sleep(0.02)
+    pool.close()
+    assert pool._limiter is not None
+    old_limiter.release()
+    thread.join(timeout=2.0)
+
+    assert errors == []
+    assert len(acquired_from_waiter) == 1
+    waiter_holder = pool._holder_for_connection(acquired_from_waiter[0])
+    assert waiter_holder is not None
+    assert waiter_holder.has_permit is True
+    assert waiter_holder.permit_limiter is pool._limiter
+    assert waiter_holder.generation == pool._generation
+    pool.release(acquired_from_waiter[0])
+    pool.close()
+
+
+@pytest.mark.parametrize("method", ["release", "discard"])
+async def test_async_bounded_pool_release_and_discard_preserve_semaphore_during_close(method: str) -> None:
+    """AsyncBoundedConnectionPool.release and discard wake blocked waiters even when close runs concurrently."""
+    from sqlspec.driver._pool import AsyncBoundedConnectionPool
+
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    class _AsyncConn:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+
+        async def rollback(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _SlowCloseAsyncPool(AsyncBoundedConnectionPool):
+        def __init__(self) -> None:
+            super().__init__({"database": "unit"}, adapter_name="unit_async", max_size=1, acquire_timeout=1.0)
+            self.counter = 0
+
+        async def new_connection(self) -> _AsyncConn:
+            self.counter += 1
+            return _AsyncConn(self.counter)
+
+        async def _close_connection(self, connection: _AsyncConn, *, suppress_errors: bool = True) -> None:
+            close_started.set()
+            await allow_close.wait()
+            await super()._close_connection(connection, suppress_errors=suppress_errors)
+
+    pool = _SlowCloseAsyncPool()
+    conn = await pool.acquire()
+    waiter = asyncio.create_task(pool.acquire())
+    await asyncio.sleep(0.01)
+    await pool.close()
+    finisher = asyncio.create_task(getattr(pool, method)(conn))
+    await close_started.wait()
+    assert pool._semaphore_instance is not None
+    assert pool._in_flight_releases == 1
+    allow_close.set()
+    await finisher
+    with pytest.raises(DatabaseConnectionError, match="closed"):
+        await asyncio.wait_for(waiter, timeout=0.5)
+    assert pool._semaphore_instance is None
+    assert pool._in_flight_releases == 0
+
+
+async def test_async_bounded_pool_checkout_evicts_when_health_check_raises() -> None:
+    """AsyncBoundedConnectionPool._checkout evicts dead idle connections when _is_connection_alive raises."""
+    from sqlspec.driver._pool import AsyncBoundedConnectionPool
+
+    class _AsyncConn:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+            self.ping_error: Exception | None = None
+
+        async def rollback(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _HealthCheckAsyncPool(AsyncBoundedConnectionPool):
+        def __init__(self) -> None:
+            super().__init__(
+                {"database": "unit"},
+                adapter_name="unit_async",
+                max_size=1,
+                health_check_interval=0.0,
+                recycle_seconds=0,
+            )
+            self.counter = 0
+
+        async def new_connection(self) -> _AsyncConn:
+            self.counter += 1
+            return _AsyncConn(self.counter)
+
+        async def _is_connection_alive(self, connection: _AsyncConn) -> bool:
+            if connection.ping_error is not None:
+                raise connection.ping_error
+            return True
+
+    pool = _HealthCheckAsyncPool()
+    first = await pool.acquire()
+    first.ping_error = OSError("socket dropped")
+    await pool.release(first)
+    await asyncio.sleep(0.01)
+
+    replacement = await pool.acquire()
+    assert replacement is not first
+    assert first.closed is True
+    assert replacement.idx == 2
+    await pool.release(replacement)
+    await pool.close()

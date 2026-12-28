@@ -1,6 +1,6 @@
 """Immutable builder utilities for multi-statement execution stacks."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, final
 
@@ -39,8 +39,11 @@ class StackOperation:
         self.arguments: Final[tuple[Any, ...]] = arguments if arguments is not None else ()
         self.keyword_arguments: Final[Mapping[str, Any] | None] = keyword_arguments
 
-    def __reduce__(self) -> "tuple[type[StackOperation], tuple[str, Any, tuple[Any, ...], Mapping[str, Any] | None]]":
-        return (StackOperation, (self.method, self.statement, self.arguments, self.keyword_arguments))
+    def __reduce__(
+        self,
+    ) -> "tuple[Callable[[str, Any, tuple[Any, ...], dict[str, Any] | None], StackOperation], tuple[str, Any, tuple[Any, ...], dict[str, Any] | None]]":
+        serialized_kwargs = dict(self.keyword_arguments) if self.keyword_arguments is not None else None
+        return (_restore_stack_operation, (self.method, self.statement, self.arguments, serialized_kwargs))
 
 
 @final
@@ -164,6 +167,14 @@ def _validate_execute_many_payload(parameter_sets: Any) -> None:
     if not parameter_sets:
         msg = "execute_many payload cannot be empty"
         raise ValueError(msg)
+
+
+def _restore_stack_operation(
+    method: str, statement: Any, arguments: "tuple[Any, ...]", keyword_arguments: "dict[str, Any] | None"
+) -> StackOperation:
+    """Reconstruct a StackOperation with a frozen MappingProxyType for keyword arguments."""
+    restored_kwargs = MappingProxyType(keyword_arguments) if keyword_arguments is not None else None
+    return StackOperation(method, statement, arguments, restored_kwargs)
 
 
 def _freeze_kwargs(kwargs: "dict[str, Any]", statement_config: "StatementConfig | None") -> "Mapping[str, Any] | None":

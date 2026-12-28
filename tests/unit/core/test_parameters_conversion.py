@@ -690,3 +690,23 @@ def test_missing_named_parameters_can_fallback_when_disabled(converter: Paramete
     assert isinstance(converted_params, (list, tuple))
     assert len(converted_params) == 2
     assert next(iter(converted_params)) == "token"
+
+
+@pytest.mark.parametrize(
+    ("target_style", "expected_sql", "expected_params"),
+    [
+        (ParameterStyle.NAMED_COLON, "SELECT :param_0, :param_0, :param_1", {"param_0": 10, "param_1": 20}),
+        (ParameterStyle.QMARK, "SELECT ?, ?, ?", (10, 10, 20)),
+        (ParameterStyle.NUMERIC, "SELECT $1, $1, $2", (10, 20)),
+        (ParameterStyle.POSITIONAL_COLON, "SELECT :1, :2, :3", (10, 10, 20)),
+        (ParameterStyle.STATIC, "SELECT 10, 10, 20", None),
+    ],
+)
+def test_positional_colon_converts_by_written_index(
+    converter: ParameterConverter, target_style: ParameterStyle, expected_sql: str, expected_params: Any
+) -> None:
+    """POSITIONAL_COLON binds input placeholders by written index and expands to sequential slots on Oracle output."""
+    sql = "SELECT :1, :1, :2"
+    converted_sql, converted_params = converter.convert_placeholder_style(sql, (10, 20), target_style)
+    assert converted_sql == expected_sql
+    assert converted_params == expected_params

@@ -28,7 +28,7 @@ def normalize_parameter_key(key: Any) -> "tuple[str, int | str]":
     """
     if isinstance(key, str):
         stripped_numeric = key.lstrip("$")
-        if stripped_numeric.isdigit():
+        if stripped_numeric.isascii() and stripped_numeric.isdigit():
             return ("index", int(stripped_numeric) - 1)
         return ("named", key)
     if isinstance(key, int):
@@ -81,13 +81,18 @@ def collect_null_parameter_ordinals(parameters: Any, profile: "ParameterProfile"
         return null_positions
 
     if param_type is dict or isinstance(parameters, Mapping):
-        name_lookup: dict[str, int] = {}
+        name_lookup: dict[str, list[int]] = {}
         for parameter in profile.parameters:
             if parameter.name:
-                name_lookup[parameter.name] = parameter.ordinal
+                name_lookup.setdefault(parameter.name, []).append(parameter.ordinal)
                 stripped_name = parameter.name.lstrip("@")
-                name_lookup.setdefault(stripped_name, parameter.ordinal)
-                name_lookup.setdefault(f"@{stripped_name}", parameter.ordinal)
+                if stripped_name != parameter.name:
+                    name_lookup.setdefault(stripped_name, []).append(parameter.ordinal)
+                at_name = f"@{stripped_name}"
+                if at_name != parameter.name:
+                    name_lookup.setdefault(at_name, []).append(parameter.ordinal)
+            if parameter.placeholder_text and parameter.placeholder_text != parameter.name:
+                name_lookup.setdefault(parameter.placeholder_text, []).append(parameter.ordinal)
 
         for key, value in parameters.items():
             if value is not None:
@@ -97,9 +102,9 @@ def collect_null_parameter_ordinals(parameters: Any, profile: "ParameterProfile"
                 null_positions.add(normalized_key)
                 continue
             if key_kind == "named":
-                ordinal = name_lookup.get(str(normalized_key))
-                if ordinal is not None:
-                    null_positions.add(ordinal)
+                ordinals = name_lookup.get(str(normalized_key))
+                if ordinals is not None:
+                    null_positions.update(ordinals)
         return null_positions
 
     if _is_sequence_like(parameters):
@@ -207,7 +212,7 @@ def _expected_identifiers(parameter_profile: "ParameterProfile") -> "set[tuple[s
         elif style in {ParameterStyle.NUMERIC, ParameterStyle.POSITIONAL_COLON}:
             if has_mixed_positional_styles:
                 identifiers.add(("index", parameter.ordinal))
-            elif name and name.isdigit():
+            elif name and name.isascii() and name.isdigit():
                 identifiers.add(("index", int(name) - 1))
             else:
                 identifiers.add(("index", parameter.ordinal))
@@ -295,7 +300,7 @@ def _normalize_indexes(expected: "set[tuple[str, int | str]]", actual: "set[tupl
         if not isinstance(name, str) or not name.startswith("param_"):
             return False
         suffix = name[6:]
-        if not suffix.isdigit():
+        if not suffix.isascii() or not suffix.isdigit():
             return False
         normalized_expected.add(int(suffix))
 

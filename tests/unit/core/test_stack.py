@@ -131,3 +131,29 @@ def test_push_execute_arrow_records_kwargs() -> None:
     assert operation.keyword_arguments is not None
     assert operation.keyword_arguments["return_format"] == "batch"
     assert operation.keyword_arguments["native_only"] is True
+
+
+@pytest.mark.parametrize("mode", ["deepcopy", "pickle"])
+def test_statement_stack_pickle_and_deepcopy_with_kwargs(mode: str) -> None:
+    """StatementStack and StackOperation round-trip through pickle and deepcopy with frozen kwargs."""
+    import copy
+    import pickle
+    from types import MappingProxyType
+
+    stack = (
+        StatementStack()
+        .push_execute("SELECT :id", {"id": 1}, statement_config=StatementConfig(), timeout=5)
+        .push_execute_arrow("SELECT 1", return_format="batch")
+    )
+    clone = copy.deepcopy(stack) if mode == "deepcopy" else pickle.loads(pickle.dumps(stack))
+
+    assert len(clone) == 2
+    op0 = clone.operations[0]
+    assert op0.method == "execute"
+    assert op0.arguments == ({"id": 1},)
+    assert isinstance(op0.keyword_arguments, MappingProxyType)
+    assert op0.keyword_arguments["timeout"] == 5
+    assert isinstance(op0.keyword_arguments["statement_config"], StatementConfig)
+    op1 = clone.operations[1]
+    assert isinstance(op1.keyword_arguments, MappingProxyType)
+    assert op1.keyword_arguments["return_format"] == "batch"

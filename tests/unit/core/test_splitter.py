@@ -932,3 +932,116 @@ def test_splitter_unboxed_prefix_and_terminator_parity(
     regex_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in regex_tokens]
     legacy_sig = [(tok.type, tok.value, tok.line, tok.column, tok.position) for tok in legacy_tokens]
     assert native_sig == regex_sig == legacy_sig
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script", "expected"),
+    [
+        (
+            "bigquery",
+            "SELECT '''don't ; fake''', \"\"\"a;b\"\"\", '''x \\''' ; y'''; SELECT 2;",
+            ["SELECT '''don't ; fake''', \"\"\"a;b\"\"\", '''x \\''' ; y''';", "SELECT 2;"],
+        ),
+        ("spanner", "SELECT '''a;b''' FROM t; SELECT 2;", ["SELECT '''a;b''' FROM t;", "SELECT 2;"]),
+        (
+            "oracle",
+            "DECLARE x INT; BEGIN NULL; END; SELECT 1 FROM dual;",
+            ["DECLARE x INT; BEGIN NULL; END;", "SELECT 1 FROM dual;"],
+        ),
+        (
+            "generic",
+            "DECLARE x INT; BEGIN SELECT 1; END; SELECT 2;",
+            ["DECLARE x INT; BEGIN SELECT 1; END;", "SELECT 2;"],
+        ),
+        (
+            "oracle",
+            "BEGIN CASE x WHEN 1 THEN NULL; END CASE; END; SELECT 2 FROM dual;",
+            ["BEGIN CASE x WHEN 1 THEN NULL; END CASE; END;", "SELECT 2 FROM dual;"],
+        ),
+        (
+            "mysql",
+            "CREATE PROCEDURE p() BEGIN DECLARE x INT; SELECT x; END; SELECT 2;",
+            ["CREATE PROCEDURE p() BEGIN DECLARE x INT; SELECT x; END;", "SELECT 2;"],
+        ),
+        ("db2", "BEGIN DECLARE x INT; SELECT x; END; SELECT 2;", ["BEGIN DECLARE x INT; SELECT x; END;", "SELECT 2;"]),
+        (
+            "tsql",
+            "BEGIN SELECT CASE WHEN 1=1 THEN 'a' ELSE 'b' END; SELECT 2; END; SELECT 3;",
+            ["BEGIN SELECT CASE WHEN 1=1 THEN 'a' ELSE 'b' END; SELECT 2; END;", "SELECT 3;"],
+        ),
+        (
+            "mysql",
+            "BEGIN IF x=1 THEN SELECT 1; END IF; SELECT 2; END; SELECT 3;",
+            ["BEGIN IF x=1 THEN SELECT 1; END IF; SELECT 2; END;", "SELECT 3;"],
+        ),
+        (
+            "bigquery",
+            "BEGIN LOOP SELECT 1; END LOOP; WHILE x DO SELECT 2; END WHILE; END; SELECT 3;",
+            ["BEGIN LOOP SELECT 1; END LOOP; WHILE x DO SELECT 2; END WHILE; END;", "SELECT 3;"],
+        ),
+        (
+            "databricks",
+            "BEGIN REPEAT SELECT 1; END REPEAT; FOR i IN 1..2 DO SELECT 2; END FOR; END; SELECT 3;",
+            ["BEGIN REPEAT SELECT 1; END REPEAT; FOR i IN 1..2 DO SELECT 2; END FOR; END;", "SELECT 3;"],
+        ),
+        (
+            "db2",
+            "BEGIN IF x=1 THEN SELECT 1; END IF; CASE y WHEN 1 THEN SELECT 2; END CASE; END; SELECT 3;",
+            ["BEGIN IF x=1 THEN SELECT 1; END IF; CASE y WHEN 1 THEN SELECT 2; END CASE; END;", "SELECT 3;"],
+        ),
+        ("tsql", "SELECT * FROM go;\nSELECT 2;", ["SELECT * FROM go;", "SELECT 2;"]),
+        ("tsql", "SELECT 1\nGO 5\nSELECT 2;", ["SELECT 1", "SELECT 2;"]),
+        ("tsql", "SELECT 1\n/* leading */ GO 3 -- trailing\nSELECT 2;", ["SELECT 1\n/* leading */", "SELECT 2;"]),
+        (
+            "oracle",
+            "SELECT 10\n  / 2 FROM dual;\nSELECT 2 FROM dual;",
+            ["SELECT 10\n  / 2 FROM dual;", "SELECT 2 FROM dual;"],
+        ),
+        (
+            "oracle",
+            "BEGIN NULL; END;\n/* lead */ / -- tail\nSELECT 2 FROM dual;",
+            ["BEGIN NULL; END;\n/* lead */ /", "-- tail\nSELECT 2 FROM dual;"],
+        ),
+    ],
+    ids=[
+        "bigquery-triple-quotes",
+        "spanner-triple-quotes",
+        "oracle-declare-begin",
+        "generic-declare-begin",
+        "oracle-end-case",
+        "mysql-declare-in-begin",
+        "db2-declare-in-begin",
+        "tsql-case-in-begin",
+        "mysql-end-if",
+        "bigquery-end-loop-while",
+        "databricks-end-repeat-for",
+        "db2-end-if-case",
+        "tsql-from-go-not-split",
+        "tsql-go-count",
+        "tsql-go-comments",
+        "oracle-division-leading-ws",
+        "oracle-slash-with-comments",
+    ],
+)
+def test_splitter_procedural_blocks_and_standalone_terminators(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, script: str, expected: list[str]
+) -> None:
+    """Procedural block nesting, compound END guards, and standalone terminators match across all modes."""
+    assert splitter_module.TSQLDialectConfig().block_starters == {"BEGIN", "TRY"}
+    splitter_module.clear_splitter_caches()
+    inst = splitter_module._get_cached_splitter(dialect, strip_trailing_terminator=False)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", True)
+    native_out = inst._do_split(script)
+
+    monkeypatch.setattr(splitter_module, "_USE_NATIVE_SCAN", False)
+    regex_out = inst._do_split(script)
+
+    saved_flags = inst._scan_flags
+    inst._scan_flags = None
+    try:
+        legacy_out = inst._do_split(script)
+    finally:
+        inst._scan_flags = saved_flags
+
+    assert native_out == regex_out == legacy_out == expected

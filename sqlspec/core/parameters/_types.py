@@ -185,10 +185,6 @@ class _CoercionMap(dict[type, Callable[[Any], Any]]):
         self._version = version if version is not None else _NEXT_COERCION_VERSION()
         self._fallbacks = None
 
-    def _bump_version(self) -> None:
-        self._version = _NEXT_COERCION_VERSION()
-        self._fallbacks = None
-
     def __setitem__(self, key: type, value: "Callable[[Any], Any]") -> None:
         super().__setitem__(key, value)
         self._bump_version()
@@ -196,6 +192,17 @@ class _CoercionMap(dict[type, Callable[[Any], Any]]):
     def __delitem__(self, key: type) -> None:
         super().__delitem__(key)
         self._bump_version()
+
+    def __or__(self, value: Any, /) -> Any:
+        return super().__or__(value)
+
+    def __ior__(self, value: Any, /) -> Any:
+        super().__ior__(value)
+        self._bump_version()
+        return self
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_CoercionMap, (dict(self),))
 
     def clear(self) -> None:
         super().clear()
@@ -222,80 +229,9 @@ class _CoercionMap(dict[type, Callable[[Any], Any]]):
         super().update(*args, **kwargs)
         self._bump_version()
 
-    def __or__(self, value: Any, /) -> Any:
-        return super().__or__(value)
-
-    def __ior__(self, value: Any, /) -> Any:
-        super().__ior__(value)
-        self._bump_version()
-        return self
-
-    def __reduce__(self) -> "tuple[Any, ...]":
-        return (_CoercionMap, (dict(self),))
-
-
-def _compute_profile_name_indexes(named_parameters: "tuple[str, ...]") -> "tuple[tuple[int, ...], tuple[int, ...]]":
-    """Return ``(explicit_index_order, repeated_slot_indexes)`` for non-empty named parameters."""
-    explicit_indexes: list[int] = []
-    all_explicit = True
-    slot_map: dict[str, int] = {}
-    slot_order: list[int] = []
-    has_duplicate = False
-    for name in named_parameters:
-        existing_slot = slot_map.get(name)
-        if existing_slot is None:
-            new_slot = len(slot_map)
-            slot_map[name] = new_slot
-            slot_order.append(new_slot)
-        else:
-            has_duplicate = True
-            slot_order.append(existing_slot)
-        if all_explicit:
-            if name and name.isascii() and name.isdigit():
-                parsed = int(name)
-                if parsed > 0:
-                    explicit_indexes.append(parsed - 1)
-                else:
-                    all_explicit = False
-            else:
-                all_explicit = False
-    return (tuple(explicit_indexes) if all_explicit else (), tuple(slot_order) if has_duplicate else ())
-
-
-def _compute_index_order(input_named_parameters: "tuple[str, ...]", all_occurrence_keyed: bool) -> "tuple[int, ...]":
-    """Precompute 0-based positional slot indexes for explicit numbered or repeated named inputs."""
-    if not input_named_parameters:
-        return ()
-    first = input_named_parameters[0]
-    if first and first[0].isdigit():
-        indexes: list[int] = []
-        all_pos_digits = True
-        for name in input_named_parameters:
-            if not name.isascii() or not name.isdigit():
-                all_pos_digits = False
-                break
-            parsed = int(name)
-            if parsed <= 0:
-                all_pos_digits = False
-                break
-            indexes.append(parsed - 1)
-        if all_pos_digits:
-            return tuple(indexes)
-    if all_occurrence_keyed and len(input_named_parameters) > 1:
-        slot_indexes: dict[str, int] = {}
-        order: list[int] = []
-        has_duplicate = False
-        for name in input_named_parameters:
-            slot = slot_indexes.get(name)
-            if slot is None:
-                slot = len(slot_indexes)
-                slot_indexes[name] = slot
-            else:
-                has_duplicate = True
-            order.append(slot)
-        if has_duplicate:
-            return tuple(order)
-    return ()
+    def _bump_version(self) -> None:
+        self._version = _NEXT_COERCION_VERSION()
+        self._fallbacks = None
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -327,6 +263,10 @@ _POSITIONAL_STYLES: Final[frozenset["ParameterStyle"]] = frozenset({
     ParameterStyle.POSITIONAL_PYFORMAT,
 })
 _POSITIONAL_STYLE_VALUES: Final[frozenset[str]] = frozenset(style.value for style in _POSITIONAL_STYLES)
+_SIMPLE_OCCURRENCE_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
+    ParameterStyle.QMARK,
+    ParameterStyle.POSITIONAL_PYFORMAT,
+})
 _EXPANDING_POSITIONAL_STYLES: Final[frozenset[ParameterStyle]] = frozenset({
     ParameterStyle.QMARK,
     ParameterStyle.POSITIONAL_PYFORMAT,
@@ -349,8 +289,11 @@ class TypedParameter:
 
     def __hash__(self) -> int:
         if self._hash is None:
-            value_id = id(self.value)
-            self._hash = hash((value_id, self.original_type, self.semantic_name))
+            try:
+                value_hash = hash(self.value)
+            except TypeError:
+                value_hash = id(self.value)
+            self._hash = hash((value_hash, self.original_type, self.semantic_name))
         return self._hash
 
     def __eq__(self, other: object) -> bool:
@@ -757,9 +700,7 @@ class ParameterProfile:
             has_positional = False
             has_named = False
             all_occurrence_keyed = True
-            all_simple_occurrence = (
-                first_style is ParameterStyle.QMARK or first_style is ParameterStyle.POSITIONAL_PYFORMAT
-            )
+            all_simple_occurrence = first_style in _SIMPLE_OCCURRENCE_STYLES
             all_indexed = first_style is ParameterStyle.NUMERIC or first_style is ParameterStyle.POSITIONAL_COLON
             index_values: set[int] | None = set() if all_indexed else None
             all_plain_named = first_style in _NAMED_STYLES
@@ -775,7 +716,7 @@ class ParameterProfile:
                         unique_styles.add(style.value)
                 if style in _POSITIONAL_STYLES:
                     has_positional = True
-                    if style is not ParameterStyle.QMARK and style is not ParameterStyle.POSITIONAL_PYFORMAT:
+                    if style not in _SIMPLE_OCCURRENCE_STYLES:
                         all_occurrence_keyed = False
                 else:
                     all_occurrence_keyed = False
@@ -826,7 +767,7 @@ class ParameterProfile:
             reused_ordinals_tuple = tuple(reused_ordinals_list)
             named_tuple = tuple(named_parameters_list)
             explicit_named = tuple(ordinal_by_name) if ordinal_by_name is not None else ()
-            if named_tuple:
+            if named_tuple and not all_simple_occurrence:
                 index_order, slot_indexes = _compute_profile_name_indexes(named_tuple)
             else:
                 index_order = ()
@@ -930,11 +871,15 @@ class ParameterProcessingResult:
         self.placeholder_only: Final[bool] = placeholder_only
         self.needs_coercion: Final[bool] = needs_coercion
         self._coercion_version: Final[int] = coercion_version
-        resolved_index_order = (
-            index_order
-            if index_order is not None
-            else _compute_index_order(named_params, parameter_profile._all_occurrence_keyed)
+        expands_by_occurrence = parameter_profile._all_occurrence_keyed or parameter_profile.styles == (
+            ParameterStyle.POSITIONAL_COLON.value,
         )
+        if index_order is not None:
+            resolved_index_order = index_order
+        elif expands_by_occurrence and named_params and named_params == parameter_profile.named_parameters:
+            resolved_index_order = parameter_profile._index_order
+        else:
+            resolved_index_order = _compute_index_order(named_params, expands_by_occurrence)
         self._index_order: Final[tuple[int, ...]] = resolved_index_order
 
     def __iter__(self) -> "Generator[str | Any, Any, None]":
@@ -1028,3 +973,67 @@ class _TupleAdapter:
 
 def _coercion_item_sort_key(item: "tuple[type, Callable[[Any], Any]]") -> str:
     return str(item[0])
+
+
+def _compute_profile_name_indexes(named_parameters: "tuple[str, ...]") -> "tuple[tuple[int, ...], tuple[int, ...]]":
+    """Return ``(explicit_index_order, repeated_slot_indexes)`` for non-empty named parameters."""
+    explicit_indexes: list[int] = []
+    all_explicit = True
+    slot_map: dict[str, int] = {}
+    slot_order: list[int] = []
+    has_duplicate = False
+    for name in named_parameters:
+        existing_slot = slot_map.get(name)
+        if existing_slot is None:
+            new_slot = len(slot_map)
+            slot_map[name] = new_slot
+            slot_order.append(new_slot)
+        else:
+            has_duplicate = True
+            slot_order.append(existing_slot)
+        if all_explicit:
+            if name and name.isascii() and name.isdigit():
+                parsed = int(name)
+                if parsed > 0:
+                    explicit_indexes.append(parsed - 1)
+                else:
+                    all_explicit = False
+            else:
+                all_explicit = False
+    return (tuple(explicit_indexes) if all_explicit else (), tuple(slot_order) if has_duplicate else ())
+
+
+def _compute_index_order(input_named_parameters: "tuple[str, ...]", all_occurrence_keyed: bool) -> "tuple[int, ...]":
+    """Precompute 0-based positional slot indexes for explicit numbered or repeated named inputs."""
+    if not input_named_parameters:
+        return ()
+    first = input_named_parameters[0]
+    if first and first[0].isdigit():
+        indexes: list[int] = []
+        all_pos_digits = True
+        for name in input_named_parameters:
+            if not name.isascii() or not name.isdigit():
+                all_pos_digits = False
+                break
+            parsed = int(name)
+            if parsed <= 0:
+                all_pos_digits = False
+                break
+            indexes.append(parsed - 1)
+        if all_pos_digits:
+            return tuple(indexes)
+    if all_occurrence_keyed and len(input_named_parameters) > 1:
+        slot_indexes: dict[str, int] = {}
+        order: list[int] = []
+        has_duplicate = False
+        for name in input_named_parameters:
+            slot = slot_indexes.get(name)
+            if slot is None:
+                slot = len(slot_indexes)
+                slot_indexes[name] = slot
+            else:
+                has_duplicate = True
+            order.append(slot)
+        if has_duplicate:
+            return tuple(order)
+    return ()

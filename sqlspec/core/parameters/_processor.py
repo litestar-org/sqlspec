@@ -169,13 +169,6 @@ def value_fingerprint(parameters: "ParameterPayload") -> Any:
     return ("values", repr(parameters))
 
 
-def _restore_parameter_processor(
-    converter: "ParameterConverter | None", validator: "ParameterValidator | None", cache_max_size: int
-) -> "ParameterProcessor":
-    """Reconstruct a ParameterProcessor with a fresh lock during unpickling or deepcopy."""
-    return ParameterProcessor(converter=converter, validator=validator, cache_max_size=cache_max_size)
-
-
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
 class ParameterProcessor:
@@ -368,7 +361,9 @@ class ParameterProcessor:
                     return processed
                 return self._mapping_rows_to_positional(processed, is_many, cached_profile.parameters)
             is_exact_dict = type(processed) is dict
-            all_occurrence_keyed = cached_profile._all_occurrence_keyed
+            all_occurrence_keyed = cached_profile._all_occurrence_keyed or cached_profile.styles == (
+                ParameterStyle.POSITIONAL_COLON.value,
+            )
             index_order: tuple[int, ...]
             if is_exact_dict or not input_named_parameters:
                 index_order = ()
@@ -955,6 +950,26 @@ class ParameterProcessor:
     ) -> "ParameterProcessingResult":
         if self._cache_max_size <= 0 or cache_key is None:
             return result
+        cached_entry = (
+            result
+            if result.parameters is None
+            else ParameterProcessingResult(
+                result.sql,
+                None,
+                result.parameter_profile,
+                sqlglot_sql=result.sqlglot_sql,
+                parsed_expression=result.parsed_expression,
+                input_named_parameters=result.input_named_parameters,
+                applied_wrap_types=result.applied_wrap_types,
+                placeholder_only=result.placeholder_only,
+                needs_coercion=result.needs_coercion,
+                coercion_version=result._coercion_version,
+                index_order=result._index_order,
+            )
+        )
+        stored_mru: _MruEntry | None = (
+            (*mru_entry[:10], cached_entry) if (mru_entry is not None and cached_entry is not result) else mru_entry
+        )
         cache = self._cache
         with self._lock:
             if self._cache_max_size <= 0:
@@ -965,9 +980,9 @@ class ParameterProcessor:
                 oldest_key = next(iter(cache), None)
                 if oldest_key is not None:
                     cache.pop(oldest_key, None)
-            cache[cache_key] = result
-            if mru_entry is not None:
-                self._last_entry = mru_entry
+            cache[cache_key] = cached_entry
+            if stored_mru is not None:
+                self._last_entry = stored_mru
         return result
 
     def _map_positional_to_named(
@@ -1226,7 +1241,11 @@ class ParameterProcessor:
         supported_styles = config.supported_execution_parameter_styles
         if supported_styles is None:
             return True
-        return current_style not in supported_styles
+        if current_style not in supported_styles:
+            return True
+        if current_style is ParameterStyle.POSITIONAL_COLON:
+            return any(param.name != str(idx + 1) for idx, param in enumerate(param_info))
+        return False
 
     def _needs_parse_normalization(self, param_info: "list[ParameterInfo]", config: "ParameterStyleConfig") -> bool:
         """Check if SQL needs normalization before sqlglot parsing.
@@ -1348,41 +1367,42 @@ class ParameterProcessor:
 
     @staticmethod
     def _matches_many_param_shape(parameters: "ParameterPayload", tag: str, shape_tuple: "tuple[Any, ...]") -> bool:
-        """Match an ``execute_many`` payload against a cached multi-row fingerprint in place."""
+        """Match an ``execute_many`` payload against a cached multi-row fingerprint across all rows."""
         param_type = type(parameters)
         if param_type is not list and param_type is not tuple:
             return False
         seq_params = cast("Sequence[Any]", parameters)
         if len(seq_params) < _MANY_MIN_ROWS:
             return False
-        first = seq_params[0]
-        first_type = type(first)
         if tag == "many_seq":
-            if first_type is not tuple and first_type is not list:
-                return False
-            first_seq = cast("Sequence[Any]", first)
             col_types = cast("tuple[type, ...]", shape_tuple[1])
-            seq_len = len(first_seq)
-            if seq_len != len(col_types):
-                return False
-            idx = 0
-            while idx < seq_len:
-                val = first_seq[idx]
-                if val is None or type(val) is not col_types[idx]:
+            expected_len = len(col_types)
+            for row in seq_params:
+                row_type = type(row)
+                if row_type is not tuple and row_type is not list:
                     return False
-                idx += 1
+                row_seq = cast("Sequence[Any]", row)
+                if len(row_seq) != expected_len:
+                    return False
+                idx = 0
+                while idx < expected_len:
+                    val = row_seq[idx]
+                    if val is None or type(val) is not col_types[idx]:
+                        return False
+                    idx += 1
             return True
         if tag == "many_dict":
-            if first_type is not dict:
-                return False
-            first_dict = cast("dict[Any, Any]", first)
             keys = cast("tuple[Any, ...]", shape_tuple[1])
             col_types = cast("tuple[type, ...]", shape_tuple[2])
-            if len(first_dict) != len(keys):
-                return False
-            for idx, (key, val) in enumerate(first_dict.items()):
-                if val is None or key != keys[idx] or type(val) is not col_types[idx]:
+            expected_len = len(keys)
+            for row in seq_params:
+                if type(row) is not dict:
                     return False
+                if len(row) != expected_len:
+                    return False
+                for idx, (key, val) in enumerate(row.items()):
+                    if val is None or key != keys[idx] or type(val) is not col_types[idx]:
+                        return False
             return True
         return False
 
@@ -1919,12 +1939,26 @@ class ParameterProcessor:
                 return _extract_dict_row_tuple(dict_row, named_order)
             except KeyError:
                 pass
-        generated = [
-            name
-            for name in dict.fromkeys(named_order)
-            if name not in row and ParameterProcessor._is_generated_name(name)
-        ]
-        if not generated:
+        reserved = set(named_order)
+        consumed_keys: set[str] = {name for name in named_order if name in row}
+        resolved: dict[str, Any] = {}
+        generated: list[str] = []
+        for name in dict.fromkeys(named_order):
+            if name in row:
+                continue
+            if ParameterProcessor._is_generated_name(name):
+                generated.append(name)
+                continue
+            for prefix_candidate in (f":{name}", f"@{name}", f"${name}"):
+                if (
+                    prefix_candidate in row
+                    and prefix_candidate not in consumed_keys
+                    and prefix_candidate not in reserved
+                ):
+                    consumed_keys.add(prefix_candidate)
+                    resolved[name] = row[prefix_candidate]
+                    break
+        if not generated and not resolved:
             if strict:
                 missing = [name for name in named_order if name not in row]
                 if missing:
@@ -1932,9 +1966,6 @@ class ParameterProcessor:
                     raise SQLSpecError(msg)
             return tuple([row.get(name) for name in named_order])
 
-        reserved = set(named_order)
-        consumed_keys: set[str] = {name for name in named_order if name in row}
-        resolved: dict[str, Any] = {}
         unresolved: list[str] = []
 
         for rank, name in enumerate(generated):
@@ -2031,11 +2062,7 @@ class ParameterProcessor:
             return tuple(names_list)
 
         unique_names = tuple(dict.fromkeys(names_list))
-        if (
-            all_numeric_positional
-            and target_style in {ParameterStyle.NUMERIC, ParameterStyle.POSITIONAL_COLON}
-            and len(unique_names) > 1
-        ):
+        if all_numeric_positional and target_style is ParameterStyle.NUMERIC and len(unique_names) > 1:
             return tuple(sorted(unique_names, key=int))
         return unique_names
 
@@ -2053,13 +2080,15 @@ class ParameterProcessor:
         ):
             return False
         if is_many:
-            first = cast("Sequence[Any]", parameters)[0]
-            first_type = type(first)
-            if first_type is list or first_type is tuple:
-                return True
-            if first_type is dict or first_type is str or first_type is bytes or first_type is bytearray:
-                return False
-            return isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray))
+            for item in cast("Sequence[Any]", parameters):
+                item_type = type(item)
+                if item_type is list or item_type is tuple:
+                    return True
+                if item_type is dict or item_type is str or item_type is bytes or item_type is bytearray:
+                    continue
+                if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
+                    return True
+            return False
         return True
 
     @staticmethod
@@ -2184,7 +2213,12 @@ def type_coercion_dispatcher(
     if cached_by_id is not None and cached_by_id[0] is fallback_items:
         return cached_by_id[1]
 
-    dispatcher = _TYPE_COERCION_DISPATCHERS.get(fallback_items)
+    try:
+        dispatcher = _TYPE_COERCION_DISPATCHERS.get(fallback_items)
+    except TypeError:
+        new_dispatcher = TypeDispatcher["Callable[[Any], Any]"]()
+        new_dispatcher.register_all(fallback_items)
+        return new_dispatcher
     if dispatcher is not None:
         with _GLOBAL_CACHE_LOCK:
             updated_by_id = (
@@ -2215,55 +2249,6 @@ def type_coercion_dispatcher(
         updated_by_id[items_id] = (fallback_items, resolved)
         _TYPE_COERCION_DISPATCHERS_BY_ID = updated_by_id
     return resolved
-
-
-def _get_passthrough_types(
-    type_coercion_map: "dict[type, Callable[[Any], Any]]", dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None"
-) -> "frozenset[type]":
-    """Return precomputed scalar types guaranteed to bypass both coercion and type wrapping."""
-    global _TYPE_COERCION_PASSTHROUGH
-    if dispatcher is not None:
-        disp_id = id(dispatcher)
-        cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
-        if cached is not None and cached[0] is dispatcher:
-            return cached[1]
-        if (
-            dispatcher.resolve_type(str) is None
-            and dispatcher.resolve_type(int) is None
-            and dispatcher.resolve_type(float) is None
-        ):
-            passthrough = _ALL_SCALAR_PASSTHROUGH
-        else:
-            allowed: list[type] = [_NONE_TYPE]
-            if dispatcher.resolve_type(str) is None:
-                allowed.append(str)
-            if dispatcher.resolve_type(int) is None:
-                allowed.append(int)
-            if dispatcher.resolve_type(float) is None:
-                allowed.append(float)
-            passthrough = frozenset(allowed)
-        with _GLOBAL_CACHE_LOCK:
-            cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
-            if cached is not None and cached[0] is dispatcher:
-                return cached[1]
-            updated = (
-                {} if len(_TYPE_COERCION_PASSTHROUGH) >= _FALLBACK_CACHE_MAX_SIZE else dict(_TYPE_COERCION_PASSTHROUGH)
-            )
-            updated[disp_id] = (dispatcher, passthrough)
-            _TYPE_COERCION_PASSTHROUGH = updated
-        return passthrough
-    if not type_coercion_map or (
-        str not in type_coercion_map and int not in type_coercion_map and float not in type_coercion_map
-    ):
-        return _ALL_SCALAR_PASSTHROUGH
-    allowed_plain: list[type] = [_NONE_TYPE]
-    if str not in type_coercion_map:
-        allowed_plain.append(str)
-    if int not in type_coercion_map:
-        allowed_plain.append(int)
-    if float not in type_coercion_map:
-        allowed_plain.append(float)
-    return frozenset(allowed_plain)
 
 
 def type_coercion_fallbacks(
@@ -2364,6 +2349,55 @@ def clear_type_coercion_caches() -> None:
         _TYPE_COERCION_FALLBACKS_CACHE = {}
 
 
+def _get_passthrough_types(
+    type_coercion_map: "dict[type, Callable[[Any], Any]]", dispatcher: "TypeDispatcher[Callable[[Any], Any]] | None"
+) -> "frozenset[type]":
+    """Return precomputed scalar types guaranteed to bypass both coercion and type wrapping."""
+    global _TYPE_COERCION_PASSTHROUGH
+    if dispatcher is not None:
+        disp_id = id(dispatcher)
+        cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
+        if cached is not None and cached[0] is dispatcher:
+            return cached[1]
+        if (
+            dispatcher.resolve_type(str) is None
+            and dispatcher.resolve_type(int) is None
+            and dispatcher.resolve_type(float) is None
+        ):
+            passthrough = _ALL_SCALAR_PASSTHROUGH
+        else:
+            allowed: list[type] = [_NONE_TYPE]
+            if dispatcher.resolve_type(str) is None:
+                allowed.append(str)
+            if dispatcher.resolve_type(int) is None:
+                allowed.append(int)
+            if dispatcher.resolve_type(float) is None:
+                allowed.append(float)
+            passthrough = frozenset(allowed)
+        with _GLOBAL_CACHE_LOCK:
+            cached = _TYPE_COERCION_PASSTHROUGH.get(disp_id)
+            if cached is not None and cached[0] is dispatcher:
+                return cached[1]
+            updated = (
+                {} if len(_TYPE_COERCION_PASSTHROUGH) >= _FALLBACK_CACHE_MAX_SIZE else dict(_TYPE_COERCION_PASSTHROUGH)
+            )
+            updated[disp_id] = (dispatcher, passthrough)
+            _TYPE_COERCION_PASSTHROUGH = updated
+        return passthrough
+    if not type_coercion_map or (
+        str not in type_coercion_map and int not in type_coercion_map and float not in type_coercion_map
+    ):
+        return _ALL_SCALAR_PASSTHROUGH
+    allowed_plain: list[type] = [_NONE_TYPE]
+    if str not in type_coercion_map:
+        allowed_plain.append(str)
+    if int not in type_coercion_map:
+        allowed_plain.append(int)
+    if float not in type_coercion_map:
+        allowed_plain.append(float)
+    return frozenset(allowed_plain)
+
+
 def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
     """Generate fingerprint for execute_many parameters.
 
@@ -2375,17 +2409,22 @@ def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
 
     if first_type is dict or isinstance(first, Mapping):
         keys = tuple(first.keys())
+        key_set = set(keys)
         col_types: list[type] = [type(first[k]) for k in keys]
-        if none_type in col_types and len(parameters) > 1:
-            for row in parameters[1:]:
-                if type(row) is dict or isinstance(row, Mapping):
-                    for idx, key in enumerate(keys):
-                        if col_types[idx] is none_type:
-                            val = row.get(key)
-                            if val is not None:
-                                col_types[idx] = type(val)
-                    if none_type not in col_types:
-                        break
+        for row in parameters[1:]:
+            row_type = type(row)
+            if row_type is not dict and not isinstance(row, Mapping):
+                return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
+            if len(row) != len(keys) or (row_type is dict and row.keys() != key_set) or any(k not in row for k in keys):
+                return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
+            for idx, key in enumerate(keys):
+                val = row[key]
+                if val is not None:
+                    val_type = type(val)
+                    if col_types[idx] is none_type:
+                        col_types[idx] = val_type
+                    elif col_types[idx] is not val_type:
+                        return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
         return ("many_dict", keys, tuple(col_types))
 
     if (
@@ -2394,24 +2433,44 @@ def _fingerprint_execute_many(parameters: "Sequence[Any]") -> Any:
         or (isinstance(first, Sequence) and not isinstance(first, (str, bytes)))
     ):
         col_types = [type(v) for v in first]
-        if none_type in col_types and len(parameters) > 1:
-            num_cols = len(col_types)
-            for row in parameters[1:]:
-                if (
-                    type(row) is list
-                    or type(row) is tuple
-                    or (isinstance(row, Sequence) and not isinstance(row, (str, bytes)))
-                ):
-                    limit = min(num_cols, len(row))
-                    for idx in range(limit):
-                        if col_types[idx] is none_type and row[idx] is not None:
-                            col_types[idx] = type(row[idx])
-                    if none_type not in col_types:
-                        break
+        num_cols = len(col_types)
+        for row in parameters[1:]:
+            row_type = type(row)
+            if (
+                row_type is not list
+                and row_type is not tuple
+                and (not isinstance(row, Sequence) or isinstance(row, (str, bytes)))
+            ):
+                return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
+            if len(row) != num_cols:
+                return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
+            for idx in range(num_cols):
+                val = row[idx]
+                if val is not None:
+                    val_type = type(val)
+                    if col_types[idx] is none_type:
+                        col_types[idx] = val_type
+                    elif col_types[idx] is not val_type:
+                        return ("many_mixed", tuple(structural_fingerprint(item, False) for item in parameters))
         return ("many_seq", tuple(col_types))
 
-    if first is None and len(parameters) > 1:
-        for item in parameters[1:]:
-            if item is not None:
-                return ("many_scalar", type(item))
-    return ("many_scalar", first_type)
+    resolved_scalar_type = first_type
+    for item in parameters[1:]:
+        item_type = type(item)
+        if item_type is dict or item_type is list or item_type is tuple or isinstance(item, Mapping):
+            return ("many_mixed", tuple(structural_fingerprint(entry, False) for entry in parameters))
+        if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            return ("many_mixed", tuple(structural_fingerprint(entry, False) for entry in parameters))
+        if item is not None:
+            if resolved_scalar_type is none_type:
+                resolved_scalar_type = item_type
+            elif resolved_scalar_type is not item_type:
+                return ("many_mixed", tuple(structural_fingerprint(entry, False) for entry in parameters))
+    return ("many_scalar", resolved_scalar_type)
+
+
+def _restore_parameter_processor(
+    converter: "ParameterConverter | None", validator: "ParameterValidator | None", cache_max_size: int
+) -> "ParameterProcessor":
+    """Reconstruct a ParameterProcessor with a fresh lock during unpickling or deepcopy."""
+    return ParameterProcessor(converter=converter, validator=validator, cache_max_size=cache_max_size)

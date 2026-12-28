@@ -10,10 +10,11 @@ import msgspec
 import pytest
 import sqlglot
 
-from sqlspec import SQL
+from sqlspec import SQL, sql
 from sqlspec.adapters.sqlite.driver import SqliteDriver
 from sqlspec.core import OffsetPagination, ParameterStyle, ParameterStyleConfig, StatementConfig, get_default_config
 from sqlspec.driver import SyncDriverAdapterBase
+from sqlspec.driver._common import _load_rewritten_sql, _rewrite_cache_key, _store_rewritten_sql
 from sqlspec.exceptions import ImproperConfigurationError
 
 # pyright: reportPrivateUsage=false
@@ -1530,3 +1531,140 @@ def test_select_with_total_handles_unicode_named_parameter(sqlite_driver: "Sqlit
 
     assert total == 2
     assert [row["id"] for row in rows] == [1]
+
+
+def test_select_with_total_window_handles_union_and_distinct_accurately(sqlite_driver: "SqliteDriver") -> None:
+    """count_with_window=True counts full UNION sets and falls back accurately for DISTINCT."""
+    sqlite_driver.connection.executescript("""
+        CREATE TABLE w_a (id INTEGER, grp TEXT);
+        CREATE TABLE w_b (id INTEGER, grp TEXT);
+        INSERT INTO w_a VALUES (1, 'x'), (2, 'x'), (3, 'y'), (4, 'y');
+        INSERT INTO w_b VALUES (5, 'x'), (6, 'y'), (7, 'z'), (8, 'z');
+    """)
+
+    union_rows, union_total = sqlite_driver.select_with_total(
+        "SELECT id FROM w_a UNION ALL SELECT id FROM w_b ORDER BY id LIMIT 3", count_with_window=True
+    )
+    assert len(union_rows) == 3
+    assert union_total == 8
+
+    distinct_rows, distinct_total = sqlite_driver.select_with_total(
+        "SELECT DISTINCT grp FROM w_a ORDER BY grp LIMIT 1", count_with_window=True
+    )
+    assert [row["grp"] for row in distinct_rows] == ["x"]
+    assert distinct_total == 2
+
+
+def test_count_query_handles_repeated_named_param_for_update_and_plain_join(sqlite_driver: "SqliteDriver") -> None:
+    """_count_query handles repeated named params across SELECT/WHERE, clears FOR UPDATE, and avoids JOIN subquery."""
+    sqlite_driver.connection.executescript("""
+        CREATE TABLE c_users (id INTEGER PRIMARY KEY, status TEXT);
+        CREATE TABLE c_orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT);
+        INSERT INTO c_users VALUES (1, 'active'), (2, 'inactive');
+        INSERT INTO c_orders VALUES (10, 1, 'active'), (11, 1, 'active');
+    """)
+
+    rows, total = sqlite_driver.select_with_total(
+        "SELECT CASE WHEN status = :status THEN 1 ELSE 0 END AS flag, id FROM c_users WHERE status = :status",
+        {"status": "active"},
+    )
+    assert total == 1
+    assert len(rows) == 1
+
+    join_sql = SQL("SELECT u.id, o.id FROM c_users u JOIN c_orders o ON u.id = o.user_id WHERE u.status = 'active'")
+    join_count = sqlite_driver._count_query(join_sql)
+    assert "grouped_data" not in join_count.raw_sql.lower()
+    assert sqlite_driver.select_value(join_count) == 2
+
+    lock_sql = SQL("SELECT DISTINCT status FROM c_users FOR UPDATE")
+    lock_count = sqlite_driver._count_query(lock_sql)
+    assert "for update" not in lock_count.raw_sql.lower()
+
+
+def test_builder_with_bound_values_merges_extra_kwargs(sqlite_driver: "SqliteDriver") -> None:
+    """Executing a builder with bound values plus extra kwargs merges both cleanly."""
+    sqlite_driver.connection.executescript("""
+        CREATE TABLE b_items (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO b_items VALUES (1, 'alpha'), (2, 'beta');
+    """)
+    builder = sql.select("id", "name").from_("b_items").where("id >= :min_id AND name = :target", min_id=1)
+    rows = sqlite_driver.select(builder, target="beta")
+    assert rows == [{"id": 2, "name": "beta"}]
+
+
+def test_select_with_total_isolates_statement_transformers_across_configs() -> None:
+    """Derived count queries never share cached rewrites across distinct statement transformers."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE tenant_docs (id INTEGER PRIMARY KEY, tenant_id TEXT);
+        INSERT INTO tenant_docs VALUES (1, 'a'), (2, 'a'), (3, 'b');
+    """)
+
+    def _scope_tenant(tenant_id: str) -> Any:
+        def _transform(expr: Any, params: Any) -> "tuple[Any, Any]":
+            return expr.where(f"tenant_id = '{tenant_id}'"), params
+
+        return _transform
+
+    base_config = get_default_config().replace(dialect="sqlite")
+    driver_a = SqliteDriver(conn, statement_config=base_config.replace(statement_transformers=(_scope_tenant("a"),)))
+    driver_b = SqliteDriver(conn, statement_config=base_config.replace(statement_transformers=(_scope_tenant("b"),)))
+    driver_plain = SqliteDriver(conn, statement_config=base_config)
+
+    rows_a, total_a = driver_a.select_with_total("SELECT id FROM tenant_docs ORDER BY id LIMIT 10")
+    rows_b, total_b = driver_b.select_with_total("SELECT id FROM tenant_docs ORDER BY id LIMIT 10")
+    rows_plain, total_plain = driver_plain.select_with_total("SELECT id FROM tenant_docs ORDER BY id LIMIT 10")
+
+    assert [row["id"] for row in rows_a] == [1, 2]
+    assert total_a == 2
+    assert [row["id"] for row in rows_b] == [3]
+    assert total_b == 1
+    assert [row["id"] for row in rows_plain] == [1, 2, 3]
+    assert total_plain == 3
+    conn.close()
+
+
+def test_rewrite_cache_key_isolates_postgres_drivers_and_restores_dialect() -> None:
+    """Derived rewrite cache keys distinguish parameter configs, reject param output transformers, and keep dialect."""
+    psycopg_cfg = StatementConfig(
+        dialect="postgres",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.POSITIONAL_PYFORMAT,
+            supported_parameter_styles={ParameterStyle.POSITIONAL_PYFORMAT, ParameterStyle.NAMED_COLON},
+        ),
+    )
+    asyncpg_cfg = StatementConfig(
+        dialect="postgres",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.NUMERIC,
+            supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON},
+        ),
+    )
+    output_cfg = StatementConfig(
+        dialect="postgres",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.NUMERIC,
+            supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON},
+            output_transformer=lambda s, p: (s, p),
+        ),
+    )
+
+    psycopg_sql = SQL("SELECT id FROM items WHERE id = :id", id=1, statement_config=psycopg_cfg)
+    asyncpg_sql = SQL("SELECT id FROM items WHERE id = :id", id=1, statement_config=asyncpg_cfg)
+    output_sql = SQL("SELECT id FROM items WHERE id = :id", id=1, statement_config=output_cfg)
+
+    psycopg_key = _rewrite_cache_key("count", psycopg_sql)
+    asyncpg_key = _rewrite_cache_key("count", asyncpg_sql)
+    assert psycopg_key is not None
+    assert asyncpg_key is not None
+    assert psycopg_key != asyncpg_key
+    assert _rewrite_cache_key("count", output_sql) is None
+
+    rewritten_source = SQL(
+        sqlglot.parse_one("SELECT COUNT(*) FROM items WHERE id = :id"), id=1, statement_config=asyncpg_cfg
+    )
+    rewritten_source._dialect = "postgres"
+    _store_rewritten_sql(asyncpg_key, rewritten_source)
+    loaded = _load_rewritten_sql(asyncpg_key, asyncpg_sql)
+    assert loaded is not None
+    assert loaded._dialect == asyncpg_sql._dialect

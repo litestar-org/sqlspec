@@ -1,11 +1,15 @@
 """Unit tests for sqlspec.core.config_runtime."""
 
-from typing import Any
+import asyncio
+import threading
+import time
+from typing import Any, ClassVar
 
 import pytest
 from sqlglot import parse_one
 
 import sqlspec.dialects.postgres  # noqa: F401
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core.config_runtime import (
     build_postgres_extension_probe_names,
     is_postgres_extension_active,
@@ -117,3 +121,114 @@ def test_default_config_immutability_check() -> None:
         assert config2.enable_parsing == config1.enable_parsing
     finally:
         config1.enable_parsing = original_parsing
+
+
+def test_sync_config_create_pool_double_checks_under_lock_for_concurrent_threads() -> None:
+    """Concurrent SyncDatabaseConfig.create_pool calls create primary and replica pools once under _pool_lock."""
+    primary_creations = 0
+    replica_creations = 0
+    barrier = threading.Barrier(2)
+
+    class _SyncReplica(SyncDatabaseConfig[Any, Any, Any]):
+        driver_type: ClassVar[Any] = object
+        _session_factory_class: ClassVar[Any] = object
+        _session_context_class: ClassVar[Any] = object
+        _connection_context_class: ClassVar[Any] = object
+
+        def _create_pool(self) -> Any:
+            nonlocal replica_creations
+            time.sleep(0.02)
+            replica_creations += 1
+            return object()
+
+        def _close_pool(self) -> None:
+            self.connection_instance = None
+
+    class _SyncPrimary(SyncDatabaseConfig[Any, Any, Any]):
+        driver_type: ClassVar[Any] = object
+        _session_factory_class: ClassVar[Any] = object
+        _session_context_class: ClassVar[Any] = object
+        _connection_context_class: ClassVar[Any] = object
+
+        def _create_pool(self) -> Any:
+            nonlocal primary_creations
+            assert self._pool_lock.locked()
+            time.sleep(0.02)
+            primary_creations += 1
+            return object()
+
+        def _close_pool(self) -> None:
+            self.connection_instance = None
+
+    replica = _SyncReplica()
+    primary = _SyncPrimary(replicas=[replica])
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            results.append(primary.create_pool())
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert errors == []
+    assert len(results) == 2
+    assert results[0] is results[1]
+    assert primary_creations == 1
+    assert replica_creations == 1
+    assert primary._replica_pools_initialized is True
+
+
+async def test_async_config_create_pool_double_checks_under_lock_for_concurrent_tasks() -> None:
+    """Concurrent AsyncDatabaseConfig.create_pool calls create primary and replica pools once under _pool_lock."""
+    primary_creations = 0
+    replica_creations = 0
+
+    class _AsyncReplica(AsyncDatabaseConfig[Any, Any, Any]):
+        driver_type: ClassVar[Any] = object
+        _session_factory_class: ClassVar[Any] = object
+        _session_context_class: ClassVar[Any] = object
+        _connection_context_class: ClassVar[Any] = object
+
+        async def _create_pool(self) -> Any:
+            nonlocal replica_creations
+            await asyncio.sleep(0.02)
+            replica_creations += 1
+            return object()
+
+        async def _close_pool(self) -> None:
+            self.connection_instance = None
+
+    class _AsyncPrimary(AsyncDatabaseConfig[Any, Any, Any]):
+        driver_type: ClassVar[Any] = object
+        _session_factory_class: ClassVar[Any] = object
+        _session_context_class: ClassVar[Any] = object
+        _connection_context_class: ClassVar[Any] = object
+
+        async def _create_pool(self) -> Any:
+            nonlocal primary_creations
+            assert self._pool_lock.locked()
+            await asyncio.sleep(0.02)
+            primary_creations += 1
+            return object()
+
+        async def _close_pool(self) -> None:
+            self.connection_instance = None
+
+    replica = _AsyncReplica()
+    primary = _AsyncPrimary(replicas=[replica])
+
+    p1, p2 = await asyncio.gather(primary.create_pool(), primary.create_pool())
+
+    assert p1 is p2
+    assert primary_creations == 1
+    assert replica_creations == 1
+    assert primary._replica_pools_initialized is True

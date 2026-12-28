@@ -240,39 +240,52 @@ async def test_async_dispatch_no_dead_processed_state_cast(aiosqlite_async_drive
 
 
 async def test_async_driver_releases_pooled_statement(aiosqlite_async_driver: AiosqliteDriver) -> None:
-    """Pooled statements stay intact when attached to SQLResult and reset when released on failure."""
+    """Caller-returned statements from prepare_statement stay owned while internal pooled ones reset on failure."""
     seed = "SELECT * FROM users WHERE id = ?"
     aiosqlite_async_driver.prepare_statement(
         seed, (1,), statement_config=aiosqlite_async_driver.statement_config, kwargs={}
     )
-    pooled = aiosqlite_async_driver.prepare_statement(
+    prepared = aiosqlite_async_driver.prepare_statement(
         seed, (2,), statement_config=aiosqlite_async_driver.statement_config, kwargs={}
     )
 
-    assert pooled._pooled is True
+    assert prepared._pooled is False
 
-    result = await aiosqlite_async_driver.dispatch_statement_execution(pooled, aiosqlite_async_driver.connection)
+    result = await aiosqlite_async_driver.dispatch_statement_execution(prepared, aiosqlite_async_driver.connection)
 
-    assert result.statement is pooled
-    assert pooled._pooled is False
-    assert pooled._raw_sql == seed
+    assert result.statement is prepared
+    assert prepared._pooled is False
+    assert prepared._raw_sql == seed
 
     failing_seed = "SELECT * FROM nonexistent_table WHERE id = ?"
     aiosqlite_async_driver.prepare_statement(
         failing_seed, (1,), statement_config=aiosqlite_async_driver.statement_config, kwargs={}
     )
-    failing_pooled = aiosqlite_async_driver.prepare_statement(
+    failing_prepared = aiosqlite_async_driver.prepare_statement(
         failing_seed, (2,), statement_config=aiosqlite_async_driver.statement_config, kwargs={}
     )
-    assert failing_pooled._pooled is True
+    assert failing_prepared._pooled is False
 
     with pytest.raises(Exception):
-        await aiosqlite_async_driver.dispatch_statement_execution(failing_pooled, aiosqlite_async_driver.connection)
+        await aiosqlite_async_driver.dispatch_statement_execution(failing_prepared, aiosqlite_async_driver.connection)
 
-    assert failing_pooled._raw_sql == ""
-    assert failing_pooled._processed_state is Empty
-    assert failing_pooled.filters == []
-    assert failing_pooled._statement_config is get_default_config()
+    assert failing_prepared._raw_sql == failing_seed
+
+    failing_prepared.compile()
+    processed_state = failing_prepared.get_processed_state()
+    assert not isinstance(processed_state, type(Empty))
+    internal_pooled = SQL._create_cached_direct(
+        failing_seed, aiosqlite_async_driver.statement_config, processed_state, pooled=True
+    )
+    assert internal_pooled._pooled is True
+
+    with pytest.raises(Exception):
+        await aiosqlite_async_driver.dispatch_statement_execution(internal_pooled, aiosqlite_async_driver.connection)
+
+    assert internal_pooled._raw_sql == ""
+    assert internal_pooled._processed_state is Empty
+    assert internal_pooled.filters == []
+    assert internal_pooled._statement_config is get_default_config()
 
 
 async def test_async_driver_transaction_management(aiosqlite_async_driver: AiosqliteDriver) -> None:

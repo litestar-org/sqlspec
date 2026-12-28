@@ -22,7 +22,7 @@ from sqlspec.core import (
     reset_pipeline_registry,
 )
 from sqlspec.core._pool import get_processed_state_pool
-from sqlspec.core.filters import LimitOffsetFilter
+from sqlspec.core.filters import InCollectionFilter, LimitOffsetFilter, OrderByFilter
 from sqlspec.core.parameters import ParameterProcessor
 from sqlspec.typing import Empty
 
@@ -299,11 +299,11 @@ def test_sql_pooled_flag_defaults_false() -> None:
     assert stmt._pooled is False
 
 
-def test_sql_copy_uses_pool_for_parameter_only_change() -> None:
-    """Parameter-only copy should use pooled SQL object."""
+def test_sql_copy_returns_unpooled_for_parameter_only_change() -> None:
+    """Parameter-only copy should return an unpooled SQL object safe across failed executions."""
     stmt = SQL("SELECT * FROM users WHERE id = ?", 1)
     copied = stmt.copy(parameters=(2,))
-    assert copied._pooled is True
+    assert copied._pooled is False
 
 
 def test_sql_initialization_with_string() -> None:
@@ -589,3 +589,112 @@ def test_auto_detect_many_optimization() -> None:
     large_params = [(i,) for i in range(100_000)]
     sql_large = SQL("INSERT INTO table VALUES (?)", large_params)
     assert sql_large.is_many is True
+
+
+@pytest.mark.parametrize("hook", ["statement_transformers", "output_transformer"])
+def test_sql_compile_propagates_non_sqlspec_transformer_errors(hook: str) -> None:
+    """Non-SQLSpecError exceptions from transformers propagate instead of executing raw SQL."""
+
+    def _deny_stmt(_expr: Any, _params: Any) -> "tuple[Any, Any]":
+        msg = "denied"
+        raise PermissionError(msg)
+
+    def _deny_output(_sql: str, _params: Any) -> "tuple[str, Any]":
+        msg = "denied"
+        raise PermissionError(msg)
+
+    config = (
+        StatementConfig(statement_transformers=(_deny_stmt,))
+        if hook == "statement_transformers"
+        else StatementConfig(output_transformer=_deny_output)
+    )
+    stmt = SQL("DELETE FROM users", statement_config=config)
+    with pytest.raises(PermissionError, match="denied"):
+        stmt.compile()
+
+
+def test_sql_reconstruct_and_copy_preserve_new_parameters_and_pickle() -> None:
+    """SQL(existing, new), copy(statement=..., parameters=dict), and deepcopy/pickle preserve values."""
+    base = SQL("SELECT ? AS v", 1)
+    assert base.compile() == ("SELECT ? AS v", [1])
+
+    precompiled = SQL("SELECT :id AS id", id=1)
+    assert precompiled.compile() == ("SELECT ? AS id", (1,))
+    updated = SQL(precompiled, id=2)
+    assert updated.compile() == ("SELECT ? AS id", (2,))
+
+    dict_copy = base.copy(statement="SELECT :id AS id", parameters={"id": 42})
+    assert dict_copy.named_parameters == {"id": 42}
+    assert dict_copy.positional_parameters == []
+
+    copied = base.copy(parameters=(99,))
+    assert copied._pooled is False
+    deep = copy.deepcopy(copied)
+    unpickled = pickle.loads(pickle.dumps(copied))
+    assert deep.positional_parameters == [99]
+    assert unpickled.positional_parameters == [99]
+
+
+def test_sql_apply_filters_orders_where_before_limit_on_union() -> None:
+    """WHERE filters apply before ORDER BY and LimitOffsetFilter on UNION queries."""
+    base = SQL("SELECT id, tag FROM a UNION ALL SELECT id, tag FROM b")
+    filtered = base._apply_filters([
+        LimitOffsetFilter(limit=1, offset=0),
+        OrderByFilter("id", "desc"),
+        InCollectionFilter("tag", ["keep"]),
+    ])
+    compiled_sql, _ = filtered.compile()
+    lowered = compiled_sql.lower()
+    assert lowered.index("where") < lowered.index("order by") < lowered.index("limit")
+
+
+def test_sql_apply_filters_isolates_transformers_and_precompiled_state() -> None:
+    """Filtered statement caching bypasses statements with transformers or precompiled expressions."""
+
+    def _scope_tenant(tenant_id: str) -> Any:
+        def _transform(expr: Any, params: Any) -> "tuple[Any, Any]":
+            return expr.where(f"tenant_id = '{tenant_id}'"), params
+
+        return _transform
+
+    cfg_a = StatementConfig(dialect="sqlite", statement_transformers=(_scope_tenant("a"),))
+    cfg_b = StatementConfig(dialect="sqlite", statement_transformers=(_scope_tenant("b"),))
+    cfg_plain = StatementConfig(dialect="sqlite")
+
+    stmt_a = SQL("SELECT id FROM docs", statement_config=cfg_a)
+    stmt_a.compile()
+    filtered_a = stmt_a._apply_filters([LimitOffsetFilter(limit=5, offset=0)])
+    compiled_a, _ = filtered_a.compile()
+
+    stmt_b = SQL("SELECT id FROM docs", statement_config=cfg_b)
+    filtered_b = stmt_b._apply_filters([LimitOffsetFilter(limit=5, offset=0)])
+    compiled_b, _ = filtered_b.compile()
+
+    stmt_plain = SQL("SELECT id FROM docs", statement_config=cfg_plain)
+    filtered_plain = stmt_plain._apply_filters([LimitOffsetFilter(limit=5, offset=0)])
+    compiled_plain, _ = filtered_plain.compile()
+
+    assert "'a'" in compiled_a
+    assert "'b'" in compiled_b
+    assert "'a'" not in compiled_b
+    assert "tenant_id" not in compiled_plain
+
+
+def test_sql_copy_with_default_config_invalidates_stale_compiled_state() -> None:
+    """Wrapping a dialect-compiled SQL with statement_config=None invalidates stale state."""
+    pg_param_cfg = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NUMERIC,
+        supported_parameter_styles={ParameterStyle.NUMERIC, ParameterStyle.NAMED_COLON},
+    )
+    pg_cfg = StatementConfig(dialect="postgres", parameter_config=pg_param_cfg)
+    pg_stmt = SQL("SELECT :id AS id", id=7, statement_config=pg_cfg)
+    compiled_pg_sql, compiled_pg_params = pg_stmt.compile()
+    assert compiled_pg_sql == "SELECT $1 AS id"
+    assert compiled_pg_params == (7,)
+
+    re_wrapped = SQL(pg_stmt)
+    assert re_wrapped._processed_state is Empty
+    assert re_wrapped._compiled_from_cache is False
+    rewrapped_sql, rewrapped_params = re_wrapped.compile()
+    assert rewrapped_sql == "SELECT ? AS id"
+    assert rewrapped_params == (7,)

@@ -311,3 +311,186 @@ async def test_async_service_subclass_override_runs_on_read_helpers(override_met
             assert len(calls) == 1
     finally:
         await config.close_pool()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_service_provide_replica_session_honors_primary_context_with_default_replica_group(
+    tmp_path: Path, mode: str
+) -> None:
+    """RoutingContext.primary() and post-write pinning override default_replica_group when replica_group is omitted."""
+    if mode == "sync":
+        analytics = SqliteConfig(connection_config={"database": str(tmp_path / "analytics.db")})
+        primary = SqliteConfig(
+            connection_config={"database": str(tmp_path / "primary.db")},
+            bind_key="orders",
+            replicas={"analytics": [analytics]},
+        )
+        try:
+            with primary.provide_session() as s:
+                s.execute("CREATE TABLE t (origin TEXT)")
+                s.execute("INSERT INTO t VALUES ('primary')")
+                s.commit()
+            with analytics.provide_session() as s:
+                s.execute("CREATE TABLE t (origin TEXT)")
+                s.execute("INSERT INTO t VALUES ('analytics')")
+                s.commit()
+            service = SQLSpecSyncService(config=primary, default_replica_group="analytics")
+            with RoutingContext.scope():
+                assert service.get_one("SELECT origin FROM t") == {"origin": "analytics"}
+            with RoutingContext.primary("orders"):
+                assert service.get_one("SELECT origin FROM t") == {"origin": "primary"}
+            with RoutingContext.auto("orders"):
+                RoutingContext.mark_write("orders")
+                assert service.get_one("SELECT origin FROM t") == {"origin": "primary"}
+                with service.provide_replica_session(replica_group="analytics") as explicit:
+                    assert explicit.select_value("SELECT origin FROM t") == "analytics"
+        finally:
+            primary.close_pool()
+            analytics.close_pool()
+        return
+
+    async_analytics = AiosqliteConfig(connection_config={"database": str(tmp_path / "async_analytics.db")})
+    async_primary = AiosqliteConfig(
+        connection_config={"database": str(tmp_path / "async_primary.db")},
+        bind_key="orders",
+        replicas={"analytics": [async_analytics]},
+    )
+    try:
+        async with async_primary.provide_session() as s:
+            await s.execute("CREATE TABLE t (origin TEXT)")
+            await s.execute("INSERT INTO t VALUES ('primary')")
+            await s.commit()
+        async with async_analytics.provide_session() as s:
+            await s.execute("CREATE TABLE t (origin TEXT)")
+            await s.execute("INSERT INTO t VALUES ('analytics')")
+            await s.commit()
+        async_service = SQLSpecAsyncService(config=async_primary, default_replica_group="analytics")
+        async with RoutingContext.scope():
+            assert await async_service.get_one("SELECT origin FROM t") == {"origin": "analytics"}
+        async with RoutingContext.primary("orders"):
+            assert await async_service.get_one("SELECT origin FROM t") == {"origin": "primary"}
+        async with RoutingContext.auto("orders"):
+            RoutingContext.mark_write("orders")
+            assert await async_service.get_one("SELECT origin FROM t") == {"origin": "primary"}
+            async with async_service.provide_replica_session(replica_group="analytics") as explicit:
+                assert await explicit.select_value("SELECT origin FROM t") == "analytics"
+    finally:
+        await async_primary.close_pool()
+        await async_analytics.close_pool()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("query", "params", "expected"),
+    [
+        ("SELECT id FROM items", (LimitOffsetFilter(limit=5, offset=0),), True),
+        ("SELECT id FROM items", (LimitOffsetFilter(limit=0, offset=0),), False),
+        ("SELECT id FROM items", (LimitOffsetFilter(limit=-2, offset=0),), False),
+        ("SELECT id FROM items", (LimitOffsetFilter(limit=5, offset=10),), False),
+        ("SELECT id FROM items LIMIT 0", (), False),
+        ("SELECT id FROM items LIMIT -1 OFFSET 10", (), False),
+        ("SELECT id FROM items LIMIT 5", (), True),
+    ],
+)
+async def test_service_exists_handles_limit_filters_and_inline_bounds(
+    tmp_path: Path, mode: str, query: str, params: tuple[Any, ...], expected: bool
+) -> None:
+    """exists() handles multi-row limits, non-positive limits, and inline LIMIT/OFFSET without error."""
+    if mode == "sync":
+        config = SqliteConfig(connection_config={"database": str(tmp_path / "exists_sync.db")})
+        try:
+            with config.provide_session() as session:
+                session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                session.execute_many("INSERT INTO items VALUES (?)", [(1,), (2,), (3,)])
+                session.commit()
+                service = SQLSpecSyncService(session)
+                assert service.exists(query, *params) is expected
+        finally:
+            config.close_pool()
+        return
+
+    async_config = AiosqliteConfig(connection_config={"database": str(tmp_path / "exists_async.db")})
+    try:
+        async with async_config.provide_session() as session:
+            await session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            await session.execute_many("INSERT INTO items VALUES (?)", [(1,), (2,), (3,)])
+            await session.commit()
+            async_service = SQLSpecAsyncService(session)
+            assert await async_service.exists(query, *params) is expected
+    finally:
+        await async_config.close_pool()
+
+
+async def test_service_deferred_and_routing_session_transactions_and_read_config(tmp_path: Path) -> None:
+    """Services unwrap DeferredAsyncSession, await async tx probes, and delegate routing transactions."""
+    from sqlspec.driver._deferred import DeferredAsyncSession
+    from sqlspec.service._core import _session_in_transaction, _session_in_transaction_async
+
+    writer_db = str(tmp_path / "writer.db")
+    reader_db = str(tmp_path / "reader.db")
+    sync_writer = SqliteConfig(connection_config={"database": writer_db}, bind_key="orders")
+    sync_reader = SqliteConfig(connection_config={"database": reader_db}, bind_key="orders_ro")
+    async_writer = AiosqliteConfig(connection_config={"database": writer_db}, bind_key="orders")
+    async_reader = AiosqliteConfig(connection_config={"database": reader_db}, bind_key="orders_ro")
+    try:
+        with sync_writer.provide_session() as s:
+            s.execute("CREATE TABLE items (id INTEGER, origin TEXT)")
+            s.execute("INSERT INTO items VALUES (1, 'writer')")
+            s.commit()
+        with sync_reader.provide_session() as s:
+            s.execute("CREATE TABLE items (id INTEGER, origin TEXT)")
+            s.execute("INSERT INTO items VALUES (1, 'reader')")
+            s.commit()
+
+        with SyncRoutingSession(sync_writer) as routing:
+            sync_service = SQLSpecSyncService(cast("Any", routing), read_config=sync_reader)
+            with RoutingContext.scope():
+                assert sync_service.get_one("SELECT origin FROM items WHERE id = 1") == {"origin": "reader"}
+                with sync_service.begin_transaction() as tx:
+                    assert tx is routing
+                    tx.execute("INSERT INTO items VALUES (2, 'sync_tx')")
+                    assert sync_service.exists("SELECT origin FROM items WHERE id = 2") is True
+                assert sync_service.get_one("SELECT origin FROM items WHERE id = 2") == {"origin": "sync_tx"}
+
+        active: list[Any] = []
+        session_cm = async_writer.provide_session()
+
+        async def _open() -> Any:
+            if not active:
+                active.append(await session_cm.__aenter__())
+            return active[0]
+
+        deferred = DeferredAsyncSession(
+            config=async_writer,
+            open_session=_open,
+            current_session=lambda: active[0] if active else None,
+            accessor="await get_session_async()",
+        )
+        assert _session_in_transaction(deferred) is False
+        assert await _session_in_transaction_async(deferred) is False
+
+        deferred_service = SQLSpecAsyncService(cast("Any", deferred), read_config=async_reader)
+        try:
+            async with deferred_service.begin_transaction() as tx:
+                assert tx is active[0]
+                assert await _session_in_transaction_async(deferred) is True
+                await tx.execute("INSERT INTO items VALUES (3, 'deferred_tx')")
+                assert await deferred_service.exists("SELECT origin FROM items WHERE id = 3") is True
+        finally:
+            if active:
+                await session_cm.__aexit__(None, None, None)
+
+        async with AsyncRoutingSession(async_writer) as async_routing:
+            async_service = SQLSpecAsyncService(cast("Any", async_routing), read_config=async_reader)
+            async with RoutingContext.scope():
+                assert await async_service.get_one("SELECT origin FROM items WHERE id = 1") == {"origin": "reader"}
+                async with async_service.begin_transaction() as tx:
+                    assert tx is async_routing
+                    await tx.execute("INSERT INTO items VALUES (4, 'async_tx')")
+                    assert await async_service.exists("SELECT origin FROM items WHERE id = 4") is True
+                assert await async_service.get_one("SELECT origin FROM items WHERE id = 4") == {"origin": "async_tx"}
+    finally:
+        sync_writer.close_pool()
+        sync_reader.close_pool()
+        await async_writer.close_pool()
+        await async_reader.close_pool()

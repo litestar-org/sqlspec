@@ -1929,3 +1929,91 @@ def test_runtime_skips_end_span_when_span_is_none() -> None:
     runtime.end_span(None)
 
     assert end_calls == 0
+
+
+def test_span_manager_end_span_records_base_exception_and_cleans_tokens() -> None:
+    """SpanManager.end_span handles BaseException, detaches context tokens, and clears tracking dicts."""
+    detached: list[Any] = []
+    recorded: list[tuple[Any, Any]] = []
+    statuses: list[Any] = []
+    ended: list[bool] = []
+
+    class _Status:
+        def __init__(self, code: Any, description: str) -> None:
+            self.code = code
+            self.description = description
+
+    class _StatusCode:
+        ERROR = "ERROR"
+
+    class _ContextAPI:
+        def detach(self, token: Any) -> None:
+            detached.append(token)
+
+    class _Span:
+        def record_exception(self, error: BaseException, attributes: dict[str, Any] | None = None) -> None:
+            recorded.append((error, attributes))
+
+        def set_status(self, status: Any) -> None:
+            statuses.append(status)
+
+        def end(self) -> None:
+            ended.append(True)
+
+    manager = SpanManager(TelemetryConfig(enable_spans=False))
+    manager._context_api = _ContextAPI()
+    manager._status_cls = _Status
+    manager._status_code_cls = _StatusCode
+    span = _Span()
+    token = object()
+    manager._span_tokens[id(span)] = token
+    manager._span_db_systems[id(span)] = "sqlite"
+
+    manager.end_span(span, error=asyncio.CancelledError("cancelled 'secret'"))
+
+    assert detached == [token]
+    assert id(span) not in manager._span_tokens
+    assert id(span) not in manager._span_db_systems
+    assert len(recorded) == 1
+    assert "CancelledError" in recorded[0][1]["exception.type"]
+    assert "'secret'" not in str(recorded[0][0])
+    assert len(statuses) == 1
+    assert statuses[0].code == "ERROR"
+    assert ended == [True]
+
+
+def test_runtime_end_span_methods_accept_base_exception_and_end_span() -> None:
+    """ObservabilityRuntime end_*_span methods accept BaseException and still call span_manager.end_span."""
+    recorded: list[tuple[Any, BaseException | None]] = []
+
+    class _BaseExcSpanManager(_FakeSpanManager):
+        def end_span(self, span: _FakeSpan | None, error: BaseException | None = None) -> None:
+            recorded.append((span, error))
+            super().end_span(span, error=cast("Any", error))
+
+    runtime = ObservabilityRuntime(ObservabilityConfig())
+    runtime.span_manager = _BaseExcSpanManager()
+    err = asyncio.CancelledError("task cancelled")
+    span1 = _FakeSpan("custom", {})
+    span2 = _FakeSpan("migration", {})
+    span3 = _FakeSpan("storage", {})
+
+    runtime.end_span(span1, error=err)
+    runtime.end_migration_span(span2, duration_ms=12, error=err)
+    runtime.end_storage_span(span3, error=err)
+
+    assert recorded == [(span1, err), (span2, err), (span3, err)]
+    assert span1.closed and span2.closed and span3.closed
+
+
+@pytest.mark.parametrize(
+    ("raw_dest", "expected"),
+    [
+        ("s3://user:secret@bucket/key?token=abc#frag", "s3://bucket/key"),
+        ("s3://user:secret@[invalid/key?token=abc#frag", "s3://[invalid/key"),
+        ("/tmp/export.parquet", "/tmp/export.parquet"),
+    ],
+)
+def test_sanitize_storage_destination_handles_credentials_and_malformed_uris(raw_dest: str, expected: str) -> None:
+    """_sanitize_storage_destination strips credentials, query, and fragment even on malformed URIs."""
+    assert ObservabilityRuntime._sanitize_storage_destination(raw_dest) == expected

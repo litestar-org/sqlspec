@@ -1589,9 +1589,9 @@ def test_compile_to_state_dynamic_sqlcommenter_and_output_transformer() -> None:
     with SQLCommenterContext.scope({"route": "/beta"}):
         second = processor.compile_to_state("SELECT ?", [2])
 
-    assert "/* out */" in first.compiled_sql
+    assert first.compiled_sql.count("/* out */") == 1
     assert "route='%2Falpha'" in first.compiled_sql
-    assert "/* out */" in second.compiled_sql
+    assert second.compiled_sql.count("/* out */") == 1
     assert "route='%2Fbeta'" in second.compiled_sql
     assert "route='%2Falpha'" not in second.compiled_sql
     assert second.execution_parameters == [2]
@@ -1894,6 +1894,7 @@ def test_processed_state_reset_preserves_shared_cached_parameter_casts_and_valid
     assert base_state.parameter_casts == {1: "INT"}
 
     rebound = base._create_empty_copy()
+    rebound._pooled = True
     rebound._process_parameters(2)
     rebound_sql, rebound_params = rebound.compile()
     assert rebound_sql == "SELECT $1::int"
@@ -1951,3 +1952,84 @@ def test_sql_processor_locked_and_unlocked_cache_paths(
         assert processor.compile("SELECT 1", ()).compiled_sql == compiled_a.compiled_sql
         assert processor._lookup_parse_cache(parse_key) is not None
         assert processor.get_parsed_expression("SELECT 1") is not None
+
+
+def test_in_place_statement_transformer_and_parameters_run_every_call(
+    basic_statement_config: "StatementConfig",
+) -> None:
+    """In-place AST mutations and transformer-supplied parameters persist across repeated compiles."""
+    tenant = ["alpha"]
+
+    def scope_tenant(expression: exp.Expr, parameters: Any) -> "tuple[exp.Expr, Any]":
+        if isinstance(expression, exp.Select):
+            expression.where("tenant = :_tenant", copy=False)
+        merged = dict(parameters) if isinstance(parameters, dict) else {}
+        merged["_tenant"] = tenant[0]
+        return expression, merged
+
+    config = basic_statement_config.replace(statement_transformers=(scope_tenant,))
+    processor = SQLProcessor(config)
+
+    first = processor.compile("SELECT id FROM items", {})
+    assert "tenant" in first.compiled_sql.lower()
+    assert list(first.execution_parameters) == ["alpha"]
+
+    tenant[0] = "beta"
+    second = processor.compile("SELECT id FROM items", {})
+    assert "tenant" in second.compiled_sql.lower()
+    assert list(second.execution_parameters) == ["beta"]
+
+
+def test_static_sqlcommenter_applies_on_first_call_and_without_parsing() -> None:
+    """Static sqlcommenter comments appear on first compile, SQL objects, and enable_parsing=False."""
+    parsed_cfg = StatementConfig(
+        dialect="sqlite",
+        enable_sqlcommenter=True,
+        sqlcommenter_attributes={"app": "demo"},
+        sqlcommenter_enable_context=False,
+        sqlcommenter_enable_traceparent=False,
+    )
+    first_sql, _ = SQL("SELECT 1", statement_config=parsed_cfg).compile()
+    assert "app='demo'" in first_sql
+
+    unparsed_cfg = parsed_cfg.replace(enable_parsing=False)
+    unparsed_sql, _ = SQL("SELECT 1", statement_config=unparsed_cfg).compile()
+    assert "app='demo'" in unparsed_sql
+
+
+def test_compiled_cache_does_not_retain_caller_parameter_payloads(basic_statement_config: "StatementConfig") -> None:
+    """SQLProcessor compiled cache stores metadata only without retaining first-call payloads."""
+    processor = SQLProcessor(basic_statement_config)
+    sentinel = "first-call-secret-payload"
+    first = processor.compile("SELECT ?", [sentinel])
+    assert first.execution_parameters == [sentinel]
+    assert processor._last_mru is not None
+    assert processor._last_mru[1].execution_parameters is None
+
+
+def test_static_script_compilation_runs_output_transformer_on_cache_hit() -> None:
+    """SQLProcessor applies output_transformer on cache hits with static script compilation."""
+    calls: list[str] = []
+
+    def _transform(sql: str, params: Any) -> "tuple[str, Any]":
+        calls.append(sql)
+        return f"{sql} /* transformed */", params
+
+    param_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.STATIC,
+        supported_execution_parameter_styles={ParameterStyle.STATIC},
+        needs_static_script_compilation=True,
+    )
+    config = StatementConfig(dialect="sqlite", parameter_config=param_config, output_transformer=_transform)
+    processor = SQLProcessor(config)
+
+    first = processor.compile("SELECT ?", (1,))
+    second = processor.compile("SELECT ?", (1,))
+    state = processor.compile_to_state("SELECT ?", (1,))
+
+    assert first.compiled_sql.endswith("/* transformed */")
+    assert second.compiled_sql.endswith("/* transformed */")
+    assert state.compiled_sql.endswith("/* transformed */")
+    assert len(calls) == 3

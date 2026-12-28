@@ -195,15 +195,17 @@ class ObservabilityRuntime:
         return self.span_manager.start_span(f"sqlspec.migration.{event}", attributes)
 
     def end_migration_span(
-        self, span: Any, *, duration_ms: "int | None" = None, error: "Exception | None" = None
+        self, span: Any, *, duration_ms: "int | None" = None, error: "BaseException | None" = None
     ) -> None:
         """Finish a migration span, attaching optional duration metadata."""
 
         if span is None:
             return
-        if duration_ms is not None and has_span_attribute(span):
-            span.set_attribute("sqlspec.migration.duration_ms", duration_ms)
-        self.span_manager.end_span(span, error=error)
+        try:
+            if duration_ms is not None and has_span_attribute(span):
+                span.set_attribute("sqlspec.migration.duration_ms", duration_ms)
+        finally:
+            self.span_manager.end_span(span, error=error)
 
     def emit_pool_create_sync(self, pool: Any) -> None:
         span = self._start_lifecycle_span("pool.create", subject=pool)
@@ -645,7 +647,7 @@ class ObservabilityRuntime:
             merged.setdefault("sqlspec.correlation_id", correlation_id)
         return self.span_manager.start_span(name, merged)
 
-    def end_span(self, span: Any, *, error: Exception | None = None) -> None:
+    def end_span(self, span: Any, *, error: BaseException | None = None) -> None:
         """Finish a custom span."""
 
         if span is None:
@@ -653,16 +655,18 @@ class ObservabilityRuntime:
         self.span_manager.end_span(span, error=error)
 
     def end_storage_span(
-        self, span: Any, *, telemetry: "StorageTelemetry | None" = None, error: Exception | None = None
+        self, span: Any, *, telemetry: "StorageTelemetry | None" = None, error: BaseException | None = None
     ) -> None:
         """Finish a storage span, attaching telemetry metadata when available."""
 
         if span is None:
             return
-        if telemetry:
-            telemetry = self.annotate_storage_telemetry(telemetry)
-            self._attach_storage_telemetry(span, telemetry)
-        self.span_manager.end_span(span, error=error)
+        try:
+            if telemetry:
+                telemetry = self.annotate_storage_telemetry(telemetry)
+                self._attach_storage_telemetry(span, telemetry)
+        finally:
+            self.span_manager.end_span(span, error=error)
 
     def annotate_storage_telemetry(self, telemetry: "StorageTelemetry") -> "StorageTelemetry":
         """Add bind key / config / correlation metadata to telemetry payloads."""
@@ -810,9 +814,19 @@ class ObservabilityRuntime:
 
     @staticmethod
     def _sanitize_storage_destination(destination: str) -> str:
-        if "://" not in destination and "?" not in destination:
+        if "://" not in destination and "?" not in destination and "#" not in destination:
             return destination
-        parsed = urlsplit(destination)
+        try:
+            parsed = urlsplit(destination)
+        except ValueError:
+            base, _, _ = destination.partition("?")
+            base, _, _ = base.partition("#")
+            scheme_part, sep, rest = base.partition("://")
+            if not sep:
+                return base
+            authority, slash, tail = rest.partition("/")
+            sanitized_authority = authority.rsplit("@", 1)[-1] if "@" in authority else authority
+            return f"{scheme_part}://{sanitized_authority}{slash}{tail}"
         netloc = parsed.netloc
         if "@" in netloc:
             netloc = netloc.rsplit("@", 1)[-1]

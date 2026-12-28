@@ -369,3 +369,141 @@ async def test_async_session_context_enter_failure_body_error_close_error_and_re
         driver_class=AiosqliteDriver,
     )
     assert await empty_ctx.__aexit__(None, None, None) is None
+
+
+async def test_async_session_context_preserves_release_error_note_and_prioritizes_cancellation() -> None:
+    """Dual close/release errors preserve the secondary error via __notes__ and prioritize critical errors."""
+    import asyncio
+
+    from sqlspec.exceptions import TenantCleanupError
+
+    class _CloseErrorDriver(AiosqliteDriver):
+        close_exc: BaseException
+
+        async def _close_open_streams(self, *, error: bool = False) -> None:
+            _ = error
+            raise self.close_exc
+
+    async def acquire() -> aiosqlite.Connection:
+        return await aiosqlite.connect(":memory:")
+
+    async def release_with(error: BaseException, connection: aiosqlite.Connection, **_kwargs: Any) -> None:
+        await connection.close()
+        raise error
+
+    _CloseErrorDriver.close_exc = RuntimeError("stream boom")
+    ctx_note = AsyncDriverSessionContext(
+        acquire_connection=acquire,
+        release_connection=lambda conn, **kw: release_with(OSError("release boom"), conn, **kw),
+        statement_config=aiosqlite_statement_config,
+        driver_features={},
+        prepare_driver=lambda d: d,
+        driver_class=_CloseErrorDriver,
+    )
+    with pytest.raises(RuntimeError, match="stream boom") as exc_note:
+        async with ctx_note:
+            pass
+    assert any("release boom" in note for note in exc_note.value.__notes__)
+
+    _CloseErrorDriver.close_exc = RuntimeError("stream boom")
+    ctx_tenant = AsyncDriverSessionContext(
+        acquire_connection=acquire,
+        release_connection=lambda conn, **kw: release_with(TenantCleanupError("tenant boom"), conn, **kw),
+        statement_config=aiosqlite_statement_config,
+        driver_features={},
+        prepare_driver=lambda d: d,
+        driver_class=_CloseErrorDriver,
+    )
+    with pytest.raises(TenantCleanupError, match="tenant boom") as exc_tenant:
+        async with ctx_tenant:
+            pass
+    assert any("stream boom" in note for note in exc_tenant.value.__notes__)
+
+    _CloseErrorDriver.close_exc = TenantCleanupError("tenant close boom")
+    ctx_cancel = AsyncDriverSessionContext(
+        acquire_connection=acquire,
+        release_connection=lambda conn, **kw: release_with(asyncio.CancelledError("cancelled"), conn, **kw),
+        statement_config=aiosqlite_statement_config,
+        driver_features={},
+        prepare_driver=lambda d: d,
+        driver_class=_CloseErrorDriver,
+    )
+    with pytest.raises(asyncio.CancelledError, match="cancelled") as exc_cancel:
+        async with ctx_cancel:
+            pass
+    assert any("tenant close boom" in note for note in exc_cancel.value.__notes__)
+
+
+def test_sync_session_context_clears_connection_before_release_and_preserves_notes() -> None:
+    """SyncDriverSessionContext clears _connection before releasing and attaches secondary release error notes."""
+    conn = sqlite3.connect(":memory:")
+    observed_connection: list[Any] = []
+    ctx_ref: list[SyncDriverSessionContext] = []
+
+    def _release(connection: Any, **_kwargs: Any) -> None:
+        observed_connection.append(ctx_ref[0]._connection)
+        connection.close()
+        msg = "sync release boom"
+        raise OSError(msg)
+
+    ctx = _FailingCleanupSyncSessionContext(
+        acquire_connection=lambda: conn,
+        release_connection=_release,
+        statement_config=sqlite_statement_config,
+        driver_features={},
+        prepare_driver=lambda d: d,
+        driver_class=SqliteDriver,
+    )
+    ctx_ref.append(ctx)
+    with pytest.raises(RuntimeError, match="sync stream cleanup failed") as exc_info:
+        with ctx:
+            pass
+    assert observed_connection == [None]
+    assert any("sync release boom" in note for note in exc_info.value.__notes__)
+
+
+async def test_async_exception_handler_cancels_and_drains_task_on_outer_cancel() -> None:
+    """Outer cancellation interrupts, cancels, and awaits the inner task under ambient exception state."""
+    import asyncio
+
+    from sqlspec.driver._exception_handler import _run_with_async_exception_handler
+
+    class _NoOpAsyncHandler:
+        pending_exception: Exception | None = None
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(
+            self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any
+        ) -> bool:
+            return False
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def _slow_operation() -> str:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            await asyncio.sleep(0.01)
+            drained.set()
+            raise
+        return "done"
+
+    async def _run_with_ambient_exception() -> None:
+        try:
+            raise ValueError("ambient")
+        except ValueError:
+            await _run_with_async_exception_handler(_NoOpAsyncHandler(), _slow_operation)
+
+    task = asyncio.create_task(_run_with_ambient_exception())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set()
+    assert drained.is_set()

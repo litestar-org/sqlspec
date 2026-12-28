@@ -2,6 +2,9 @@
 
 import bisect
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
+from enum import Enum
+from math import isfinite
 from typing import Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
@@ -116,15 +119,14 @@ def replace_null_parameters_with_literals(
         cleaned_parameters = tuple(cleaned_list) if isinstance(parameters, tuple) else cleaned_list
     elif isinstance(parameters, Mapping):
         cleaned_dict: dict[str, Any] = {}
-        next_numeric_index = 1
 
         for key, value in parameters.items():
             if value is None:
                 continue
             key_kind, normalized_key = normalize_parameter_key(key)
             if key_kind == "index" and isinstance(normalized_key, int):
-                cleaned_dict[str(next_numeric_index)] = value
-                next_numeric_index += 1
+                shift = bisect.bisect_left(sorted_null_positions, normalized_key)
+                cleaned_dict[str(normalized_key - shift + 1)] = value
             else:
                 cleaned_dict[str(normalized_key)] = value
         cleaned_parameters = cleaned_dict
@@ -225,7 +227,7 @@ class _NullPlaceholderTransformer:
                 return node
 
             normalized_text = str(placeholder_value).lstrip("$")
-            if normalized_text.isdigit():
+            if normalized_text.isascii() and normalized_text.isdigit():
                 param_index = int(normalized_text) - 1
                 if param_index in self._null_positions:
                     return _exp.Null()
@@ -237,7 +239,7 @@ class _NullPlaceholderTransformer:
         if isinstance(node, _exp.Parameter) and node.this is not None:
             parameter_text = node.this.name if isinstance(node.this, _exp.Var) else str(node.this)
             normalized_text = parameter_text.lstrip("@:$")
-            if normalized_text.isdigit():
+            if normalized_text.isascii() and normalized_text.isdigit():
                 param_index = int(normalized_text) - 1
                 if param_index in self._null_positions:
                     return _exp.Null()
@@ -266,6 +268,16 @@ class _PlaceholderLiteralTransformer:
         parameters = self._parameters
         if isinstance(node, _exp.Placeholder) and self._is_sequence:
             sequence_parameters = cast("Sequence[Any]", parameters)
+            placeholder_value = node.this
+            if placeholder_value is not None:
+                raw_text = placeholder_value.name if isinstance(placeholder_value, _exp.Var) else str(placeholder_value)
+                normalized_text = raw_text.lstrip("$:")
+                if normalized_text.isascii() and normalized_text.isdigit():
+                    index_value = int(normalized_text) - 1
+                    if 0 <= index_value < len(sequence_parameters):
+                        literal_value = get_value_attribute(sequence_parameters[index_value])
+                        return _create_literal_expression(literal_value, self._json_serializer)
+                    return node
             current_index = self._placeholder_index
             self._placeholder_index += 1
             if current_index < len(sequence_parameters):
@@ -274,7 +286,9 @@ class _PlaceholderLiteralTransformer:
             return node
 
         if isinstance(node, _exp.Parameter):
-            param_name = str(node.this) if node.this is not None else ""
+            param_name = (
+                node.this.name if isinstance(node.this, _exp.Var) else str(node.this) if node.this is not None else ""
+            )
 
             if self._is_mapping:
                 resolved_value = self._resolve_mapping_value(param_name, cast("ParameterMapping", parameters))
@@ -284,15 +298,17 @@ class _PlaceholderLiteralTransformer:
 
             if self._is_sequence:
                 sequence_parameters = cast("Sequence[Any]", parameters)
-                name = param_name
+                name = param_name.lstrip("$:")
                 try:
                     if name.startswith("param_"):
-                        index_value = int(name[6:])
-                        if 0 <= index_value < len(sequence_parameters):
-                            literal_value = get_value_attribute(sequence_parameters[index_value])
-                            return _create_literal_expression(literal_value, self._json_serializer)
-                    if name.isdigit():
-                        index_value = int(name)
+                        suffix = name[6:]
+                        if suffix.isascii() and suffix.isdigit():
+                            index_value = int(suffix)
+                            if 0 <= index_value < len(sequence_parameters):
+                                literal_value = get_value_attribute(sequence_parameters[index_value])
+                                return _create_literal_expression(literal_value, self._json_serializer)
+                    elif name.isascii() and name.isdigit():
+                        index_value = int(name) - 1
                         if 0 <= index_value < len(sequence_parameters):
                             literal_value = get_value_attribute(sequence_parameters[index_value])
                             return _create_literal_expression(literal_value, self._json_serializer)
@@ -327,18 +343,42 @@ def _as_concrete_payload(parameters: "ParameterPayload") -> "ConvertedParameters
 
 def _create_literal_expression(value: Any, json_serializer: "Callable[[Any], str]") -> Any:
     """Create a SQLGlot literal expression for the given value."""
+    while isinstance(value, Enum):
+        value = value.value
     if value is None:
         return _exp.Null()
     if isinstance(value, bool):
         return _exp.Boolean(this=value)
-    if isinstance(value, (int, float)):
-        return _exp.Literal.number(str(value))
+    if isinstance(value, Decimal):
+        if not Decimal.is_finite(value):
+            msg = "Cannot inline a non-finite number as a SQL literal"
+            raise sqlspec.exceptions.SQLSpecError(msg)
+        return _exp.Literal.number(Decimal.__str__(value))
+    if isinstance(value, float):
+        native_float = float(value)
+        if not isfinite(native_float):
+            msg = "Cannot inline a non-finite number as a SQL literal"
+            raise sqlspec.exceptions.SQLSpecError(msg)
+        return _exp.Literal.number(float.__repr__(native_float))
+    if isinstance(value, int):
+        return _exp.Literal.number(int.__repr__(int(value)))
     if isinstance(value, str):
-        return _exp.Literal.string(value)
+        text_value = str.__str__(value)
+        if "\x00" in text_value:
+            msg = "Cannot inline a string containing NUL characters as a SQL literal"
+            raise sqlspec.exceptions.SQLSpecError(msg)
+        return _exp.Literal.string(text_value)
     if isinstance(value, (list, tuple)):
         items = [_create_literal_expression(item, json_serializer) for item in value]
         return _exp.Array(expressions=items)
     if isinstance(value, dict):
         json_value = json_serializer(value)
+        if "\x00" in json_value:
+            msg = "Cannot inline a string containing NUL characters as a SQL literal"
+            raise sqlspec.exceptions.SQLSpecError(msg)
         return _exp.Literal.string(json_value)
-    return _exp.Literal.string(str(value))
+    text_value = str(value)
+    if "\x00" in text_value:
+        msg = "Cannot inline a string containing NUL characters as a SQL literal"
+        raise sqlspec.exceptions.SQLSpecError(msg)
+    return _exp.Literal.string(text_value)

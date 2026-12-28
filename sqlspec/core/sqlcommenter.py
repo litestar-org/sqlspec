@@ -43,6 +43,9 @@ __all__ = (
 
 _sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
 _UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
+_SQLCOMMENTER_PAIR_RE: Final[re.Pattern[str]] = re.compile(
+    r"\A(?:[A-Za-z0-9_.\-~]|%[0-9A-Fa-f]{2})+='[^',]*'(?:,\s*(?:[A-Za-z0-9_.\-~]|%[0-9A-Fa-f]{2})+='[^',]*')*\Z"
+)
 _QUOTE_CACHE_LIMIT: Final[int] = 1024
 _QUOTE_CACHE: dict[str, str] = {}
 _QUOTE_CACHE_LOCK: Final = _Lock()
@@ -173,7 +176,8 @@ def parse_comment(expression: exp.Expr) -> tuple[exp.Expr, dict[str, str]]:
     for comment in expression.comments:
         stripped = comment.strip()
         if _is_sqlcommenter_comment(stripped):
-            for pair in stripped.split(","):
+            for raw_pair in stripped.split(","):
+                pair = raw_pair.strip()
                 eq_idx = pair.find("='")
                 if eq_idx == -1:
                     continue
@@ -422,9 +426,67 @@ def _quote_component(value: str) -> str:
 
 
 def _is_sqlcommenter_comment(comment: str) -> bool:
-    """Check whether a comment string looks like a sqlcommenter payload."""
+    """Validate that a comment body matches the SQLCommenter ``key='value'`` grammar."""
     stripped = comment.strip()
-    return "='" in stripped and stripped.endswith("'")
+    return bool(stripped) and _SQLCOMMENTER_PAIR_RE.match(stripped) is not None
+
+
+def _ends_with_line_comment(sql: str) -> bool:
+    """Return True when the trailing line of ``sql`` contains an unquoted ``--`` comment."""
+    length = len(sql)
+    idx = 0
+    in_squote = False
+    in_dquote = False
+    in_block_comment = False
+    in_line_comment = False
+    while idx < length:
+        ch = sql[idx]
+        if in_line_comment:
+            if ch in ("\n", "\r"):
+                in_line_comment = False
+            idx += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and idx + 1 < length and sql[idx + 1] == "/":
+                in_block_comment = False
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if in_squote:
+            if ch == "'":
+                if idx + 1 < length and sql[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_squote = False
+            idx += 1
+            continue
+        if in_dquote:
+            if ch == '"':
+                if idx + 1 < length and sql[idx + 1] == '"':
+                    idx += 2
+                    continue
+                in_dquote = False
+            idx += 1
+            continue
+        if ch == "'":
+            in_squote = True
+            idx += 1
+            continue
+        if ch == '"':
+            in_dquote = True
+            idx += 1
+            continue
+        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
+            in_line_comment = True
+            idx += 2
+            continue
+        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
+            in_block_comment = True
+            idx += 2
+            continue
+        idx += 1
+    return in_line_comment
 
 
 def _append_comment(sql: str, attrs: Mapping[str, str | None]) -> str:
@@ -443,9 +505,11 @@ def _append_comment(sql: str, attrs: Mapping[str, str | None]) -> str:
         before_semicolon = stripped_sql[:-1]
         statement = before_semicolon.rstrip()
         semicolon_padding = before_semicolon[len(statement) :]
-        return f"{statement} {comment}{semicolon_padding};{trailing_whitespace}"
+        separator = "\n" if _ends_with_line_comment(statement) else " "
+        return f"{statement}{separator}{comment}{semicolon_padding};{trailing_whitespace}"
 
-    return f"{stripped_sql} {comment}{trailing_whitespace}"
+    separator = "\n" if _ends_with_line_comment(stripped_sql) else " "
+    return f"{stripped_sql}{separator}{comment}{trailing_whitespace}"
 
 
 def _comment_attributes(
@@ -499,7 +563,9 @@ class _StaticSQLCommenterTransformer:
 
     def __call__(self, expression: exp.Expr, params: Any) -> tuple[exp.Expr, Any]:
         if self._comment_body:
-            expression.add_comments([self._comment_body])
+            updated = expression.copy()
+            updated.add_comments([self._comment_body])
+            return updated, params
         return expression, params
 
     def __eq__(self, other: object) -> bool:

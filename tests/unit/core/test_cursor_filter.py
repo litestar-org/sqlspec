@@ -359,3 +359,21 @@ def test_cursor_filter_cache_key_and_serialization_with_ttl_encrypted() -> None:
     assert unpickled.ttl == 60
     assert unpickled.encrypted is True
     assert unpickled.encode({"id": 7}, backward=False).startswith("e1.")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items",
+        "SELECT id, score FROM items QUALIFY ROW_NUMBER() OVER (ORDER BY score DESC) = 1",
+    ],
+    ids=["window-projection", "qualify-clause"],
+)
+def test_cursor_filter_wraps_window_and_qualify_queries_in_subquery(query: str) -> None:
+    """CursorFilter wraps window/QUALIFY queries so page predicates filter after window evaluation."""
+    first_filter = CursorFilter("id", limit=2)
+    token = first_filter.encode({"id": 2}, backward=False)
+    page2 = CursorFilter("id", limit=2, cursor=token)
+    applied = page2.append_to_statement(SQL(query))
+    compiled_sql, _ = applied.compile()
+    assert "AS cursor_page" in compiled_sql
