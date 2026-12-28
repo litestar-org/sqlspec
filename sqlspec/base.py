@@ -471,7 +471,7 @@ class SQLSpec:
         """
         self._ensure_registered(config)
 
-        if config.supports_connection_pooling:
+        if config.supports_connection_pooling or config.has_replicas:
             return cast("type[PoolT] | Awaitable[type[PoolT]]", config.create_pool())
         return None
 
@@ -497,7 +497,7 @@ class SQLSpec:
         """
         self._ensure_registered(config)
 
-        if config.supports_connection_pooling:
+        if config.supports_connection_pooling or config.has_replicas:
             return config.close_pool()
         return None
 
@@ -510,7 +510,7 @@ class SQLSpec:
         sync_configs: list[DatabaseConfigProtocol[Any, Any, Any]] = []
 
         for config in tuple(self._configs.values()):
-            if config.supports_connection_pooling:
+            if config.supports_connection_pooling or config.has_replicas:
                 try:
                     if config.is_async:
                         close_pool_awaitable = config.close_pool()
@@ -869,7 +869,7 @@ class SQLSpec:
         failed_configs: list[str] = []
 
         for config in tuple(self._configs.values()):
-            if config.supports_connection_pooling and not config.is_async:
+            if (config.supports_connection_pooling or config.has_replicas) and not config.is_async:
                 failure = self._safe_close_pool(config)
                 if failure is None:
                     cleaned_count += 1

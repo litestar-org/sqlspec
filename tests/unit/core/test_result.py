@@ -13,7 +13,17 @@ import pytest
 
 import sqlspec.core as core_module
 import sqlspec.core.result._base as result_base
-from sqlspec.core import SQL, ArrowResult, OperationType, SQLResult, StackResult, create_arrow_result, create_sql_result
+from sqlspec.core import (
+    SQL,
+    ArrowResult,
+    OperationType,
+    ProcessedState,
+    SQLResult,
+    StackResult,
+    StatementConfig,
+    create_arrow_result,
+    create_sql_result,
+)
 from sqlspec.core.result import build_arrow_result_from_reader
 from sqlspec.exceptions import MultipleResultsFoundError
 from sqlspec.typing import PYARROW_INSTALLED
@@ -1925,3 +1935,47 @@ def test_manual_sql_result_with_bad_tuple_rows_still_raises_assertion_error() ->
         result.scalar()
     with pytest.raises(AssertionError, match="row_format='tuple' requires tuple rows"):
         result.all()
+
+
+@pytest.mark.parametrize("op_type", ["INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "EXECUTE"])
+def test_dml_is_success_accepts_unknown_minus_one_rowcount(op_type: Any) -> None:
+    """DML results with unknown (-1) rowcount report success when error-free."""
+    sql_res = SQLResult(statement=SQL("UPDATE items SET name = 'a'"), rows_affected=-1, operation_type=op_type)
+    dml_res = result_base.DMLResult(op_type, rows_affected=-1)
+    assert sql_res.is_success() is True
+    assert dml_res.is_success() is True
+
+
+def test_cached_select_preserves_column_types_and_dml_lazy_statement() -> None:
+    """create_cached_select preserves column_types and DMLResult rebuilds statement lazily."""
+    cfg = StatementConfig()
+    state = ProcessedState(compiled_sql="INSERT INTO t VALUES (?)", execution_parameters=(1,), operation_type="INSERT")
+    dml = result_base.DMLResult("INSERT", rows_affected=1)
+    dml._bind_source("INSERT INTO t VALUES (?)", cfg, state, (1,))
+    assert dml.statement.raw_sql == "INSERT INTO t VALUES (?)"
+
+    sel_state = ProcessedState(compiled_sql="SELECT ts FROM t", execution_parameters=(), operation_type="SELECT")
+    sel = SQLResult.create_cached_select(
+        sql="SELECT ts FROM t",
+        config=cfg,
+        cached_state=sel_state,
+        compiled_sql="SELECT ts FROM t",
+        params=(),
+        data=[(None,)],
+        column_names=["ts"],
+        rows_affected=1,
+        row_format="tuple",
+        column_types={"ts": "timestamp"},
+    )
+    assert sel.metadata["column_types"] == {"ts": "timestamp"}
+
+
+def test_arrow_result_second_write_to_storage_raises_value_error(tmp_path: Any) -> None:
+    """Writing an already-consumed single-pass ArrowResult a second time raises ValueError."""
+    pyarrow = pytest.importorskip("pyarrow")
+    batch = pyarrow.RecordBatch.from_pydict({"id": [1, 2]})
+    reader = pyarrow.RecordBatchReader.from_batches(batch.schema, [batch])
+    arrow_res = result_base.ArrowResult(statement=SQL("SELECT id FROM t"), data=reader, rows_affected=-1)
+    arrow_res.write_to_storage_sync(tmp_path / "first.parquet", format_hint="parquet")
+    with pytest.raises(ValueError, match="already handed out"):
+        arrow_res.write_to_storage_sync(tmp_path / "second.parquet", format_hint="parquet")

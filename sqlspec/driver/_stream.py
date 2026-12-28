@@ -147,22 +147,34 @@ class SyncRowStream(Generic[RowT]):
             raise StopIteration
         if not self._started:
             self._started = True
+            start_error: BaseException | None = None
             try:
                 self._source.start()
-            except BaseException:
+            except BaseException as exc:
+                start_error = exc
+            if start_error is not None:
                 self._close(error=True)
-                raise
+                raise start_error
+        chunk: list[dict[str, Any]] = []
+        fetch_error: BaseException | None = None
         try:
             chunk = self._source.fetch_chunk()
-        except BaseException:
+        except BaseException as exc:
+            fetch_error = exc
+        if fetch_error is not None:
             self._close(error=True)
-            raise
+            raise fetch_error
         if not chunk:
             self.close()
             raise StopIteration
         self._buffer = self._coerce_chunk(chunk)
         self._buffer_index = 1
         return self._buffer[0]
+
+    @property
+    def column_types(self) -> "dict[str, str] | None":
+        """Return neutral column type tokens exposed by the row source."""
+        return cast("dict[str, str] | None", getattr(self._source, "column_types", None))
 
     def close(self) -> None:
         self._close(error=False)
@@ -171,11 +183,6 @@ class SyncRowStream(Generic[RowT]):
         if not self._closed:
             self._session_closed = True
         self._close(error=error)
-
-    @property
-    def column_types(self) -> "dict[str, str] | None":
-        """Return neutral column type tokens exposed by the row source."""
-        return cast("dict[str, str] | None", getattr(self._source, "column_types", None))
 
     @overload
     def _with_schema_type(self, schema_type: "type[SchemaRowT]") -> "SyncRowStream[SchemaRowT]": ...
@@ -269,6 +276,11 @@ class AsyncRowStream(Generic[RowT]):
         self._buffer_index = 1
         return self._buffer[0]
 
+    @property
+    def column_types(self) -> "dict[str, str] | None":
+        """Return neutral column type tokens exposed by the row source."""
+        return cast("dict[str, str] | None", getattr(self._source, "column_types", None))
+
     async def aclose(self) -> None:
         await self._aclose(error=False)
 
@@ -282,11 +294,6 @@ class AsyncRowStream(Generic[RowT]):
             self._session_closed = True
             self._buffer = []
             self._buffer_index = 0
-
-    @property
-    def column_types(self) -> "dict[str, str] | None":
-        """Return neutral column type tokens exposed by the row source."""
-        return cast("dict[str, str] | None", getattr(self._source, "column_types", None))
 
     @overload
     def _with_schema_type(self, schema_type: "type[SchemaRowT]") -> "AsyncRowStream[SchemaRowT]": ...

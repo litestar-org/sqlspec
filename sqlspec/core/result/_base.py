@@ -444,6 +444,7 @@ class SQLResult(StatementResult):
         rows_affected: int,
         row_format: RowFormat = "dict",
         last_inserted_id: int | str | None = None,
+        column_types: "dict[str, str] | None" = None,
     ) -> "SQLResult":
         """Construct a fast-path SELECT result with deferred SQL statement materialization.
 
@@ -462,6 +463,7 @@ class SQLResult(StatementResult):
             rows_affected: Number of returned rows.
             row_format: Storage shape of each row inside ``data`` (``"dict"``, ``"tuple"``, or ``"record"``).
             last_inserted_id: Optional last inserted row identifier (for ``INSERT ... RETURNING``).
+            column_types: Optional map of column name to neutral type token for Arrow typing.
 
         Returns:
             An :class:`SQLResult` exposing the fetched rows with lazy ``.statement`` access.
@@ -477,6 +479,7 @@ class SQLResult(StatementResult):
             rows_affected=rows_affected,
             row_format=row_format,
             last_inserted_id=last_inserted_id,
+            column_types=column_types,
         )
 
     def is_success(self) -> bool:
@@ -494,7 +497,7 @@ class SQLResult(StatementResult):
             return self.data is not None and self.rows_affected >= 0
 
         if op_type in {"INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "EXECUTE"}:
-            return not self._errors and self.rows_affected >= 0
+            return not self._errors and self.rows_affected >= -1
 
         if op_type in {"DDL", "PRAGMA", "COPY", "COPY_FROM", "COPY_TO", "COMMAND"}:
             return not self._errors and self.rows_affected >= -1
@@ -1264,6 +1267,12 @@ class ArrowResult(StatementResult):
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         table_data = self.data if self._cached_table is None else self._cached_table
         if self._cached_table is None and self._is_single_pass():
+            if self._source_consumed:
+                msg = (
+                    "Arrow stream for this result was already handed out by get_data() or written to storage; "
+                    "call the row helpers first to keep the rows available"
+                )
+                raise ValueError(msg)
             self._source_consumed = True
         from sqlspec.storage.pipeline import SyncStoragePipeline, close_sync_arrow_source
 
@@ -1335,6 +1344,12 @@ class ArrowResult(StatementResult):
         stream_close = result_metadata.get("stream_close") if isinstance(result_metadata, dict) else None
         table_data = self.data if self._cached_table is None else self._cached_table
         if self._cached_table is None and self._is_single_pass():
+            if self._source_consumed:
+                msg = (
+                    "Arrow stream for this result was already handed out by get_data() or written to storage; "
+                    "call the row helpers first to keep the rows available"
+                )
+                raise ValueError(msg)
             self._source_consumed = True
         import asyncio
 
@@ -1509,6 +1524,7 @@ class CachedSelectResult(SQLResult):
         rows_affected: int,
         row_format: RowFormat = "dict",
         last_inserted_id: int | str | None = None,
+        column_types: "dict[str, str] | None" = None,
     ) -> None:
         self._statement = None
         self._lazy_sql: str = sql
@@ -1521,7 +1537,7 @@ class CachedSelectResult(SQLResult):
         self.rows_affected = rows_affected
         self.last_inserted_id = last_inserted_id
         self.execution_time = None
-        self._metadata = None
+        self._metadata = {"column_types": column_types} if column_types else None
 
         self.error = None
         self.operation_index = None
@@ -1552,23 +1568,13 @@ class CachedSelectResult(SQLResult):
         if stmt is not None:
             return stmt
         cached_state = self._lazy_cached_state
-        direct_state = ProcessedState(
-            compiled_sql=self._lazy_compiled_sql or cached_state.compiled_sql,
-            execution_parameters=self._lazy_params,
-            parsed_expression=cached_state.parsed_expression,
-            operation_type=cached_state.operation_type,
-            input_named_parameters=cached_state.input_named_parameters,
-            applied_wrap_types=cached_state.applied_wrap_types,
-            filter_hash=cached_state.filter_hash,
-            parameter_fingerprint=cached_state.parameter_fingerprint,
-            parameter_casts=cached_state.parameter_casts,
-            validation_errors=cached_state.validation_errors,
-            parameter_profile=cached_state.parameter_profile,
-            operation_profile=cached_state.operation_profile,
-            is_many=False,
-            expression_is_shared=True,
+        stmt = _statement_from_cached_state(
+            self._lazy_sql,
+            self._lazy_config,
+            cached_state,
+            self._lazy_compiled_sql or cached_state.compiled_sql,
+            self._lazy_params,
         )
-        stmt = SQL._create_cached_direct(self._lazy_sql, self._lazy_config, direct_state, pooled=False)
         self._statement = stmt
         return stmt
 
@@ -1586,12 +1592,16 @@ class DMLResult(SQLResult):
     and pooling for non-SELECT operations.
     """
 
-    __slots__ = ()
+    __slots__ = ("_lazy_cached_state", "_lazy_config", "_lazy_params", "_lazy_sql")
 
     def __init__(
         self, op_type: "OperationType", rows_affected: int = 0, last_inserted_id: int | str | None = None
     ) -> None:
-        self._statement = _EMPTY_RESULT_STATEMENT
+        self._statement = None
+        self._lazy_sql: str | None = None
+        self._lazy_config: StatementConfig | None = None
+        self._lazy_cached_state: ProcessedState | None = None
+        self._lazy_params: Any = None
         self.data = _EMPTY_RESULT_DATA
         self.rows_affected = rows_affected
         self.last_inserted_id = last_inserted_id
@@ -1620,11 +1630,35 @@ class DMLResult(SQLResult):
     def __iter__(self) -> "Iterator[Any]":
         return iter(())
 
+    @property
+    def statement(self) -> "SQL":
+        """Return the executed SQL statement, building it on first access."""
+        stmt = self._statement
+        if stmt is not None:
+            return stmt
+        sql, config, state = self._lazy_sql, self._lazy_config, self._lazy_cached_state
+        if sql is None or config is None or state is None:
+            return _EMPTY_RESULT_STATEMENT
+        stmt = _statement_from_cached_state(sql, config, state, state.compiled_sql, self._lazy_params)
+        self._statement = stmt
+        return stmt
+
+    @statement.setter
+    def statement(self, value: "SQL") -> None:
+        self._statement = value
+
     def is_success(self) -> bool:
-        return self.rows_affected >= 0
+        return self.rows_affected >= -1
 
     def get_data(self, *, schema_type: "type[SchemaT] | None" = None) -> "list[Any]":
         return []
+
+    def _bind_source(self, sql: str, config: "StatementConfig", state: "ProcessedState", params: Any) -> None:
+        """Record what was executed so ``statement`` can be rebuilt on demand."""
+        self._lazy_sql = sql
+        self._lazy_config = config
+        self._lazy_cached_state = state
+        self._lazy_params = params
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -1881,6 +1915,29 @@ def create_arrow_result(
         metadata=metadata,
         schema=schema,
     )
+
+
+def _statement_from_cached_state(
+    sql: str, config: "StatementConfig", cached_state: "ProcessedState", compiled_sql: str, params: Any
+) -> "SQL":
+    """Rebuild the executed statement from cached compilation state."""
+    direct_state = ProcessedState(
+        compiled_sql=compiled_sql,
+        execution_parameters=params,
+        parsed_expression=cached_state.parsed_expression,
+        operation_type=cached_state.operation_type,
+        input_named_parameters=cached_state.input_named_parameters,
+        applied_wrap_types=cached_state.applied_wrap_types,
+        filter_hash=cached_state.filter_hash,
+        parameter_fingerprint=cached_state.parameter_fingerprint,
+        parameter_casts=cached_state.parameter_casts,
+        validation_errors=cached_state.validation_errors,
+        parameter_profile=cached_state.parameter_profile,
+        operation_profile=cached_state.operation_profile,
+        is_many=False,
+        expression_is_shared=True,
+    )
+    return SQL._create_cached_direct(sql, config, direct_state, pooled=False)
 
 
 class _ChainedCloseableIterator:

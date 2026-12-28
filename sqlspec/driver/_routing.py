@@ -893,7 +893,9 @@ class SyncRoutingSession(_RoutingSessionState, Generic[SyncDriverT]):
             raise ValueError(msg)
         driver, sql = self._resolve_driver(statement, parameters, statement_config, kwargs)
         inner = driver.select_stream(sql, chunk_size=chunk_size, native_only=native_only)
-        return SyncRowStream(_SyncRoutingRowSource(self, inner, driver), schema_type=schema_type)
+        outer = SyncRowStream(_SyncRoutingRowSource(self, inner, driver), schema_type=schema_type)
+        driver._register_open_stream(outer)
+        return outer
 
     def select_to_storage(
         self,
@@ -1919,7 +1921,9 @@ class AsyncRoutingSession(_RoutingSessionState, Generic[AsyncDriverT]):
             msg = "chunk_size must be positive"
             raise ValueError(msg)
         source = _AsyncRoutingRowSource(self, statement, parameters, statement_config, kwargs, chunk_size, native_only)
-        return AsyncRowStream(source, schema_type=schema_type)
+        outer = AsyncRowStream(source, schema_type=schema_type)
+        source._outer_stream = outer
+        return outer
 
     async def select_to_storage(
         self,
@@ -2517,7 +2521,7 @@ class _SyncRoutingRowSource:
 
     def close(self, error: bool = False) -> None:
         try:
-            self._inner_stream._source.close(error=error)
+            self._inner_stream._close(error=error)
         finally:
             if self._tracked:
                 self._routing_session._replica_streams -= 1
@@ -2537,6 +2541,7 @@ class _AsyncRoutingRowSource:
         "_inner_stream",
         "_kwargs",
         "_native_only",
+        "_outer_stream",
         "_parameters",
         "_routing_session",
         "_statement",
@@ -2562,6 +2567,7 @@ class _AsyncRoutingRowSource:
         self._chunk_size = chunk_size
         self._native_only = native_only
         self._inner_stream: AsyncRowStream[dict[str, Any]] | None = None
+        self._outer_stream: AsyncRowStream[Any] | None = None
         self._tracked = False
 
     @property
@@ -2575,6 +2581,10 @@ class _AsyncRoutingRowSource:
         )
         inner = driver.select_stream(sql, chunk_size=self._chunk_size, native_only=self._native_only)
         self._inner_stream = inner
+        outer = self._outer_stream
+        self._outer_stream = None
+        if outer is not None:
+            driver._register_open_stream(outer)
         self._tracked = driver is self._routing_session._replica_driver
         if self._tracked:
             self._routing_session._replica_streams += 1
@@ -2588,11 +2598,13 @@ class _AsyncRoutingRowSource:
         return await self._inner_stream._source.fetch_chunk()
 
     async def close(self, error: bool = False) -> None:
+        self._outer_stream = None
         if self._inner_stream is not None:
+            inner = self._inner_stream
+            self._inner_stream = None
             try:
-                await self._inner_stream._source.close(error=error)
+                await inner._aclose(error=error)
             finally:
-                self._inner_stream = None
                 if self._tracked:
                     self._routing_session._replica_streams -= 1
                     self._tracked = False

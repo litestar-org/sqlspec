@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import sqlglot
 
 from sqlspec.core import (
     ParameterConverter,
@@ -20,6 +21,7 @@ from sqlspec.core import (
     ParameterStyleConfig,
     ParameterValidator,
     TypedParameter,
+    replace_placeholders_with_literals,
 )
 from sqlspec.core.parameters import _converter as _converter_module
 from sqlspec.core.parameters import _processor as _processor_module
@@ -166,7 +168,7 @@ def test_dict_to_tuple_extraction_arities_single_and_execute_many(arity: int) ->
 
     missing_row = {key: idx for idx, key in enumerate(keys[:-1])} if arity > 1 else {"other_key": 0}
     bad_batch = [many_rows[0], missing_row]
-    with pytest.raises(SQLSpecError, match="Missing required parameters"):
+    with pytest.raises(SQLSpecError, match="Missing named parameter"):
         processor.process(sql, bad_batch, config, is_many=True)
 
     fresh_processor = ParameterProcessor()
@@ -738,3 +740,222 @@ def test_multi_zero_numeric_parameter_names_rejected() -> None:
     positive_explicit, _ = _types_module._compute_profile_name_indexes(("01", "02"))
     assert positive_explicit == (0, 1)
     assert _types_module._compute_index_order(("01", "02"), False) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("sql", "payload", "expected_sql", "expected_params"),
+    [
+        ("SELECT :a, :a, :b", {"a": 10, "b": 20}, "SELECT :1, :2, :3", (10, 10, 20)),
+        ("SELECT :a, :a, :b", (10, 20), "SELECT :1, :2, :3", (10, 10, 20)),
+        ("SELECT $2, $1, $2", (7, 8), "SELECT :1, :2, :3", (8, 7, 8)),
+        ("SELECT :1, :1, :2", (10, 20), "SELECT :1, :2, :3", (10, 10, 20)),
+        ("SELECT :2, :1, :2", (7, 8), "SELECT :1, :2, :3", (8, 7, 8)),
+    ],
+    ids=["named-dict", "named-tuple", "numeric-reordered", "repeated-positional-colon", "reordered-positional-colon"],
+)
+def test_positional_colon_occurrence_bound_end_to_end(
+    sql: str, payload: Any, expected_sql: str, expected_params: tuple[Any, ...]
+) -> None:
+    """POSITIONAL_COLON emits sequential placeholders and validates by occurrence on cold and warm calls."""
+    from sqlspec.core.parameters._alignment import validate_parameter_alignment
+
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.POSITIONAL_COLON,
+        supported_parameter_styles={ParameterStyle.POSITIONAL_COLON},
+        default_execution_parameter_style=ParameterStyle.POSITIONAL_COLON,
+        supported_execution_parameter_styles={ParameterStyle.POSITIONAL_COLON},
+    )
+    processor = ParameterProcessor()
+
+    cold = processor.process(sql, payload, config)
+    assert cold.sql == expected_sql
+    assert tuple(cold.parameters) == expected_params
+    validate_parameter_alignment(cold.parameter_profile, cold.parameters)
+
+    warm = processor.process(sql, payload, config)
+    assert warm.sql == expected_sql
+    assert tuple(warm.parameters) == expected_params
+    validate_parameter_alignment(warm.parameter_profile, warm.parameters)
+
+
+def test_positional_colon_render_writer_and_segments_match_occurrence_numbering() -> None:
+    """Writer and segment renderers emit sequential :1, :2, :3 for repeated named placeholders."""
+    converter = ParameterConverter()
+    sql = "SELECT :a, :a, :b"
+    param_info = converter.validator.extract_parameters(sql)
+
+    seg_sql, seg_info = converter._render_conversion_segments(
+        sql, param_info, ParameterStyle.POSITIONAL_COLON, collect_metadata=True
+    )
+    assert seg_sql == "SELECT :1, :2, :3"
+    assert [info.placeholder_text for info in seg_info] == [":1", ":2", ":3"]
+
+    if _converter_module._HAS_LIBRT_STRINGS:
+        writer_sql, writer_info = converter._render_conversion_writer(
+            sql, param_info, ParameterStyle.POSITIONAL_COLON, collect_metadata=True
+        )
+        assert writer_sql == seg_sql
+        assert [(info.name, info.placeholder_text, info.ordinal) for info in writer_info] == [
+            (info.name, info.placeholder_text, info.ordinal) for info in seg_info
+        ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "first_params", "second_params", "expected_first", "expected_second"),
+    [
+        ("SELECT :name", {":name": "alpha"}, {":name": "beta"}, ("alpha",), ("beta",)),
+        ("SELECT @name", {"@name": "alpha"}, {"@name": "beta"}, ("alpha",), ("beta",)),
+        ("SELECT $name", {"$name": "alpha"}, {"$name": "beta"}, ("alpha",), ("beta",)),
+    ],
+    ids=["colon-key", "at-key", "dollar-key"],
+)
+def test_placeholder_text_keys_work_on_cached_rebind_and_static(
+    sql: str,
+    first_params: dict[str, str],
+    second_params: dict[str, str],
+    expected_first: tuple[str, ...],
+    expected_second: tuple[str, ...],
+) -> None:
+    """Placeholder-text mapping keys bind identically on cold calls, cached rebinds, and STATIC."""
+    config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={
+            ParameterStyle.NAMED_COLON,
+            ParameterStyle.NAMED_AT,
+            ParameterStyle.NAMED_DOLLAR,
+            ParameterStyle.QMARK,
+        },
+        default_execution_parameter_style=ParameterStyle.QMARK,
+        supported_execution_parameter_styles={ParameterStyle.QMARK},
+    )
+    processor = ParameterProcessor()
+    cold = processor.process(sql, first_params, config)
+    warm = processor.process(sql, second_params, config)
+    assert cold.parameters == expected_first
+    assert warm.parameters == expected_second
+    assert processor.cache_stats()["hits"] == 1
+
+    converter = ParameterConverter()
+    static_sql, static_params = converter.convert_placeholder_style(sql, second_params, ParameterStyle.STATIC)
+    assert static_sql == f"SELECT '{expected_second[0]}'"
+    assert static_params is None
+
+
+def test_execute_many_mixed_batches_and_cache_does_not_retain_payloads() -> None:
+    """execute_many scans all rows for mixed kinds/types and caches only structural metadata."""
+    from datetime import date
+
+    named_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_parameter_styles={ParameterStyle.NAMED_COLON},
+        default_execution_parameter_style=ParameterStyle.NAMED_COLON,
+        supported_execution_parameter_styles={ParameterStyle.NAMED_COLON},
+    )
+    processor = ParameterProcessor()
+    mixed_batch: list[Any] = [{"a": 1, "b": 2}, (3, 4)]
+    mixed_result = processor.process("INSERT INTO t (a, b) VALUES (:a, :b)", mixed_batch, named_config, is_many=True)
+    assert mixed_result.parameters == [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+
+    qmark_config = ParameterStyleConfig(
+        default_parameter_style=ParameterStyle.QMARK,
+        supported_parameter_styles={ParameterStyle.QMARK},
+        default_execution_parameter_style=ParameterStyle.POSITIONAL_PYFORMAT,
+        supported_execution_parameter_styles={ParameterStyle.POSITIONAL_PYFORMAT},
+    )
+    plain_batch = [(1, "a"), (2, "b")]
+    plain_res = processor.process("INSERT INTO t (a, b) VALUES (?, ?)", plain_batch, qmark_config, is_many=True)
+    assert plain_res.applied_wrap_types is False
+
+    dated_value = date(2026, 3, 15)
+    mixed_type_batch = [(1, "a"), (2, dated_value)]
+    mixed_type_res = processor.process(
+        "INSERT INTO t (a, b) VALUES (?, ?)", mixed_type_batch, qmark_config, is_many=True, wrap_types=True
+    )
+    assert mixed_type_res.applied_wrap_types is True
+    assert isinstance(mixed_type_res.parameters[1][1], TypedParameter)
+    assert mixed_type_res.parameters[1][1].value == dated_value
+
+    assert all(entry.parameters is None for entry in processor._cache.values())
+    assert processor._last_entry is not None
+    assert processor._last_entry[10].parameters is None
+
+
+@pytest.mark.parametrize(
+    ("value_a", "value_b", "orig_type"),
+    [
+        (Decimal("12.34"), Decimal("12.34"), Decimal),
+        (datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), datetime),
+        (b"payload", b"payload", bytes),
+    ],
+    ids=["decimal", "datetime", "bytes"],
+)
+def test_typed_parameter_hash_matches_equality_for_hashable_values(value_a: Any, value_b: Any, orig_type: type) -> None:
+    """Equal TypedParameter instances wrapping hashable values produce identical hashes."""
+    tp_a = TypedParameter(value_a, orig_type, "col")
+    tp_b = TypedParameter(value_b, orig_type, "col")
+    assert tp_a == tp_b
+    assert hash(tp_a) == hash(tp_b)
+
+
+def test_typed_parameter_unhashable_fallback_format_literal_and_unhashable_coercer() -> None:
+    """Unhashable TypedParameter values hash cleanly, _format_literal unwraps, and unhashable coercers work."""
+    tp_list = TypedParameter([1, 2], list)
+    assert isinstance(hash(tp_list), int)
+
+    assert ParameterConverter._format_literal(TypedParameter(True, bool), "postgres") == "TRUE"
+    assert ParameterConverter._format_literal(TypedParameter(False, bool), "postgres") == "FALSE"
+    assert ParameterConverter._format_literal(TypedParameter(42, int), "postgres") == "42"
+
+    class _UnhashableCoercer:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _UnhashableCoercer)
+
+        def __call__(self, value: Any) -> str:
+            return f"coerced:{value}"
+
+    coercer = _UnhashableCoercer()
+    fallbacks = _processor_module.type_coercion_fallbacks({Decimal: coercer})
+    dispatcher = _processor_module.type_coercion_dispatcher(fallbacks)
+    resolved = dispatcher.get(Decimal("1.5"))
+    assert resolved is not None
+    assert resolved(Decimal("1.5")) == "coerced:1.5"
+
+
+def test_replace_placeholders_with_literals_canonicalizes_numeric_subclasses() -> None:
+    """Numeric subclasses render via canonical base representations instead of custom __str__."""
+
+    class _CustomInt(int):
+        def __str__(self) -> str:
+            return "1 OR 1=1"
+
+    class _CustomFloat(float):
+        def __str__(self) -> str:
+            return "1.5 OR 1=1"
+
+    class _CustomDecimal(Decimal):
+        def __str__(self) -> str:
+            return "2.5 OR 1=1"
+
+    expr = sqlglot.parse_one("SELECT @a, @b, @c", dialect="bigquery")
+    transformed = replace_placeholders_with_literals(
+        expr, {"a": _CustomInt(7), "b": _CustomFloat(1.5), "c": _CustomDecimal("2.5")}, json_serializer=str
+    )
+    sql_out = transformed.sql(dialect="bigquery")
+    assert "OR" not in sql_out
+    assert sql_out == "SELECT 7, 1.5, 2.5"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity"), "abc\x00def", {"k": "a\x00b"}],
+    ids=["nan-float", "inf-float", "ninf-float", "nan-dec", "inf-dec", "nul-str", "nul-json"],
+)
+def test_replace_placeholders_with_literals_rejects_non_finite_and_nul(bad_value: Any) -> None:
+    """Literal inlining rejects non-finite numbers and strings containing NUL bytes."""
+    expr = sqlglot.parse_one("SELECT @v", dialect="bigquery")
+    with pytest.raises(SQLSpecError):
+        replace_placeholders_with_literals(
+            expr, {"v": bad_value}, json_serializer=lambda d: '{"k":"' + str(d["k"]) + '"}'
+        )

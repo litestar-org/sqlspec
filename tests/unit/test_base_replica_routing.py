@@ -14,6 +14,7 @@ from sqlspec.base import (
     _RuntimeReadSyncContext,
     _RuntimeSyncContext,
 )
+from sqlspec.config import NoPoolAsyncConfig, NoPoolSyncConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.observability import LifecycleContext, ObservabilityConfig, TelemetryConfig
 from sqlspec.utils.routing import RoutingContext
@@ -342,3 +343,51 @@ async def test_runtime_read_context_detaches_session_and_skips_detached_destroy(
             await config.close_pool()
         else:
             config.close_pool()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_nopool_config_with_replicas_creates_and_closes_replica_pools(asynchronous: bool) -> None:
+    """SQLSpec manages replica pools on NoPool configs while leaving no-replica NoPool configs untouched."""
+    spec = SQLSpec()
+    if asynchronous:
+        bare_async: NoPoolAsyncConfig[Any, Any] = NoPoolAsyncConfig()
+        replica_async = AiosqliteConfig()
+        primary_async: NoPoolAsyncConfig[Any, Any] = NoPoolAsyncConfig(replicas=[replica_async])
+        spec.add_config(bare_async)
+        spec.add_config(primary_async)
+        assert spec.get_pool(bare_async) is None
+        assert spec.close_pool(bare_async) is None
+        pool_coro: Any = spec.get_pool(primary_async)
+        assert pool_coro is not None
+        await pool_coro
+        assert replica_async.connection_instance is not None
+        close_coro: Any = spec.close_pool(primary_async)
+        assert close_coro is not None
+        await close_coro
+        assert replica_async.connection_instance is None
+        pool_coro = spec.get_pool(primary_async)
+        assert pool_coro is not None
+        await pool_coro
+        assert replica_async.connection_instance is not None
+        await spec.close_all_pools()
+        assert replica_async.connection_instance is None
+    else:
+        bare_sync: NoPoolSyncConfig[Any, Any] = NoPoolSyncConfig()
+        replica_sync = SqliteConfig()
+        primary_sync: NoPoolSyncConfig[Any, Any] = NoPoolSyncConfig(replicas=[replica_sync])
+        spec.add_config(bare_sync)
+        spec.add_config(primary_sync)
+        assert spec.get_pool(bare_sync) is None
+        assert spec.close_pool(bare_sync) is None
+        spec.get_pool(primary_sync)
+        assert replica_sync.connection_instance is not None
+        spec.close_pool(primary_sync)
+        assert replica_sync.connection_instance is None
+        spec.get_pool(primary_sync)
+        assert replica_sync.connection_instance is not None
+        spec._cleanup_sync_pools()
+        assert replica_sync.connection_instance is None
+        spec.get_pool(primary_sync)
+        assert replica_sync.connection_instance is not None
+        await spec.close_all_pools()
+        assert replica_sync.connection_instance is None

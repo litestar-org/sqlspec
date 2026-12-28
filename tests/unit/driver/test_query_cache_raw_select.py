@@ -8,12 +8,14 @@ import attrs
 import msgspec
 import pydantic
 import pytest
+from sqlglot import exp
 
 from sqlspec import ObservabilityConfig
 from sqlspec.adapters.aiosqlite import AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteDriver
 from sqlspec.core import SQL, OperationProfile, OperationType, ParameterProfile, ProcessedState, StatementConfig
 from sqlspec.core.cache import CachedQuery
+from sqlspec.core.filters import InCollectionFilter
 from sqlspec.core.result import DMLResult, SQLResult
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import ExecutionResult
@@ -116,8 +118,12 @@ async def test_raw_select_hit_auto_begin_on_write_for_returning_statement(
     async def _async_begin() -> None:
         async_begins.append("begin")
 
+    async def _async_not_in_tx() -> bool:
+        return False
+
     async_driver._auto_begin_on_write = True
     monkeypatch.setattr(async_driver, "_connection_in_transaction", lambda: False)
+    monkeypatch.setattr(async_driver, "_connection_in_transaction_async", _async_not_in_tx)
     monkeypatch.setattr(async_driver, "begin", _async_begin)
     assert await async_driver.select_value(returning_sql, (11, "eleven", "11")) == 11
     assert async_begins == ["begin"]
@@ -201,8 +207,12 @@ async def test_async_execute_many_auto_begin_and_execute_cached_many_special_dat
             cursor, rowcount_override=2, last_inserted_id=77, is_many_result=True
         )
 
+    async def _async_not_in_tx() -> bool:
+        return False
+
     aiosqlite_async_driver._auto_begin_on_write = True
     monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction", lambda: False)
+    monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction_async", _async_not_in_tx)
     monkeypatch.setattr(aiosqlite_async_driver, "begin", _track_begin)
     aiosqlite_async_driver._execute_many_hit_executor = _track_cached_batch
     monkeypatch.setattr(aiosqlite_async_driver, "dispatch_execute_many", _fake_dispatch_many)
@@ -643,8 +653,12 @@ async def test_auto_begin_on_write_cache_hit_performs_single_query_cache_lookup(
     async def _async_begin() -> None:
         async_begins.append("begin")
 
+    async def _async_not_in_tx() -> bool:
+        return False
+
     aiosqlite_async_driver._auto_begin_on_write = True
     monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction", lambda: False)
+    monkeypatch.setattr(aiosqlite_async_driver, "_connection_in_transaction_async", _async_not_in_tx)
     monkeypatch.setattr(aiosqlite_async_driver, "begin", _async_begin)
     aiosqlite_async_driver._stmt_cache.reset_stats()
 
@@ -654,3 +668,62 @@ async def test_auto_begin_on_write_cache_hit_performs_single_query_cache_lookup(
     async_stats = aiosqlite_async_driver._stmt_cache.get_stats()
     assert async_stats.hits == 1
     assert async_stats.misses == 0
+
+
+def test_execute_many_preserves_sql_and_argument_filters(sqlite_sync_driver: SqliteDriver) -> None:
+    """execute_many applies filters attached to SQL objects and passed as positional args."""
+    sqlite_sync_driver.execute("CREATE TABLE f_items (id INTEGER PRIMARY KEY, tenant TEXT, val TEXT)")
+    sqlite_sync_driver.execute_many(
+        "INSERT INTO f_items (id, tenant, val) VALUES (?, ?, ?)", [(1, "a", "old"), (2, "b", "old")]
+    )
+    stmt = SQL("UPDATE f_items SET val = ?", InCollectionFilter("tenant", ["a"]))
+    sqlite_sync_driver.execute_many(stmt, [("new",)])
+    rows = sqlite_sync_driver.select("SELECT id, val FROM f_items ORDER BY id")
+    assert rows == [{"id": 1, "val": "new"}, {"id": 2, "val": "old"}]
+
+
+def test_execute_batch_and_single_call_order_independent(sqlite_sync_driver: SqliteDriver) -> None:
+    """execute(sql, [row, row]) behaves identically whether preceded by a single-row call or not."""
+    sqlite_sync_driver.execute("CREATE TABLE batch_order (a INTEGER, b TEXT)")
+    insert_sql = "INSERT INTO batch_order (a, b) VALUES (?, ?)"
+    sqlite_sync_driver.execute(insert_sql, (1, "one"))
+    sqlite_sync_driver.execute(insert_sql, [(2, "two"), (3, "three")])
+    sqlite_sync_driver.execute(insert_sql, (4, "four"))
+    rows = sqlite_sync_driver.select("SELECT a, b FROM batch_order ORDER BY a")
+    assert rows == [{"a": 1, "b": "one"}, {"a": 2, "b": "two"}, {"a": 3, "b": "three"}, {"a": 4, "b": "four"}]
+
+
+def test_dynamic_statement_transformer_and_disabled_caching_do_not_leak_tenant(
+    sqlite_sync_driver: SqliteDriver,
+) -> None:
+    """Dynamic statement_transformers and enable_caching=False never reuse another caller's SQL."""
+    sqlite_sync_driver.execute("CREATE TABLE t_items (id INTEGER PRIMARY KEY, tenant TEXT)")
+    sqlite_sync_driver.execute_many("INSERT INTO t_items (id, tenant) VALUES (?, ?)", [(1, "A"), (2, "B")])
+
+    active_tenant = ["A"]
+
+    def tenant_transformer(expr: Any, params: Any) -> "tuple[Any, Any]":
+        if isinstance(expr, exp.Select):
+            expr = expr.where(exp.EQ(this=exp.column("tenant"), expression=exp.Literal.string(active_tenant[0])))
+        return expr, params
+
+    scoped_cfg = sqlite_sync_driver.statement_config.replace(statement_transformers=(tenant_transformer,))
+    sqlite_sync_driver.statement_config = scoped_cfg
+    sqlite_sync_driver._refresh_statement_cache_state()
+
+    assert sqlite_sync_driver.select("SELECT id, tenant FROM t_items") == [{"id": 1, "tenant": "A"}]
+    active_tenant[0] = "B"
+    assert sqlite_sync_driver.select("SELECT id, tenant FROM t_items") == [{"id": 2, "tenant": "B"}]
+
+
+def test_cached_dml_result_rebuilds_statement_and_metadata_not_shared(sqlite_sync_driver: SqliteDriver) -> None:
+    """Warm cached DMLResult exposes real SQL lazily and SQLResult metadata is not shared across calls."""
+    sqlite_sync_driver.execute("CREATE TABLE dml_meta (id INTEGER)")
+    insert_sql = "INSERT INTO dml_meta (id) VALUES (?)"
+    first = sqlite_sync_driver.execute(insert_sql, (1,))
+    second = sqlite_sync_driver.execute(insert_sql, (2,))
+    assert second.statement.raw_sql == insert_sql
+
+    first.metadata["custom"] = "mutated"
+    third = sqlite_sync_driver.execute("INSERT INTO dml_meta (id) VALUES (3)")
+    assert "custom" not in third.metadata

@@ -21,6 +21,7 @@ from sqlspec.core.parameters._types import (
     ParameterSequence,
     ParameterStyle,
     PositionalParameterOutput,
+    TypedParameter,
 )
 from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.exceptions import SQLSpecError, with_cause
@@ -245,24 +246,26 @@ class ParameterConverter:
                 writer.write(sql[last_end:])
             return writer.getvalue(), converted_param_info
 
-        if target_style is ParameterStyle.NUMERIC or target_style is ParameterStyle.POSITIONAL_COLON:
+        if target_style is ParameterStyle.POSITIONAL_COLON:
+            return self._render_positional_colon_writer(
+                sql, param_info, precomputed_plan, collect_metadata=collect_metadata
+            )
+
+        if target_style is ParameterStyle.NUMERIC:
             if precomputed_plan is not None:
                 ordered_params, unique_params = precomputed_plan
             else:
                 ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
             explicit_indexes = _uses_explicit_indexes(param_info)
-            is_numeric = target_style is ParameterStyle.NUMERIC
-            placeholder_table = _NUMERIC_PLACEHOLDERS if is_numeric else _POS_COLON_PLACEHOLDERS
-            prefix = "$" if is_numeric else ":"
             for param in ordered_params:
                 explicit_index = _explicit_index(param) if explicit_indexes else -1
                 converted_index = explicit_index if explicit_index >= 0 else unique_params[_parameter_lookup_key(param)]
                 if 0 <= converted_index < _PLACEHOLDER_CACHE_SIZE:
-                    new_placeholder = placeholder_table[converted_index]
+                    new_placeholder = _NUMERIC_PLACEHOLDERS[converted_index]
                     name: str | None = _INDEX_NAMES[converted_index]
                 else:
                     index_str = str(converted_index + 1)
-                    new_placeholder = f"{prefix}{index_str}"
+                    new_placeholder = f"${index_str}"
                     name = index_str
                 if param.position > last_end:
                     writer.write(sql[last_end : param.position])
@@ -333,6 +336,48 @@ class ParameterConverter:
             writer.write(sql[last_end:])
         return writer.getvalue(), converted_param_info
 
+    def _render_positional_colon_writer(
+        self,
+        sql: str,
+        param_info: "list[ParameterInfo]",
+        precomputed_plan: "tuple[list[ParameterInfo], dict[str, int]] | None",
+        *,
+        collect_metadata: bool,
+    ) -> "tuple[str, list[ParameterInfo]]":
+        """Render occurrence-bound ``:1, :2, ...`` placeholders using ``StringWriter``."""
+        writer = StringWriter()
+        last_end = 0
+        converted_param_info: list[ParameterInfo] = []
+        delta = 0
+        ordered_params = precomputed_plan[0] if precomputed_plan is not None else _ordered_parameter_info(param_info)
+        for idx, param in enumerate(ordered_params):
+            if idx < _PLACEHOLDER_CACHE_SIZE:
+                new_placeholder = _POS_COLON_PLACEHOLDERS[idx]
+                name = _INDEX_NAMES[idx]
+            else:
+                index_str = str(idx + 1)
+                new_placeholder = f":{index_str}"
+                name = index_str
+            if param.position > last_end:
+                writer.write(sql[last_end : param.position])
+            writer.write(new_placeholder)
+            old_len = len(param.placeholder_text)
+            last_end = param.position + old_len
+            if collect_metadata:
+                converted_param_info.append(
+                    ParameterInfo(
+                        name=name,
+                        style=ParameterStyle.POSITIONAL_COLON,
+                        position=param.position + delta,
+                        ordinal=param.ordinal,
+                        placeholder_text=new_placeholder,
+                    )
+                )
+                delta += len(new_placeholder) - old_len
+        if last_end < len(sql):
+            writer.write(sql[last_end:])
+        return writer.getvalue(), converted_param_info
+
     def _render_conversion_segments(
         self,
         sql: str,
@@ -373,24 +418,51 @@ class ParameterConverter:
             segments.append(sql[last_end:])
             return "".join(segments), converted_param_info
 
-        if target_style is ParameterStyle.NUMERIC or target_style is ParameterStyle.POSITIONAL_COLON:
+        if target_style is ParameterStyle.POSITIONAL_COLON:
+            ordered_params = (
+                precomputed_plan[0] if precomputed_plan is not None else _ordered_parameter_info(param_info)
+            )
+            for idx, param in enumerate(ordered_params):
+                if idx < _PLACEHOLDER_CACHE_SIZE:
+                    new_placeholder = _POS_COLON_PLACEHOLDERS[idx]
+                    name: str | None = _INDEX_NAMES[idx]
+                else:
+                    index_str = str(idx + 1)
+                    new_placeholder = f":{index_str}"
+                    name = index_str
+                segments.append(sql[last_end : param.position])
+                segments.append(new_placeholder)
+                old_len = len(param.placeholder_text)
+                last_end = param.position + old_len
+                if collect_metadata:
+                    converted_param_info.append(
+                        ParameterInfo(
+                            name=name,
+                            style=target_style,
+                            position=param.position + delta,
+                            ordinal=param.ordinal,
+                            placeholder_text=new_placeholder,
+                        )
+                    )
+                    delta += len(new_placeholder) - old_len
+            segments.append(sql[last_end:])
+            return "".join(segments), converted_param_info
+
+        if target_style is ParameterStyle.NUMERIC:
             if precomputed_plan is not None:
                 ordered_params, unique_params = precomputed_plan
             else:
                 ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
             explicit_indexes = _uses_explicit_indexes(param_info)
-            is_numeric = target_style is ParameterStyle.NUMERIC
-            placeholder_table = _NUMERIC_PLACEHOLDERS if is_numeric else _POS_COLON_PLACEHOLDERS
-            prefix = "$" if is_numeric else ":"
             for param in ordered_params:
                 explicit_index = _explicit_index(param) if explicit_indexes else -1
                 converted_index = explicit_index if explicit_index >= 0 else unique_params[_parameter_lookup_key(param)]
                 if 0 <= converted_index < _PLACEHOLDER_CACHE_SIZE:
-                    new_placeholder = placeholder_table[converted_index]
-                    name: str | None = _INDEX_NAMES[converted_index]
+                    new_placeholder = _NUMERIC_PLACEHOLDERS[converted_index]
+                    name = _INDEX_NAMES[converted_index]
                 else:
                     index_str = str(converted_index + 1)
-                    new_placeholder = f"{prefix}{index_str}"
+                    new_placeholder = f"${index_str}"
                     name = index_str
                 segments.append(sql[last_end : param.position])
                 segments.append(new_placeholder)
@@ -465,7 +537,14 @@ class ParameterConverter:
     ) -> "tuple[str, ConvertedParameters, list[ParameterInfo]]":
         """Convert placeholders and parameters without dispatching through overridable methods."""
         current_style = self._single_parameter_style(param_info)
-        if current_style is not None and target_style == current_style:
+        if (
+            current_style is not None
+            and target_style == current_style
+            and (
+                target_style is not ParameterStyle.POSITIONAL_COLON
+                or all(param.name == str(idx + 1) for idx, param in enumerate(param_info))
+            )
+        ):
             converted_sql = sql
             converted_param_info = param_info if collect_metadata else []
         else:
@@ -1024,7 +1103,7 @@ class ParameterConverter:
         emit explicit ``E'...'`` escape strings so literals remain safe even when
         ``standard_conforming_strings`` is disabled.
         """
-        while isinstance(param_value, Enum):
+        while isinstance(param_value, (TypedParameter, Enum)):
             param_value = param_value.value
         if param_value is None:
             return "NULL"
@@ -1156,6 +1235,8 @@ class ParameterConverter:
             mapping_params = cast("Mapping[str, Any]", parameters)
             if param.name and param.name in mapping_params:
                 return mapping_params[param.name]
+            if param.placeholder_text in mapping_params:
+                return mapping_params[param.placeholder_text]
             if f"param_{unique_ordinal}" in mapping_params:
                 return mapping_params[f"param_{unique_ordinal}"]
             if str(unique_ordinal + 1) in mapping_params:
@@ -1294,7 +1375,7 @@ class ParameterConverter:
         param_info: "list[ParameterInfo]", target_style: "ParameterStyle"
     ) -> "tuple[int, int, int, tuple[int, ...]]":
         """Precompute statement-level sequence-to-positional expansion plan reusable across batch rows."""
-        if target_style not in _OCCURRENCE_KEYED_STYLES:
+        if target_style not in _EXPANDING_POSITIONAL_STYLES:
             return (_SEQ_POS_COPY, 0, -1, ())
         all_simple_occurrence = True
         for idx, param in enumerate(param_info):

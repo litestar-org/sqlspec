@@ -640,7 +640,7 @@ async def test_driver_failure_maps_dbapi_exception_and_chains_cause(
         with pytest.raises(IntegrityError) as dup_exc:
             await _run(session.execute("INSERT INTO uniq_items (id) VALUES (:id)", id=1))
         assert isinstance(dup_exc.value.__cause__, sqlite3.IntegrityError)
-        assert handler_calls == 2
+        assert handler_calls == (2 if observed else 1)
 
 
 @requires_patchable_internals

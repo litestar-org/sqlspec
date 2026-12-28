@@ -48,35 +48,6 @@ _MAX_IDLE_TASK_CONNECTIONS: Final[int] = 8
 _STDLIB_TIME: Final = time.time
 
 
-def _wall_time() -> float:
-    """Return wall-clock seconds via ``librt.time.time`` unless ``time.time`` was patched."""
-    current = time.time
-    if current is _STDLIB_TIME:
-        return _time()
-    return current()
-
-
-def _current_async_task() -> "asyncio.Task[Any] | None":
-    """Return the active asyncio Task when running inside an event loop, otherwise None."""
-    asyncio_mod = sys.modules.get("asyncio")
-    if asyncio_mod is None:
-        return None
-    loop = asyncio_mod._get_running_loop()
-    return cast("asyncio.Task[Any] | None", asyncio_mod.current_task(loop)) if loop is not None else None
-
-
-def _is_non_bool_int(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int)
-
-
-def _is_finite_number(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-
-
-def _log_pool_event(adapter: str, pool_id: str, database: str, event: str, **fields: Any) -> None:
-    log_with_context(logger, logging.DEBUG, event, adapter=adapter, pool_id=pool_id, database=database, **fields)
-
-
 def ping_sync_connection(
     connection: Any, query: str = "SELECT 1", *, fetch: bool = True, rollback: bool = False
 ) -> bool:
@@ -297,59 +268,10 @@ class SyncBoundedConnectionPool:
                 self.close()
                 raise
 
-    def _validate_pool_settings(
-        self,
-        *,
-        min_size: object,
-        max_size: object,
-        max_overflow: object,
-        timeout: object,
-        recycle_seconds: object,
-        health_check_interval: object,
-        allow_zero_timeout: bool,
-    ) -> tuple[int, int, int, float, int, float]:
-        if (
-            not _is_non_bool_int(min_size)
-            or not _is_non_bool_int(max_size)
-            or cast("int", min_size) < 0
-            or cast("int", max_size) < 1
-            or cast("int", min_size) > cast("int", max_size)
-        ):
-            field = "size"
-            raise self._build_config_error(field)
-        if not _is_non_bool_int(max_overflow) or cast("int", max_overflow) < 0:
-            field = "max_overflow"
-            raise self._build_config_error(field)
-        if not _is_finite_number(timeout) or (
-            cast("float", timeout) < 0 if allow_zero_timeout else cast("float", timeout) <= 0
-        ):
-            field = "timeout"
-            raise self._build_config_error(field)
-        if not _is_non_bool_int(recycle_seconds) or cast("int", recycle_seconds) < 0:
-            field = "recycle_seconds"
-            raise self._build_config_error(field)
-        if not _is_finite_number(health_check_interval) or cast("float", health_check_interval) < 0:
-            field = "health_check_interval"
-            raise self._build_config_error(field)
-        return (
-            cast("int", min_size),
-            cast("int", max_size),
-            cast("int", max_overflow),
-            float(cast("float", timeout)),
-            cast("int", recycle_seconds),
-            float(cast("float", health_check_interval)),
-        )
-
     def check_pid(self) -> None:
         """Refuse pool operations after a process fork before acquiring inherited locks."""
         if self._enforce_fork_guard and self._current_pid() != self._pid:
             raise self._build_fork_error()
-
-    def _current_pid(self) -> int:
-        return os.getpid()
-
-    def _monotonic_time(self) -> float:
-        return time.monotonic()
 
     def acquire(self) -> Any:
         """Acquire an exclusive healthy connection within the configured timeout."""
@@ -548,6 +470,55 @@ class SyncBoundedConnectionPool:
         self.check_pid()
         with self._condition:
             return len(self._idle)
+
+    def _validate_pool_settings(
+        self,
+        *,
+        min_size: object,
+        max_size: object,
+        max_overflow: object,
+        timeout: object,
+        recycle_seconds: object,
+        health_check_interval: object,
+        allow_zero_timeout: bool,
+    ) -> tuple[int, int, int, float, int, float]:
+        if (
+            not _is_non_bool_int(min_size)
+            or not _is_non_bool_int(max_size)
+            or cast("int", min_size) < 0
+            or cast("int", max_size) < 1
+            or cast("int", min_size) > cast("int", max_size)
+        ):
+            field = "size"
+            raise self._build_config_error(field)
+        if not _is_non_bool_int(max_overflow) or cast("int", max_overflow) < 0:
+            field = "max_overflow"
+            raise self._build_config_error(field)
+        if not _is_finite_number(timeout) or (
+            cast("float", timeout) < 0 if allow_zero_timeout else cast("float", timeout) <= 0
+        ):
+            field = "timeout"
+            raise self._build_config_error(field)
+        if not _is_non_bool_int(recycle_seconds) or cast("int", recycle_seconds) < 0:
+            field = "recycle_seconds"
+            raise self._build_config_error(field)
+        if not _is_finite_number(health_check_interval) or cast("float", health_check_interval) < 0:
+            field = "health_check_interval"
+            raise self._build_config_error(field)
+        return (
+            cast("int", min_size),
+            cast("int", max_size),
+            cast("int", max_overflow),
+            float(cast("float", timeout)),
+            cast("int", recycle_seconds),
+            float(cast("float", health_check_interval)),
+        )
+
+    def _current_pid(self) -> int:
+        return os.getpid()
+
+    def _monotonic_time(self) -> float:
+        return time.monotonic()
 
     def _acquire_standalone(self) -> Any:
         """Acquire a standalone connection bounded by ``max_size`` separate from pooled capacity."""
@@ -874,20 +845,34 @@ class SyncTaskConnectionPool(SyncBoundedConnectionPool):
         if self._reset_on_fork:
             self._check_fork()
         holder = self._current_holder()
-        if holder.generation != self._generation:
-            stale = holder.reset(generation=self._generation, closed=False, clear_permit=True)
-            if stale is not None:
-                self._retire_connection(stale)
-
         acquired_permit = False
-        if holder.depth == 0:
-            limiter = self._limiter
-            if limiter is not None:
-                if not limiter.acquire(timeout=self._timeout):
-                    raise self._build_permit_timeout_error()
+        deadline = self._monotonic_time() + self._timeout if self._limiter is not None else 0.0
+        while True:
+            with self._registry_lock:
+                generation = self._generation
+                limiter = self._limiter
+            if holder.generation != generation:
+                stale = holder.reset(generation=generation, closed=False, clear_permit=True)
+                if stale is not None:
+                    self._retire_connection(stale)
+            if holder.depth != 0 or limiter is None:
+                break
+            remaining = max(0.0, deadline - self._monotonic_time())
+            if not limiter.acquire(timeout=remaining):
+                raise self._build_permit_timeout_error()
+            with self._registry_lock:
+                current_generation = self._generation
+                current_limiter = self._limiter
+            if current_generation == generation and current_limiter is limiter:
                 holder.has_permit = True
                 holder.permit_limiter = limiter
                 acquired_permit = True
+                break
+            with contextlib.suppress(ValueError):
+                limiter.release()
+            stale = holder.reset(generation=current_generation, closed=False, clear_permit=True)
+            if stale is not None:
+                self._retire_connection(stale)
 
         try:
             connection = self._get_thread_connection()
@@ -1358,6 +1343,7 @@ class AsyncBoundedConnectionPool:
         "_connection_parameters",
         "_health_check_interval",
         "_idle",
+        "_in_flight_releases",
         "_max_size",
         "_on_connection_create",
         "_pool_id",
@@ -1386,6 +1372,7 @@ class AsyncBoundedConnectionPool:
         self._idle: list[_PooledEntry] = []
         self._checked_out: dict[int, _PooledEntry] = {}
         self._closed = False
+        self._in_flight_releases = 0
         self._semaphore_instance: asyncio.Semaphore | None = None
         self._pool_id = str(uuid4())[:8]
 
@@ -1435,7 +1422,7 @@ class AsyncBoundedConnectionPool:
                 await self._close_connection(record.connection)
             finally:
                 semaphore.release()
-                if not self._checked_out:
+                if not self._checked_out and self._in_flight_releases == 0:
                     self._semaphore_instance = None
             raise DatabaseConnectionError(self._closed_pool_message())
         self._checked_out[id(record.connection)] = record
@@ -1466,6 +1453,8 @@ class AsyncBoundedConnectionPool:
         record = self._checked_out.pop(conn_id, None)
         if record is None:
             return
+        semaphore = self._semaphore_instance
+        self._in_flight_releases += 1
         try:
             if self._closed or record.closed or not self._is_connection_open(connection):
                 record.closed = True
@@ -1474,10 +1463,11 @@ class AsyncBoundedConnectionPool:
                 record.released_at = self._monotonic_time()
                 self._idle.append(record)
         finally:
-            if self._semaphore_instance is not None:
-                self._semaphore_instance.release()
-                if self._closed and not self._checked_out:
-                    self._semaphore_instance = None
+            self._in_flight_releases -= 1
+            if semaphore is not None:
+                semaphore.release()
+            if self._closed and not self._checked_out and self._in_flight_releases == 0:
+                self._semaphore_instance = None
 
     async def discard(self, connection: Any) -> None:
         """Close a checked-out connection instead of returning it to the pool."""
@@ -1488,12 +1478,17 @@ class AsyncBoundedConnectionPool:
             record.closed = True
         else:
             record = None
+        semaphore = self._semaphore_instance if record is not None else None
+        if record is not None:
+            self._in_flight_releases += 1
         try:
             await self._close_connection(connection, suppress_errors=False)
         finally:
-            if record is not None and self._semaphore_instance is not None:
-                self._semaphore_instance.release()
-                if self._closed and not self._checked_out:
+            if record is not None:
+                self._in_flight_releases -= 1
+                if semaphore is not None:
+                    semaphore.release()
+                if self._closed and not self._checked_out and self._in_flight_releases == 0:
                     self._semaphore_instance = None
 
     async def close(self) -> None:
@@ -1504,7 +1499,7 @@ class AsyncBoundedConnectionPool:
         for record in idle:
             record.closed = True
             await self._close_connection(record.connection)
-        if not self._checked_out:
+        if not self._checked_out and self._in_flight_releases == 0:
             self._semaphore_instance = None
 
     def size(self) -> int:
@@ -1555,16 +1550,30 @@ class AsyncBoundedConnectionPool:
             )
             return False
         idle_time = now - record.released_at
-        if idle_time > self._health_check_interval and not await self._is_connection_alive(record.connection):
-            _log_pool_event(
-                self._adapter_name,
-                self._pool_id,
-                self._database_name,
-                "pool.connection.recycle",
-                idle_seconds=round(idle_time, 1),
-                reason="failed_health_check",
-            )
-            return False
+        if idle_time > self._health_check_interval:
+            try:
+                alive = await self._is_connection_alive(record.connection)
+            except Exception as exc:
+                _log_pool_event(
+                    self._adapter_name,
+                    self._pool_id,
+                    self._database_name,
+                    "pool.connection.recycle",
+                    idle_seconds=round(idle_time, 1),
+                    reason="failed_health_check",
+                    error_type=type(exc).__name__,
+                )
+                return False
+            if not alive:
+                _log_pool_event(
+                    self._adapter_name,
+                    self._pool_id,
+                    self._database_name,
+                    "pool.connection.recycle",
+                    idle_seconds=round(idle_time, 1),
+                    reason="failed_health_check",
+                )
+                return False
         return True
 
     def _monotonic_time(self) -> float:
@@ -1594,3 +1603,32 @@ class AsyncBoundedConnectionPool:
                 await connection.close()
             return
         await connection.close()
+
+
+def _wall_time() -> float:
+    """Return wall-clock seconds via ``librt.time.time`` unless ``time.time`` was patched."""
+    current = time.time
+    if current is _STDLIB_TIME:
+        return _time()
+    return current()
+
+
+def _current_async_task() -> "asyncio.Task[Any] | None":
+    """Return the active asyncio Task when running inside an event loop, otherwise None."""
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is None:
+        return None
+    loop = asyncio_mod._get_running_loop()
+    return cast("asyncio.Task[Any] | None", asyncio_mod.current_task(loop)) if loop is not None else None
+
+
+def _is_non_bool_int(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int)
+
+
+def _is_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _log_pool_event(adapter: str, pool_id: str, database: str, event: str, **fields: Any) -> None:
+    log_with_context(logger, logging.DEBUG, event, adapter=adapter, pool_id=pool_id, database=database, **fields)

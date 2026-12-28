@@ -709,3 +709,65 @@ def test_static_literal_without_dialect_rejects_backslash() -> None:
     )
     with pytest.raises(SQLSpecError, match="without a dialect"):
         _script_sql(config, QUOTE_AND_BACKSLASH)
+
+
+@pytest.mark.parametrize(
+    ("expressions", "params", "expected_sql"),
+    [
+        ("pg_placeholder_forward", ["first", "second"], "SELECT 'first', 'second'"),
+        ("pg_placeholder_reversed", ["first", "second"], "SELECT 'second', 'first'"),
+        ("oracle_placeholder_forward", ["first", "second"], "SELECT 'first', 'second'"),
+    ],
+    ids=["pg-forward", "pg-reversed", "oracle-forward"],
+)
+def test_replace_placeholders_with_literals_uses_one_based_numeric_indexes(
+    expressions: str, params: list[str], expected_sql: str
+) -> None:
+    """_PlaceholderLiteralTransformer resolves 1-based numeric placeholders accurately."""
+    from sqlglot import exp
+
+    from sqlspec.core.parameters import replace_placeholders_with_literals
+
+    if expressions == "pg_placeholder_forward":
+        expr = parse_one("SELECT $1, $2", dialect="postgres")
+        dialect = "postgres"
+    elif expressions == "pg_placeholder_reversed":
+        expr = parse_one("SELECT $2, $1", dialect="postgres")
+        dialect = "postgres"
+    else:
+        expr = exp.Select(expressions=[exp.Placeholder(this="1"), exp.Placeholder(this="2")])
+        dialect = "oracle"
+    transformed = replace_placeholders_with_literals(expr, params, json_serializer=str)
+    assert transformed.sql(dialect=dialect) == expected_sql
+
+
+def test_replace_null_parameters_with_literals_out_of_order_numeric_dict() -> None:
+    """Out-of-order numeric mapping keys shift to match renumbered SQL placeholders."""
+    from sqlspec.core.parameters import ParameterProfile
+
+    sql = "SELECT $1, $2, $3"
+    expr = parse_one(sql, dialect="postgres")
+    profile = ParameterProfile(ParameterValidator().extract_parameters(sql, dialect="postgres"))
+    transformed, cleaned = replace_null_parameters_with_literals(
+        expr, {"3": "c", "1": None, "2": "b"}, dialect="postgres", parameter_profile=profile
+    )
+    assert transformed.sql(dialect="postgres") == "SELECT NULL, $1, $2"
+    assert cleaned == {"1": "b", "2": "c"}
+
+
+def test_collect_null_parameter_ordinals_includes_all_repeated_named_occurrences() -> None:
+    """Repeated named placeholders with None return every matching ordinal."""
+    from sqlspec.core.parameters import ParameterProfile
+    from sqlspec.core.parameters._alignment import collect_null_parameter_ordinals
+
+    sql = "SELECT 1 WHERE a = :x OR b = :x"
+    profile = ParameterProfile(ParameterValidator().extract_parameters(sql))
+    assert collect_null_parameter_ordinals({"x": None}, profile) == {0, 1}
+
+
+@pytest.mark.parametrize("key", ["²", "$²", "³"])
+def test_normalize_parameter_key_rejects_non_ascii_digits(key: str) -> None:
+    """Non-ASCII superscript digits are treated as named keys rather than crashing int()."""
+    from sqlspec.core.parameters._alignment import normalize_parameter_key
+
+    assert normalize_parameter_key(key) == ("named", key)

@@ -71,6 +71,8 @@ _USE_NATIVE_SCAN: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
 
 _TRIGGER_DEFAULT: Final[re.Pattern[str]] = re.compile(r"['\"?%:@$\-/]")
 _TRIGGER_BRACKET: Final[re.Pattern[str]] = re.compile(r"['\"\[?%:@$\-/]")
+_TRIGGER_SQLITE: Final[re.Pattern[str]] = re.compile(r"['\"\[`?%:@$\-/]")
+_TRIGGER_DATABRICKS: Final[re.Pattern[str]] = re.compile(r"['\"`?%:@$\-/]")
 _TRIGGER_MYSQL: Final[re.Pattern[str]] = re.compile(r"['\"`#?%:@$\-/]")
 _WORD_RE: Final[re.Pattern[str]] = re.compile(r"\w+")
 _DIGITS_RE: Final[re.Pattern[str]] = re.compile(r"\d+")
@@ -97,9 +99,13 @@ _MASK_DEFAULT: Final[i64] = (
     | (1 << (64 - 34))
 )
 _MASK_BRACKET: Final[i64] = _MASK_DEFAULT | (1 << (91 - 34))
+_MASK_SQLITE: Final[i64] = _MASK_BRACKET | (1 << (96 - 34))
+_MASK_DATABRICKS: Final[i64] = _MASK_DEFAULT | (1 << (96 - 34))
 _MASK_MYSQL: Final[i64] = _MASK_DEFAULT | (1 << (35 - 34)) | (1 << (96 - 34))
 _MASK_DEFAULT_MAX_ORD: Final[i64] = 64
 _MASK_BRACKET_MAX_ORD: Final[i64] = 91
+_MASK_SQLITE_MAX_ORD: Final[i64] = 96
+_MASK_DATABRICKS_MAX_ORD: Final[i64] = 96
 _MASK_MYSQL_MAX_ORD: Final[i64] = 96
 
 _ORD_DQUOTE: Final[i64] = 34
@@ -141,16 +147,20 @@ _NQ_PREFIX_LEN: Final[i64] = 2
 
 _SCANNER_ANSI: Final = "ansi"
 _SCANNER_BRACKET: Final = "bracket"
+_SCANNER_SQLITE: Final = "sqlite"
+_SCANNER_DATABRICKS: Final = "databricks"
 _SCANNER_NESTED: Final = "ansi_nested"
 _SCANNER_MYSQL: Final = "mysql"
+_SCANNER_GOOGLESQL: Final = "googlesql"
 _SCANNER_SNOWFLAKE: Final = "snowflake"
 _SCANNER_TSQL: Final = "tsql"
-_BRACKET_SCANNERS: Final[frozenset[str]] = frozenset({_SCANNER_BRACKET, _SCANNER_TSQL})
+_BRACKET_SCANNERS: Final[frozenset[str]] = frozenset({_SCANNER_BRACKET, _SCANNER_TSQL, _SCANNER_SQLITE})
 _ANSI_QUOTE_SCANNERS: Final[frozenset[str]] = frozenset({
     _SCANNER_ANSI,
     _SCANNER_NESTED,
     _SCANNER_BRACKET,
     _SCANNER_TSQL,
+    _SCANNER_SQLITE,
 })
 _ASCII_IDENT_CHARS: Final[frozenset[str]] = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 _ASCII_SF_WORD_CHARS: Final[frozenset[str]] = _ASCII_IDENT_CHARS | frozenset("$")
@@ -177,15 +187,16 @@ _DIALECT_SCANNER_MAP: Final[dict[str, str]] = {
     "sybase": _SCANNER_TSQL,
     "ase": _SCANNER_TSQL,
     "sqlanywhere": _SCANNER_TSQL,
-    "sqlite": _SCANNER_BRACKET,
+    "sqlite": _SCANNER_SQLITE,
+    "databricks": _SCANNER_DATABRICKS,
     "oracle": _SCANNER_ANSI,
     "db2": _SCANNER_ANSI,
     "teradata": _SCANNER_ANSI,
     "vantage": _SCANNER_ANSI,
     "mysql": _SCANNER_MYSQL,
     "mariadb": _SCANNER_MYSQL,
-    "bigquery": _SCANNER_MYSQL,
-    "spanner": _SCANNER_MYSQL,
+    "bigquery": _SCANNER_GOOGLESQL,
+    "spanner": _SCANNER_GOOGLESQL,
 }
 _OPERAND_LOOKBEHIND_CHARS: Final = 128
 _ARRAY_SLICE_STOP_CHARS: Final[frozenset[str]] = frozenset(",;]=<>!|'\"`")
@@ -557,6 +568,7 @@ def _compile_exported_regex(name: str) -> "re.Pattern[str] | None":
             rf"""
             {_ANSI_QUOTES_PATTERN} |
             (?P<bracket_identifier>{_BRACKET_IDENT_BODY}) |
+            (?P<bquote>{_BACKTICK_IDENT_BODY}) |
             {_DOLLAR_QUOTED_PATTERN} |
             (?P<line_comment>--[^\r\n]*) |
             {_BLOCK_COMMENT_PATTERN} |
@@ -823,6 +835,20 @@ def _skip_doubled_quote(sql: str, start: i64, length: i64, quote: str, quote_ord
         return q + 1
 
 
+def _skip_triple_quoted(sql: str, start: i64, length: i64, quote_ch: str) -> i64:
+    """Advance past a GoogleSQL triple-quoted string literal with backslash escapes."""
+    pos: i64 = start + 3
+    while pos < length:
+        ch = sql[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == quote_ch and pos + 2 < length and sql[pos + 1] == quote_ch and sql[pos + 2] == quote_ch:
+            return pos + 3
+        pos += 1
+    return length
+
+
 def _skip_escaped_squote(sql: str, start: i64, length: i64) -> i64:
     q: i64 = sql.find("'", start + 1)
     if q == -1:
@@ -1087,6 +1113,7 @@ def _scan_parameters_native(
     ansi_quotes: bool,
     nested_comments: bool,
     allow_dollar_quote: bool,
+    triple_quotes: bool,
     skipped_at_positions: "frozenset[int] | set[int]",
 ) -> "list[ParameterInfo]":
     parameters: list[ParameterInfo] = []
@@ -1106,13 +1133,31 @@ def _scan_parameters_native(
             return parameters
 
         if code == _ORD_SQUOTE:
-            pos = _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+            if (
+                triple_quotes
+                and idx + 2 < length
+                and ord(sql[idx + 1]) == _ORD_SQUOTE
+                and ord(sql[idx + 2]) == _ORD_SQUOTE
+            ):
+                pos = _skip_triple_quoted(sql, idx, length, "'")
+            else:
+                pos = (
+                    _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+                )
         elif code == _ORD_DQUOTE:
-            pos = (
-                _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
-                if ansi_quotes
-                else _skip_escaped_dquote(sql, idx, length)
-            )
+            if (
+                triple_quotes
+                and idx + 2 < length
+                and ord(sql[idx + 1]) == _ORD_DQUOTE
+                and ord(sql[idx + 2]) == _ORD_DQUOTE
+            ):
+                pos = _skip_triple_quoted(sql, idx, length, '"')
+            else:
+                pos = (
+                    _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
+                    if ansi_quotes
+                    else _skip_escaped_dquote(sql, idx, length)
+                )
         elif code == _ORD_LBRACKET:
             pos = _skip_doubled_quote(sql, idx, length, "]", _ORD_RBRACKET)
         elif code == _ORD_BACKTICK:
@@ -1273,6 +1318,7 @@ def _scan_parameters_interpreted(
     ansi_quotes: bool,
     nested_comments: bool,
     allow_dollar_quote: bool,
+    triple_quotes: bool,
     skipped_at_positions: "frozenset[int] | set[int]",
 ) -> "list[ParameterInfo]":
     search = trigger.search
@@ -1287,11 +1333,14 @@ def _scan_parameters_interpreted(
         idx = match.start()
         ch = sql[idx]
         if ch == "'":
-            pos = (
-                _skip_ansi_squote_str(sql, idx, pos, length)
-                if ansi_quotes
-                else _skip_escaped_squote_str(sql, idx, length)
-            )
+            if triple_quotes and idx + 2 < length and sql[idx + 1] == "'" and sql[idx + 2] == "'":
+                pos = _skip_triple_quoted(sql, idx, length, "'")
+            else:
+                pos = (
+                    _skip_ansi_squote_str(sql, idx, pos, length)
+                    if ansi_quotes
+                    else _skip_escaped_squote_str(sql, idx, length)
+                )
         elif ch == "?":
             nxt = idx + 1
             if nxt < length and sql[nxt] in _QMARK_PG_FOLLOW_CHARS:
@@ -1309,11 +1358,14 @@ def _scan_parameters_interpreted(
         elif ch == "@":
             pos = _scan_at_token_str(sql, idx, length, skipped_at_positions, parameters)
         elif ch == '"':
-            pos = (
-                _skip_doubled_quote_str(sql, idx, length, '"')
-                if ansi_quotes
-                else _skip_escaped_dquote_str(sql, idx, length)
-            )
+            if triple_quotes and idx + 2 < length and sql[idx + 1] == '"' and sql[idx + 2] == '"':
+                pos = _skip_triple_quoted(sql, idx, length, '"')
+            else:
+                pos = (
+                    _skip_doubled_quote_str(sql, idx, length, '"')
+                    if ansi_quotes
+                    else _skip_escaped_dquote_str(sql, idx, length)
+                )
         elif ch == "-":
             pos = _line_comment_end(sql, idx + 2, length) if idx + 1 < length and sql[idx + 1] == "-" else idx + 1
         elif ch == "/":
@@ -1346,15 +1398,25 @@ def _scan_parameters(
     unanchored multi-branch regex backtracking.
     """
     is_mysql = scanner == _SCANNER_MYSQL
+    is_googlesql = scanner == _SCANNER_GOOGLESQL
+    is_sqlite = scanner == _SCANNER_SQLITE
+    is_databricks = scanner == _SCANNER_DATABRICKS
     is_bracket = scanner in _BRACKET_SCANNERS
     ansi_quotes = scanner in _ANSI_QUOTE_SCANNERS
     nested_comments = scanner == _SCANNER_NESTED
-    allow_dollar_quote = not is_mysql
+    allow_dollar_quote = not (is_mysql or is_googlesql or is_databricks)
+    triple_quotes = is_googlesql
 
     if _USE_NATIVE_SCAN:
-        if is_mysql:
+        if is_mysql or is_googlesql:
             mask: i64 = _MASK_MYSQL
             max_ord: i64 = _MASK_MYSQL_MAX_ORD
+        elif is_sqlite:
+            mask = _MASK_SQLITE
+            max_ord = _MASK_SQLITE_MAX_ORD
+        elif is_databricks:
+            mask = _MASK_DATABRICKS
+            max_ord = _MASK_DATABRICKS_MAX_ORD
         elif is_bracket:
             mask = _MASK_BRACKET
             max_ord = _MASK_BRACKET_MAX_ORD
@@ -1362,17 +1424,21 @@ def _scan_parameters(
             mask = _MASK_DEFAULT
             max_ord = _MASK_DEFAULT_MAX_ORD
         return _scan_parameters_native(
-            sql, mask, max_ord, ansi_quotes, nested_comments, allow_dollar_quote, skipped_at_positions
+            sql, mask, max_ord, ansi_quotes, nested_comments, allow_dollar_quote, triple_quotes, skipped_at_positions
         )
 
-    if is_mysql:
+    if is_mysql or is_googlesql:
         trigger = _TRIGGER_MYSQL
+    elif is_sqlite:
+        trigger = _TRIGGER_SQLITE
+    elif is_databricks:
+        trigger = _TRIGGER_DATABRICKS
     elif is_bracket:
         trigger = _TRIGGER_BRACKET
     else:
         trigger = _TRIGGER_DEFAULT
     return _scan_parameters_interpreted(
-        sql, trigger, ansi_quotes, nested_comments, allow_dollar_quote, skipped_at_positions
+        sql, trigger, ansi_quotes, nested_comments, allow_dollar_quote, triple_quotes, skipped_at_positions
     )
 
 
@@ -1574,27 +1640,79 @@ def _scan_snowflake_parameters(sql: str, *, track_colons: bool) -> "list[Paramet
     return parameters
 
 
-def _find_qmark_escape_positions(sql: str, scanner: str | None) -> "list[int]":
-    """Return start indices of ``??`` tokens outside string literals and comments."""
+def _select_scanner_dispatch(scanner: str | None) -> "tuple[re.Pattern[str], i64, i64, bool, bool, bool, bool, bool]":
+    """Return trigger, bitmask, max ordinal, and quote/comment grammar flags for ``scanner``."""
     is_snowflake = scanner == _SCANNER_SNOWFLAKE
     is_mysql = scanner == _SCANNER_MYSQL
-    is_bracket = scanner in _BRACKET_SCANNERS
+    is_googlesql = scanner == _SCANNER_GOOGLESQL
+    is_sqlite = scanner == _SCANNER_SQLITE
+    is_databricks = scanner == _SCANNER_DATABRICKS
     ansi_quotes = scanner in _ANSI_QUOTE_SCANNERS
     nested_comments = scanner == _SCANNER_NESTED
-    allow_dollar_quote = not is_mysql
+    allow_dollar_quote = not (is_mysql or is_googlesql or is_databricks)
+    triple_quotes = is_googlesql
 
-    if is_mysql:
-        trigger = _TRIGGER_MYSQL
-        mask: i64 = _MASK_MYSQL
-        max_ord: i64 = _MASK_MYSQL_MAX_ORD
-    elif is_bracket:
-        trigger = _TRIGGER_BRACKET
-        mask = _MASK_BRACKET
-        max_ord = _MASK_BRACKET_MAX_ORD
-    else:
-        trigger = _TRIGGER_DEFAULT
-        mask = _MASK_DEFAULT
-        max_ord = _MASK_DEFAULT_MAX_ORD
+    if is_mysql or is_googlesql:
+        return (
+            _TRIGGER_MYSQL,
+            _MASK_MYSQL,
+            _MASK_MYSQL_MAX_ORD,
+            ansi_quotes,
+            nested_comments,
+            allow_dollar_quote,
+            triple_quotes,
+            is_snowflake,
+        )
+    if is_sqlite:
+        return (
+            _TRIGGER_SQLITE,
+            _MASK_SQLITE,
+            _MASK_SQLITE_MAX_ORD,
+            ansi_quotes,
+            nested_comments,
+            allow_dollar_quote,
+            triple_quotes,
+            is_snowflake,
+        )
+    if is_databricks:
+        return (
+            _TRIGGER_DATABRICKS,
+            _MASK_DATABRICKS,
+            _MASK_DATABRICKS_MAX_ORD,
+            ansi_quotes,
+            nested_comments,
+            allow_dollar_quote,
+            triple_quotes,
+            is_snowflake,
+        )
+    if scanner in _BRACKET_SCANNERS:
+        return (
+            _TRIGGER_BRACKET,
+            _MASK_BRACKET,
+            _MASK_BRACKET_MAX_ORD,
+            ansi_quotes,
+            nested_comments,
+            allow_dollar_quote,
+            triple_quotes,
+            is_snowflake,
+        )
+    return (
+        _TRIGGER_DEFAULT,
+        _MASK_DEFAULT,
+        _MASK_DEFAULT_MAX_ORD,
+        ansi_quotes,
+        nested_comments,
+        allow_dollar_quote,
+        triple_quotes,
+        is_snowflake,
+    )
+
+
+def _find_qmark_escape_positions(sql: str, scanner: str | None) -> "list[int]":
+    """Return start indices of ``??`` tokens outside string literals and comments."""
+    trigger, mask, max_ord, ansi_quotes, nested_comments, allow_dollar_quote, triple_quotes, is_snowflake = (
+        _select_scanner_dispatch(scanner)
+    )
 
     use_native = _USE_NATIVE_SCAN
     search = trigger.search
@@ -1615,13 +1733,31 @@ def _find_qmark_escape_positions(sql: str, scanner: str | None) -> "list[int]":
 
         code: i64 = ord(sql[idx])
         if code == _ORD_SQUOTE:
-            pos = _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+            if (
+                triple_quotes
+                and idx + 2 < length
+                and ord(sql[idx + 1]) == _ORD_SQUOTE
+                and ord(sql[idx + 2]) == _ORD_SQUOTE
+            ):
+                pos = _skip_triple_quoted(sql, idx, length, "'")
+            else:
+                pos = (
+                    _skip_ansi_squote(sql, idx, pos, length) if ansi_quotes else _skip_escaped_squote(sql, idx, length)
+                )
         elif code == _ORD_DQUOTE:
-            pos = (
-                _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
-                if ansi_quotes
-                else _skip_escaped_dquote(sql, idx, length)
-            )
+            if (
+                triple_quotes
+                and idx + 2 < length
+                and ord(sql[idx + 1]) == _ORD_DQUOTE
+                and ord(sql[idx + 2]) == _ORD_DQUOTE
+            ):
+                pos = _skip_triple_quoted(sql, idx, length, '"')
+            else:
+                pos = (
+                    _skip_doubled_quote(sql, idx, length, '"', _ORD_DQUOTE)
+                    if ansi_quotes
+                    else _skip_escaped_dquote(sql, idx, length)
+                )
         elif code == _ORD_LBRACKET:
             pos = _skip_doubled_quote(sql, idx, length, "]", _ORD_RBRACKET)
         elif code == _ORD_BACKTICK:

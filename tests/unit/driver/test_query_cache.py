@@ -25,6 +25,8 @@ from sqlspec.core import (
 )
 from sqlspec.core.cache import CachedQuery
 from sqlspec.core.parameters._processor import ParameterProcessor
+from sqlspec.core.parameters._types import TypedParameter
+from sqlspec.core.result._base import DMLResult
 from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.driver._common import run_cached_execution
 from sqlspec.driver._sync import SyncDriverAdapterBase
@@ -675,3 +677,97 @@ async def test_async_cache_hit_preserves_row_format(cached_async_cursor: Any, ro
     assert statements == [sql]
     cursor.fetchall.assert_called_once_with()
     fallback.assert_not_called()
+
+
+def test_run_cached_execution_unwraps_typed_parameter_and_binds_dml_rebound_params(
+    sqlite_sync_driver: Any, monkeypatch: Any
+) -> None:
+    """Warm cache hits unwrap TypedParameter with empty coercion map and bind rebound params on DMLResult."""
+    seen_params: list[Any] = []
+
+    def _executor(_conn: Any, _sql: str, params: Any, _cached: Any, _cfg: Any, _state: Any) -> DMLResult:
+        seen_params.append(params)
+        return DMLResult("INSERT", 1, 1)
+
+    sqlite_sync_driver._stmt_cache_enabled = True
+    sqlite_sync_driver._cache_hit_executor = _executor
+    sqlite_sync_driver._uses_default_prepare_params = True
+    sqlite_sync_driver.statement_config = sqlite_sync_driver.statement_config.replace(
+        parameter_config=sqlite_sync_driver.statement_config.parameter_config.replace(type_coercion_map={})
+    )
+    cached = CachedQuery(
+        compiled_sql="INSERT INTO users (name) VALUES (?)",
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=("name",),
+        applied_wrap_types=True,
+        parameter_casts={},
+        operation_type="INSERT",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+        param_count=1,
+        processed_state=ProcessedState(
+            compiled_sql="INSERT INTO users (name) VALUES (?)",
+            execution_parameters=["seed"],
+            operation_type="INSERT",
+            input_named_parameters=("name",),
+            applied_wrap_types=True,
+        ),
+    )
+    monkeypatch.setattr(sqlite_sync_driver, "stmt_cache_rebind", lambda _p, _c: (TypedParameter("alice"),))
+    sqlite_sync_driver._stmt_cache.set("INSERT INTO users (name) VALUES (:name)", cached)
+
+    result = sqlite_sync_driver.execute("INSERT INTO users (name) VALUES (:name)", {"name": "alice"})
+    assert isinstance(result, DMLResult)
+    assert seen_params == [["alice"]] or seen_params == [("alice",)]
+    assert result._lazy_params == seen_params[0]
+
+
+async def test_async_execute_falls_through_when_executor_declines_named_params(
+    aiosqlite_async_driver: Any, monkeypatch: Any
+) -> None:
+    """Async execute falls through to prepare_statement when a cached executor awaits to None."""
+
+    async def _declining_executor(_conn: Any, _sql: str, _params: Any, _cached: Any, _cfg: Any, _state: Any) -> Any:
+        return None
+
+    await aiosqlite_async_driver.execute("CREATE TABLE decline_t (id INTEGER PRIMARY KEY, label TEXT)")
+    aiosqlite_async_driver._stmt_cache_enabled = True
+    await aiosqlite_async_driver.execute("INSERT INTO decline_t (label) VALUES (:label)", {"label": "first"})
+    monkeypatch.setattr(aiosqlite_async_driver, "_cache_hit_executor", _declining_executor)
+    monkeypatch.setattr(aiosqlite_async_driver, "_uses_default_prepare_params", True)
+    fail_cache_hit = AsyncMock(side_effect=AssertionError("_execute_cache_hit should not be called"))
+    monkeypatch.setattr(aiosqlite_async_driver, "_execute_cache_hit", fail_cache_hit)
+
+    result = await aiosqlite_async_driver.execute("INSERT INTO decline_t (label) VALUES (:label)", {"label": "second"})
+    assert result.rows_affected == 1
+    fail_cache_hit.assert_not_awaited()
+    rows = await aiosqlite_async_driver.select("SELECT label FROM decline_t ORDER BY id")
+    assert rows == [{"label": "first"}, {"label": "second"}]
+
+
+async def test_async_run_cached_execution_binds_rebound_params_on_dml_result(
+    aiosqlite_async_driver: Any, monkeypatch: Any
+) -> None:
+    """Async warm cache hits bind rebound positional parameters onto returned DMLResult."""
+    seen_params: list[Any] = []
+
+    async def _executor(_conn: Any, _sql: str, params: Any, _cached: Any, _cfg: Any, _state: Any) -> DMLResult:
+        seen_params.append(params)
+        return DMLResult("INSERT", 1, 2)
+
+    aiosqlite_async_driver._stmt_cache_enabled = True
+    monkeypatch.setattr(aiosqlite_async_driver, "_cache_hit_executor", _executor)
+    monkeypatch.setattr(aiosqlite_async_driver, "_uses_default_prepare_params", True)
+    cached = _make_cached(
+        compiled_sql="INSERT INTO users (name) VALUES (?)",
+        param_count=1,
+        operation_type="INSERT",
+        operation_profile=OperationProfile(returns_rows=False, modifies_rows=True),
+        input_named_parameters=("name",),
+    )
+    aiosqlite_async_driver._stmt_cache.set("INSERT INTO users (name) VALUES (:name)", cached)
+    monkeypatch.setattr(aiosqlite_async_driver, "stmt_cache_rebind", lambda _p, _c: ("bob",))
+
+    result = await aiosqlite_async_driver.execute("INSERT INTO users (name) VALUES (:name)", {"name": "bob"})
+    assert isinstance(result, DMLResult)
+    assert seen_params == [("bob",)]
+    assert result._lazy_params == ("bob",)

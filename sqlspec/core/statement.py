@@ -26,9 +26,10 @@ from sqlspec.core._ordering import (
     parse_order_tuple_modifiers,
 )
 from sqlspec.core._pool import get_processed_state_pool, get_sql_pool
-from sqlspec.core.cache import FiltersView
+from sqlspec.core.cache import FiltersView, get_cache
 from sqlspec.core.compiler import PROCESSED_STATE_SLOTS, OperationProfile, OperationType, ProcessedState, SQLProcessor
 from sqlspec.core.explain import ExplainFormat, ExplainOptions
+from sqlspec.core.filters import OrderByFilter, PaginationFilter, filter_shapes
 from sqlspec.core.hashing import hash_filters
 from sqlspec.core.parameters._converter import ParameterConverter
 from sqlspec.core.parameters._processor import ParameterProcessor, get_rebind_processor, structural_fingerprint
@@ -250,6 +251,14 @@ class SQL:
             self._init_from_sql_object(statement)
             if is_many is not None:
                 self._is_many = is_many
+            if (
+                parameters
+                or kwargs
+                or (config != statement._statement_config)
+                or (is_many is not None and is_many != statement._is_many)
+            ):
+                self._processed_state = Empty
+                self._compiled_from_cache = False
         else:
             if isinstance(statement, str):
                 self._raw_sql = statement
@@ -264,11 +273,16 @@ class SQL:
 
     def __reduce__(self) -> "tuple[Any, ...]":
         """Reconstruct via the public ctor with stored raw SQL, parameters, and filters."""
+        original_parameters = self._original_parameters
+        if not original_parameters and self._positional_parameters:
+            original_parameters = (
+                (list(self._positional_parameters),) if self._is_many else tuple(self._positional_parameters)
+            )
         return (
             _rebuild_sql,
             (
                 self._materialized_raw_sql(),
-                self._original_parameters,
+                original_parameters,
                 tuple(self._filters) if self._filters else (),
                 self._statement_config,
                 self._is_many,
@@ -597,8 +611,8 @@ class SQL:
             ):
                 return self._rebind_cached_parameters(state)
 
+        config = self._statement_config
         try:
-            config = self._statement_config
             if config.dialect is None and self._dialect is not None and Dialect.get(self._dialect) is not None:
                 config = config._with_dialect(self._dialect)
             is_many = self._is_many
@@ -659,6 +673,13 @@ class SQL:
             msg = "Statement nesting exceeds the supported depth"
             raise with_cause(sqlspec.exceptions.SQLParsingError(msg), e) from e
         except Exception as e:
+            if (
+                config._has_transformers
+                or config._has_output_transformer
+                or config.parameter_config.ast_transformer is not None
+                or config.parameter_config.output_transformer is not None
+            ):
+                raise
             new_state = self._handle_compile_failure(e)
 
         self._processed_state = new_state
@@ -693,15 +714,22 @@ class SQL:
         """
         if statement is None and not kwargs and parameters is not None and not isinstance(parameters, (str, bytes)):
             new_sql = self._create_empty_copy()
-            new_sql._process_parameters(*(parameters if isinstance(parameters, tuple) else (parameters,)))
+            param_tuple = parameters if isinstance(parameters, tuple) else (parameters,)
+            new_sql._original_parameters = param_tuple
+            new_sql._process_parameters(*param_tuple)
             return new_sql
 
         statement_expression = self._raw_expression if statement is None else statement
         statement_config = kwargs.pop("statement_config", self._statement_config)
         is_many = kwargs.pop("is_many", self._is_many)
+        copied_params: tuple[Any, ...] = (
+            self._original_parameters
+            if parameters is None
+            else (parameters if isinstance(parameters, tuple) else (parameters,))
+        )
         new_sql = SQL(
             statement_expression or self._raw_sql,
-            *(parameters if parameters is not None else self._original_parameters),
+            *copied_params,
             statement_config=statement_config,
             is_many=is_many,
             **kwargs,
@@ -1373,14 +1401,7 @@ class SQL:
         Returns:
             True if parameters indicate batch execution
         """
-        if len(parameters) == 1 and isinstance(parameters[0], list):
-            param_list = parameters[0]
-            if not param_list:
-                return False
-            first_item = param_list[0]
-            if isinstance(first_item, (tuple, list, dict)):
-                return len(param_list) > 1
-        return False
+        return len(parameters) == 1 and is_batch_parameters(parameters[0])
 
     def _process_parameters(self, *parameters: Any, dialect: "DialectType | None" = None, **kwargs: Any) -> None:
         """Process and organize parameters and filters.
@@ -1556,7 +1577,14 @@ class SQL:
         return compiled_sql, rebound_params
 
     def _can_reuse_cached_state(self, state: "ProcessedState") -> bool:
-        if self._statement_config.parameter_config.ast_transformer is not None:
+        config = self._statement_config
+        if (
+            not config.enable_caching
+            or config._has_transformers
+            or config._has_output_transformer
+            or config._has_uncacheable_transformers
+            or config.parameter_config.ast_transformer is not None
+        ):
             return False
         cached_fingerprint = state.parameter_fingerprint
         if cached_fingerprint is None:
@@ -1576,7 +1604,7 @@ class SQL:
 
     def _create_empty_copy(self) -> "SQL":
         """Create a shell copy with shared immutable state but empty mutable state."""
-        new_sql = get_sql_pool().acquire()
+        new_sql = SQL("", statement_config=self._statement_config, declared_parameters=self._declared_parameters)
         new_sql._raw_sql = self._raw_sql
         if self._raw_expression is not None:
             self._raw_expression_is_shared = True
@@ -1584,12 +1612,9 @@ class SQL:
         else:
             new_sql._raw_expression_is_shared = False
         new_sql._raw_expression = self._raw_expression
-        new_sql._statement_config = self._statement_config
         new_sql._dialect = self._dialect
         new_sql._is_many = self._is_many
         new_sql._is_script = self._is_script
-        new_sql._original_parameters = ()
-        new_sql._pooled = True
 
         source_state = self._processed_state
         if isinstance(source_state, ProcessedState):
@@ -1597,17 +1622,9 @@ class SQL:
                 source_state.expression_is_shared = True
             new_sql._compiled_from_cache = True
             new_sql._processed_state = source_state
-        else:
-            new_sql._compiled_from_cache = False
-            new_sql._processed_state = Empty
-        new_sql._hash = None
         new_sql._filters = self._filters.copy() if self._filters else None
-        new_sql._named_parameters = {}
-        new_sql._positional_parameters = []
         new_sql._sql_param_counters = self._sql_param_counters.copy() if self._sql_param_counters else None
-        new_sql._declared_parameters = self._declared_parameters
         new_sql._rebind_processor = self._rebind_processor
-        new_sql._in_place_mutation = False
 
         return new_sql
 
@@ -1874,6 +1891,73 @@ class SQL:
         """
         if not filters:
             return self
+        ordered_filters = _order_filters_by_phase(filters)
+        cache_key = self._filtered_cache_key(ordered_filters)
+        if cache_key is None:
+            return self._build_filtered(ordered_filters)
+        cache = get_cache()
+        cached = cache.get_builder(cache_key)
+        if cached is not None:
+            return self._rebind_filtered(cached[0], cached[1], ordered_filters)
+        result = self._build_filtered(ordered_filters)
+        expression = result._raw_expression
+        if expression is not None:
+            sql_text = result._materialized_raw_sql()
+            result._raw_expression_is_shared = True
+            cache.put_builder(cache_key, (sql_text, expression))
+        return result
+
+    def _filtered_cache_key(self, filters: "Sequence[StatementFilter]") -> "tuple[Any, ...] | None":
+        """Return the cache key for this statement plus filters, or None when it cannot be reused."""
+        raw_sql = self._raw_sql
+        config = self._statement_config
+        if (
+            not raw_sql
+            or self._filters
+            or self._is_many
+            or self._is_script
+            or self._is_cache_direct
+            or (self._raw_expression is not None and not self._raw_expression_is_shared)
+            or not config.enable_caching
+            or config._has_transformers
+            or config._has_uncacheable_transformers
+            or config._has_output_transformer
+            or config.enable_sqlcommenter
+            or bool(config.statement_transformers)
+            or config.enable_expression_simplification
+            or config.enable_column_pruning
+            or config.parameter_config.ast_transformer is not None
+            or config.parameter_config.needs_static_script_compilation
+        ):
+            return None
+        shapes = filter_shapes(filters)
+        if shapes is None:
+            return None
+        return (
+            "filters",
+            raw_sql,
+            self._dialect,
+            config.enable_parsing,
+            tuple(self._named_parameters),
+            len(self._positional_parameters),
+            shapes,
+        )
+
+    def _rebind_filtered(self, sql_text: str, expression: exp.Expr, filters: "Sequence[StatementFilter]") -> "SQL":
+        """Return a copy that reuses filtered SQL and binds the values of ``filters``."""
+        rebound = self._copy_base(expression)
+        rebound._raw_expression_is_shared = True
+        rebound._raw_sql = sql_text
+        named = rebound._named_parameters
+        for filter_obj in filters:
+            _, parameters = filter_obj.extract_parameters()
+            if not parameters:
+                continue
+            names = filter_obj._resolve_parameter_conflicts(rebound, list(parameters))
+            named.update(zip(names, parameters.values(), strict=True))
+        return rebound
+
+    def _build_filtered(self, filters: "Sequence[StatementFilter]") -> "SQL":
         if len(filters) == 1:
             return filters[0].append_to_statement(self)
 
@@ -2410,6 +2494,40 @@ def get_default_parameter_config() -> ParameterStyleConfig:
 
 
 Statement: TypeAlias = str | exp.Expr | SQL
+
+
+def is_batch_parameters(param: Any) -> bool:
+    """Return True when a single list argument represents multiple execute_many parameter rows."""
+    if not isinstance(param, list) or len(param) <= 1:
+        return False
+    return isinstance(param[0], (tuple, list, dict))
+
+
+def _order_filters_by_phase(filters: "Sequence[StatementFilter]") -> "Sequence[StatementFilter]":
+    """Order filters into WHERE, ORDER BY, and pagination phases while preserving relative order."""
+    if len(filters) <= 1:
+        return filters
+    max_phase = 0
+    in_order = True
+    for filter_obj in filters:
+        phase = 2 if isinstance(filter_obj, PaginationFilter) else (1 if isinstance(filter_obj, OrderByFilter) else 0)
+        if phase < max_phase:
+            in_order = False
+            break
+        max_phase = phase
+    if in_order:
+        return filters
+    where_filters: list[StatementFilter] = []
+    order_filters: list[StatementFilter] = []
+    page_filters: list[StatementFilter] = []
+    for filter_obj in filters:
+        if isinstance(filter_obj, PaginationFilter):
+            page_filters.append(filter_obj)
+        elif isinstance(filter_obj, OrderByFilter):
+            order_filters.append(filter_obj)
+        else:
+            where_filters.append(filter_obj)
+    return (*where_filters, *order_filters, *page_filters)
 
 
 def _rebuild_sql(

@@ -391,6 +391,8 @@ def create_sync_pool(
     get_connection_instance: "Callable[[], PoolT | None]",
     create_pool: "Callable[[], PoolT]",
     emit_pool_create_sync: "Callable[[PoolT], None]",
+    set_connection_instance: "Callable[[PoolT], None] | None" = None,
+    after_create: "Callable[[], None] | None" = None,
 ) -> PoolT:
     """Create a sync pool once, using the existing lock/emit hooks."""
     if connection_instance is not None:
@@ -399,9 +401,15 @@ def create_sync_pool(
     with lock:
         existing_pool = get_connection_instance()
         if existing_pool is not None:
+            if after_create is not None:
+                after_create()
             return existing_pool
         pool = create_pool()
+        if set_connection_instance is not None:
+            set_connection_instance(pool)
         emit_pool_create_sync(pool)
+        if after_create is not None:
+            after_create()
         return pool
 
 
@@ -429,6 +437,8 @@ async def create_async_pool(
     get_connection_instance: "Callable[[], PoolT | None]",
     create_pool: "Callable[[], Awaitable[PoolT]]",
     emit_pool_create_async: "Callable[[PoolT], Awaitable[None] | None]",
+    set_connection_instance: "Callable[[PoolT], None] | None" = None,
+    after_create: "Callable[[], Awaitable[None] | None] | None" = None,
 ) -> PoolT:
     """Create an async pool once, using the existing lock/emit hooks."""
     if connection_instance is not None:
@@ -437,11 +447,21 @@ async def create_async_pool(
     async with lock:
         existing_pool = get_connection_instance()
         if existing_pool is not None:
+            if after_create is not None:
+                after_result = after_create()
+                if inspect.isawaitable(after_result):
+                    await after_result
             return existing_pool
         pool = await create_pool()
+        if set_connection_instance is not None:
+            set_connection_instance(pool)
         result = emit_pool_create_async(pool)
         if inspect.isawaitable(result):
             await result
+        if after_create is not None:
+            after_result = after_create()
+            if inspect.isawaitable(after_result):
+                await after_result
         return pool
 
 

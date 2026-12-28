@@ -1775,10 +1775,8 @@ def test_filters_allocate_single_sql_copy(filter_obj: StatementFilter) -> None:
     assert copy_spy.call_count == 1
 
 
-def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_sequential() -> None:
-    """Conflict suffixes use 8-char hex tokens and batched _apply_filters matches sequential apply_filter."""
-    import re
-
+def test_filter_conflict_resolution_uses_deterministic_suffix_and_batched_chain_matches_sequential() -> None:
+    """Conflict suffixes increment deterministically and batched _apply_filters matches sequential apply_filter."""
     base = SQL("SELECT id, name, status, created_at FROM users WHERE name = :name_search", {"name_search": "existing"})
     filters = [
         SearchFilter("name", "alice"),
@@ -1790,11 +1788,9 @@ def test_filter_conflict_resolution_uses_hex_suffix_and_batched_chain_matches_se
 
     batched = base._apply_filters(filters)
     conflict_keys = [key for key in batched.named_parameters if key.startswith("name_search_") and key != "name_search"]
-    assert len(conflict_keys) == 1
-    suffix = conflict_keys[0].removeprefix("name_search_")
-    assert re.fullmatch(r"[0-9a-f]{8}", suffix) is not None
+    assert conflict_keys == ["name_search_1"]
     assert batched.named_parameters["name_search"] == "existing"
-    assert batched.named_parameters[conflict_keys[0]] == "%alice%"
+    assert batched.named_parameters["name_search_1"] == "%alice%"
 
     plain_base = SQL("SELECT id, name, status, created_at FROM users")
     sequential = plain_base
@@ -1889,3 +1885,19 @@ def test_public_query_builder_and_sqlite_driver_five_filter_chain_clones_once() 
         assert builder.build().sql == base_builder_sql
     finally:
         connection.close()
+
+
+def test_empty_set_search_filter_does_not_misalign_warm_cached_filters() -> None:
+    """Empty-set SearchFilter returns no parameter so later SearchFilter binds its own value."""
+    config = StatementConfig(dialect="sqlite")
+    base = SQL("SELECT id FROM users", statement_config=config)
+    filters: list[StatementFilter] = [SearchFilter(set(), "abc"), SearchFilter({"name"}, "foo")]
+
+    cold = base._apply_filters(filters)
+    warm = base._apply_filters(filters)
+
+    cold_sql, cold_params = cold.compile()
+    warm_sql, warm_params = warm.compile()
+    assert cold_sql == warm_sql
+    assert cold_params == ("%foo%",)
+    assert warm_params == ("%foo%",)

@@ -30,6 +30,7 @@ from sqlspec.driver._common import (
     StackExecutionObserver,
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
+    _build_many_sql_from_base,
     _build_sql_from_statement_seed,
     _check_declared_parameters,
     _has_active_observability,
@@ -188,21 +189,6 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
     dialect: "DialectType | None" = None
     native_arrow_export: ClassVar[bool] = False
     export_integers_may_widen: ClassVar[bool] = False
-
-    @classmethod
-    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
-        """Resolve class-invariant override flags once per concrete sync driver class.
-
-        Returns:
-            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
-        """
-        return (
-            getattr(cls, "execute", None) is SyncDriverAdapterBase.execute,
-            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
-            getattr(cls, "_execute_cache_hit", None) is SyncDriverAdapterBase._execute_cache_hit
-            and getattr(cls, "_execute_cache_hit_with_cursor", None)
-            is SyncDriverAdapterBase._execute_cache_hit_with_cursor,
-        )
 
     @property
     @abstractmethod
@@ -532,15 +518,19 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         ):
             fast_params = _resolve_fast_params(parameters, kwargs)
             if fast_params is not None:
-                if self._auto_begin_on_write:
-                    cached = self._ensure_transaction_for_cached_sql(statement, fast_params)
-                    fast_result = (
-                        run_cached_execution(self, statement, fast_params, cached) if cached is not None else None
-                    )
-                else:
-                    fast_result = run_cached_execution(self, statement, fast_params)
-                if fast_result is not None:
-                    return cast("SQLResult", fast_result)
+                cached = (
+                    self._ensure_transaction_for_cached_sql(statement, fast_params)
+                    if self._auto_begin_on_write
+                    else self._stmt_cache.get(statement)
+                )
+                if cached is not None:
+                    fast_result = run_cached_execution(self, statement, fast_params, cached)
+                    if fast_result is not None:
+                        if type(fast_result) is DMLResult and fast_result._lazy_sql is None:
+                            fast_result._bind_source(
+                                statement, self.statement_config, cached.processed_state, fast_params
+                            )
+                        return cast("SQLResult", fast_result)
         sql_statement = self.prepare_statement(
             statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
         )
@@ -576,7 +566,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         if isinstance(statement, str) and not filters and not kwargs:
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
-        elif isinstance(statement, SQL):
+        elif isinstance(statement, SQL) and not statement._filters and not filters:
             sql_statement = _build_sql_from_statement_seed(
                 statement,
                 (parameters,),
@@ -589,14 +579,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
-            sql_statement = _build_sql_from_statement_seed(
-                base_statement,
-                (parameters,),
-                config,
-                is_many=True,
-                declared_parameters=base_statement.declared_parameters,
-                kwargs=kwargs,
-            )
+            sql_statement = _build_many_sql_from_base(base_statement, parameters, config, kwargs=kwargs)
             if sql_statement._declared_parameters:
                 _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
 
@@ -1262,7 +1245,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
         )
 
-        if count_with_window:
+        if count_with_window and self._window_total_is_exact(sql_statement):
             modified_sql = self._with_total_count(sql_statement)
             result = self.execute(modified_sql)
             rows = result.all()
@@ -1550,24 +1533,31 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         with StackExecutionObserver(self, stack, continue_on_error, native_pipeline=False) as observer:
             started_transaction = False
-            try:
-                caller_in_transaction = self._connection_in_transaction()
-            except NotImplementedError:
-                caller_in_transaction = False
+            caller_in_transaction = self._transaction_depth > 0
+            if not caller_in_transaction:
+                try:
+                    caller_in_transaction = self._connection_in_transaction()
+                except NotImplementedError:
+                    caller_in_transaction = False
 
+            stack_failure: BaseException | None = None
             try:
                 if single_transaction and not caller_in_transaction:
                     self.begin()
                     started_transaction = True
 
                 for index, operation in enumerate(stack.operations):
+                    operation_error: Exception | None = None
+                    result: SQLResult | ArrowResult | None = None
                     try:
                         result = self._execute_stack_operation(operation)
                     except Exception as exc:  # pragma: no cover
+                        operation_error = exc
+                    if operation_error is not None:
                         stack_error = StackExecutionError(
                             index,
                             describe_stack_statement(operation.statement),
-                            exc,
+                            operation_error,
                             adapter=type(self).__name__,
                             mode="continue-on-error" if continue_on_error else "fail-fast",
                         )
@@ -1579,23 +1569,26 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                             results.append(StackResult.from_error(stack_error))
                             continue
 
-                        stack_error.__cause__ = exc
-                        raise stack_error from exc
+                        stack_error.__cause__ = operation_error
+                        stack_failure = stack_error
+                        break
 
                     results.append(StackResult(result=result))
 
                     if continue_on_error and not caller_in_transaction:
                         self._commit_stack_success()
 
-                if started_transaction:
+                if stack_failure is None and started_transaction:
                     self._commit_stack_success()
-            except Exception:
+            except BaseException as exc:
+                stack_failure = exc
+            if stack_failure is not None:
                 if started_transaction:
                     try:
                         self.rollback()
                     except Exception as rollback_error:  # pragma: no cover
                         logger.debug("Rollback after stack failure failed: %s", rollback_error)
-                raise
+                raise stack_failure
 
         return tuple(results)
 
@@ -1825,6 +1818,21 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             SQL string in target dialect.
         """
         return _convert_to_dialect(statement, self.dialect, to_dialect, pretty)
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete sync driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            getattr(cls, "execute", None) is SyncDriverAdapterBase.execute,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            getattr(cls, "_execute_cache_hit", None) is SyncDriverAdapterBase._execute_cache_hit
+            and getattr(cls, "_execute_cache_hit_with_cursor", None)
+            is SyncDriverAdapterBase._execute_cache_hit_with_cursor,
+        )
 
     @staticmethod
     def _check_pending_exception(exc_handler: SyncExceptionHandler) -> None:
@@ -2149,30 +2157,31 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         self._pending_statement_profile = None
         try:
             result = runner(**runner_kwargs)
-        except Exception as exc:
+        except BaseException as exc:
             self._pending_statement_profile = None
             runtime.span_manager.end_span(span, error=exc)
-            if query_context is not None and lifecycle.has_error:
-                runtime.emit_error_sync(exc, **query_context)
-            else:
-                runtime.emit_error_sync(exc)
-            runtime.emit_statement_event(
-                sql=observed_sql,
-                parameters=execution_parameters,
-                driver=driver_name,
-                operation=operation,
-                execution_mode=self.statement_config.execution_mode,
-                is_many=is_many,
-                is_script=is_script,
-                rows_affected=None,
-                duration_s=perf_counter() - started,
-                storage_backend=None,
-                started_at=started,
-                precomputed_sql_hash=sql_hash,
-                is_error=True,
-                profile=None,
-                db_system=db_system,
-            )
+            if isinstance(exc, Exception):
+                if query_context is not None and lifecycle.has_error:
+                    runtime.emit_error_sync(exc, **query_context)
+                else:
+                    runtime.emit_error_sync(exc)
+                runtime.emit_statement_event(
+                    sql=observed_sql,
+                    parameters=execution_parameters,
+                    driver=driver_name,
+                    operation=operation,
+                    execution_mode=self.statement_config.execution_mode,
+                    is_many=is_many,
+                    is_script=is_script,
+                    rows_affected=None,
+                    duration_s=perf_counter() - started,
+                    storage_backend=None,
+                    started_at=started,
+                    precomputed_sql_hash=sql_hash,
+                    is_error=True,
+                    profile=None,
+                    db_system=db_system,
+                )
             raise
         profile = self._consume_statement_profile()
         runtime.span_manager.end_span(span)
@@ -2246,7 +2255,11 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         ):
             return None
         raw_executor = self._raw_select_executor
-        if raw_executor is None and (self._cache_hit_executor is not None or not self._uses_default_cache_hit):
+        if raw_executor is None and (
+            self._cache_hit_executor is not None
+            or not self._uses_default_cache_hit
+            or not self._uses_default_prepare_params
+        ):
             return None
         fast_params = _resolve_fast_params(parameters, kwargs)
         if fast_params is None:
@@ -2470,7 +2483,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         cursor_manager = self.with_cursor(connection)
         cursor_entered = False
         exit_suppressed = False
-        error: Exception | None = None
+        error: BaseException | None = None
         execution_result: ExecutionResult | None = None
         result: SQLResult | None = None
         try:
@@ -2490,7 +2503,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 execution_result = self.dispatch_execute(cursor, statement)
             if special_result is None and execution_result is not None:
                 result = self.build_statement_result(statement, execution_result)
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
         finally:
             if cursor_entered:
@@ -2515,7 +2528,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             with self.with_cursor(self.connection) as cursor:
                 wire_sql = self._format_wire_sql(cached.compiled_sql)
                 returns_rows = cached.operation_profile.returns_rows
-                if cursor is not self.connection:
+                if cursor is not self.connection and self._uses_default_prepare_params:
                     execute = getattr(cursor, "execute", None)
                     if execute is not None:
                         if returns_rows:
@@ -2552,7 +2565,12 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                             )
                             return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
                 direct_statement = self._build_cached_statement(
-                    sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+                    sql,
+                    params,
+                    cached,
+                    params,
+                    params_are_simple=self._uses_default_prepare_params,
+                    compiled_sql=wire_sql,
                 )
                 execution_result = self.dispatch_execute(cursor, direct_statement)
                 if returns_rows:
@@ -2614,7 +2632,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
     ) -> "CachedQuery | None":
         """Open a transaction before a cached positional statement when lazy write begin is armed."""
         entry = self._stmt_cache.get(statement) if cached is None else cached
-        if entry is None or entry.param_count != len(params) or entry.input_named_parameters:
+        if entry is None or entry.param_count != len(params):
             return entry
         if self.statement_config.parameter_config.ast_transformer is not None:
             return entry
@@ -2719,7 +2737,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 telemetry = result.write_to_storage_sync(
                     destination, format_hint=format_hint, storage_options=storage_options, pipeline=pipeline
                 )
-            except Exception as exc:
+            except BaseException as exc:
                 runtime.end_storage_span(span, error=exc)
                 raise
         finally:
@@ -2761,23 +2779,34 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             statement, *parameters, statement_config=statement_config, chunk_size=batch_size, **kwargs
         )
         read_ahead: list[str] = []
-        reader = arrow_batches_from_rows(
-            stream,
-            batch_size=batch_size,
-            arrow_schema=arrow_schema,
-            integer_may_widen=self.export_integers_may_widen,
-            on_read_ahead=read_ahead.extend,
-        )
-        if reader is None:
-            stream.close()
-            return self.select_to_arrow(statement, *parameters, statement_config=statement_config, **fallback_kwargs)
-        metadata: dict[str, Any] = {"streamed": True, "row_stream_batches": True, "stream_close": stream.close}
-        if read_ahead:
-            metadata["read_ahead_columns"] = tuple(read_ahead)
-        prepared = self.prepare_statement(
-            statement, parameters, statement_config=statement_config or self.statement_config, kwargs={}
-        )
-        return create_arrow_result(statement=prepared, data=reader, rows_affected=0, metadata=metadata)
+        stream_owned = True
+        try:
+            reader = arrow_batches_from_rows(
+                stream,
+                batch_size=batch_size,
+                arrow_schema=arrow_schema,
+                integer_may_widen=self.export_integers_may_widen,
+                on_read_ahead=read_ahead.extend,
+            )
+            if reader is None:
+                stream.close()
+                stream_owned = False
+                return self.select_to_arrow(
+                    statement, *parameters, statement_config=statement_config, **fallback_kwargs
+                )
+            metadata: dict[str, Any] = {"streamed": True, "row_stream_batches": True, "stream_close": stream.close}
+            if read_ahead:
+                metadata["read_ahead_columns"] = tuple(read_ahead)
+            prepared = self.prepare_statement(
+                statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
+            )
+            result = create_arrow_result(statement=prepared, data=reader, rows_affected=0, metadata=metadata)
+            stream_owned = False
+            return result
+        finally:
+            if stream_owned:
+                with contextlib.suppress(Exception):
+                    stream.close()
 
     def _read_storage_arrow(
         self,
@@ -2805,7 +2834,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         pipeline = self._storage_pipeline()
         try:
             table, telemetry = pipeline.read_arrow(source, file_format=file_format, storage_options=storage_options)
-        except Exception as exc:
+        except BaseException as exc:
             runtime.end_storage_span(span, error=exc)
             raise
         telemetry = runtime.annotate_storage_telemetry(telemetry)
@@ -3593,14 +3622,17 @@ class _SyncDriverTransaction(Generic[_SyncDriverT]):
             if exc_type is not None:
                 driver.rollback()
                 return False
+            commit_error: BaseException | None = None
             try:
                 driver.commit()
-            except BaseException:
+            except BaseException as error:
+                commit_error = error
+            if commit_error is not None:
                 try:
                     driver.rollback()
                 except Exception:
                     logger.debug("Rollback after a failed commit also failed", exc_info=True)
-                raise
+                raise commit_error
             return False
         finally:
             if entered and driver._transaction_depth > 0:

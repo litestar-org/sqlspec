@@ -29,18 +29,36 @@ _QQUOTE_PATTERN: Final[str] = (
     r"|(?P<qdelim>[^\s\[{<(])(?:(?!(?P=qdelim)')[\s\S])*(?:(?P=qdelim)'|\Z)"
     r"))"
 )
-_COMMON_SQL_HEAD: Final[str] = (
-    r"(?P<ident>(?:[ \t\r\n,;()=+*<>!|]+|(?:[ACDF-MOPR-WYZ_acdf-mopr-wyz]|[eEbBxXqQ](?!')|[nN](?![qQ]?'))[A-Za-z0-9_]*)+)"
-    r"|(?P<comment>--[^\n]*(?:\n|\Z)|/\*[\s\S]*?(?:\*/|\Z))"
-    r"|(?P<dquote>\"(?>[^\"]+|\"\")*(?:\"|\Z))"
+_IDENT_ALTERNATIVE: Final[str] = (
+    r"(?P<ident>(?:[ \t\r\n,;()=+*<>!|]+|(?:[ACDF-MOPST-WYZ_acdf-mopst-wyz]"
+    r"|[eExXqQ](?!')|[nN](?![qQ]?')|[rR](?![bB]?['\"])|[bB](?![rR]?['\"]))[A-Za-z0-9_]*)+)"
+)
+_STANDARD_COMMENT_ALTERNATIVE: Final[str] = r"|(?P<comment>--[^\n]*(?:\n|\Z)|/\*[\s\S]*?(?:\*/|\Z))"
+_HASH_COMMENT_ALTERNATIVE: Final[str] = r"|(?P<comment>--[^\n]*(?:\n|\Z)|#[^\n]*(?:\n|\Z)|/\*[\s\S]*?(?:\*/|\Z))"
+_SHARED_SQL_MIDDLE: Final[str] = (
     r"|(?P<bquote>`(?>[^`]+|``)*(?:`|\Z))"
     r"|(?P<dollar>\$(?P<tag>(?:[A-Za-z_][A-Za-z0-9_]*)?)\$[\s\S]*?(?:\$(?P=tag)\$|\Z))"
     f"|{_QQUOTE_PATTERN}"
     r"|(?P<equote>(?<![A-Za-z0-9_])[eE]'(?>[^'\\]+|''|\\[\s\S])*(?:'|\\?\Z))"
 )
+_STRING_PREFIX_PATTERN: Final[str] = r"(?:(?<![A-Za-z0-9_])(?:[rR][bB]?|[bB][rR]?|[nNxX]))?"
 _DQUOTE_IDENTIFIER_ALTERNATIVE: Final[str] = r"|(?P<dquote>\"(?>[^\"]+|\"\")*(?:\"|\Z))"
-_DQUOTE_STRING_BACKSLASH_ALTERNATIVE: Final[str] = r"|(?P<dstring>\"(?>[^\"\\]+|\"\"|\\[\s\S])*(?:\"|\\?\Z))"
-_DQUOTE_STRING_ANSI_ALTERNATIVE: Final[str] = r"|(?P<dstring>\"(?>[^\"]+|\"\")*(?:\"|\Z))"
+_TDSTRING_BACKSLASH_ALTERNATIVE: Final[str] = (
+    rf'|(?P<tdstring>{_STRING_PREFIX_PATTERN}"""(?>[^"\\]+|\\[\s\S]|"(?!""))*(?:"""|\\?\Z))'
+)
+_TDSTRING_ANSI_ALTERNATIVE: Final[str] = rf'|(?P<tdstring>{_STRING_PREFIX_PATTERN}"""(?>[^"]+|"(?!""))*(?:"""|\Z))'
+_DQUOTE_STRING_BACKSLASH_ALTERNATIVE: Final[str] = (
+    rf'|(?P<dstring>{_STRING_PREFIX_PATTERN}"(?>[^"\\]+|""|\\[\s\S])*(?:"|\\?\Z))'
+)
+_DQUOTE_STRING_ANSI_ALTERNATIVE: Final[str] = rf'|(?P<dstring>{_STRING_PREFIX_PATTERN}"(?>[^"]+|"")*(?:"|\Z))'
+_TSQUOTE_BACKSLASH_ALTERNATIVE: Final[str] = (
+    rf"|(?P<tsquote>{_STRING_PREFIX_PATTERN}'''(?>[^'\\]+|\\[\s\S]|'(?!''))*(?:'''|\\?\Z))"
+)
+_TSQUOTE_ANSI_ALTERNATIVE: Final[str] = rf"|(?P<tsquote>{_STRING_PREFIX_PATTERN}'''(?>[^']+|'(?!''))*(?:'''|\Z))"
+_SQUOTE_BACKSLASH_ALTERNATIVE: Final[str] = (
+    rf"|(?P<squote>{_STRING_PREFIX_PATTERN}'(?>[^'\\]+|''|\\[\s\S])*(?:'|\\?\Z))"
+)
+_SQUOTE_ANSI_ALTERNATIVE: Final[str] = rf"|(?P<squote>{_STRING_PREFIX_PATTERN}'(?>[^']+|'')*(?:'|\Z))"
 _NUMERIC_LITERAL_PATTERN: Final[str] = (
     r"|(?P<number>(?<![A-Za-z0-9_.$:?])(?:"
     r"0[xX][0-9A-Fa-f]+(?:_[0-9A-Fa-f]+)*"
@@ -48,19 +66,17 @@ _NUMERIC_LITERAL_PATTERN: Final[str] = (
     r"(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?"
     r")(?![A-Za-z_.]))"
 )
-_SQL_REDACT_BACKSLASH_PATTERN: re.Pattern[str] | None = None
-_SQL_REDACT_ANSI_PATTERN: re.Pattern[str] | None = None
-_SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN: re.Pattern[str] | None = None
-_SQL_REDACT_DQ_STRING_ANSI_PATTERN: re.Pattern[str] | None = None
 _PATTERN_LOCK: Final = _Lock()
-_SQUOTE_BACKSLASH_ALTERNATIVE: Final[str] = (
-    r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^'\\]+|''|\\[\s\S])*(?:'|\\?\Z))"
-)
-_SQUOTE_ANSI_ALTERNATIVE: Final[str] = r"|(?P<squote>(?:(?<![A-Za-z0-9_])[nNbBxX])?'(?>[^']+|'')*(?:'|\Z))"
+_REDACT_PATTERN_CACHE: Final[dict[tuple[bool, bool, bool, bool], re.Pattern[str]]] = {}
 _IGNORE_LITERAL_GROUPS: Final[frozenset[str]] = frozenset({"ident", "comment", "dquote", "bquote"})
-_DQUOTE_STRING_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "databricks"})
+_DQUOTE_STRING_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "databricks", "spanner"})
+_HASH_COMMENT_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "bigquery", "spanner"})
+_TRIPLE_QUOTE_DB_SYSTEMS: Final[frozenset[str]] = frozenset({"bigquery", "spanner"})
+_OTEL_TRACE_MODULE: Any = None
+_OTEL_TRACE_RESOLVED = False
+_SQLCOMMENTER_CONTEXT: Any = None
 
-_DB_SYSTEM_MAP: "tuple[tuple[str, str], ...]" = (
+_DB_SYSTEM_MAP: Final[tuple[tuple[str, str], ...]] = (
     ("sqlanywhere", "sqlanywhere"),
     ("sybase", "sybase"),
     ("cockroach", "cockroachdb"),
@@ -128,29 +144,6 @@ def resolve_effective_db_system(adapter: str, driver: str | None = None, db_syst
     return resolved
 
 
-def _resolve_otel_trace() -> Any:
-    """Resolve and cache the optional ``opentelemetry.trace`` module once per process."""
-    global _OTEL_TRACE_MODULE, _OTEL_TRACE_RESOLVED
-    trace_mod = sys.modules.get("opentelemetry.trace")
-    if trace_mod is not None:
-        return trace_mod
-    otel_pkg = sys.modules.get("opentelemetry")
-    if otel_pkg is not None:
-        otel_trace = getattr(otel_pkg, "trace", None)
-        if otel_trace is not None:
-            return otel_trace
-    if _OTEL_TRACE_RESOLVED:
-        return _OTEL_TRACE_MODULE
-    try:
-        from opentelemetry import trace
-
-        _OTEL_TRACE_MODULE = trace
-    except ImportError:
-        _OTEL_TRACE_MODULE = None
-    _OTEL_TRACE_RESOLVED = True
-    return _OTEL_TRACE_MODULE
-
-
 def get_trace_context() -> "tuple[str | None, str | None]":
     """Extract trace_id and span_id from the current OTel context.
 
@@ -175,96 +168,6 @@ def get_trace_context() -> "tuple[str | None, str | None]":
     return format(ctx.trace_id, "032x"), format(ctx.span_id, "016x")
 
 
-def compute_sql_hash(sql: str) -> str:
-    """Return the 16-character SHA256 hash for SQL text.
-
-    Args:
-        sql: SQL statement text.
-
-    Returns:
-        SHA256 hash prefix.
-    """
-    return hashlib.sha256(sql.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
-
-
-def redact_sql_literals(sql: str, *, dialect: str | None = None) -> str:
-    """Mask string, dollar-quoted, Oracle alternative-quoted, and bare numeric SQL literals.
-
-    Args:
-        sql: SQL text to redact.
-        dialect: Optional dialect, adapter, or db system name. For MySQL, MariaDB, BigQuery,
-            and Databricks, double-quoted spans are string literals and are masked; otherwise
-            they stay visible as identifiers.
-
-    Returns:
-        SQL text with literal values masked.
-    """
-    is_dq_string = dialect is not None and resolve_db_system(dialect) in _DQUOTE_STRING_DB_SYSTEMS
-    backslash_pattern = _get_backslash_redact_pattern(is_dq_string)
-    spans, saw_bs_quote = _find_literal_ranges(sql, backslash_pattern)
-    if saw_bs_quote:
-        ansi_spans, _ = _find_literal_ranges(sql, _get_ansi_redact_pattern(is_dq_string))
-        spans = _merge_literal_ranges(spans, ansi_spans)
-    return _mask_literal_ranges(sql, spans)
-
-
-def _get_backslash_redact_pattern(dq_string: bool) -> re.Pattern[str]:
-    """Lazily compile and cache backslash-aware SQL literal redaction regexes."""
-    global _SQL_REDACT_BACKSLASH_PATTERN, _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
-    if dq_string:
-        pattern = _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
-        if pattern is not None:
-            return pattern
-        with _PATTERN_LOCK:
-            if _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN is None:
-                _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN = re.compile(
-                    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_BACKSLASH_ALTERNATIVE)
-                    + _SQUOTE_BACKSLASH_ALTERNATIVE
-                    + _NUMERIC_LITERAL_PATTERN
-                )
-            return _SQL_REDACT_DQ_STRING_BACKSLASH_PATTERN
-    pattern = _SQL_REDACT_BACKSLASH_PATTERN
-    if pattern is not None:
-        return pattern
-    with _PATTERN_LOCK:
-        if _SQL_REDACT_BACKSLASH_PATTERN is None:
-            _SQL_REDACT_BACKSLASH_PATTERN = re.compile(
-                f"{_COMMON_SQL_HEAD}{_SQUOTE_BACKSLASH_ALTERNATIVE}{_NUMERIC_LITERAL_PATTERN}"
-            )
-        return _SQL_REDACT_BACKSLASH_PATTERN
-
-
-def _get_ansi_redact_pattern(dq_string: bool) -> re.Pattern[str]:
-    """Lazily compile and cache ANSI-quote SQL literal redaction regexes."""
-    global _SQL_REDACT_ANSI_PATTERN, _SQL_REDACT_DQ_STRING_ANSI_PATTERN
-    if dq_string:
-        pattern = _SQL_REDACT_DQ_STRING_ANSI_PATTERN
-        if pattern is not None:
-            return pattern
-        with _PATTERN_LOCK:
-            if _SQL_REDACT_DQ_STRING_ANSI_PATTERN is None:
-                _SQL_REDACT_DQ_STRING_ANSI_PATTERN = re.compile(
-                    _COMMON_SQL_HEAD.replace(_DQUOTE_IDENTIFIER_ALTERNATIVE, _DQUOTE_STRING_ANSI_ALTERNATIVE)
-                    + _SQUOTE_ANSI_ALTERNATIVE
-                    + _NUMERIC_LITERAL_PATTERN
-                )
-            return _SQL_REDACT_DQ_STRING_ANSI_PATTERN
-    pattern = _SQL_REDACT_ANSI_PATTERN
-    if pattern is not None:
-        return pattern
-    with _PATTERN_LOCK:
-        if _SQL_REDACT_ANSI_PATTERN is None:
-            _SQL_REDACT_ANSI_PATTERN = re.compile(
-                f"{_COMMON_SQL_HEAD}{_SQUOTE_ANSI_ALTERNATIVE}{_NUMERIC_LITERAL_PATTERN}"
-            )
-        return _SQL_REDACT_ANSI_PATTERN
-
-
-_OTEL_TRACE_MODULE: Any = None
-_OTEL_TRACE_RESOLVED = False
-_SQLCOMMENTER_CONTEXT: Any = None
-
-
 def get_w3c_trace_context() -> tuple[str | None, str]:
     """Extract W3C headers from recording or propagated OpenTelemetry spans."""
     trace = _resolve_otel_trace()
@@ -283,6 +186,71 @@ def get_w3c_trace_context() -> tuple[str | None, str]:
     return (parent, (fallback.get("tracestate") or "").strip()) if parent else (None, "")
 
 
+def compute_sql_hash(sql: str) -> str:
+    """Return the 16-character SHA256 hash for SQL text.
+
+    Args:
+        sql: SQL statement text.
+
+    Returns:
+        SHA256 hash prefix.
+    """
+    return hashlib.sha256(sql.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+
+
+def redact_sql_literals(sql: str, *, dialect: str | None = None) -> str:
+    """Mask string, dollar-quoted, Oracle alternative-quoted, and bare numeric SQL literals.
+
+    Args:
+        sql: SQL text to redact.
+        dialect: Optional dialect, adapter, or db system name. For MySQL, MariaDB, BigQuery,
+            Databricks, and Spanner, double-quoted spans are string literals and are masked;
+            for BigQuery and Spanner, triple-quoted strings are also masked; for MySQL,
+            MariaDB, BigQuery, and Spanner, ``#`` line comments are recognized.
+
+    Returns:
+        SQL text with literal values masked.
+    """
+    db_system = resolve_db_system(dialect) if dialect is not None else None
+    is_dq_string = db_system in _DQUOTE_STRING_DB_SYSTEMS
+    has_hash_comments = db_system in _HASH_COMMENT_DB_SYSTEMS
+    has_triple_quotes = db_system in _TRIPLE_QUOTE_DB_SYSTEMS
+    backslash_pattern = _get_redact_pattern(
+        is_ansi=False, dq_string=is_dq_string, hash_comment=has_hash_comments, triple_quote=has_triple_quotes
+    )
+    spans, saw_bs_quote = _find_literal_ranges(sql, backslash_pattern)
+    if saw_bs_quote:
+        ansi_pattern = _get_redact_pattern(
+            is_ansi=True, dq_string=is_dq_string, hash_comment=has_hash_comments, triple_quote=has_triple_quotes
+        )
+        ansi_spans, _ = _find_literal_ranges(sql, ansi_pattern)
+        spans = _merge_literal_ranges(spans, ansi_spans)
+    return _mask_literal_ranges(sql, spans)
+
+
+def _resolve_otel_trace() -> Any:
+    """Resolve and cache the optional ``opentelemetry.trace`` module once per process."""
+    global _OTEL_TRACE_MODULE, _OTEL_TRACE_RESOLVED
+    trace_mod = sys.modules.get("opentelemetry.trace")
+    if trace_mod is not None:
+        return trace_mod
+    otel_pkg = sys.modules.get("opentelemetry")
+    if otel_pkg is not None:
+        otel_trace = getattr(otel_pkg, "trace", None)
+        if otel_trace is not None:
+            return otel_trace
+    if _OTEL_TRACE_RESOLVED:
+        return _OTEL_TRACE_MODULE
+    try:
+        from opentelemetry import trace
+
+        _OTEL_TRACE_MODULE = trace
+    except ImportError:
+        _OTEL_TRACE_MODULE = None
+    _OTEL_TRACE_RESOLVED = True
+    return _OTEL_TRACE_MODULE
+
+
 def _reset_otel_trace_cache() -> None:
     global _OTEL_TRACE_MODULE, _OTEL_TRACE_RESOLVED
     _OTEL_TRACE_MODULE = None
@@ -298,8 +266,37 @@ def _get_sqlcommenter_context() -> Any:
     return _SQLCOMMENTER_CONTEXT.get()
 
 
+def _get_redact_pattern(*, is_ansi: bool, dq_string: bool, hash_comment: bool, triple_quote: bool) -> re.Pattern[str]:
+    """Lazily compile and cache SQL literal redaction regexes by dialect capability."""
+    key = (is_ansi, dq_string, hash_comment, triple_quote)
+    cached = _REDACT_PATTERN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _PATTERN_LOCK:
+        cached = _REDACT_PATTERN_CACHE.get(key)
+        if cached is not None:
+            return cached
+        comment_alt = _HASH_COMMENT_ALTERNATIVE if hash_comment else _STANDARD_COMMENT_ALTERNATIVE
+        if dq_string:
+            triple_dq = (
+                (_TDSTRING_ANSI_ALTERNATIVE if is_ansi else _TDSTRING_BACKSLASH_ALTERNATIVE) if triple_quote else ""
+            )
+            single_dq = _DQUOTE_STRING_ANSI_ALTERNATIVE if is_ansi else _DQUOTE_STRING_BACKSLASH_ALTERNATIVE
+            dquote_alt = f"{triple_dq}{single_dq}"
+        else:
+            dquote_alt = _DQUOTE_IDENTIFIER_ALTERNATIVE
+        triple_sq = (_TSQUOTE_ANSI_ALTERNATIVE if is_ansi else _TSQUOTE_BACKSLASH_ALTERNATIVE) if triple_quote else ""
+        single_sq = _SQUOTE_ANSI_ALTERNATIVE if is_ansi else _SQUOTE_BACKSLASH_ALTERNATIVE
+        compiled = re.compile(
+            f"{_IDENT_ALTERNATIVE}{comment_alt}{dquote_alt}{_SHARED_SQL_MIDDLE}"
+            f"{triple_sq}{single_sq}{_NUMERIC_LITERAL_PATTERN}"
+        )
+        _REDACT_PATTERN_CACHE[key] = compiled
+        return compiled
+
+
 def _find_literal_ranges(sql: str, pattern: re.Pattern[str]) -> tuple[list[tuple[int, int, bool]], bool]:
-    r"""Collect literal redaction intervals and detect ``\'`` sequences inside single-quoted spans."""
+    r"""Collect literal redaction intervals and detect backslash-escaped quote sequences."""
     spans: list[tuple[int, int, bool]] = []
     saw_bs_quote = False
     for match in pattern.finditer(sql):
@@ -310,7 +307,8 @@ def _find_literal_ranges(sql: str, pattern: re.Pattern[str]) -> tuple[list[tuple
             spans.append((match.start(), match.end(), False))
             continue
         if not saw_bs_quote and (
-            (group == "squote" and "\\'" in match.group(0)) or (group == "dstring" and '\\"' in match.group(0))
+            (group in {"squote", "tsquote"} and "\\'" in match.group(0))
+            or (group in {"dstring", "tdstring"} and '\\"' in match.group(0))
         ):
             saw_bs_quote = True
         spans.append((match.start(), match.end(), True))

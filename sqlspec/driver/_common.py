@@ -65,10 +65,17 @@ from sqlspec.core.parameters._processor import (
     value_fingerprint,
 )
 from sqlspec.core.parameters._types import ParameterStyle, TypedParameter
-from sqlspec.core.result._base import RowFormat, SQLResult
+from sqlspec.core.result._base import DMLResult, RowFormat, SQLResult
 from sqlspec.core.splitter import split_sql_script
 from sqlspec.core.sqlcommenter import format_wire_sqlcomment, strip_sqlcomment
-from sqlspec.core.statement import SQL, ProcessedState, Statement, StatementConfig, _is_uncacheable_callable
+from sqlspec.core.statement import (
+    SQL,
+    ProcessedState,
+    Statement,
+    StatementConfig,
+    _is_uncacheable_callable,
+    is_batch_parameters,
+)
 from sqlspec.data_dictionary._capabilities import (
     DEFAULT_SYSTEM_METADATA_DOMAINS,
     ensure_system_metadata_request,
@@ -2160,18 +2167,12 @@ class CommonDriverAttributesMixin:
         self._uses_default_cache_hit = class_flags[2]
         self._refresh_statement_cache_state()
 
-    @classmethod
-    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
-        """Resolve class-invariant override flags once per concrete driver class.
-
-        Returns:
-            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
-        """
-        return (
-            False,
-            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
-            False,
-        )
+    @property
+    def observability(self) -> "ObservabilityRuntime":
+        """Return the observability runtime, creating a disabled instance when absent."""
+        if self._observability is None:
+            self._observability = ObservabilityRuntime(config_name=type(self).__name__)
+        return self._observability
 
     @property
     def _can_raw_select(self) -> bool:
@@ -2179,13 +2180,6 @@ class CommonDriverAttributesMixin:
         return self._uses_default_execute and (
             self._raw_select_executor is not None or (self._cache_hit_executor is None and self._uses_default_cache_hit)
         )
-
-    @property
-    def observability(self) -> "ObservabilityRuntime":
-        """Return the observability runtime, creating a disabled instance when absent."""
-        if self._observability is None:
-            self._observability = ObservabilityRuntime(config_name=type(self).__name__)
-        return self._observability
 
     @property
     def observability_db_system(self) -> str | None:
@@ -2401,7 +2395,7 @@ class CommonDriverAttributesMixin:
                 operation_type="SCRIPT",
                 total_statements=execution_result.statement_count or 0,
                 successful_statements=execution_result.successful_statements or 0,
-                metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+                metadata=execution_result.special_data or dict(_DEFAULT_DML_METADATA),
                 trusted_row_format=True,
             )
 
@@ -2427,7 +2421,7 @@ class CommonDriverAttributesMixin:
             rows_affected=execution_result.rowcount_override or 0,
             operation_type=statement.operation_type,
             last_inserted_id=execution_result.last_inserted_id,
-            metadata=execution_result.special_data or _DEFAULT_DML_METADATA,
+            metadata=execution_result.special_data or dict(_DEFAULT_DML_METADATA),
             trusted_row_format=True,
         )
 
@@ -2454,13 +2448,15 @@ class CommonDriverAttributesMixin:
         """
         if statement_config is None:
             statement_config = self.statement_config
-        use_default_cache = statement_config is self.statement_config
+        use_default_cache = statement_config is self.statement_config and bool(
+            getattr(self, "_stmt_cache_enabled", False)
+        )
 
-        if use_default_cache and isinstance(statement, str):
-            cached_sql = self._cache_holder.get_statement(statement)
-            if cached_sql is not None and not kwargs:
-                has_filters = any(is_statement_filter(p) for p in parameters)
-                if not has_filters:
+        if use_default_cache and isinstance(statement, str) and not kwargs:
+            is_batch = len(parameters) == 1 and is_batch_parameters(parameters[0])
+            if not is_batch:
+                cached_sql = self._cache_holder.get_statement(statement)
+                if cached_sql is not None and not any(is_statement_filter(p) for p in parameters):
                     return cached_sql.copy(parameters=parameters)
 
         kwargs = kwargs or {}
@@ -2473,8 +2469,15 @@ class CommonDriverAttributesMixin:
             filters = [*pending_filters, *filters]
         elif isinstance(statement, str):
             sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
-            if use_default_cache and not filters and not kwargs and self._stmt_cache_max_size > 0:
-                self._cache_holder.set_statement(statement, sql_statement, max_size=self._stmt_cache_max_size)
+            if (
+                use_default_cache
+                and not filters
+                and not kwargs
+                and not sql_statement.is_many
+                and self._stmt_cache_max_size > 0
+            ):
+                template = SQL(statement, statement_config=statement_config) if data_parameters else sql_statement
+                self._cache_holder.set_statement(statement, template, max_size=self._stmt_cache_max_size)
         else:
             from sqlspec.builder._base import QueryBuilder
 
@@ -2606,6 +2609,7 @@ class CommonDriverAttributesMixin:
         row_format: "RowFormat" = "dict",
         last_inserted_id: int | str | None = None,
         compiled_sql: str | None = None,
+        column_types: "dict[str, str] | None" = None,
     ) -> "SQLResult":
         """Build a fast-path SELECT result with deferred statement materialization."""
         return SQLResult.create_cached_select(
@@ -2619,6 +2623,20 @@ class CommonDriverAttributesMixin:
             rows_affected=data_row_count,
             row_format=row_format,
             last_inserted_id=last_inserted_id,
+            column_types=column_types,
+        )
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            False,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            False,
         )
 
     def _register_open_stream(self, stream: StreamT) -> StreamT:
@@ -2680,7 +2698,9 @@ class CommonDriverAttributesMixin:
         self._stmt_cache_enabled = bool(
             self.connection is not _CLOSED_CONNECTION
             and self._stmt_cache_max_size > 0
+            and self.statement_config.enable_caching
             and not self.statement_config._has_transformers
+            and not self.statement_config._has_output_transformer
             and not self.statement_config._has_uncacheable_transformers
         )
 
@@ -2983,7 +3003,12 @@ class CommonDriverAttributesMixin:
         implementations that bypass SQL object construction entirely.
         """
         prepared = self._build_cached_statement(
-            sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
+            sql,
+            params,
+            cached,
+            params,
+            params_are_simple=self._uses_default_prepare_params,
+            compiled_sql=self._format_wire_sql(cached.compiled_sql),
         )
         return self._execute_cached_statement(prepared)
 
@@ -3154,12 +3179,7 @@ class CommonDriverAttributesMixin:
     ) -> "SQL":
         sql_statement = builder.to_statement(statement_config)
         if data_parameters or kwargs:
-            merged_parameters = (
-                (*sql_statement.positional_parameters, *tuple(data_parameters))
-                if data_parameters
-                else tuple(sql_statement.positional_parameters)
-            )
-            return _build_sql_from_statement_seed(sql_statement, merged_parameters, statement_config, kwargs=kwargs)
+            return self._prepare_from_sql(sql_statement, data_parameters, statement_config, kwargs)
         return sql_statement
 
     def _prepare_from_sql(
@@ -3327,7 +3347,7 @@ class CommonDriverAttributesMixin:
         fallback_items = type_coercion_fallbacks(type_coercion_map)
 
         if not isinstance(parameters, (dict, list, tuple)):
-            return [apply_type_coercion(parameters, type_coercion_map, fallback_items)]
+            return [_coerce_driver_value(parameters, type_coercion_map, fallback_items)]
 
         if isinstance(parameters, dict):
             processed_state = (
@@ -3342,7 +3362,7 @@ class CommonDriverAttributesMixin:
                 and processed_state.parameter_profile.is_positional_only
             ):
                 aligned_values = _align_positional_mapping(parameters, processed_state.parameter_profile)
-                return [apply_type_coercion(value, type_coercion_map, fallback_items) for value in aligned_values]
+                return [_coerce_driver_value(value, type_coercion_map, fallback_items) for value in aligned_values]
 
             param_config = statement_config.parameter_config
             if param_config._supports_named_execution and not (
@@ -3354,13 +3374,13 @@ class CommonDriverAttributesMixin:
                 or param_config._positional_default_execution
             ):
                 sorted_items = sorted(parameters.items(), key=_parameter_sort_key)
-                return [apply_type_coercion(value, type_coercion_map, fallback_items) for _, value in sorted_items]
+                return [_coerce_driver_value(value, type_coercion_map, fallback_items) for _, value in sorted_items]
 
             return _lazy_copy_coerce_dict(parameters, type_coercion_map, fallback_items)
 
         updated_params: list[Any] | None = None
         for idx, value in enumerate(parameters):
-            coerced_value = apply_type_coercion(value, type_coercion_map, fallback_items)
+            coerced_value = _coerce_driver_value(value, type_coercion_map, fallback_items)
             if updated_params is None:
                 if coerced_value is value:
                     continue
@@ -3465,6 +3485,8 @@ class CommonDriverAttributesMixin:
         if (
             cache_config.compiled_cache_enabled
             and statement_config.enable_caching
+            and not statement_config._has_transformers
+            and not statement_config._has_output_transformer
             and not statement_config._has_uncacheable_transformers
         ):
             cache_key = self._compile_cache_key(statement, statement_config, flatten_single_parameters)
@@ -3560,7 +3582,7 @@ class CommonDriverAttributesMixin:
             )
             stored_statement = CachedStatement(
                 compiled_sql=stored_sql,
-                parameters=cached_statement.parameters,
+                parameters=None,
                 expression=cached_statement.expression,
                 input_named_parameters=cached_statement.input_named_parameters,
                 parameter_profile=cached_statement.parameter_profile,
@@ -3601,15 +3623,6 @@ class CommonDriverAttributesMixin:
         if params is None or (isinstance(params, (list, tuple, dict)) and not params):
             return f"compiled:{hash(statement.raw_sql)}:{context_hash}"
 
-        if isinstance(params, tuple) and all(isinstance(p, (int, str, bytes, bool, type(None))) for p in params):
-            try:
-                return (
-                    f"compiled:{hash((statement.raw_sql, params, statement.is_many, statement.is_script))}:"
-                    f"{context_hash}"
-                )
-            except TypeError:
-                pass
-
         if config.parameter_config.needs_static_script_compilation:
             params_fingerprint = value_fingerprint(params)
         else:
@@ -3623,9 +3636,17 @@ class CommonDriverAttributesMixin:
         Transforms the original SELECT statement to count total rows while preserving
         WHERE, HAVING, and GROUP BY clauses but removing ORDER BY, LIMIT, OFFSET, and FETCH.
         Copies any existing ``WITH`` clause (sqlglot stores it under ``with_``).
-        When GROUP BY, HAVING, JOINs, DISTINCT, QUALIFY, LATERALs, window/aggregate
+        When GROUP BY, HAVING, DISTINCT, QUALIFY, LATERALs, window/aggregate
         projections, or a WITH clause exist, wraps the payload in a subquery before counting.
         """
+        cache_key = _rewrite_cache_key("count", original_sql)
+        rewritten = _load_rewritten_sql(cache_key, original_sql)
+        if rewritten is None:
+            rewritten = self._build_count_query(original_sql)
+            _store_rewritten_sql(cache_key, rewritten)
+        return rewritten
+
+    def _build_count_query(self, original_sql: "SQL") -> "SQL":
         if not original_sql.expression:
             original_sql.compile()
 
@@ -3634,6 +3655,16 @@ class CommonDriverAttributesMixin:
             raise ImproperConfigurationError(msg)
 
         expr = original_sql.expression
+        if (
+            original_sql._raw_expression is None
+            and original_sql.named_parameters
+            and original_sql.raw_sql
+            and not _has_named_placeholder(expr)
+            and _needs_pre_lowered_count_expression(original_sql, expr)
+        ):
+            pre_lowered = original_sql._parse_raw_sql_expression(original_sql.raw_sql)
+            if pre_lowered is not None:
+                expr = pre_lowered
         cte: exp.Expr | None = None
         if isinstance(expr, exp.Expression):
             cte = expr.args.get("with_")
@@ -3668,7 +3699,6 @@ class CommonDriverAttributesMixin:
             )
             needs_subquery = (
                 has_group
-                or has_joins
                 or cte is not None
                 or has_distinct
                 or has_qualify
@@ -3706,11 +3736,14 @@ class CommonDriverAttributesMixin:
                 subquery_expr.set("limit", None)
                 subquery_expr.set("offset", None)
                 subquery_expr.set("fetch", None)
+                subquery_expr.set("locks", None)
                 subquery = subquery_expr.subquery(alias="grouped_data", copy=False)
                 count_expr = exp.select(exp.Count(this=exp.Star()), copy=False).from_(subquery, copy=False)
             else:
                 count_expr = exp.select(exp.Count(this=exp.Star()), copy=False)
                 count_expr.set("from_", from_clause.copy())
+                if has_joins:
+                    count_expr.set("joins", [join.copy() for join in expr.args["joins"]])
                 if expr.args.get("where"):
                     count_expr = count_expr.where(cast("exp.Expression", expr.args.get("where")).copy(), copy=False)
 
@@ -3736,6 +3769,7 @@ class CommonDriverAttributesMixin:
         count_source.set("limit", None)
         count_source.set("offset", None)
         count_source.set("fetch", None)
+        count_source.set("locks", None)
         subquery = count_source.subquery(alias="total_query", copy=False)
         count_expr = exp.select(exp.Count(this=exp.Star()), copy=False).from_(subquery, copy=False)
         if cte is not None:
@@ -3765,6 +3799,14 @@ class CommonDriverAttributesMixin:
         Raises:
             ImproperConfigurationError: If the SQL is not a SELECT statement.
         """
+        cache_key = _rewrite_cache_key(f"window:{alias}", original_sql)
+        rewritten = _load_rewritten_sql(cache_key, original_sql)
+        if rewritten is None:
+            rewritten = self._build_window_total(original_sql, alias)
+            _store_rewritten_sql(cache_key, rewritten)
+        return rewritten
+
+    def _build_window_total(self, original_sql: "SQL", alias: str) -> "SQL":
         if not original_sql.expression:
             original_sql.compile()
 
@@ -3778,11 +3820,17 @@ class CommonDriverAttributesMixin:
             expr_copy = expr.copy()
             if cte:
                 expr_copy.set("with_", None)
+            page_clauses = {clause: expr_copy.args.get(clause) for clause in ("order", "limit", "offset", "fetch")}
+            for clause in page_clauses:
+                expr_copy.set(clause, None)
             subquery = expr_copy.subquery(alias="__set_op_subq", copy=False)
             modified_expr = exp.select(exp.Column(this=exp.Star()), copy=False).from_(subquery, copy=False)
             count_window = exp.Window(this=exp.Count(this=exp.Star()))
             aliased_count = exp.alias_(count_window, alias, copy=False)
             modified_expr = modified_expr.select(aliased_count, copy=False)
+            for clause, node in page_clauses.items():
+                if node is not None:
+                    modified_expr.set(clause, node)
             if cte:
                 modified_expr.set("with_", cte.copy())
         elif isinstance(expr, exp.Select):
@@ -3798,10 +3846,50 @@ class CommonDriverAttributesMixin:
             modified_expr, original_sql, pagination_params=set(), leading_stripped=0, trailing_stripped=0
         )
 
+    @staticmethod
+    def _window_total_is_exact(statement: "SQL") -> bool:
+        """Report whether ``COUNT(*) OVER ()`` counts the rows the statement returns.
+
+        The window is evaluated before ``DISTINCT`` and ``QUALIFY`` discard rows, so those
+        statements need the separate count query.
+        """
+        expression = statement._get_shared_expression()
+        if expression is None:
+            expression = statement.expression
+        if expression is None and statement.raw_sql:
+            expression = statement._parse_raw_sql_expression(statement.raw_sql)
+        return not (
+            isinstance(expression, exp.Select) and (expression.args.get("distinct") or expression.args.get("qualify"))
+        )
+
     def _extract_total_from_rows(self, rows: "list[Any]") -> "tuple[list[dict[str, Any]], int]":
         """Extract window-count totals and remove the synthetic total column from rows."""
         if not rows:
             return ([], 0)
+
+        first = rows[0]
+        if type(first) is dict:
+            key = "_total_count" if "_total_count" in first else ("_TOTAL_COUNT" if "_TOTAL_COUNT" in first else None)
+            if key is not None:
+                all_dicts = True
+                for row in rows:
+                    if type(row) is not dict:
+                        all_dicts = False
+                        break
+                if all_dicts:
+                    alt_key = "_TOTAL_COUNT" if key == "_total_count" else "_total_count"
+                    total = 0
+                    total_found = False
+                    for row in rows:
+                        val = row.pop(key, None)
+                        if val is None:
+                            val = row.pop(alt_key, None)
+                        else:
+                            row.pop(alt_key, None)
+                        if not total_found and val is not None:
+                            total = int(val)
+                            total_found = True
+                    return (rows, total)
 
         clean_rows: list[dict[str, Any]] = []
         total = 0
@@ -4012,42 +4100,6 @@ _PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int, set[type]]]" = 
 _DRIVER_CLASS_FLAGS_MAX_SIZE: Final[int] = 256
 _DRIVER_CLASS_FLAGS_CACHE: "dict[type, tuple[bool, bool, bool]]" = {}
 
-
-def _build_sql_from_statement_seed(
-    source: "SQL",
-    parameters: "tuple[Any, ...]",
-    statement_config: "StatementConfig",
-    *,
-    is_many: bool | None = None,
-    declared_parameters: "tuple[ParameterDeclaration, ...]" = (),
-    kwargs: "dict[str, Any] | None" = None,
-) -> "SQL":
-    """Construct a new SQL from ``source`` without cloning a shared raw expression."""
-    raw_expr = source._raw_expression
-    statement_seed: str | exp.Expr = raw_expr if raw_expr is not None else source.raw_sql
-    if kwargs:
-        rebuilt = SQL(
-            statement_seed,
-            *parameters,
-            statement_config=statement_config,
-            is_many=is_many,
-            declared_parameters=declared_parameters,
-            **kwargs,
-        )
-    else:
-        rebuilt = SQL(
-            statement_seed,
-            *parameters,
-            statement_config=statement_config,
-            is_many=is_many,
-            declared_parameters=declared_parameters,
-        )
-    if raw_expr is not None and rebuilt._raw_expression is raw_expr:
-        source._raw_expression_is_shared = True
-        rebuilt._raw_expression_is_shared = True
-    return rebuilt
-
-
 _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
     "_execute_cache_hit",
     "_execute_cache_hit_with_cursor",
@@ -4082,27 +4134,6 @@ def cache_hit_hooks_unchanged(driver_type: type, owner: type) -> bool:
     if not issubclass(driver_type, owner):
         return False
     return all(getattr(driver_type, name, None) is getattr(owner, name, None) for name in _CACHE_HIT_HOOKS)
-
-
-def _run_cached_sqlcommenter_hit(
-    driver: "CommonDriverAttributesMixin",
-    statement: str,
-    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
-    cached: "CachedQuery",
-    wire_sql: str,
-) -> "SQLResult | Awaitable[SQLResult | None]":
-    """Execute a cache hit with wire-level sqlcommenter formatting without cloning CachedQuery."""
-    param_config = driver.statement_config.parameter_config
-    if "%" in wire_sql and param_config.default_execution_parameter_style in _PYFORMAT_EXECUTION_STYLES:
-        prepared = driver._build_cached_statement(
-            statement, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
-        )
-        if _has_active_observability(driver):
-            return driver._execute_cached_statement_observed(prepared, wire_sql, params, cached.operation_type)
-        return driver._execute_cached_statement(prepared)
-    if _has_active_observability(driver):
-        return driver._execute_cache_hit_observed(statement, params, cached, wire_sql=wire_sql)
-    return driver._execute_cache_hit(statement, params, cached)
 
 
 def run_cached_execution(
@@ -4158,13 +4189,7 @@ def run_cached_execution(
                         driver._observability_generation = runtime.hook_generation
                     if driver._has_active_observability:
                         return driver._execute_cache_hit_observed(statement, params, cached)
-                executor = driver._cache_hit_executor
-                if executor is None:
-                    return driver._execute_cache_hit(statement, params, cached)
-                outcome = executor(driver.connection, statement, params, cached, config, driver._cache_hit_state)
-                if outcome is None:
-                    return driver._execute_cache_hit(statement, params, cached)
-                return outcome
+                return _dispatch_cached_executor(driver, statement, params, cached, config)
     elif param_config.ast_transformer is not None:
         return None
 
@@ -4182,13 +4207,7 @@ def run_cached_execution(
                 return _run_cached_sqlcommenter_hit(driver, statement, params, cached, wire_sql)
         if _has_active_observability(driver):
             return driver._execute_cache_hit_observed(statement, params, cached)
-        executor = driver._cache_hit_executor
-        if executor is None:
-            return driver._execute_cache_hit(statement, params, cached)
-        outcome = executor(driver.connection, statement, params, cached, config, driver._cache_hit_state)
-        if outcome is None:
-            return driver._execute_cache_hit(statement, params, cached)
-        return outcome
+        return _dispatch_cached_executor(driver, statement, params, cached, config)
 
     if needs_rebind:
         rebound_params = driver.stmt_cache_rebind(params, cached)
@@ -4199,12 +4218,41 @@ def run_cached_execution(
 
     compiled_sql = driver._format_wire_sql(cached.compiled_sql)
     output_transformer = config.output_transformer
+    executor = driver._cache_hit_executor
+    if (
+        executor is not None
+        and output_transformer is None
+        and driver._uses_default_prepare_params
+        and compiled_sql == cached.compiled_sql
+        and not _has_active_observability(driver)
+    ):
+        exec_params = (
+            driver.prepare_driver_parameters(rebound_params, config, is_many=False)
+            if needs_rebind
+            and (cached.applied_wrap_types or _has_typed_parameter(rebound_params) or _has_typed_parameter(params))
+            else rebound_params
+        )
+        outcome = executor(driver.connection, statement, exec_params, cached, config, driver._cache_hit_state)
+        if outcome is not None:
+            if type(outcome) is DMLResult:
+                outcome._bind_source(statement, config, cached.processed_state, exec_params)
+                return outcome
+            if needs_rebind and not isinstance(outcome, SQLResult):
+                return _await_rebound_cache_hit(
+                    outcome, driver, statement, params, rebound_params, exec_params, cached, config, compiled_sql
+                )
+            return outcome
     if output_transformer is not None:
         compiled_sql, rebound_params = output_transformer(compiled_sql, rebound_params)
         params_are_simple = False
 
     prepared = driver._build_cached_statement(
-        statement, params, cached, rebound_params, params_are_simple=params_are_simple, compiled_sql=compiled_sql
+        statement,
+        params,
+        cached,
+        rebound_params,
+        params_are_simple=params_are_simple and driver._uses_default_prepare_params,
+        compiled_sql=compiled_sql,
     )
     if _has_active_observability(driver):
         return driver._execute_cached_statement_observed(prepared, compiled_sql, rebound_params, cached.operation_type)
@@ -4379,6 +4427,165 @@ def validate_load_from_storage_kwargs(kwargs: "dict[str, Any]") -> None:
         raise TypeError(msg)
 
 
+def _build_sql_from_statement_seed(
+    source: "SQL",
+    parameters: "tuple[Any, ...]",
+    statement_config: "StatementConfig",
+    *,
+    is_many: bool | None = None,
+    declared_parameters: "tuple[ParameterDeclaration, ...]" = (),
+    kwargs: "dict[str, Any] | None" = None,
+) -> "SQL":
+    """Construct a new SQL from ``source`` without cloning a shared raw expression."""
+    raw_expr = source._raw_expression
+    statement_seed: str | exp.Expr = raw_expr if raw_expr is not None else source.raw_sql
+    if kwargs:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+            **kwargs,
+        )
+    else:
+        rebuilt = SQL(
+            statement_seed,
+            *parameters,
+            statement_config=statement_config,
+            is_many=is_many,
+            declared_parameters=declared_parameters,
+        )
+    if raw_expr is not None and rebuilt._raw_expression is raw_expr:
+        source._raw_expression_is_shared = True
+        rebuilt._raw_expression_is_shared = True
+    return rebuilt
+
+
+def _build_many_sql_from_base(
+    base_statement: "SQL",
+    parameters: "abc.Sequence[StatementParameters]",
+    statement_config: "StatementConfig",
+    *,
+    kwargs: "dict[str, Any] | None" = None,
+) -> "SQL":
+    """Build an execute_many ``SQL`` while preserving filter/base named parameters across batch rows."""
+    base_named = base_statement.named_parameters
+    if not base_named or not parameters:
+        return _build_sql_from_statement_seed(
+            base_statement,
+            (parameters,),
+            statement_config,
+            is_many=True,
+            declared_parameters=base_statement.declared_parameters,
+            kwargs=kwargs,
+        )
+
+    if all(isinstance(row, Mapping) for row in parameters):
+        merged_rows: list[Any] = [{**base_named, **cast("Mapping[str, Any]", row)} for row in parameters]
+        return _build_sql_from_statement_seed(
+            base_statement,
+            (merged_rows,),
+            statement_config,
+            is_many=True,
+            declared_parameters=base_statement.declared_parameters,
+            kwargs=kwargs,
+        )
+
+    raw_sql = base_statement.raw_sql
+    infos = statement_config.parameter_validator.extract_parameters(raw_sql, dialect=base_statement.dialect)
+    ordinal_styles = {ParameterStyle.QMARK, ParameterStyle.POSITIONAL_PYFORMAT}
+    index_styles = {ParameterStyle.NUMERIC, ParameterStyle.POSITIONAL_COLON}
+    positional_styles = ordinal_styles | index_styles
+    positional_infos = [info for info in infos if info.style in positional_styles]
+    if positional_infos and all(isinstance(row, (tuple, list)) for row in parameters):
+        used_names = set(base_named) | {info.name for info in infos if info.name}
+        slot_names: dict[int, str] = {}
+        rewrites: list[tuple[int, int, str]] = []
+        ordinal_counter = 0
+        for info in positional_infos:
+            if info.style in index_styles:
+                idx = int(info.name or "1") - 1
+            else:
+                idx = ordinal_counter
+                ordinal_counter += 1
+            name = slot_names.get(idx)
+            if name is None:
+                candidate = f"param_{idx}"
+                while candidate in used_names:
+                    candidate += "_p"
+                slot_names[idx] = candidate
+                used_names.add(candidate)
+                name = candidate
+            rewrites.append((info.position, len(info.placeholder_text), f":{name}"))
+        rewritten_sql = raw_sql
+        for pos, length, replacement in rewrites[::-1]:
+            rewritten_sql = rewritten_sql[:pos] + replacement + rewritten_sql[pos + length :]
+        dict_rows: list[dict[str, Any]] = []
+        for row in parameters:
+            seq_row = cast("tuple[Any, ...] | list[Any]", row)
+            row_dict = dict(base_named)
+            for idx, name in slot_names.items():
+                if 0 <= idx < len(seq_row):
+                    row_dict[name] = seq_row[idx]
+            dict_rows.append(row_dict)
+        return SQL(
+            rewritten_sql,
+            dict_rows,
+            statement_config=statement_config,
+            is_many=True,
+            declared_parameters=base_statement.declared_parameters,
+            **(kwargs or {}),
+        )
+
+    return _build_sql_from_statement_seed(
+        base_statement,
+        (parameters,),
+        statement_config,
+        is_many=True,
+        declared_parameters=base_statement.declared_parameters,
+        kwargs=kwargs,
+    )
+
+
+def _dispatch_cached_executor(
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    cached: "CachedQuery",
+    config: "StatementConfig",
+) -> "SQLResult | Awaitable[SQLResult | None]":
+    """Run the compiled cache-hit executor or fall back to ``_execute_cache_hit``."""
+    executor = driver._cache_hit_executor
+    if executor is None:
+        return driver._execute_cache_hit(statement, params, cached)
+    outcome = executor(driver.connection, statement, params, cached, config, driver._cache_hit_state)
+    if outcome is None:
+        return driver._execute_cache_hit(statement, params, cached)
+    return outcome
+
+
+def _run_cached_sqlcommenter_hit(
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    cached: "CachedQuery",
+    wire_sql: str,
+) -> "SQLResult | Awaitable[SQLResult | None]":
+    """Execute a cache hit with wire-level sqlcommenter formatting without cloning CachedQuery."""
+    param_config = driver.statement_config.parameter_config
+    if "%" in wire_sql and param_config.default_execution_parameter_style in _PYFORMAT_EXECUTION_STYLES:
+        prepared = driver._build_cached_statement(
+            statement, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+        )
+        if _has_active_observability(driver):
+            return driver._execute_cached_statement_observed(prepared, wire_sql, params, cached.operation_type)
+        return driver._execute_cached_statement(prepared)
+    if _has_active_observability(driver):
+        return driver._execute_cache_hit_observed(statement, params, cached, wire_sql=wire_sql)
+    return driver._execute_cache_hit(statement, params, cached)
+
+
 def _has_active_observability(driver: "CommonDriverAttributesMixin") -> bool:
     """Return whether the driver's runtime has hooks, observers, or spans to notify.
 
@@ -4494,6 +4701,8 @@ def _resolve_fast_params(
         return ()
     if param_len == 1:
         first = parameters[0]
+        if is_batch_parameters(first):
+            return None
         if isinstance(first, (tuple, list, dict)):
             return first
         if is_statement_filter(first):
@@ -4672,7 +4881,7 @@ def _lazy_copy_coerce_dict(
 ) -> "dict[str, Any]":
     result: dict[str, Any] | None = None
     for key, value in parameters.items():
-        coerced_value = apply_type_coercion(value, type_coercion_map, fallback_items)
+        coerced_value = _coerce_driver_value(value, type_coercion_map, fallback_items)
         if result is None:
             if coerced_value is value:
                 continue
@@ -4688,7 +4897,7 @@ def _clone_processed_state(
 ) -> "ProcessedState":
     return ProcessedState(
         compiled_sql=processed.compiled_sql if compiled_sql is None else compiled_sql,
-        execution_parameters=processed.execution_parameters,
+        execution_parameters=(),
         parsed_expression=processed.parsed_expression,
         operation_type=processed.operation_type,
         input_named_parameters=processed.input_named_parameters,
@@ -4804,6 +5013,23 @@ def _has_stripped_placeholder(stmt_expr: "exp.Expr", *, include_select_expressio
 
 def _has_named_placeholder(stmt_expr: "exp.Expr") -> bool:
     return any(_named_placeholder_name(node) is not None for node in stmt_expr.walk())
+
+
+def _needs_pre_lowered_count_expression(original_sql: "SQL", compiled_expr: "exp.Expr") -> bool:
+    """Return True when anonymous lowering hid repeated named parameters across stripped clauses."""
+    processed_state = original_sql._processed_state  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(processed_state, ProcessedState):
+        return False
+    input_names = processed_state.input_named_parameters
+    if not input_names or len(input_names) == len(set(input_names)):
+        return False
+    has_anonymous = False
+    for node in compiled_expr.walk():
+        if _numeric_parameter_ordinal(node) is not None:
+            return False
+        if isinstance(node, exp.Placeholder) and node.this is None:
+            has_anonymous = True
+    return has_anonymous and _has_stripped_placeholder(compiled_expr, include_select_expressions=True)
 
 
 def _has_named_input_parameters(original_sql: "SQL") -> bool:
@@ -4928,7 +5154,11 @@ def _build_rewritten_sql(
             retained_positional = positional[leading_stripped:end_idx]
 
     if original_sql.named_parameters:
-        materialized_parameters = _parameters_for_repeated_names(original_sql, pagination_params)
+        materialized_parameters = (
+            None
+            if _has_named_placeholder(rewritten_expr)
+            else _parameters_for_repeated_names(original_sql, pagination_params)
+        )
         if materialized_parameters is not None:
             return SQL(rewritten_expr, *materialized_parameters, statement_config=original_sql.statement_config)
         input_names = processed_state.input_named_parameters if isinstance(processed_state, ProcessedState) else ()
@@ -4951,6 +5181,69 @@ def _build_rewritten_sql(
         )
 
     return SQL(rewritten_expr, *retained_positional, statement_config=original_sql.statement_config)
+
+
+def _rewrite_cache_key(kind: str, original_sql: "SQL") -> "tuple[Any, ...] | None":
+    """Return the cache key for a derived statement, or None when it depends on bound values."""
+    config = original_sql.statement_config
+    if (
+        original_sql._positional_parameters
+        or original_sql._is_many
+        or original_sql._is_cache_direct
+        or original_sql._filters
+        or not config.enable_caching
+        or config._has_transformers
+        or config._has_uncacheable_transformers
+        or config._has_output_transformer
+        or config.parameter_config.output_transformer is not None
+        or config.enable_sqlcommenter
+        or bool(config.statement_transformers)
+        or config.parameter_config.ast_transformer is not None
+        or config.parameter_config.needs_static_script_compilation
+    ):
+        return None
+    raw_sql = original_sql.raw_sql
+    if not raw_sql:
+        return None
+    return (
+        kind,
+        raw_sql,
+        original_sql._dialect,
+        config._normalized_dialect,
+        hash(config.parameter_config),
+        config.enable_parsing,
+        config.enable_transformations,
+        config.enable_expression_simplification,
+        config.enable_column_pruning,
+        tuple(original_sql._named_parameters),
+    )
+
+
+def _load_rewritten_sql(cache_key: "tuple[Any, ...] | None", original_sql: "SQL") -> "SQL | None":
+    """Return the cached derived statement bound to the values of ``original_sql``."""
+    if cache_key is None:
+        return None
+    cached = get_cache().get_builder(cache_key)
+    if cached is None:
+        return None
+    sql_text, expression, names = cached
+    named = original_sql._named_parameters
+    rewritten = SQL("", {name: named[name] for name in names}, statement_config=original_sql.statement_config)
+    rewritten._raw_expression = expression
+    rewritten._raw_expression_is_shared = True
+    rewritten._raw_sql = sql_text
+    rewritten._dialect = original_sql._dialect
+    return rewritten
+
+
+def _store_rewritten_sql(cache_key: "tuple[Any, ...] | None", rewritten: "SQL") -> None:
+    """Cache a derived statement whose bound values are all named."""
+    expression = rewritten._raw_expression
+    if cache_key is None or expression is None or rewritten._positional_parameters:
+        return
+    sql_text = rewritten.raw_sql
+    rewritten._raw_expression_is_shared = True
+    get_cache().put_builder(cache_key, (sql_text, expression, tuple(rewritten._named_parameters)))
 
 
 def _callable_cache_key(func: Any) -> Any:
@@ -5284,3 +5577,58 @@ def _is_valid_profile_json(value: Any) -> bool:
         return False
     parsed_type = type(parsed)
     return parsed_type is dict or parsed_type is list or isinstance(parsed, (Mapping, list))
+
+
+def _coerce_driver_value(
+    value: object, type_coercion_map: "dict[type, Any]", fallback_items: "tuple[tuple[type, Any], ...]"
+) -> object:
+    """Unwrap ``TypedParameter`` values when not overridden and apply type coercion."""
+    if type(value) is TypedParameter and TypedParameter not in type_coercion_map:
+        return apply_type_coercion(value.value, type_coercion_map, fallback_items)
+    return apply_type_coercion(value, type_coercion_map, fallback_items)
+
+
+def _has_typed_parameter(params: Any) -> bool:
+    """Return True when ``params`` is or directly contains a ``TypedParameter``."""
+    params_type = type(params)
+    if params_type is TypedParameter:
+        return True
+    if params_type is tuple or params_type is list:
+        return any(type(value) is TypedParameter for value in params)
+    if params_type is dict:
+        return any(type(value) is TypedParameter for value in params.values())
+    if isinstance(params, Mapping):
+        return any(type(value) is TypedParameter for value in params.values())
+    if isinstance(params, (tuple, list)):
+        return any(type(value) is TypedParameter for value in params)
+    return False
+
+
+async def _await_rebound_cache_hit(
+    awaitable: "Awaitable[SQLResult | None]",
+    driver: "CommonDriverAttributesMixin",
+    statement: str,
+    params: "tuple[Any, ...] | list[Any] | dict[str, Any]",
+    rebound_params: Any,
+    exec_params: Any,
+    cached: "CachedQuery",
+    config: "StatementConfig",
+    compiled_sql: str,
+) -> "SQLResult":
+    """Await a rebound async cache-hit executor, falling back without raw params on decline."""
+    result = await awaitable
+    if result is None:
+        prepared = driver._build_cached_statement(
+            statement, params, cached, rebound_params, params_are_simple=False, compiled_sql=compiled_sql
+        )
+        if _has_active_observability(driver):
+            return await cast(
+                "Awaitable[SQLResult]",
+                driver._execute_cached_statement_observed(
+                    prepared, compiled_sql, rebound_params, cached.operation_type
+                ),
+            )
+        return await cast("Awaitable[SQLResult]", driver._execute_cached_statement(prepared))
+    if type(result) is DMLResult:
+        result._bind_source(statement, config, cached.processed_state, exec_params)
+    return result

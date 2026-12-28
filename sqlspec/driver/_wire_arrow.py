@@ -317,6 +317,9 @@ def _build_pg_fixed_column_spec(
     elif pa.types.is_fixed_size_list(field_type) and pa.types.is_floating(field_type.value_type):
         dim = int(field_type.list_size)
         flat_values = (col.fill_null([0.0] * dim) if null_mask is not None else col).flatten()
+        if flat_values.null_count > 0:
+            msg = "Vector column contains NULL element(s); pgvector binary COPY does not support NULL vector elements"
+            raise ValueError(msg)
         is_f16 = pa.types.is_float16(field_type.value_type)
         elem_dtype = ">f2" if is_f16 else ">f4"
         elem_size = 2 if is_f16 else 4
@@ -421,10 +424,21 @@ def _build_pg_column_spec(
     ):
         offset_dtype = np.int64 if pa.types.is_large_list(field_type) else np.int32
         offsets = np.frombuffer(col.buffers()[1], dtype=offset_dtype, count=col.offset + num_rows + 1)[col.offset :]
+        flat_values = col.values
+        if num_rows > 0:
+            start_off = int(offsets[0])
+            end_off = int(offsets[-1])
+            sliced_values = flat_values.slice(start_off, end_off - start_off)
+            if sliced_values.null_count > 0:
+                msg = (
+                    f"Vector column '{col_name}' contains NULL element(s); "
+                    "pgvector binary COPY does not support NULL vector elements"
+                )
+                raise ValueError(msg)
         is_f16 = pa.types.is_float16(field_type.value_type)
         elem_dtype = ">f2" if is_f16 else ">f4"
         elem_size = 2 if is_f16 else 4
-        flat_bytes = col.values.to_numpy(zero_copy_only=False).astype(elem_dtype, copy=False).tobytes()
+        flat_bytes = flat_values.to_numpy(zero_copy_only=False).astype(elem_dtype, copy=False).tobytes()
         dims = np.diff(offsets)
         headers = np.empty(num_rows, dtype=np.dtype([("len", ">i4"), ("dim", ">u2"), ("unused", ">u2")]))
         headers["len"] = 4 + elem_size * dims

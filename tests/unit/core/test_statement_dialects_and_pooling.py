@@ -595,7 +595,7 @@ def test_sql_apply_filters_five_filter_chain_clones_once_and_isolates_state() ->
         patch("sqlspec.core.compiler.sqlglot.parse_one", side_effect=AssertionError("expected parse cache hit")),
     ):
         warm_filtered = warm_stmt._apply_filters(filters)
-    assert copy_calls == 1
+    assert copy_calls == 0
     assert warm_filtered.compile() == expected_compiled
 
     copy_calls = 0
@@ -608,7 +608,7 @@ def test_sql_apply_filters_five_filter_chain_clones_once_and_isolates_state() ->
     cached_ast_sql = cached_ast.sql()
     with patch.object(exp.Expression, "copy", counting_copy):
         from_compiled = compiled_stmt._apply_filters(filters)
-    assert copy_calls == 1
+    assert copy_calls == 0
     assert from_compiled.compile() == expected_compiled
     assert cached_ast.sql() == cached_ast_sql
 

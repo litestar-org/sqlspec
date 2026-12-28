@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Self, TypeVar
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -45,6 +46,7 @@ __all__ = ("BaseAsyncExceptionHandler", "BaseSyncExceptionHandler")
 
 _AsyncResultT = TypeVar("_AsyncResultT")
 _SyncResultT = TypeVar("_SyncResultT")
+logger = get_logger("sqlspec.driver")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -199,6 +201,7 @@ async def _run_with_async_exception_handler(
     error: BaseException | None = None
     traceback: TracebackType | None = None
     ambient_exception = sys.exception()
+    task: Any = None
     try:
         operation_awaitable = operation(*args, **kwargs)
         if ambient_exception is None:
@@ -206,10 +209,22 @@ async def _run_with_async_exception_handler(
         else:
             import asyncio
 
-            result = await asyncio.ensure_future(operation_awaitable)
+            task = asyncio.ensure_future(operation_awaitable)
+            result = await task
     except BaseException as caught:
         error = caught
         traceback = caught.__traceback__
+
+    if task is not None and not task.done():
+        import asyncio
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as cleanup_exc:
+            logger.debug("Suppressed error while draining cancelled task: %s", cleanup_exc)
 
     if error is None:
         await exc_handler.__aexit__(None, None, None)

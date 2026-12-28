@@ -1,11 +1,10 @@
 """Compiled query and transaction runtime for the Python service bases."""
 
 import asyncio
-import sys
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, ExitStack
 from contextvars import ContextVar, Token
 from threading import get_ident
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, cast, final
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeAlias, cast, final
 
 from typing_extensions import TypeVar
 
@@ -13,6 +12,8 @@ from sqlspec.core._pagination import CursorPagination, OffsetPagination
 from sqlspec.core.filters import CursorFilter, LimitOffsetFilter, OrderByFilter, find_filter
 from sqlspec.core.statement import SQL
 from sqlspec.driver._async import AsyncDriverAdapterBase
+from sqlspec.driver._deferred import DeferredAsyncSession
+from sqlspec.driver._routing import AsyncRoutingSession, SyncRoutingSession
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import DataError, ImproperConfigurationError, InvalidCursorError, NotFoundError, with_cause
 from sqlspec.utils.logging import get_logger
@@ -39,6 +40,7 @@ __all__ = (
     "_cursor_pagination_parameters",
     "_session_bind_key",
     "_session_in_transaction",
+    "_session_in_transaction_async",
     "_sync_exists",
     "_sync_get_one",
     "_sync_paginate",
@@ -46,8 +48,14 @@ __all__ = (
     "_transaction_session",
 )
 
-AsyncDriverT = TypeVar("AsyncDriverT", bound=AsyncDriverAdapterBase, default=AsyncDriverAdapterBase)
-SyncDriverT = TypeVar("SyncDriverT", bound=SyncDriverAdapterBase, default=SyncDriverAdapterBase)
+_AsyncSessionDriver: TypeAlias = AsyncDriverAdapterBase | AsyncRoutingSession[Any] | DeferredAsyncSession
+_SyncSessionDriver: TypeAlias = SyncDriverAdapterBase | SyncRoutingSession[Any]
+_TransactionDriver: TypeAlias = (
+    AsyncDriverAdapterBase | SyncDriverAdapterBase | AsyncRoutingSession[Any] | SyncRoutingSession[Any]
+)
+
+AsyncDriverT = TypeVar("AsyncDriverT", bound=_AsyncSessionDriver, default=AsyncDriverAdapterBase)
+SyncDriverT = TypeVar("SyncDriverT", bound=_SyncSessionDriver, default=SyncDriverAdapterBase)
 
 _INVALID_CURSOR_VALUE_MESSAGE: Final[str] = "Invalid pagination cursor: value does not match the ordering column"
 _EXISTS_LIMIT_FILTER: Final[LimitOffsetFilter] = LimitOffsetFilter(limit=1, offset=0)
@@ -60,8 +68,8 @@ logger = get_logger("sqlspec.service")
 class _TransactionState:
     __slots__ = ("driver", "origin", "owner")
 
-    def __init__(self, driver: AsyncDriverAdapterBase | SyncDriverAdapterBase) -> None:
-        self.driver: AsyncDriverAdapterBase | SyncDriverAdapterBase | None = driver
+    def __init__(self, driver: _TransactionDriver) -> None:
+        self.driver: _TransactionDriver | None = driver
         self.owner = _execution_owner()
         self.origin = _owner_identity(self.owner)
 
@@ -75,7 +83,7 @@ _TRANSACTIONS: ContextVar[dict[object, _TransactionState] | None] = ContextVar(
 class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
     __slots__ = ("_nested", "_service", "_stack", "_state")
 
-    def __init__(self, service: "SQLSpecAsyncService[AsyncDriverT]") -> None:
+    def __init__(self, service: "SQLSpecAsyncService[Any]") -> None:
         self._service = service
         self._stack: AsyncExitStack | None = None
         self._state: _TransactionState | None = None
@@ -85,7 +93,17 @@ class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
         service = self._service
         if service._config is None:
             active = _session_transaction(service._transaction_state)
-            session = service.session
+            raw_session: Any = service._session if service._session is not None else service.session
+            session: Any = await raw_session.resolve() if isinstance(raw_session, DeferredAsyncSession) else raw_session
+            if isinstance(session, AsyncRoutingSession):
+                nested: Any = session.transaction()
+                await nested.__aenter__()
+                self._nested = nested
+                if active is None:
+                    state = _TransactionState(session)
+                    service._transaction_state = state
+                    self._state = state
+                return cast("AsyncDriverT", session)
             if active is not None or session._transaction_depth > 0:
                 nested = session.transaction()
                 await nested.__aenter__()
@@ -94,14 +112,14 @@ class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
                     state = _TransactionState(session)
                     service._transaction_state = state
                     self._state = state
-                return session
-            if not _connection_in_transaction(session):
+                return cast("AsyncDriverT", session)
+            if not await _session_in_transaction_async(session):
                 await service.begin()
             session._transaction_depth += 1
             state = _TransactionState(session)
             service._transaction_state = state
             self._state = state
-            return session
+            return cast("AsyncDriverT", session)
         key = service._transaction_key
         live = _live_transaction(key)
         if live is not None:
@@ -112,10 +130,11 @@ class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
             return driver
         stack = AsyncExitStack()
         enter_error: BaseException | None = None
-        entered: AsyncDriverT | None = None
+        entered: Any = None
         bound_state: _TransactionState | None = None
         try:
-            session = await stack.enter_async_context(service.provide_session())
+            raw_entered: Any = await stack.enter_async_context(service.provide_session())
+            session = await raw_entered.resolve() if isinstance(raw_entered, DeferredAsyncSession) else raw_entered
             entered = session
             await stack.enter_async_context(session.transaction())
             bound_state, token = _bind_transaction(key, session)
@@ -130,7 +149,7 @@ class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
             raise enter_error
         self._stack = stack
         self._state = bound_state
-        return entered
+        return cast("AsyncDriverT", entered)
 
     async def __aexit__(
         self, exc_type: "type[BaseException] | None", exc: "BaseException | None", traceback: "TracebackType | None"
@@ -188,7 +207,7 @@ class _AsyncBeginTransactionContext(Generic[AsyncDriverT]):
 class _SyncBeginTransactionContext(Generic[SyncDriverT]):
     __slots__ = ("_nested", "_service", "_stack", "_state")
 
-    def __init__(self, service: "SQLSpecSyncService[SyncDriverT]") -> None:
+    def __init__(self, service: "SQLSpecSyncService[Any]") -> None:
         self._service = service
         self._stack: ExitStack | None = None
         self._state: _TransactionState | None = None
@@ -198,7 +217,16 @@ class _SyncBeginTransactionContext(Generic[SyncDriverT]):
         service = self._service
         if service._config is None:
             active = _session_transaction(service._transaction_state)
-            session = service.session
+            session: Any = service._session if service._session is not None else service.session
+            if isinstance(session, SyncRoutingSession):
+                nested: Any = session.transaction()
+                nested.__enter__()
+                self._nested = nested
+                if active is None:
+                    state = _TransactionState(session)
+                    service._transaction_state = state
+                    self._state = state
+                return cast("SyncDriverT", session)
             if active is not None or session._transaction_depth > 0:
                 nested = session.transaction()
                 nested.__enter__()
@@ -207,14 +235,14 @@ class _SyncBeginTransactionContext(Generic[SyncDriverT]):
                     state = _TransactionState(session)
                     service._transaction_state = state
                     self._state = state
-                return session
+                return cast("SyncDriverT", session)
             if not _connection_in_transaction(session):
                 service.begin()
             session._transaction_depth += 1
             state = _TransactionState(session)
             service._transaction_state = state
             self._state = state
-            return session
+            return cast("SyncDriverT", session)
         key = service._transaction_key
         live = _live_transaction(key)
         if live is not None:
@@ -224,17 +252,26 @@ class _SyncBeginTransactionContext(Generic[SyncDriverT]):
             self._nested = nested
             return driver
         stack = ExitStack()
+        enter_error: BaseException | None = None
+        entered: Any = None
+        bound_state: _TransactionState | None = None
         try:
             driver = stack.enter_context(service.provide_session())
+            entered = driver
             stack.enter_context(driver.transaction())
-            state, token = _bind_transaction(key, driver)
-            stack.callback(_release_transaction, state, token)
-        except BaseException:
-            stack.__exit__(*sys.exc_info())
-            raise
+            bound_state, token = _bind_transaction(key, driver)
+            stack.callback(_release_transaction, bound_state, token)
+        except BaseException as exc:
+            enter_error = exc
+        if enter_error is not None or entered is None or bound_state is None:
+            if enter_error is None:
+                msg = "Service transaction did not open a session"
+                enter_error = RuntimeError(msg)
+            stack.__exit__(type(enter_error), enter_error, enter_error.__traceback__)
+            raise enter_error
         self._stack = stack
-        self._state = state
-        return driver
+        self._state = bound_state
+        return cast("SyncDriverT", entered)
 
     def __exit__(
         self, exc_type: "type[BaseException] | None", exc: "BaseException | None", traceback: "TracebackType | None"
@@ -267,15 +304,18 @@ class _SyncBeginTransactionContext(Generic[SyncDriverT]):
             if exc_type is not None:
                 service.rollback()
                 return False
+            commit_error: BaseException | None = None
             try:
                 service.commit()
                 RoutingContext.mark_write(_session_bind_key(session))
-            except BaseException:
+            except BaseException as error:
+                commit_error = error
+            if commit_error is not None:
                 try:
                     service.rollback()
                 except Exception:
                     logger.debug("Rollback after a failed commit also failed", exc_info=True)
-                raise
+                raise commit_error
             return False
         finally:
             if session._transaction_depth > 0:
@@ -287,6 +327,13 @@ class _SyncBeginTransactionContext(Generic[SyncDriverT]):
 
 def _session_bind_key(session: Any) -> str | None:
     """Resolve the session bind key without lazily instantiating observability."""
+    if isinstance(session, DeferredAsyncSession):
+        resolved = session._current()
+        if resolved is not None:
+            session = resolved
+        else:
+            config = getattr(session, "_config", None)
+            return cast("str | None", config.bind_key) if config is not None else None
     runtime = getattr(session, "_observability", None)
     if runtime is not None:
         return cast("str | None", runtime.bind_key)
@@ -297,7 +344,12 @@ def _session_bind_key(session: Any) -> str | None:
 
 
 def _session_in_transaction(session: Any) -> bool:
-    """Return whether a driver or routing session is currently inside a transaction."""
+    """Return whether a driver, deferred, or routing session is currently inside a transaction."""
+    if isinstance(session, DeferredAsyncSession):
+        resolved = session._current()
+        if resolved is None:
+            return False
+        session = resolved
     if isinstance(session, (AsyncDriverAdapterBase, SyncDriverAdapterBase)):
         return session._transaction_depth > 0 or _connection_in_transaction(session)
     in_transaction = getattr(session, "in_transaction", None)
@@ -314,7 +366,47 @@ def _session_in_transaction(session: Any) -> bool:
     return False
 
 
-def _transaction_session(key: object) -> AsyncDriverAdapterBase | SyncDriverAdapterBase | None:
+async def _session_in_transaction_async(session: Any) -> bool:
+    """Return whether an async driver, deferred, or routing session is inside a transaction."""
+    if isinstance(session, DeferredAsyncSession):
+        resolved = session._current()
+        if resolved is None:
+            return False
+        session = resolved
+    if isinstance(session, (AsyncDriverAdapterBase, SyncDriverAdapterBase)):
+        if session._transaction_depth > 0 or _connection_in_transaction(session):
+            return True
+        if isinstance(session, AsyncDriverAdapterBase):
+            return await _connection_in_transaction_async(session)
+        return False
+    if isinstance(session, AsyncRoutingSession):
+        primary = session._primary_driver
+        if primary is None:
+            return False
+        return await _session_in_transaction_async(primary)
+    in_transaction = getattr(session, "in_transaction", None)
+    if callable(in_transaction):
+        return bool(in_transaction())
+    if getattr(session, "_transaction_depth", 0) > 0:
+        return True
+    conn_in_tx = getattr(session, "_connection_in_transaction", None)
+    if callable(conn_in_tx):
+        try:
+            if bool(conn_in_tx()):
+                return True
+        except NotImplementedError:
+            pass
+    conn_in_tx_async = getattr(session, "_connection_in_transaction_async", None)
+    if callable(conn_in_tx_async):
+        try:
+            async_result: Any = conn_in_tx_async()
+            return bool(await async_result)
+        except NotImplementedError:
+            return False
+    return False
+
+
+def _transaction_session(key: object) -> _TransactionDriver | None:
     state = _active_transaction(key)
     return None if state is None else state.driver
 
@@ -339,7 +431,7 @@ def _cursor_pagination_parameters(
 
 
 async def _async_paginate(
-    context: AbstractAsyncContextManager[AsyncDriverAdapterBase] | None,
+    context: AbstractAsyncContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
@@ -347,7 +439,7 @@ async def _async_paginate(
     kwargs: dict[str, Any],
     mode: Literal["limit_offset", "cursor"] | None = None,
     *,
-    driver: AsyncDriverAdapterBase | None = None,
+    driver: _AsyncSessionDriver | None = None,
 ) -> "OffsetPagination[SchemaT] | OffsetPagination[dict[str, Any]] | CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]":
     """Execute the async service paginate operation in the supplied session context."""
     cursor_parameters = _cursor_pagination_parameters(statement, parameters)
@@ -366,7 +458,8 @@ async def _async_paginate(
     items: Any = None
     total = 0
     if driver is not None:
-        items, total = await driver.select_with_total(
+        resolved_driver = await driver.resolve() if isinstance(driver, DeferredAsyncSession) else driver
+        items, total = await resolved_driver.select_with_total(
             statement, *parameters, schema_type=schema_type, count_with_window=count_with_window, **kwargs
         )
     else:
@@ -375,7 +468,8 @@ async def _async_paginate(
         entered = await context.__aenter__()
         page_error: BaseException | None = None
         try:
-            items, total = await entered.select_with_total(
+            resolved_driver = await entered.resolve() if isinstance(entered, DeferredAsyncSession) else entered
+            items, total = await resolved_driver.select_with_total(
                 statement, *parameters, schema_type=schema_type, count_with_window=count_with_window, **kwargs
             )
         except BaseException as caught:
@@ -393,32 +487,34 @@ async def _async_paginate(
 
 
 async def _async_paginate_cursor(
-    context: AbstractAsyncContextManager[AsyncDriverAdapterBase] | None,
+    context: AbstractAsyncContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
     kwargs: dict[str, Any],
     *,
-    driver: AsyncDriverAdapterBase | None = None,
+    driver: _AsyncSessionDriver | None = None,
 ) -> "CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]":
     """Execute cursor pagination inside the supplied service session context."""
     cursor_filter = cast("CursorFilter", parameters[-1])
     if driver is not None:
+        resolved_driver = await driver.resolve() if isinstance(driver, DeferredAsyncSession) else driver
         try:
-            items = await driver.select(statement, *parameters, **kwargs)
+            items = await resolved_driver.select(statement, *parameters, **kwargs)
         except DataError as exc:
             if cursor_filter.values is None:
                 raise
             raise with_cause(InvalidCursorError(_INVALID_CURSOR_VALUE_MESSAGE), exc) from exc
-        return _build_cursor_page(driver, cursor_filter, items, schema_type)
+        return _build_cursor_page(resolved_driver, cursor_filter, items, schema_type)
     if context is None:
         raise ImproperConfigurationError(_MISSING_SESSION_MESSAGE)
     entered = await context.__aenter__()
     page_error: BaseException | None = None
     result: Any = None
     try:
-        items = await entered.select(statement, *parameters, **kwargs)
-        result = _build_cursor_page(entered, cursor_filter, items, schema_type)
+        resolved_driver = await entered.resolve() if isinstance(entered, DeferredAsyncSession) else entered
+        items = await resolved_driver.select(statement, *parameters, **kwargs)
+        result = _build_cursor_page(resolved_driver, cursor_filter, items, schema_type)
     except DataError as exc:
         if cursor_filter.values is None:
             page_error = exc
@@ -433,28 +529,32 @@ async def _async_paginate_cursor(
 
 
 async def _async_get_one(
-    context: AbstractAsyncContextManager[AsyncDriverAdapterBase] | None,
+    context: AbstractAsyncContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
     error_message: str | None,
     kwargs: dict[str, Any],
     *,
-    driver: AsyncDriverAdapterBase | None = None,
+    driver: _AsyncSessionDriver | None = None,
 ) -> "SchemaT | dict[str, Any]":
     """Execute the async service get_one operation in the supplied session context."""
     if driver is not None:
-        direct_result = await driver.select_one_or_none(statement, *parameters, schema_type=schema_type, **kwargs)
+        resolved_driver = await driver.resolve() if isinstance(driver, DeferredAsyncSession) else driver
+        direct_result = await resolved_driver.select_one_or_none(
+            statement, *parameters, schema_type=schema_type, **kwargs
+        )
         if direct_result is None:
             raise NotFoundError(error_message or "Record not found")
-        return direct_result
+        return cast("SchemaT | dict[str, Any]", direct_result)
     if context is None:
         raise ImproperConfigurationError(_MISSING_SESSION_MESSAGE)
     entered = await context.__aenter__()
     get_error: BaseException | None = None
     result: Any = None
     try:
-        result = await entered.select_one_or_none(statement, *parameters, schema_type=schema_type, **kwargs)
+        resolved_driver = await entered.resolve() if isinstance(entered, DeferredAsyncSession) else entered
+        result = await resolved_driver.select_one_or_none(statement, *parameters, schema_type=schema_type, **kwargs)
         if result is None:
             get_error = NotFoundError(error_message or "Record not found")
     except BaseException as caught:
@@ -464,26 +564,31 @@ async def _async_get_one(
 
 
 async def _async_exists(
-    context: AbstractAsyncContextManager[AsyncDriverAdapterBase] | None,
+    context: AbstractAsyncContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     kwargs: dict[str, Any],
     *,
-    driver: AsyncDriverAdapterBase | None = None,
+    driver: _AsyncSessionDriver | None = None,
 ) -> bool:
     """Execute the async service exists operation in the supplied session context."""
-    pending = statement.filters if isinstance(statement, SQL) else []
-    has_limit = find_filter(LimitOffsetFilter, (*pending, *parameters)) is not None
-    bound_params = parameters if has_limit else (*parameters, _EXISTS_LIMIT_FILTER)
+    limit_filter = _last_limit_offset_filter(statement, parameters)
+    if limit_filter is not None and limit_filter.limit <= 0:
+        return False
+    has_limit = limit_filter is not None
     if driver is not None:
-        return await driver.select_one_or_none(statement, *bound_params, **kwargs) is not None
+        resolved_driver = await driver.resolve() if isinstance(driver, DeferredAsyncSession) else driver
+        stmt, bound_params = _exists_statement_and_params(resolved_driver, statement, parameters, has_limit, kwargs)
+        return (await resolved_driver.execute(stmt, *bound_params, **kwargs)).get_first() is not None
     if context is None:
         raise ImproperConfigurationError(_MISSING_SESSION_MESSAGE)
     entered = await context.__aenter__()
     exists_error: BaseException | None = None
     found = False
     try:
-        found = await entered.select_one_or_none(statement, *bound_params, **kwargs) is not None
+        resolved_driver = await entered.resolve() if isinstance(entered, DeferredAsyncSession) else entered
+        stmt, bound_params = _exists_statement_and_params(resolved_driver, statement, parameters, has_limit, kwargs)
+        found = (await resolved_driver.execute(stmt, *bound_params, **kwargs)).get_first() is not None
     except BaseException as caught:
         exists_error = caught
     await exit_async_context(context, exists_error)
@@ -491,7 +596,7 @@ async def _async_exists(
 
 
 def _sync_paginate(
-    context: AbstractContextManager[SyncDriverAdapterBase] | None,
+    context: AbstractContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
@@ -499,7 +604,7 @@ def _sync_paginate(
     kwargs: dict[str, Any],
     mode: Literal["limit_offset", "cursor"] | None = None,
     *,
-    driver: SyncDriverAdapterBase | None = None,
+    driver: _SyncSessionDriver | None = None,
 ) -> "OffsetPagination[SchemaT] | OffsetPagination[dict[str, Any]] | CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]":
     """Execute the sync service paginate operation in the supplied session context."""
     cursor_parameters = _cursor_pagination_parameters(statement, parameters)
@@ -538,13 +643,13 @@ def _sync_paginate(
 
 
 def _sync_paginate_cursor(
-    context: AbstractContextManager[SyncDriverAdapterBase] | None,
+    context: AbstractContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
     kwargs: dict[str, Any],
     *,
-    driver: SyncDriverAdapterBase | None = None,
+    driver: _SyncSessionDriver | None = None,
 ) -> "CursorPagination[SchemaT] | CursorPagination[dict[str, Any]]":
     """Execute cursor pagination inside the supplied service session context."""
     cursor_filter = cast("CursorFilter", parameters[-1])
@@ -569,14 +674,14 @@ def _sync_paginate_cursor(
 
 
 def _sync_get_one(
-    context: AbstractContextManager[SyncDriverAdapterBase] | None,
+    context: AbstractContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     schema_type: "type[SchemaT] | None",
     error_message: str | None,
     kwargs: dict[str, Any],
     *,
-    driver: SyncDriverAdapterBase | None = None,
+    driver: _SyncSessionDriver | None = None,
 ) -> "SchemaT | dict[str, Any]":
     """Execute the sync service get_one operation in the supplied session context."""
     if driver is not None:
@@ -590,31 +695,89 @@ def _sync_get_one(
         result = entered.select_one_or_none(statement, *parameters, schema_type=schema_type, **kwargs)
         if result is None:
             raise NotFoundError(error_message or "Record not found")
-        return result
+        return cast("SchemaT | dict[str, Any]", result)
 
 
 def _sync_exists(
-    context: AbstractContextManager[SyncDriverAdapterBase] | None,
+    context: AbstractContextManager[Any] | None,
     statement: "Statement | QueryBuilder",
     parameters: "tuple[StatementParameters | StatementFilter, ...]",
     kwargs: dict[str, Any],
     *,
-    driver: SyncDriverAdapterBase | None = None,
+    driver: _SyncSessionDriver | None = None,
 ) -> bool:
     """Execute the sync service exists operation in the supplied session context."""
-    pending = statement.filters if isinstance(statement, SQL) else []
-    has_limit = find_filter(LimitOffsetFilter, (*pending, *parameters)) is not None
-    bound_params = parameters if has_limit else (*parameters, _EXISTS_LIMIT_FILTER)
+    limit_filter = _last_limit_offset_filter(statement, parameters)
+    if limit_filter is not None and limit_filter.limit <= 0:
+        return False
+    has_limit = limit_filter is not None
     if driver is not None:
-        return driver.select_one_or_none(statement, *bound_params, **kwargs) is not None
+        stmt, bound_params = _exists_statement_and_params(driver, statement, parameters, has_limit, kwargs)
+        return driver.execute(stmt, *bound_params, **kwargs).get_first() is not None
     if context is None:
         raise ImproperConfigurationError(_MISSING_SESSION_MESSAGE)
     with context as entered:
-        return entered.select_one_or_none(statement, *bound_params, **kwargs) is not None
+        stmt, bound_params = _exists_statement_and_params(entered, statement, parameters, has_limit, kwargs)
+        return entered.execute(stmt, *bound_params, **kwargs).get_first() is not None
+
+
+def _last_limit_offset_filter(
+    statement: "Statement | QueryBuilder", parameters: "tuple[StatementParameters | StatementFilter, ...]"
+) -> LimitOffsetFilter | None:
+    pending = statement.filters if isinstance(statement, SQL) else []
+    for candidate in reversed((*pending, *parameters)):
+        if isinstance(candidate, LimitOffsetFilter):
+            return candidate
+    return None
+
+
+def _has_row_bounds(expression: Any) -> bool:
+    if expression is None:
+        return False
+    return bool(
+        expression.args.get("limit") is not None
+        or expression.args.get("offset") is not None
+        or expression.args.get("fetch") is not None
+    )
+
+
+def _exists_statement_and_params(
+    driver: Any,
+    statement: "Statement | QueryBuilder",
+    parameters: "tuple[StatementParameters | StatementFilter, ...]",
+    has_limit: bool,
+    kwargs: dict[str, Any],
+) -> "tuple[Statement | QueryBuilder, tuple[StatementParameters | StatementFilter, ...]]":
+    if has_limit:
+        clamped = tuple(
+            LimitOffsetFilter(limit=1, offset=param.offset)
+            if isinstance(param, LimitOffsetFilter) and param.limit > 1
+            else param
+            for param in parameters
+        )
+        return statement, clamped
+    stmt_config = kwargs.get("statement_config")
+    prep_kwargs = (
+        {key: value for key, value in kwargs.items() if key != "statement_config"}
+        if "statement_config" in kwargs
+        else kwargs
+    )
+    prepared = driver.prepare_statement(statement, parameters, statement_config=stmt_config, kwargs=prep_kwargs)
+    if not prepared.statement_config.enable_parsing:
+        return prepared, ()
+    expression = prepared.expression
+    if expression is None:
+        try:
+            expression = prepared._filter_expression()
+        except Exception:
+            return prepared, ()
+    if _has_row_bounds(expression):
+        return prepared, ()
+    return prepared, (_EXISTS_LIMIT_FILTER,)
 
 
 def _build_cursor_page(
-    driver: AsyncDriverAdapterBase | SyncDriverAdapterBase,
+    driver: _TransactionDriver,
     cursor_filter: CursorFilter,
     items: list[dict[str, Any]],
     schema_type: "type[SchemaT] | None",
@@ -687,8 +850,15 @@ def _connection_in_transaction(driver: AsyncDriverAdapterBase | SyncDriverAdapte
         return False
 
 
+async def _connection_in_transaction_async(driver: AsyncDriverAdapterBase) -> bool:
+    try:
+        return bool(await driver._connection_in_transaction_async())
+    except NotImplementedError:
+        return False
+
+
 def _bind_transaction(
-    key: object, driver: AsyncDriverAdapterBase | SyncDriverAdapterBase
+    key: object, driver: _TransactionDriver
 ) -> tuple[_TransactionState, Token[dict[object, _TransactionState] | None]]:
     state = _TransactionState(driver)
     current = _TRANSACTIONS.get()

@@ -111,7 +111,7 @@ class SpanManager:
             merged.update(attributes)
         return self._start_span(name, merged)
 
-    def end_span(self, span: Any, error: Exception | None = None) -> None:
+    def end_span(self, span: Any, error: BaseException | None = None) -> None:
         """Close a span and record errors when provided."""
 
         if span is None:
@@ -126,7 +126,7 @@ class SpanManager:
             except Exception as exc:  # pragma: no cover
                 logger.debug("Failed to detach span context: %s", exc)
         try:
-            if error and self._status_cls and self._status_code_cls:
+            if error is not None and self._status_cls and self._status_code_cls:
                 sanitized_message = redact_sql_literals(str(error), dialect=db_system)
                 sanitized_error, err_type_name = self._sanitize_span_error(error, sanitized_message)
                 try:
@@ -135,9 +135,13 @@ class SpanManager:
                     span.record_exception(sanitized_error)
                 status = self._status_cls(self._status_code_cls.ERROR, sanitized_message)
                 span.set_status(status)
-            span.end()
         except Exception as exc:  # pragma: no cover
-            logger.debug("Failed to finish span: %s", exc)
+            logger.debug("Failed to record span error: %s", exc)
+        finally:
+            try:
+                span.end()
+            except Exception as exc:  # pragma: no cover
+                logger.debug("Failed to finish span: %s", exc)
 
     def _start_span(self, name: str, attributes: dict[str, Any]) -> Any:
         tracer = self._get_tracer()
@@ -239,7 +243,7 @@ class SpanManager:
             self._is_enabled = bool(self._enabled and tracer)
 
     @staticmethod
-    def _sanitize_span_error(error: Exception, message: str) -> tuple[Exception, str]:
+    def _sanitize_span_error(error: BaseException, message: str) -> tuple[Exception, str]:
         """Return a cause-free exception holding only redacted message text and its original type name."""
         err_type = type(error)
         type_name = (

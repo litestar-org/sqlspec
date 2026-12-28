@@ -200,3 +200,61 @@ async def test_exited_session_and_its_stream_refuse_work(mode: str, database: st
         await resolve(session.select_value("select 1"))
     with pytest.raises(ImproperConfigurationError, match="already closed"):
         await next_row(stream)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_routing_stream_closes_inner_and_clears_outer_buffer_on_session_close(
+    database: str, asynchronous: bool
+) -> None:
+    """Routing streams clear outer buffers on session close and mark inner streams closed on user close."""
+    from sqlspec.driver._routing import AsyncRoutingSession
+
+    if asynchronous:
+        async_config = AiosqliteConfig(connection_config={"database": database}, replicas=[{"database": database}])
+        try:
+            async with AsyncRoutingSession(async_config) as session:
+                stream = session.select_stream(_QUERY, chunk_size=10)
+                assert await anext(stream) == {"x": "A0"}
+                assert session.replica_session is not None
+                open_streams = list(session.replica_session._open_streams or [])
+                assert len(open_streams) == 2
+                inner_stream = open_streams[0]
+                session.replica_session._mark_closed()
+                assert inner_stream._session_closed is True
+                with pytest.raises(ImproperConfigurationError):
+                    await anext(stream)
+            async with AsyncRoutingSession(async_config) as session:
+                stream = session.select_stream(_QUERY, chunk_size=10)
+                assert await anext(stream) == {"x": "A0"}
+                assert session.replica_session is not None
+                inner_stream = (session.replica_session._open_streams or [])[0]
+                await stream.aclose()
+                assert inner_stream._closed is True
+                assert session._replica_streams == 0
+        finally:
+            await async_config.close_pool()
+        return
+
+    sync_config = SqliteConfig(connection_config={"database": database}, replicas=[{"database": database}])
+    try:
+        with SyncRoutingSession(sync_config) as sync_session:
+            sync_stream = sync_session.select_stream(_QUERY, chunk_size=10)
+            assert next(sync_stream) == {"x": "A0"}
+            assert sync_session.replica_session is not None
+            open_streams = list(sync_session.replica_session._open_streams or [])
+            assert len(open_streams) == 2
+            inner_stream = open_streams[0]
+            sync_session.replica_session._mark_closed()
+            assert inner_stream._session_closed is True
+            with pytest.raises(ImproperConfigurationError):
+                next(sync_stream)
+        with SyncRoutingSession(sync_config) as sync_session:
+            sync_stream = sync_session.select_stream(_QUERY, chunk_size=10)
+            assert next(sync_stream) == {"x": "A0"}
+            assert sync_session.replica_session is not None
+            inner_stream = (sync_session.replica_session._open_streams or [])[0]
+            sync_stream.close()
+            assert inner_stream._closed is True
+            assert sync_session._replica_streams == 0
+    finally:
+        sync_config.close_pool()

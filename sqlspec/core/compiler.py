@@ -23,7 +23,7 @@ import sqlspec.exceptions
 from sqlspec.core.parameters._alignment import validate_parameter_alignment
 from sqlspec.core.parameters._processor import ParameterProcessor, structural_fingerprint, value_fingerprint
 from sqlspec.core.parameters._types import ParameterProfile
-from sqlspec.core.sqlcommenter import _append_comment, _comment_attributes
+from sqlspec.core.sqlcommenter import _append_comment, _comment_attributes, _NoOpSQLCommenterTransformer
 from sqlspec.exceptions import with_cause
 from sqlspec.utils.logging import get_logger, log_with_context, suppress_erroneous_sqlglot_log_messages
 from sqlspec.utils.type_guards import get_value_attribute
@@ -636,6 +636,7 @@ class SQLProcessor:
         "_enable_parameter_type_wrapping",
         "_exec_style",
         "_has_dynamic_commenter",
+        "_has_static_commenter",
         "_input_style",
         "_last_mru",
         "_max_cache_size",
@@ -704,10 +705,13 @@ class SQLProcessor:
             config.enable_sqlcommenter
             and (config.sqlcommenter_enable_context or config.sqlcommenter_enable_traceparent)
         )
+        self._has_static_commenter: Final[bool] = bool(
+            config.enable_sqlcommenter and not self._has_dynamic_commenter and config.sqlcommenter_attributes
+        )
         statement_transformers = config.statement_transformers
         self._cacheable_transformers: Final[tuple[Any, ...]] = (
             statement_transformers[:-1]
-            if statement_transformers and self._has_dynamic_commenter
+            if statement_transformers and config.enable_sqlcommenter
             else statement_transformers
         )
 
@@ -753,79 +757,6 @@ class SQLProcessor:
             "validator_max_size": parameter_stats["validator_max_size"],
         }
 
-    def _resolve_compiled(
-        self, sql: str, parameters: Any, is_many: bool, expression: "exp.Expr | None", param_fingerprint: "Any | None"
-    ) -> "tuple[CompiledSQL, bool, Any]":
-        """Resolve a compiled statement via MRU/LRU cache or fresh compilation.
-
-        Promotes LRU entries in ``_cache`` only once the cache has reached
-        capacity so working sets that fit below ``_max_cache_size`` avoid
-        per-hit ``OrderedDict.move_to_end`` churn.
-
-        Args:
-            sql: SQL string for compilation.
-            parameters: Parameter values for substitution.
-            is_many: Whether this is for an execute_many operation.
-            expression: Pre-parsed SQLGlot expression to reuse.
-            param_fingerprint: Optional pre-computed parameter fingerprint.
-
-        Returns:
-            Tuple of ``(compiled_entry, is_cache_hit, resolved_param_fingerprint)``.
-        """
-        if (
-            not self._cache_enabled
-            or self._parameter_config.ast_transformer is not None
-            or (self._parameter_config.needs_static_script_compilation and parameters)
-        ):
-            result, _ = self._compile_statement(sql, parameters, is_many, expression, param_fingerprint=None)
-            return result, False, param_fingerprint
-
-        if param_fingerprint is None:
-            param_fingerprint = self._parameter_fingerprint(parameters, is_many)
-
-        cache_key: tuple[Any, ...] | None = (
-            None if expression is None else (sql, param_fingerprint, is_many, hash(expression))
-        )
-
-        if _IS_FREE_THREADED:
-            hit_result, cache_key = self._lookup_compiled_locked(sql, param_fingerprint, is_many, cache_key)
-            if hit_result is not None:
-                return hit_result, True, param_fingerprint
-        else:
-            last = self._last_mru
-            if cache_key is None:
-                if last is not None:
-                    last_key = last[0]
-                    if (
-                        len(last_key) == _BASE_CACHE_KEY_LEN
-                        and last_key[0] == sql
-                        and last_key[1] == param_fingerprint
-                        and last_key[2] == is_many
-                    ):
-                        self._cache_hits += 1
-                        return last[1], True, param_fingerprint
-                cache_key = (sql, param_fingerprint, is_many)
-            elif last is not None and last[0] == cache_key:
-                self._cache_hits += 1
-                return last[1], True, param_fingerprint
-            cached_result = self._cache.get(cache_key)
-            if cached_result is not None:
-                self._cache_hits += 1
-                if len(self._cache) >= self._max_cache_size:
-                    try:
-                        self._cache.move_to_end(cache_key)
-                    except KeyError:
-                        return cached_result, True, param_fingerprint
-                self._last_mru = (cache_key, cached_result)
-                return cached_result, True, param_fingerprint
-            self._cache_misses += 1
-
-        result, cached_expression = self._compile_statement(
-            sql, parameters, is_many, expression, param_fingerprint=param_fingerprint
-        )
-        self._store_compiled_cache(cache_key, result, cached_expression)
-        return result, False, param_fingerprint
-
     def compile(
         self,
         sql: str,
@@ -847,7 +778,11 @@ class SQLProcessor:
             CompiledSQL with execution information
         """
         entry, is_hit, _ = self._resolve_compiled(sql, parameters, is_many, expression, param_fingerprint)
-        result = self._materialize_cached_result(entry, parameters, is_many) if is_hit else entry
+        result = (
+            self._materialize_cached_result(entry, parameters, is_many)
+            if is_hit
+            else self._apply_output_transformer(entry)
+        )
         return self._apply_dynamic_sqlcommenter(result) if self._has_dynamic_commenter else result
 
     def compile_to_state(
@@ -882,15 +817,17 @@ class SQLProcessor:
         recorded_fingerprint = state_param_fingerprint if state_param_fingerprint is not None else resolved_fp
         if is_hit:
             return self._build_state_from_cached(entry, parameters, is_many, filter_hash, recorded_fingerprint)
-        final_sql = (
-            self._apply_dynamic_sqlcommenter_sql(entry.compiled_sql)
-            if self._has_dynamic_commenter
-            else entry.compiled_sql
-        )
+        final_sql = entry.compiled_sql
+        final_params = entry.execution_parameters
+        output_transformer = self._config.output_transformer
+        if output_transformer is not None:
+            final_sql, final_params = output_transformer(final_sql, final_params)
+        if self._has_dynamic_commenter:
+            final_sql = self._apply_dynamic_sqlcommenter_sql(final_sql)
         parsed_expression = entry.expression
         return ProcessedState(
             final_sql,
-            entry.execution_parameters,
+            final_params,
             parsed_expression,
             entry.operation_type,
             entry.input_named_parameters,
@@ -946,6 +883,81 @@ class SQLProcessor:
             self._parse_cache_hits = 0
             self._parse_cache_misses = 0
         self._parameter_processor.clear_cache()
+
+    def _resolve_compiled(
+        self, sql: str, parameters: Any, is_many: bool, expression: "exp.Expr | None", param_fingerprint: "Any | None"
+    ) -> "tuple[CompiledSQL, bool, Any]":
+        """Resolve a compiled statement via MRU/LRU cache or fresh compilation.
+
+        Promotes LRU entries in ``_cache`` only once the cache has reached
+        capacity so working sets that fit below ``_max_cache_size`` avoid
+        per-hit ``OrderedDict.move_to_end`` churn.
+
+        Args:
+            sql: SQL string for compilation.
+            parameters: Parameter values for substitution.
+            is_many: Whether this is for an execute_many operation.
+            expression: Pre-parsed SQLGlot expression to reuse.
+            param_fingerprint: Optional pre-computed parameter fingerprint.
+
+        Returns:
+            Tuple of ``(compiled_entry, is_cache_hit, resolved_param_fingerprint)``.
+        """
+        if (
+            not self._cache_enabled
+            or self._parameter_config.ast_transformer is not None
+            or (self._config._has_transformers and self._config._has_uncacheable_transformers)
+            or (self._parameter_config.needs_static_script_compilation and parameters)
+        ):
+            result, _, _ = self._compile_statement(sql, parameters, is_many, expression, param_fingerprint=None)
+            return result, False, param_fingerprint
+
+        if param_fingerprint is None:
+            param_fingerprint = self._parameter_fingerprint(parameters, is_many)
+
+        cache_key: tuple[Any, ...] | None = (
+            None if expression is None else (sql, param_fingerprint, is_many, hash(expression))
+        )
+
+        if _IS_FREE_THREADED:
+            hit_result, cache_key = self._lookup_compiled_locked(sql, param_fingerprint, is_many, cache_key)
+            if hit_result is not None:
+                return hit_result, True, param_fingerprint
+        else:
+            last = self._last_mru
+            if cache_key is None:
+                if last is not None:
+                    last_key = last[0]
+                    if (
+                        len(last_key) == _BASE_CACHE_KEY_LEN
+                        and last_key[0] == sql
+                        and last_key[1] == param_fingerprint
+                        and last_key[2] == is_many
+                    ):
+                        self._cache_hits += 1
+                        return last[1], True, param_fingerprint
+                cache_key = (sql, param_fingerprint, is_many)
+            elif last is not None and last[0] == cache_key:
+                self._cache_hits += 1
+                return last[1], True, param_fingerprint
+            cached_result = self._cache.get(cache_key)
+            if cached_result is not None:
+                self._cache_hits += 1
+                if len(self._cache) >= self._max_cache_size:
+                    try:
+                        self._cache.move_to_end(cache_key)
+                    except KeyError:
+                        return cached_result, True, param_fingerprint
+                self._last_mru = (cache_key, cached_result)
+                return cached_result, True, param_fingerprint
+            self._cache_misses += 1
+
+        result, cached_expression, cacheable = self._compile_statement(
+            sql, parameters, is_many, expression, param_fingerprint=param_fingerprint
+        )
+        if cacheable:
+            self._store_compiled_cache(cache_key, result, cached_expression)
+        return result, False, param_fingerprint
 
     def _lookup_compiled_locked(
         self, sql: str, param_fingerprint: Any, is_many: bool, cache_key: tuple[Any, ...] | None
@@ -1009,26 +1021,23 @@ class SQLProcessor:
         if self._max_cache_size <= 0:
             return
 
+        cached_expr: exp.Expr | None = None
         if result.expression is not None:
             cached_expr = cached_expression if cached_expression is not None else result.expression.copy()
-            if cached_expr is result.expression:
-                cached_entry = result
-            else:
-                cached_entry = CompiledSQL(
-                    compiled_sql=result.compiled_sql,
-                    execution_parameters=result.execution_parameters,
-                    operation_type=result.operation_type,
-                    expression=cached_expr,
-                    parameter_style=result.parameter_style,
-                    supports_many=result.supports_many,
-                    parameter_casts=result.parameter_casts,
-                    parameter_profile=result.parameter_profile,
-                    operation_profile=result.operation_profile,
-                    input_named_parameters=result.input_named_parameters,
-                    applied_wrap_types=result.applied_wrap_types,
-                )
-        else:
-            cached_entry = result
+        stored_params = result.execution_parameters if self._parameter_config.needs_static_script_compilation else None
+        cached_entry = CompiledSQL(
+            compiled_sql=result.compiled_sql,
+            execution_parameters=stored_params,
+            operation_type=result.operation_type,
+            expression=cached_expr,
+            parameter_style=result.parameter_style,
+            supports_many=result.supports_many,
+            parameter_casts=result.parameter_casts,
+            parameter_profile=result.parameter_profile,
+            operation_profile=result.operation_profile,
+            input_named_parameters=result.input_named_parameters,
+            applied_wrap_types=result.applied_wrap_types,
+        )
         with self._cache_lock:
             if cache_key not in self._cache and len(self._cache) >= self._max_cache_size:
                 self._cache.popitem(last=False)
@@ -1052,9 +1061,10 @@ class SQLProcessor:
                 apply_wrap_types=cached_result.applied_wrap_types,
             )
             final_sql = cached_result.compiled_sql
-            output_transformer = self._config.output_transformer
-            if output_transformer:
-                final_sql, processed_params = output_transformer(final_sql, processed_params)
+
+        output_transformer = self._config.output_transformer
+        if output_transformer:
+            final_sql, processed_params = output_transformer(final_sql, processed_params)
 
         if self._has_dynamic_commenter:
             final_sql = self._apply_dynamic_sqlcommenter_sql(final_sql)
@@ -1075,6 +1085,26 @@ class SQLProcessor:
             cached_result.operation_profile,
             is_many,
             parsed_expression is not None,
+        )
+
+    def _apply_output_transformer(self, result: CompiledSQL) -> CompiledSQL:
+        """Apply configured output_transformer once to a freshly compiled result."""
+        output_transformer = self._config.output_transformer
+        if output_transformer is None:
+            return result
+        final_sql, final_params = output_transformer(result.compiled_sql, result.execution_parameters)
+        return CompiledSQL(
+            compiled_sql=final_sql,
+            execution_parameters=final_params,
+            operation_type=result.operation_type,
+            expression=result.expression,
+            parameter_style=result.parameter_style,
+            supports_many=result.supports_many,
+            parameter_casts=result.parameter_casts,
+            parameter_profile=result.parameter_profile,
+            operation_profile=result.operation_profile,
+            input_named_parameters=result.input_named_parameters,
+            applied_wrap_types=result.applied_wrap_types,
         )
 
     def _apply_dynamic_sqlcommenter_sql(self, compiled_sql: str) -> str:
@@ -1112,7 +1142,7 @@ class SQLProcessor:
     def _materialize_cached_result(self, cached_result: CompiledSQL, parameters: Any, is_many: bool) -> CompiledSQL:
         """Return cached compilation metadata with parameters for the current call."""
         if self._parameter_config.needs_static_script_compilation:
-            return cached_result
+            return self._apply_output_transformer(cached_result)
 
         processed_params = self._parameter_processor.transform_cached_parameters(
             parameters,
@@ -1289,7 +1319,7 @@ class SQLProcessor:
         parse_cache_key: "Any | None",
         expression_override: "exp.Expr | None",
         is_many: bool = False,
-    ) -> "tuple[exp.Expr | None, Any, bool, OperationType, OperationProfile]":
+    ) -> "tuple[exp.Expr | None, Any, bool, bool, OperationType, OperationProfile]":
         """Apply AST transformers and update metadata.
 
         Args:
@@ -1309,7 +1339,7 @@ class SQLProcessor:
         statement_transformers = self._cacheable_transformers
         ast_transformer = self._parameter_config.ast_transformer
         if expression is None or (not statement_transformers and not ast_transformer):
-            return expression, parameters, False, operation_type, operation_profile
+            return expression, parameters, False, False, operation_type, operation_profile
 
         should_copy = False
         if parse_cache_key is not None:
@@ -1320,12 +1350,17 @@ class SQLProcessor:
             expression = expression.copy()
 
         ast_was_transformed = False
+        params_were_transformed = False
         if statement_transformers:
             for transformer in statement_transformers:
                 current_expression = expression
                 current_parameters = parameters
+                snapshot = current_parameters.copy() if isinstance(current_parameters, (list, dict)) else None
                 expression, parameters = transformer(expression, parameters)
-                if expression is not current_expression or parameters is not current_parameters:
+                if parameters is not current_parameters or (snapshot is not None and parameters != snapshot):
+                    params_were_transformed = True
+                    ast_was_transformed = True
+                elif expression is not current_expression or type(transformer) is not _NoOpSQLCommenterTransformer:
                     ast_was_transformed = True
         if ast_transformer:
             current_expression = expression
@@ -1335,11 +1370,18 @@ class SQLProcessor:
                 ast_was_transformed = True
         if ast_was_transformed:
             if expression is None:
-                return expression, parameters, ast_was_transformed, operation_type, operation_profile
+                return (
+                    expression,
+                    parameters,
+                    ast_was_transformed,
+                    params_were_transformed,
+                    operation_type,
+                    operation_profile,
+                )
             operation_type = SQLProcessor._operation_type(expression)
             operation_profile = SQLProcessor._operation_profile(expression, operation_type, dialect=self._dialect_str)
 
-        return expression, parameters, ast_was_transformed, operation_type, operation_profile
+        return (expression, parameters, ast_was_transformed, params_were_transformed, operation_type, operation_profile)
 
     def _finalize_compilation(
         self,
@@ -1352,6 +1394,7 @@ class SQLProcessor:
         dialect_str: "str | None",
         ast_was_transformed: bool,
         original_input_named_parameters: "tuple[str, ...]" = (),
+        params_were_transformed: bool = False,
     ) -> "tuple[str, Any, ParameterProfile, tuple[str, ...], bool]":
         """Finalize SQL and parameter conversion for execution.
 
@@ -1366,6 +1409,7 @@ class SQLProcessor:
             ast_was_transformed: Whether AST transformations ran.
             original_input_named_parameters: Input named parameter order captured before
                 AST transformation, used to map named parameters on cache hits.
+            params_were_transformed: Whether an AST transformer modified execution parameters.
 
         Returns:
             Final SQL, execution parameters, parameter profile, input named parameters,
@@ -1386,12 +1430,23 @@ class SQLProcessor:
             final_sql = transformed_result.sql
             final_params = transformed_result.parameters
             parameter_profile = transformed_result.parameter_profile
-            output_transformer = self._config.output_transformer
-            if output_transformer:
-                final_sql, final_params = output_transformer(final_sql, final_params)
             final_input_named = transformed_result.input_named_parameters
-            if original_input_named_parameters and len(original_input_named_parameters) == len(final_input_named):
-                final_input_named = original_input_named_parameters
+            if original_input_named_parameters:
+                if len(original_input_named_parameters) == len(final_input_named):
+                    final_input_named = original_input_named_parameters
+                elif not final_input_named and not params_were_transformed:
+                    param_count = (
+                        len(final_params[0])
+                        if is_many
+                        and isinstance(final_params, list)
+                        and final_params
+                        and isinstance(final_params[0], (list, tuple))
+                        else len(final_params)
+                        if isinstance(final_params, (list, tuple))
+                        else -1
+                    )
+                    if param_count == len(original_input_named_parameters):
+                        final_input_named = original_input_named_parameters
             return (
                 final_sql,
                 final_params,
@@ -1400,10 +1455,6 @@ class SQLProcessor:
                 transformed_result.applied_wrap_types,
             )
 
-        output_transformer = self._config.output_transformer
-        if output_transformer:
-            transformed: tuple[str, Any] = output_transformer(processed_sql, parameters)
-            return transformed[0], transformed[1], parameter_profile, (), False
         return processed_sql, parameters, parameter_profile, (), False
 
     def _should_validate_parameters(self, final_params: Any, raw_parameters: Any, is_many: bool) -> bool:
@@ -1446,7 +1497,7 @@ class SQLProcessor:
         expression_override: "exp.Expr | None" = None,
         *,
         param_fingerprint: Any | None,
-    ) -> "tuple[CompiledSQL, exp.Expr | None]":
+    ) -> "tuple[CompiledSQL, exp.Expr | None, bool]":
         """Compile SQL without the compiled-result cache.
 
         Scripts compiled with embedded parameter values also bypass the parse
@@ -1498,6 +1549,7 @@ class SQLProcessor:
 
             final_parameters = process_result.parameters
             ast_was_transformed = False
+            params_were_transformed = False
             expression = None
             operation_type: OperationType = "COMMAND"
             parameter_casts: dict[int, str] = _EMPTY_PARAMETER_CASTS
@@ -1517,17 +1569,22 @@ class SQLProcessor:
                         collect_casts=collect_casts,
                     )
                 )
-                (expression, final_parameters, ast_was_transformed, operation_type, operation_profile) = (
-                    self._apply_ast_transformers(
-                        expression,
-                        final_parameters,
-                        process_result.parameter_profile,
-                        operation_type,
-                        operation_profile,
-                        parse_cache_key,
-                        expression_override,
-                        is_many=is_many,
-                    )
+                (
+                    expression,
+                    final_parameters,
+                    ast_was_transformed,
+                    params_were_transformed,
+                    operation_type,
+                    operation_profile,
+                ) = self._apply_ast_transformers(
+                    expression,
+                    final_parameters,
+                    process_result.parameter_profile,
+                    operation_type,
+                    operation_profile,
+                    parse_cache_key,
+                    expression_override,
+                    is_many=is_many,
                 )
                 if expression is not None:
                     if resolved_casts is not None and not ast_was_transformed:
@@ -1547,11 +1604,15 @@ class SQLProcessor:
                 self._dialect_str,
                 ast_was_transformed,
                 original_input_named_parameters=process_result.input_named_parameters,
+                params_were_transformed=params_were_transformed,
             )
 
             if not ast_was_transformed:
                 input_named_params = process_result.input_named_parameters
                 applied_wrap = process_result.applied_wrap_types
+
+            if self._has_static_commenter and self._config.sqlcommenter_attributes:
+                final_sql = _append_comment(final_sql, self._config.sqlcommenter_attributes)
 
             if self._should_validate_parameters(final_params, parameters, is_many):
                 self._validate_parameters(parameter_profile, final_params, is_many)
@@ -1586,12 +1647,12 @@ class SQLProcessor:
                 parameter_profile=parameter_profile,
                 operation_profile=fallback_profile,
             )
-            return fallback, None
+            return fallback, None, True
         except Exception as exc:
             log_with_context(logger, logging.ERROR, "sql.compile", error_type=type(exc).__name__, status="error")
             raise
         else:
-            return compiled, cached_expression
+            return compiled, cached_expression, not params_were_transformed
 
     def _parameter_fingerprint(self, parameters: Any, is_many: bool) -> Any:
         if self._parameter_config.needs_static_script_compilation:

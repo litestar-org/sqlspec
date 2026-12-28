@@ -6,6 +6,7 @@ and ``AsyncExceptionHandler`` stores mapped exceptions on ``pending_exception``
 rather than raising inside ``__aexit__`` across C-extension ABI boundaries.
 """
 
+import contextlib
 import logging
 import sys
 from abc import abstractmethod
@@ -30,6 +31,7 @@ from sqlspec.driver._common import (
     DataDictionaryMixin,
     ExecutionResult,
     StackExecutionObserver,
+    _build_many_sql_from_base,
     _build_sql_from_statement_seed,
     _check_declared_parameters,
     _has_active_observability,
@@ -207,21 +209,6 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
     dialect: "DialectType | None" = None
     native_arrow_export: ClassVar[bool] = False
     export_integers_may_widen: ClassVar[bool] = False
-
-    @classmethod
-    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
-        """Resolve class-invariant override flags once per concrete async driver class.
-
-        Returns:
-            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
-        """
-        return (
-            getattr(cls, "execute", None) is AsyncDriverAdapterBase.execute,
-            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
-            getattr(cls, "_execute_cache_hit", None) is AsyncDriverAdapterBase._execute_cache_hit
-            and getattr(cls, "_execute_cache_hit_with_cursor", None)
-            is AsyncDriverAdapterBase._execute_cache_hit_with_cursor,
-        )
 
     @property
     def is_async(self) -> bool:
@@ -561,22 +548,22 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         ):
             fast_params = _resolve_fast_params(parameters, kwargs)
             if fast_params is not None:
-                cached: CachedQuery | None = None
-                if self._auto_begin_on_write:
-                    cached = await self._ensure_transaction_for_cached_sql(statement, fast_params)
-                    outcome = run_cached_execution(self, statement, fast_params, cached) if cached is not None else None
-                else:
-                    outcome = run_cached_execution(self, statement, fast_params)
-                if outcome is not None:
-                    if isinstance(outcome, SQLResult):
-                        return outcome
-                    fast_result = await outcome
-                    if fast_result is not None:
+                cached = (
+                    await self._ensure_transaction_for_cached_sql(statement, fast_params)
+                    if self._auto_begin_on_write
+                    else self._stmt_cache.get(statement)
+                )
+                if cached is not None:
+                    outcome = run_cached_execution(self, statement, fast_params, cached)
+                    if outcome is not None:
+                        fast_result = outcome if isinstance(outcome, SQLResult) else await outcome
+                        if fast_result is None:
+                            fast_result = await self._execute_cache_hit(statement, fast_params, cached)
+                        if type(fast_result) is DMLResult and fast_result._lazy_sql is None:
+                            fast_result._bind_source(
+                                statement, self.statement_config, cached.processed_state, fast_params
+                            )
                         return fast_result
-                    if cached is None:
-                        cached = self._stmt_cache.get(statement)
-                    if cached is not None:
-                        return await self._execute_cache_hit(statement, fast_params, cached)
         sql_statement = self.prepare_statement(
             statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
         )
@@ -602,7 +589,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             and not filters
             and not kwargs
         ):
-            if self._auto_begin_on_write and not self._connection_in_transaction():
+            if self._auto_begin_on_write and not await self._is_in_transaction_async():
                 await self.begin()
             outcome = run_cached_execute_many(self, statement, parameters)
             if outcome is not None:
@@ -615,7 +602,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         config = statement_config or self.statement_config
         if isinstance(statement, str) and not filters and not kwargs:
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
-        elif isinstance(statement, SQL):
+        elif isinstance(statement, SQL) and not statement._filters and not filters:
             sql_statement = _build_sql_from_statement_seed(
                 statement,
                 (parameters,),
@@ -628,14 +615,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
-            sql_statement = _build_sql_from_statement_seed(
-                base_statement,
-                (parameters,),
-                config,
-                is_many=True,
-                declared_parameters=base_statement.declared_parameters,
-                kwargs=kwargs,
-            )
+            sql_statement = _build_many_sql_from_base(base_statement, parameters, config, kwargs=kwargs)
             if sql_statement._declared_parameters:
                 _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
@@ -1302,7 +1282,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
         )
 
-        if count_with_window:
+        if count_with_window and self._window_total_is_exact(sql_statement):
             modified_sql = self._with_total_count(sql_statement)
             result = await self.execute(modified_sql)
             rows = result.all()
@@ -1591,12 +1571,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
         with StackExecutionObserver(self, stack, continue_on_error, native_pipeline=False) as observer:
             started_transaction = False
-            try:
-                caller_in_transaction = self._connection_in_transaction()
-            except NotImplementedError:
-                caller_in_transaction = False
+            caller_in_transaction = await self._is_in_transaction_async()
 
-            stack_failure: Exception | None = None
+            stack_failure: BaseException | None = None
             try:
                 if single_transaction and not caller_in_transaction:
                     await self.begin()
@@ -1636,7 +1613,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
                 if stack_failure is None and started_transaction:
                     await self._commit_stack_success()
-            except Exception as exc:
+            except BaseException as exc:
                 stack_failure = exc
             if stack_failure is not None:
                 if started_transaction:
@@ -1877,6 +1854,21 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             SQL string in target dialect.
         """
         return _convert_to_dialect(statement, self.dialect, to_dialect, pretty)
+
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags once per concrete async driver class.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        return (
+            getattr(cls, "execute", None) is AsyncDriverAdapterBase.execute,
+            getattr(cls, "prepare_driver_parameters", None) is CommonDriverAttributesMixin.prepare_driver_parameters,
+            getattr(cls, "_execute_cache_hit", None) is AsyncDriverAdapterBase._execute_cache_hit
+            and getattr(cls, "_execute_cache_hit_with_cursor", None)
+            is AsyncDriverAdapterBase._execute_cache_hit_with_cursor,
+        )
 
     @staticmethod
     def _check_pending_exception(exc_handler: AsyncExceptionHandler) -> None:
@@ -2203,36 +2195,37 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         span = runtime.start_query_span(observed_sql, operation, driver_name, sql_hash=sql_hash, db_system=db_system)
         started = perf_counter()
         self._pending_statement_profile = None
-        run_error: Exception | None = None
+        run_error: BaseException | None = None
         result: SQLResult | None = None
         try:
             result = await runner(**runner_kwargs)
-        except Exception as exc:
+        except BaseException as exc:
             run_error = exc
         if run_error is not None:
             self._pending_statement_profile = None
             runtime.span_manager.end_span(span, error=run_error)
-            if query_context is not None and lifecycle.has_error:
-                await runtime.emit_error_async(run_error, **query_context)
-            else:
-                await runtime.emit_error_async(run_error)
-            runtime.emit_statement_event(
-                sql=observed_sql,
-                parameters=execution_parameters,
-                driver=driver_name,
-                operation=operation,
-                execution_mode=self.statement_config.execution_mode,
-                is_many=is_many,
-                is_script=is_script,
-                rows_affected=None,
-                duration_s=perf_counter() - started,
-                storage_backend=None,
-                started_at=started,
-                precomputed_sql_hash=sql_hash,
-                is_error=True,
-                profile=None,
-                db_system=db_system,
-            )
+            if isinstance(run_error, Exception):
+                if query_context is not None and lifecycle.has_error:
+                    await runtime.emit_error_async(run_error, **query_context)
+                else:
+                    await runtime.emit_error_async(run_error)
+                runtime.emit_statement_event(
+                    sql=observed_sql,
+                    parameters=execution_parameters,
+                    driver=driver_name,
+                    operation=operation,
+                    execution_mode=self.statement_config.execution_mode,
+                    is_many=is_many,
+                    is_script=is_script,
+                    rows_affected=None,
+                    duration_s=perf_counter() - started,
+                    storage_backend=None,
+                    started_at=started,
+                    precomputed_sql_hash=sql_hash,
+                    is_error=True,
+                    profile=None,
+                    db_system=db_system,
+                )
             raise run_error
         if result is None:
             msg = "Observed statement execution completed without producing a result"
@@ -2309,7 +2302,11 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         ):
             return None
         raw_executor = self._raw_select_executor
-        if raw_executor is None and (self._cache_hit_executor is not None or not self._uses_default_cache_hit):
+        if raw_executor is None and (
+            self._cache_hit_executor is not None
+            or not self._uses_default_cache_hit
+            or not self._uses_default_prepare_params
+        ):
             return None
         fast_params = _resolve_fast_params(parameters, kwargs)
         if fast_params is None:
@@ -2572,6 +2569,17 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         """
         return False
 
+    async def _is_in_transaction_async(self) -> bool:
+        """Return whether the connection is inside a transaction, awaiting async probes when needed."""
+        if self._transaction_depth > 0:
+            return True
+        try:
+            if self._connection_in_transaction():
+                return True
+        except NotImplementedError:
+            pass
+        return await self._connection_in_transaction_async()
+
     async def _ensure_transaction_for_cached_sql(
         self,
         statement: str,
@@ -2579,9 +2587,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         *,
         cached: "CachedQuery | None" = None,
     ) -> "CachedQuery | None":
-        """Open a transaction before a cached positional statement when lazy write begin is armed."""
+        """Open a transaction before a cached statement when lazy write begin is armed."""
         entry = self._stmt_cache.get(statement) if cached is None else cached
-        if entry is None or entry.param_count != len(params) or entry.input_named_parameters:
+        if entry is None or entry.param_count != len(params):
             return entry
         if self.statement_config.parameter_config.ast_transformer is not None:
             return entry
@@ -2590,13 +2598,13 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
 
     async def _ensure_transaction_for_operation(self, operation_type: "OperationType", modifies_rows: bool) -> None:
         """Open a transaction before a mutating statement when lazy write begin is armed."""
-        if operation_requires_transaction(operation_type, modifies_rows) and not self._connection_in_transaction():
+        if operation_requires_transaction(operation_type, modifies_rows) and not await self._is_in_transaction_async():
             await self.begin()
 
     async def _ensure_transaction_for_statement(self, statement: "SQL") -> None:
         """Open a transaction before a mutating prepared statement when lazy write begin is armed."""
         if statement.is_script or statement.is_many:
-            if not self._connection_in_transaction():
+            if not await self._is_in_transaction_async():
                 await self.begin()
             return
         profile = statement.get_processed_state().operation_profile
@@ -2609,8 +2617,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         cursor_manager = self.with_cursor(connection)
         cursor_entered = False
         exit_suppressed = False
-        error: Exception | None = None
-        interruption: BaseException | None = None
+        error: BaseException | None = None
         execution_result: ExecutionResult | None = None
         result: SQLResult | None = None
         try:
@@ -2630,17 +2637,13 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 execution_result = await self.dispatch_execute(cursor, statement)
             if special_result is None and execution_result is not None:
                 result = self.build_statement_result(statement, execution_result)
-        except Exception as exc:
-            error = exc
         except BaseException as exc:
-            interruption = exc
+            error = exc
         if cursor_entered:
             if error is None:
                 await cursor_manager.__aexit__(None, None, None)
             else:
                 exit_suppressed = bool(await cursor_manager.__aexit__(type(error), error, error.__traceback__))
-        if interruption is not None:
-            raise interruption
         if error is not None and not exit_suppressed:
             raise error
         if result is None:
@@ -2661,7 +2664,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             try:
                 wire_sql = self._format_wire_sql(cached.compiled_sql)
                 returns_rows = cached.operation_profile.returns_rows
-                if cursor is not self.connection:
+                if cursor is not self.connection and self._uses_default_prepare_params:
                     execute = getattr(cursor, "execute", None)
                     if execute is not None:
                         if returns_rows:
@@ -2699,7 +2702,12 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                             result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
                 if result is None:
                     direct_statement = self._build_cached_statement(
-                        sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
+                        sql,
+                        params,
+                        cached,
+                        params,
+                        params_are_simple=self._uses_default_prepare_params,
+                        compiled_sql=wire_sql,
                     )
                     execution_result = await self.dispatch_execute(cursor, direct_statement)
                     if returns_rows:
@@ -2848,10 +2856,12 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         except asyncio.CancelledError as caught_cancel:
             cleanup_cancel = caught_cancel
         if pending_exc is not None:
-            if span_started and isinstance(pending_exc, Exception):
+            if span_started:
                 runtime.end_storage_span(span, error=pending_exc)
             raise pending_exc
         if cleanup_cancel is not None:
+            if span_started:
+                runtime.end_storage_span(span, error=cleanup_cancel)
             raise cleanup_cancel
         if telemetry is None:
             msg = "Unreachable"
@@ -2890,25 +2900,42 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             statement, *parameters, statement_config=statement_config, chunk_size=batch_size, **kwargs
         )
         read_ahead: list[str] = []
-        batches = await arrow_batches_from_async_rows(
-            stream,
-            batch_size=batch_size,
-            arrow_schema=arrow_schema,
-            integer_may_widen=self.export_integers_may_widen,
-            on_read_ahead=read_ahead.extend,
-        )
-        if batches is None:
-            await stream.aclose()
-            return await self.select_to_arrow(
-                statement, *parameters, statement_config=statement_config, **fallback_kwargs
+        stream_owned = True
+        pending_err: BaseException | None = None
+        result: ArrowResult | None = None
+        try:
+            batches = await arrow_batches_from_async_rows(
+                stream,
+                batch_size=batch_size,
+                arrow_schema=arrow_schema,
+                integer_may_widen=self.export_integers_may_widen,
+                on_read_ahead=read_ahead.extend,
             )
-        metadata: dict[str, Any] = {"streamed": True, "row_stream_batches": True, "stream_aclose": stream.aclose}
-        if read_ahead:
-            metadata["read_ahead_columns"] = tuple(read_ahead)
-        prepared = self.prepare_statement(
-            statement, parameters, statement_config=statement_config or self.statement_config, kwargs={}
-        )
-        return create_arrow_result(statement=prepared, data=batches, rows_affected=0, metadata=metadata)
+            if batches is None:
+                await stream.aclose()
+                stream_owned = False
+                return await self.select_to_arrow(
+                    statement, *parameters, statement_config=statement_config, **fallback_kwargs
+                )
+            metadata: dict[str, Any] = {"streamed": True, "row_stream_batches": True, "stream_aclose": stream.aclose}
+            if read_ahead:
+                metadata["read_ahead_columns"] = tuple(read_ahead)
+            prepared = self.prepare_statement(
+                statement, parameters, statement_config=statement_config or self.statement_config, kwargs=kwargs
+            )
+            result = create_arrow_result(statement=prepared, data=batches, rows_affected=0, metadata=metadata)
+            stream_owned = False
+        except BaseException as exc:
+            pending_err = exc
+        if stream_owned:
+            with contextlib.suppress(Exception):
+                await stream.aclose()
+        if pending_err is not None:
+            raise pending_err
+        if result is None:
+            msg = "Unreachable"
+            raise RuntimeError(msg)
+        return result
 
     async def _read_storage_arrow(
         self,
@@ -2938,21 +2965,12 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             table, telemetry = await pipeline.read_arrow_async(
                 source, file_format=file_format, storage_options=storage_options
             )
-        except Exception as exc:
+        except BaseException as exc:
             runtime.end_storage_span(span, error=exc)
             raise
         telemetry = runtime.annotate_storage_telemetry(telemetry)
         runtime.end_storage_span(span, telemetry=telemetry)
         return table, telemetry
-
-
-async def _exit_async_context(context: Any, error: "BaseException | None") -> None:
-    """Exit an async context manager entered via ``__aenter__`` without importing ``sync_tools``."""
-    if error is None:
-        await context.__aexit__(None, None, None)
-        return
-    if not await context.__aexit__(type(error), error, error.__traceback__):
-        raise error
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -3711,10 +3729,7 @@ class _AsyncDriverTransaction(Generic[_AsyncDriverT]):
                 raise error from exc
             self._savepoint = name
         else:
-            try:
-                in_transaction = driver._connection_in_transaction()
-            except NotImplementedError:
-                in_transaction = False
+            in_transaction = await driver._is_in_transaction_async()
             if not in_transaction:
                 await driver.begin()
         driver._transaction_depth = depth + 1
@@ -3754,3 +3769,12 @@ class _AsyncDriverTransaction(Generic[_AsyncDriverT]):
         finally:
             if entered and driver._transaction_depth > 0:
                 driver._transaction_depth -= 1
+
+
+async def _exit_async_context(context: Any, error: "BaseException | None") -> None:
+    """Exit an async context manager entered via ``__aenter__`` without importing ``sync_tools``."""
+    if error is None:
+        await context.__aexit__(None, None, None)
+        return
+    if not await context.__aexit__(type(error), error, error.__traceback__):
+        raise error

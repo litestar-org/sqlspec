@@ -512,3 +512,41 @@ async def test_iter_pgcopy_binary_chunks_sync_and_async_sources_metrics_and_chun
         (b"c", 3),
         (b"d", 4),
     ]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+@pytest.mark.parametrize("kind", ["fixed_f32", "fixed_f16", "list_f32", "large_list_f16"])
+def test_encode_arrow_batch_pg_binary_rejects_inner_null_vector_elements(kind: str) -> None:
+    """PGCOPY encoding rejects inner NULL vector elements with ValueError instead of writing IEEE NaN."""
+    import numpy as np
+    import pyarrow as pa
+
+    from sqlspec.driver._wire_arrow import encode_arrow_batch_pg_binary
+
+    if kind == "fixed_f32":
+        arr: Any = pa.FixedSizeListArray.from_arrays(pa.array([1.0, None, 3.0, 4.0], type=pa.float32()), 2)
+    elif kind == "fixed_f16":
+        arr = pa.FixedSizeListArray.from_arrays(
+            pa.array([np.float16(1.0), None, np.float16(3.0), np.float16(4.0)], type=pa.float16()), 2
+        )
+    elif kind == "list_f32":
+        arr = pa.array([[1.0, None], [3.0]], type=pa.list_(pa.float32()))
+    else:
+        arr = pa.array([[np.float16(1.0), None], [np.float16(3.0)]], type=pa.large_list(pa.float16()))
+
+    batch = pa.RecordBatch.from_arrays([arr], names=["v"])
+    with pytest.raises(ValueError, match="NULL element"):
+        encode_arrow_batch_pg_binary(batch)
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow required")
+def test_encode_arrow_batch_pg_binary_ignores_inner_null_outside_list_slice() -> None:
+    """Sliced variable-length vector lists ignore inner NULL elements outside the active slice."""
+    import pyarrow as pa
+
+    from sqlspec.driver._wire_arrow import encode_arrow_batch_pg_binary
+
+    batch = pa.RecordBatch.from_arrays([pa.array([[1.0, None], [2.0, 3.0]], type=pa.list_(pa.float32()))], names=["v"])
+    rows = _decode_pgcopy_rows(encode_arrow_batch_pg_binary(batch.slice(1, 1)))
+    assert len(rows) == 1
+    assert struct.unpack(">HHff", rows[0][0] or b"") == (2, 0, 2.0, 3.0)

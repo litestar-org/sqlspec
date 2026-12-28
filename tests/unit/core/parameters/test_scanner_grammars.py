@@ -139,6 +139,10 @@ _SCANNER_EDGE_CASES = [
     ("snowflake", "SELECT ?? :bind, @stage/path/file, @%tbl, @~, 'http://example.com' // :comment\n, :ok"),
     ("snowflake", "SELECT $$ :skip $$, $1, $session_var, @@global_var, :real_bind"),
     ("postgres", "SELECT data ? 'key', data ? :k, id = ?"),
+    ("bigquery", "SELECT '''don't @fake''', \"\"\"don\"t @fake\"\"\", '''a \\''' @fake''' WHERE id = @real"),
+    ("spanner", "SELECT '''don't @fake''', \"\"\"don\"t @fake\"\"\", '''a \\''' @fake''' WHERE id = @real"),
+    ("sqlite", "SELECT `col?1`, `col:2`, `col``?3` FROM t WHERE id = ?"),
+    ("databricks", "SELECT `col?1`, `col:2`, `col``?3` FROM t WHERE id = ?"),
 ]
 
 
@@ -245,6 +249,39 @@ def test_unescape_qmark_operator_both_scanner_modes(
     try:
         rendered, _ = unescape_qmark_operator(sql, dialect=dialect)
         assert rendered == expected_sql
+    finally:
+        _validator._USE_NATIVE_SCAN = original
+
+
+@pytest.mark.parametrize("use_native", [True, False])
+@pytest.mark.parametrize(
+    ("dialect", "sql", "expected"),
+    [
+        ("bigquery", "SELECT '''don't @fake''' WHERE id = @real", ["real"]),
+        ("spanner", 'SELECT """don"t @fake""" WHERE id = @real', ["real"]),
+        ("bigquery", "SELECT '''a \\''' @fake''' WHERE id = @real", ["real"]),
+        ("spanner", 'SELECT """a \\""" @fake""" WHERE id = @real', ["real"]),
+        ("sqlite", "SELECT `col?1`, `col:2`, `col``?3` FROM t WHERE id = ?", [None]),
+        ("databricks", "SELECT `col?1`, `col:2`, `col``?3` FROM t WHERE id = ?", [None]),
+    ],
+    ids=[
+        "bigquery-triple-single",
+        "spanner-triple-double",
+        "bigquery-escaped-triple-single",
+        "spanner-escaped-triple-double",
+        "sqlite-backtick",
+        "databricks-backtick",
+    ],
+)
+def test_googlesql_triple_quotes_and_backtick_identifiers(
+    use_native: bool, dialect: str, sql: str, expected: list[str | None]
+) -> None:
+    """GoogleSQL triple-quoted strings and SQLite/Databricks backtick identifiers hide fake placeholders."""
+    original = _validator._USE_NATIVE_SCAN
+    _validator._USE_NATIVE_SCAN = use_native
+    try:
+        infos = ParameterValidator(cache_max_size=0).extract_parameters(sql, dialect=dialect)
+        assert [info.name for info in infos] == expected
     finally:
         _validator._USE_NATIVE_SCAN = original
 

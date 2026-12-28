@@ -190,52 +190,6 @@ def resolve_extension_migration_mode(
     return _resolve_mode(explicit_mode, settings, extension_name=extension_name)
 
 
-def _resolve_session_context_driver_param(context_cls: "type[Any]") -> "str | None":
-    """Return the keyword parameter name accepting ``driver_type``, or ``None`` if unsupported.
-
-    Checks the class-level ``_accepts_driver_class`` marker first so compiled
-    ``SyncDriverSessionContext`` and ``AsyncDriverSessionContext`` subclasses
-    avoid ``inspect.signature`` on C extension slot wrappers, then inspects
-    interpreted session context initializers once per class.
-    """
-    if getattr(context_cls, "_accepts_driver_class", False):
-        return "driver_class"
-    try:
-        params = signature(context_cls.__init__).parameters
-    except (TypeError, ValueError):
-        return None
-    if "driver_class" in params:
-        return "driver_class"
-    if "driver_cls" in params:
-        return "driver_cls"
-    return None
-
-
-def _is_stateless_session_factory(factory_cls: "type[Any]") -> bool:
-    """Return whether a session factory class carries no per-checkout mutable state.
-
-    A factory is treated as stateless only when it explicitly sets
-    ``_is_stateless_session_factory = True`` or when every class in its MRO
-    uses ``__slots__`` without ``__dict__`` and declares at most a read-only
-    config reference slot.
-    """
-    if getattr(factory_cls, "_is_stateless_session_factory", False):
-        return True
-    slots: set[str] = set()
-    for base in factory_cls.__mro__:
-        if base is object:
-            continue
-        base_dict = base.__dict__
-        if "__dict__" in base_dict or "__slots__" not in base_dict:
-            return False
-        raw_slots = base_dict["__slots__"]
-        if isinstance(raw_slots, str):
-            slots.add(raw_slots)
-        else:
-            slots.update(raw_slots)
-    return slots <= {"config", "_config"}
-
-
 class LifecycleConfig(TypedDict):
     """Lifecycle callback hooks for database adapters.
 
@@ -2738,21 +2692,25 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
             The created pool.
         """
         existing_pool = self.connection_instance
-        if existing_pool is not None:
-            if not self._replica_pools_initialized:
-                self._create_replica_pools_sync()
+        if existing_pool is not None and self._replica_pools_initialized:
             return existing_pool
 
-        created_pool = create_sync_pool(
+        def _set_pool(pool: PoolT) -> None:
+            self.connection_instance = pool
+
+        def _init_replicas() -> None:
+            if not self._replica_pools_initialized:
+                self._create_replica_pools_sync()
+
+        return create_sync_pool(
             None,
             self._pool_lock,
             lambda: self.connection_instance,
             self._create_pool,
             self.get_observability_runtime().emit_pool_create_sync,
+            set_connection_instance=_set_pool,
+            after_create=_init_replicas,
         )
-        self.connection_instance = created_pool
-        self._create_replica_pools_sync()
-        return cast("PoolT", created_pool)
 
     def close_pool(self) -> None:
         """Close the primary and every replica, preserving the first error."""
@@ -2926,21 +2884,25 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
             The created pool.
         """
         existing_pool = self.connection_instance
-        if existing_pool is not None:
-            if not self._replica_pools_initialized:
-                await self._create_replica_pools_async()
+        if existing_pool is not None and self._replica_pools_initialized:
             return existing_pool
 
-        created_pool = await create_async_pool(
+        def _set_pool(pool: PoolT) -> None:
+            self.connection_instance = pool
+
+        async def _init_replicas() -> None:
+            if not self._replica_pools_initialized:
+                await self._create_replica_pools_async()
+
+        return await create_async_pool(
             None,
             self._pool_lock,
             lambda: self.connection_instance,
             self._create_pool,
             self.get_observability_runtime().emit_pool_create_async,
+            set_connection_instance=_set_pool,
+            after_create=_init_replicas,
         )
-        self.connection_instance = created_pool
-        await self._create_replica_pools_async()
-        return cast("PoolT", created_pool)
 
     async def close_pool(self) -> None:
         """Close the primary and every replica, preserving the first error."""
@@ -3455,6 +3417,52 @@ def _report_template_keys(templates: Any) -> "list[str]":
             continue
         lines.extend(_report_unknown_keys(overrides, fragment_keys, f"{path}.", f"'{path}' "))
     return lines
+
+
+def _resolve_session_context_driver_param(context_cls: "type[Any]") -> "str | None":
+    """Return the keyword parameter name accepting ``driver_type``, or ``None`` if unsupported.
+
+    Checks the class-level ``_accepts_driver_class`` marker first so compiled
+    ``SyncDriverSessionContext`` and ``AsyncDriverSessionContext`` subclasses
+    avoid ``inspect.signature`` on C extension slot wrappers, then inspects
+    interpreted session context initializers once per class.
+    """
+    if getattr(context_cls, "_accepts_driver_class", False):
+        return "driver_class"
+    try:
+        params = signature(context_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+    if "driver_class" in params:
+        return "driver_class"
+    if "driver_cls" in params:
+        return "driver_cls"
+    return None
+
+
+def _is_stateless_session_factory(factory_cls: "type[Any]") -> bool:
+    """Return whether a session factory class carries no per-checkout mutable state.
+
+    A factory is treated as stateless only when it explicitly sets
+    ``_is_stateless_session_factory = True`` or when every class in its MRO
+    uses ``__slots__`` without ``__dict__`` and declares at most a read-only
+    config reference slot.
+    """
+    if getattr(factory_cls, "_is_stateless_session_factory", False):
+        return True
+    slots: set[str] = set()
+    for base in factory_cls.__mro__:
+        if base is object:
+            continue
+        base_dict = base.__dict__
+        if "__dict__" in base_dict or "__slots__" not in base_dict:
+            return False
+        raw_slots = base_dict["__slots__"]
+        if isinstance(raw_slots, str):
+            slots.add(raw_slots)
+        else:
+            slots.update(raw_slots)
+    return slots <= {"config", "_config"}
 
 
 ReplicaItemInput: TypeAlias = DatabaseConfigProtocol[Any, Any, Any] | ReplicaSpec | Mapping[str, Any] | str | bool

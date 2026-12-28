@@ -777,3 +777,51 @@ def test_format_wire_sqlcomment_lazy_caches_statement_config_cls(monkeypatch: py
 
     assert format_wire_sqlcomment("SELECT 1", StatementConfig(enable_sqlcommenter=False)) == "SELECT 1"
     assert sqlcommenter_module._STATEMENT_CONFIG_CLS is StatementConfig
+
+
+def test_static_sqlcommenter_transformer_returns_copy() -> None:
+    """_StaticSQLCommenterTransformer returns a new expression without mutating the input."""
+    transformer = create_sqlcommenter_statement_transformer(attributes={"db_driver": "sqlite"})
+    expr = sqlglot.parse_one("SELECT 1")
+    updated, _ = transformer(expr, None)
+    assert updated is not expr
+    assert not expr.comments
+    assert "db_driver='sqlite'" in updated.sql()
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected"),
+    [
+        ("SELECT 1 -- trailing note", "SELECT 1 -- trailing note\n/* app='api' */"),
+        ("SELECT 1 -- trailing note\n;", "SELECT 1 -- trailing note\n/* app='api' */\n;"),
+        ("SELECT '-- not a comment'", "SELECT '-- not a comment' /* app='api' */"),
+        ("SELECT 1 /* -- not line */", "SELECT 1 /* -- not line */ /* app='api' */"),
+    ],
+    ids=["line-comment", "line-comment-before-semi", "quoted-dashes", "block-comment-dashes"],
+)
+def test_append_comment_handles_trailing_line_comment(raw_sql: str, expected: str) -> None:
+    """Trailing unquoted line comments separate appended sqlcommenter blocks with a newline."""
+    assert append_sqlcomment(raw_sql, {"app": "api"}) == expected
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "filter where status='active'",
+        "not a sqlcommenter",
+        "key='val' extra prose",
+        "foo='bar' and baz='qux'",
+        "a='x, foo bar='y'",
+    ],
+    ids=["prose-with-equals", "plain-text", "trailing-prose", "joined-with-and", "comma-spoof"],
+)
+def test_user_block_comments_not_stripped_or_parsed_as_sqlcommenter(comment: str) -> None:
+    """Ordinary block comments are preserved by strip_sqlcomment, split_sqlcomment, and parse_comment."""
+    sql = f"SELECT 1 /* {comment} */"
+    assert strip_sqlcomment(sql) == sql
+    assert split_sqlcomment(sql) == (sql, "")
+
+    expr = sqlglot.parse_one(sql)
+    _, attrs = parse_comment(expr)
+    assert attrs == {}
+    assert expr.comments is not None

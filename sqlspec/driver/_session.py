@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.exceptions import TenantCleanupError
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import TracebackType
@@ -61,6 +63,7 @@ class SyncDriverSessionContext:
         if driver_cls is None:
             driver_cls = self._resolve_driver_class()
         self._connection = self._acquire_connection()
+        enter_error: BaseException | None = None
         try:
             statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
             self._driver = driver_cls(
@@ -68,30 +71,42 @@ class SyncDriverSessionContext:
             )
             return self._prepare_driver(self._driver)
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                self.__exit__(type(exc), exc, exc.__traceback__)
-            raise
+            enter_error = exc
+        with contextlib.suppress(Exception):
+            self.__exit__(type(enter_error), enter_error, enter_error.__traceback__)
+        raise enter_error
 
     def __exit__(
         self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
     ) -> "bool | None":
         driver = self._driver
-        try:
-            if driver is not None:
-                self._cleanup_driver(driver, error=exc_type is not None)
-        except BaseException as close_exc:
-            if exc_type is None:
-                exc_type, exc_val, exc_tb = type(close_exc), close_exc, close_exc.__traceback__
-            raise
-        finally:
+        close_error: BaseException | None = None
+        release_error: BaseException | None = None
+        if driver is not None:
             try:
-                if self._connection is not None:
-                    self._release_connection(self._connection, exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)
-                    self._connection = None
-            finally:
-                self._driver = None
-                if driver is not None:
-                    driver._mark_closed()
+                self._cleanup_driver(driver, error=exc_type is not None)
+            except BaseException as close_exc:
+                close_error = close_exc
+                if exc_type is None:
+                    exc_type = type(close_exc)
+                    exc_val = close_exc
+                    exc_tb = close_exc.__traceback__
+        if self._connection is not None:
+            connection = self._connection
+            self._connection = None
+            try:
+                self._release_connection(connection, exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)
+            except BaseException as rel_exc:
+                release_error = rel_exc
+        self._driver = None
+        if driver is not None:
+            driver._mark_closed()
+        if close_error is not None and release_error is not None:
+            raise _prioritize_cleanup_errors(close_error, release_error, check_cancelled=False)
+        if close_error is not None:
+            raise close_error
+        if release_error is not None:
+            raise release_error
         return None
 
 
@@ -177,8 +192,30 @@ class AsyncDriverSessionContext:
         self._driver = None
         if driver is not None:
             driver._mark_closed()
+        if close_error is not None and release_error is not None:
+            raise _prioritize_cleanup_errors(close_error, release_error, check_cancelled=True)
         if close_error is not None:
             raise close_error
         if release_error is not None:
             raise release_error
         return None
+
+
+def _prioritize_cleanup_errors(
+    close_error: BaseException, release_error: BaseException, *, check_cancelled: bool
+) -> BaseException:
+    """Choose which dual cleanup failure to raise and attach the other via ``add_note``."""
+    close_priority = 1 if isinstance(close_error, TenantCleanupError) else 0
+    release_priority = 1 if isinstance(release_error, TenantCleanupError) else 0
+    if check_cancelled:
+        import asyncio
+
+        if isinstance(close_error, asyncio.CancelledError):
+            close_priority = 2
+        if isinstance(release_error, asyncio.CancelledError):
+            release_priority = 2
+    if release_priority > close_priority:
+        release_error.add_note(f"Stream cleanup also failed: {type(close_error).__name__}: {close_error}")
+        return release_error
+    close_error.add_note(f"Connection release also failed: {type(release_error).__name__}: {release_error}")
+    return close_error

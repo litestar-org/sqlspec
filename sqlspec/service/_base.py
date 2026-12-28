@@ -178,7 +178,7 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
             else (_session_bind_key(self._session) if self._session is not None else None)
         )
         entry = RoutingContext.get_entry(writer_bind)
-        if group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
+        if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
             return self.provide_session()
         target = self._read_config if self._read_config is not None else self._config
         if target is not None:
@@ -723,7 +723,7 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
             else (_session_bind_key(self._session) if self._session is not None else None)
         )
         entry = RoutingContext.get_entry(writer_bind)
-        if group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
+        if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
             return self.provide_session()
         target = self._read_config if self._read_config is not None else self._config
         if target is not None:
