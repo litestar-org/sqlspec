@@ -43,7 +43,7 @@ __all__ = (
     "ping_sync_connection",
 )
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _MAX_IDLE_TASK_CONNECTIONS: Final[int] = 8
 _STDLIB_TIME: Final = time.time
 

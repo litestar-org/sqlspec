@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 __all__ = ("SybaseConnectionPool",)
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "sybase"
 
 

@@ -2,7 +2,7 @@
 
 import inspect
 from collections.abc import Callable, Iterable
-from typing import Any, Literal, final
+from typing import Any, Final, Literal, final
 
 from mypy_extensions import mypyc_attr
 
@@ -11,7 +11,7 @@ from sqlspec.utils.logging import get_logger
 __all__ = ("LifecycleContext", "LifecycleDispatcher", "LifecycleHook")
 
 
-logger = get_logger("sqlspec.observability.lifecycle")
+logger: Final = get_logger("sqlspec.observability.lifecycle")
 
 LifecycleContext = dict[str, Any]
 LifecycleHook = Callable[[LifecycleContext], Any]
@@ -28,7 +28,7 @@ LifecycleEvent = Literal[
     "on_query_complete",
     "on_error",
 ]
-EVENT_ATTRS: tuple[LifecycleEvent, ...] = (
+EVENT_ATTRS: Final[tuple[LifecycleEvent, ...]] = (
     "on_pool_create",
     "on_pool_destroying",
     "on_pool_destroy",

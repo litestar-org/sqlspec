@@ -16,7 +16,7 @@ from sqlspec.extensions.starlette import (
     get_or_create_db_session,
     set_request_tenant,
 )
-from sqlspec.extensions.starlette._utils import _LAZY_BEGIN_ADAPTERS, get_request_tenant
+from sqlspec.extensions.starlette._utils import get_request_tenant
 
 
 def test_get_connection_from_request() -> None:
@@ -157,11 +157,6 @@ def test_get_or_create_session_uses_unique_cache_key() -> None:
 
     assert hasattr(mock_request.state, "custom_db_instance")
     assert session is not None
-
-
-def test_starlette_lazy_begin_adapters_identity() -> None:
-    """Starlette _LAZY_BEGIN_ADAPTERS aliases _web_common.LAZY_BEGIN_ADAPTERS directly."""
-    assert _LAZY_BEGIN_ADAPTERS is web_common.LAZY_BEGIN_ADAPTERS
 
 
 @pytest.mark.parametrize(

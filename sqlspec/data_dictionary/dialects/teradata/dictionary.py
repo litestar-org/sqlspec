@@ -1,6 +1,6 @@
 """Shared Teradata Vantage data dictionary implementation."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -38,8 +38,8 @@ __all__ = (
     "parse_teradata_version",
 )
 
-logger = get_logger("sqlspec.data_dictionary.dialects.teradata.dictionary")
-_UNICODE_CHAR_TYPE = 2
+logger: Final = get_logger("sqlspec.data_dictionary.dialects.teradata.dictionary")
+_UNICODE_CHAR_TYPE: Final = 2
 
 
 def parse_teradata_version(row: "dict[str, Any] | None") -> "TeradataVersionInfo | None":

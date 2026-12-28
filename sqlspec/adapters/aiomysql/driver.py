@@ -75,7 +75,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AiomysqlCursor", "AiomysqlDriver", "AiomysqlExceptionHandler", "AiomysqlSessionContext")
 
-logger = get_logger("sqlspec.adapters.aiomysql")
+logger: Final = get_logger("sqlspec.adapters.aiomysql")
 
 json_type_value = (
     AiomysqlFieldType.JSON if AiomysqlFieldType is not None and supports_json_type(AiomysqlFieldType) else None

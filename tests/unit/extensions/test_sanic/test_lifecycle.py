@@ -164,7 +164,7 @@ async def test_release_request_connection_forwards_exception() -> None:
 
     request = SimpleNamespace(ctx=SimpleNamespace())
     set_context_value(request.ctx, config_state.connection_key, conn)
-    set_context_value(request.ctx, plugin._connection_manager_key(config_state), cm)
+    set_context_value(request.ctx, config_state.connection_manager_key, cm)
 
     try:
         raise ValueError("handler crash")
@@ -194,7 +194,7 @@ async def test_release_request_connection_clean_exit_without_exception() -> None
 
     request = SimpleNamespace(ctx=SimpleNamespace())
     set_context_value(request.ctx, config_state.connection_key, conn)
-    set_context_value(request.ctx, plugin._connection_manager_key(config_state), cm)
+    set_context_value(request.ctx, config_state.connection_manager_key, cm)
 
     await plugin._release_request_connection(request, config_state)
 
@@ -298,7 +298,7 @@ async def test_finalize_request_connection_rolls_back_when_exception_mapped_to_2
 
     request = SimpleNamespace(ctx=SimpleNamespace())
     set_context_value(request.ctx, config_state.connection_key, conn)
-    set_context_value(request.ctx, plugin._connection_manager_key(config_state), cm)
+    set_context_value(request.ctx, config_state.connection_manager_key, cm)
     err = ValueError("mapped to 200")
     await plugin._on_lifecycle_exception(request, err)
 
@@ -332,7 +332,7 @@ async def test_finalize_request_connection_commit_failure_rolls_back_and_forward
 
     request = SimpleNamespace(ctx=SimpleNamespace())
     set_context_value(request.ctx, config_state.connection_key, conn)
-    set_context_value(request.ctx, plugin._connection_manager_key(config_state), cm)
+    set_context_value(request.ctx, config_state.connection_manager_key, cm)
 
     response = SimpleNamespace(status=200, headers={})
     with pytest.raises(sqlite3.IntegrityError) as exc_info:
@@ -368,7 +368,7 @@ async def test_finalize_request_connection_rollback_cancellation_forwards_to_exi
 
     request = SimpleNamespace(ctx=SimpleNamespace())
     set_context_value(request.ctx, config_state.connection_key, conn)
-    set_context_value(request.ctx, plugin._connection_manager_key(config_state), cm)
+    set_context_value(request.ctx, config_state.connection_manager_key, cm)
 
     response = SimpleNamespace(status=500, headers={})
     with pytest.raises(asyncio.CancelledError) as exc_info:

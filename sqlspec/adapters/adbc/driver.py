@@ -88,16 +88,16 @@ if TYPE_CHECKING:
 
 __all__ = ("AdbcCursor", "AdbcDriver", "AdbcExceptionHandler", "AdbcSessionContext")
 
-logger = get_logger("sqlspec.adapters.adbc")
-_DIALECTS_WITHOUT_SAVEPOINTS = frozenset({"bigquery", "duckdb", "snowflake", "teradata"})
-_DB_SYSTEM_OVERRIDE_DIALECTS = frozenset({"snowflake", "teradata"})
+logger: Final = get_logger("sqlspec.adapters.adbc")
+_DIALECTS_WITHOUT_SAVEPOINTS: Final = frozenset({"bigquery", "duckdb", "snowflake", "teradata"})
+_DB_SYSTEM_OVERRIDE_DIALECTS: Final = frozenset({"snowflake", "teradata"})
 
-_MULTI_ROW_BIND_UNSUPPORTED = "Binding multiple rows at once is not supported"
-_SCHEMA_QUALIFIED_PARTS = 2
-_TEMPORARY_STAGE_DIALECTS = frozenset({"sqlite", "duckdb"})
-_CATALOG_QUALIFIED_PARTS = 3
+_MULTI_ROW_BIND_UNSUPPORTED: Final = "Binding multiple rows at once is not supported"
+_SCHEMA_QUALIFIED_PARTS: Final = 2
+_TEMPORARY_STAGE_DIALECTS: Final = frozenset({"sqlite", "duckdb"})
+_CATALOG_QUALIFIED_PARTS: Final = 3
 _DUCKDB_ADBC_INGEST_BATCH_SIZE: Final[int] = 2048
-_SCRIPT_PARAMETER_VALIDATOR = ParameterValidator()
+_SCRIPT_PARAMETER_VALIDATOR: Final = ParameterValidator()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

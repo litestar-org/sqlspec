@@ -179,12 +179,12 @@ class SQLSpec:
             async_config = cast(
                 "NoPoolAsyncConfig[ConnectionT, DriverT] | AsyncDatabaseConfig[ConnectionT, PoolT, DriverT]", config
             )
-            return self._driver_from_async_connection(async_config, connection_obj)  # pyright: ignore
+            return self._driver_from_async_connection(async_config, connection_obj)
 
-        driver = config.driver_type(  # pyright: ignore
+        driver = config.driver_type(
             connection=connection_obj, statement_config=config.statement_config, driver_features=config.driver_features
         )
-        return config._prepare_driver(driver)  # pyright: ignore
+        return config._prepare_driver(driver)
 
     @overload
     def provide_connection(
@@ -515,20 +515,20 @@ class SQLSpec:
                     if config.is_async:
                         close_pool_awaitable = config.close_pool()
                         if close_pool_awaitable is not None:
-                            cleanup_tasks.append(cast("Coroutine[Any, Any, None]", close_pool_awaitable))  # pyright: ignore
+                            cleanup_tasks.append(cast("Coroutine[Any, Any, None]", close_pool_awaitable))
                     else:
-                        sync_configs.append(config)  # pyright: ignore
+                        sync_configs.append(config)
                 except Exception as e:
                     logger.debug("Failed to prepare cleanup for config %s: %s", config.__class__.__name__, e)
 
         async_failures: list[str] = []
         if cleanup_tasks:
             try:
-                await asyncio.gather(*cleanup_tasks, return_exceptions=True)  # pyright: ignore
+                await asyncio.gather(*cleanup_tasks, return_exceptions=True)
             except Exception as e:
                 async_failures.append(str(e))
 
-        for config in sync_configs:  # pyright: ignore
+        for config in sync_configs:
             failure = self._safe_close_pool(config)
             if failure is not None:
                 async_failures.append(failure)
@@ -850,12 +850,12 @@ class SQLSpec:
         connection_obj: "Awaitable[ConnectionT]",
     ) -> "DriverT":
         resolved_connection = await connection_obj
-        driver = config.driver_type(  # pyright: ignore
+        driver = config.driver_type(
             connection=resolved_connection,
             statement_config=config.statement_config,
             driver_features=config.driver_features,
         )
-        return config._prepare_driver(driver)  # pyright: ignore
+        return config._prepare_driver(driver)
 
     @classmethod
     def _cleanup_all_sync_pools(cls) -> None:

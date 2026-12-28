@@ -1,6 +1,7 @@
 """BigQuery dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import DialectConfig, FeatureFlags, FeatureVersions
@@ -16,13 +17,13 @@ __all__ = (
 )
 
 
-BIGQUERY_VERSION_PATTERN = re.compile(r".*")
-_ASCII_CONTROL_MAX = 32
-_ASCII_DEL = 127
+BIGQUERY_VERSION_PATTERN: Final = re.compile(r".*")
+_ASCII_CONTROL_MAX: Final = 32
+_ASCII_DEL: Final = 127
 
-BIGQUERY_FEATURE_VERSIONS: "FeatureVersions" = {}
+BIGQUERY_FEATURE_VERSIONS: Final["FeatureVersions"] = {}
 
-BIGQUERY_FEATURE_FLAGS: "FeatureFlags" = {
+BIGQUERY_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_json": True,
     "supports_arrays": True,
     "supports_structs": True,
@@ -44,7 +45,7 @@ BIGQUERY_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": True,
 }
 
-BIGQUERY_TYPE_MAPPINGS: dict[str, str] = {
+BIGQUERY_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "json": "JSON",
     "uuid": "STRING",
     "boolean": "BOOL",
@@ -63,7 +64,7 @@ BIGQUERY_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-BIGQUERY_CONFIG = DialectConfig(
+BIGQUERY_CONFIG: Final = DialectConfig(
     name="bigquery",
     feature_versions=BIGQUERY_FEATURE_VERSIONS,
     feature_flags=BIGQUERY_FEATURE_FLAGS,

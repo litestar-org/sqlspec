@@ -524,7 +524,7 @@ def test_obstore_not_installed() -> None:
         pytest.skip("obstore is installed")
 
     with pytest.raises(MissingDependencyError, match="obstore"):
-        ObStoreBackend("file:///tmp")  # type: ignore
+        ObStoreBackend("file:///tmp")
 
 
 # Async tests
@@ -828,7 +828,7 @@ def test_obstore_operations_without_obstore() -> None:
         pytest.skip("obstore is installed")
 
     with pytest.raises(MissingDependencyError, match="obstore"):
-        ObStoreBackend("file:///tmp")  # type: ignore
+        ObStoreBackend("file:///tmp")
 
 
 @pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
@@ -845,7 +845,7 @@ def test_arrow_operations_without_pyarrow(tmp_path: Path) -> None:
         store.read_arrow_sync("test.parquet")
 
     with pytest.raises(MissingDependencyError, match="pyarrow"):
-        store.write_arrow_sync("test.parquet", None)  # type: ignore
+        store.write_arrow_sync("test.parquet", cast("Any", None))
 
     with pytest.raises(MissingDependencyError, match="pyarrow"):
         list(store.stream_arrow_sync("*.parquet"))

@@ -250,13 +250,13 @@ def correlation_context(correlation_id: "str | None" = None) -> CorrelationScope
     return CorrelationScope(correlation_id)
 
 
-def get_correlation_adapter(logger: Logger | LoggerAdapter) -> LoggerAdapter:  # pyright: ignore
+def get_correlation_adapter(logger: Logger | LoggerAdapter) -> LoggerAdapter:
     """Get a logger adapter that automatically includes correlation ID."""
     return _CorrelationAdapter(logger, {})
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
-class _CorrelationAdapter(LoggerAdapter):  # pyright: ignore
+class _CorrelationAdapter(LoggerAdapter):
     """Logger adapter that adds correlation ID to all logs."""
 
     def process(self, msg: str, kwargs: MutableMapping[str, Any]) -> "tuple[str, dict[str, Any]]":

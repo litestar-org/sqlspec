@@ -276,11 +276,11 @@ class _StorageBridgeMetrics:
             self.bytes_written = 0
 
 
-_METRICS = _StorageBridgeMetrics()
-_RECENT_STORAGE_EVENTS: "deque[StorageTelemetry]" = deque(maxlen=25)
-_EMPTY_STORAGE_OPTIONS: dict[str, Any] = {}
-_ARROW_WRITE_FORMATS = frozenset({"parquet", "arrow-ipc", "csv"})
-_ROW_WRITE_FORMATS = frozenset({"json", "jsonl"})
+_METRICS: Final = _StorageBridgeMetrics()
+_RECENT_STORAGE_EVENTS: Final["deque[StorageTelemetry]"] = deque(maxlen=25)
+_EMPTY_STORAGE_OPTIONS: Final[dict[str, Any]] = {}
+_ARROW_WRITE_FORMATS: Final = frozenset({"parquet", "arrow-ipc", "csv"})
+_ROW_WRITE_FORMATS: Final = frozenset({"json", "jsonl"})
 
 
 def get_storage_bridge_metrics() -> "dict[str, int]":

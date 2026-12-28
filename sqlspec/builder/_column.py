@@ -17,7 +17,7 @@ from sqlspec.core._ordering import NullsPlacement, ordered
 
 __all__ = ("Column", "ColumnExpression", "ColumnNamespace", "FunctionColumn")
 
-_QUALIFIED_COLUMN_PARTS = 2
+_QUALIFIED_COLUMN_PARTS: Final = 2
 _PLAIN_IDENTIFIER_RE: Final["re.Pattern[str]"] = re.compile(r"^[a-z_][a-z0-9_]*$")
 _SQL_KEYWORDS: Final[frozenset[str]] = frozenset(Tokenizer.KEYWORDS) | frozenset({"CHECK", "GROUP", "ORDER"})
 

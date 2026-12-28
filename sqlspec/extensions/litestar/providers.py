@@ -107,8 +107,8 @@ __all__ = (
     "normalize_choice_field_types",
 )
 
-_UNSET_STATE: State = None  # type: ignore[assignment]
-_UNSET_REQUEST: Request[Any, Any, Any] = None  # type: ignore[assignment]
+_UNSET_STATE: Final[State] = None  # type: ignore[assignment]
+_UNSET_REQUEST: Final[Request[Any, Any, Any]] = None  # type: ignore[assignment]
 
 
 class DependencyDefaults(_BaseDependencyDefaults):
@@ -117,7 +117,7 @@ class DependencyDefaults(_BaseDependencyDefaults):
     FILTERS_DEPENDENCY_KEY: str = "filters"
 
 
-DEPENDENCY_DEFAULTS = DependencyDefaults()
+DEPENDENCY_DEFAULTS: Final = DependencyDefaults()
 
 
 class DependencyCache:

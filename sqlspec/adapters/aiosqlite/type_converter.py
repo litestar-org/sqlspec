@@ -9,7 +9,7 @@ instead of lambdas for adapter registration.
 """
 
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.aiosqlite._typing import aiosqlite_sqlite_module as sqlite3
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = ("json_adapter", "json_converter", "register_type_handlers", "unregister_type_handlers")
 
-DEFAULT_JSON_TYPE = "JSON"
+DEFAULT_JSON_TYPE: Final = "JSON"
 
 
 def json_adapter(value: Any, serializer: "Callable[[Any], str] | None" = None) -> str:

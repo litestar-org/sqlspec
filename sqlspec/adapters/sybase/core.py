@@ -77,7 +77,7 @@ DEFAULT_SYBASE_CONN_PROPERTIES: Final[str] = (
 )
 DEFAULT_SYBASE_TDS_VERSION: Final[str] = "5.0"
 
-logger = get_logger("sqlspec.adapters.sybase")
+logger: Final = get_logger("sqlspec.adapters.sybase")
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
 _READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -789,5 +789,5 @@ def _custom_type_coercions() -> dict[type, Callable[[Any], Any]]:
 
 
 _ = _SybaseDialect
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

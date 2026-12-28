@@ -771,7 +771,7 @@ def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> st
     """Create optimized cache key using string concatenation.
 
     .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.78.0.
+        Will be removed in SQLSpec 0.80.0.
 
     Args:
         namespace: Cache namespace name.
@@ -787,7 +787,7 @@ def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> st
         version="0.77.0",
         deprecated_name="create_cache_key",
         kind="function",
-        removal_in="0.78.0",
+        removal_in="0.80.0",
         alternative="NamespacedCache",
     )
     return f"{namespace}:{dialect or 'default'}:{key}"
@@ -1511,6 +1511,47 @@ class StatementCacheHolder:
         with _holders_lock:
             _statement_cache_holders.add(self)
 
+    def get_statement(self, sql: str) -> "SQL | None":
+        """Retrieve a cached SQL object, promoting under ``_lock`` only at capacity."""
+        return self._get_lru(self._statement_cache, sql)
+
+    def set_statement(self, sql: str, stmt: "SQL", max_size: int | None = None) -> None:
+        """Store a prepared SQL object in the bounded LRU cache."""
+        self._set_lru(self._statement_cache, sql, stmt, max_size)
+
+    def get_row_count_hint(self, compiled_sql: str) -> int | None:
+        """Return the last observed row count for a compiled SQL string."""
+        return self._get_lru(self._row_count_hints, compiled_sql)
+
+    def set_row_count_hint(self, compiled_sql: str, row_count: int) -> None:
+        """Record the observed row count for a compiled SQL string."""
+        self._set_lru(self._row_count_hints, compiled_sql, row_count)
+
+    def get_bulk_insert_sql(self, compiled_sql: str) -> "tuple[str, str] | None":
+        """Return cached (table_sql, columns_sql) fragments."""
+        return self._get_lru(self._bulk_insert_sql, compiled_sql)
+
+    def set_bulk_insert_sql(self, compiled_sql: str, entry: "tuple[str, str]") -> None:
+        """Cache (table_sql, columns_sql) fragments for a bulk INSERT statement."""
+        self._set_lru(self._bulk_insert_sql, compiled_sql, entry)
+
+    def get_execute_many(self, sql: str) -> "CachedQuery | None":
+        """Retrieve a cached execute_many query entry by raw SQL string."""
+        return self._execute_many_cache.get(sql)
+
+    def set_execute_many(self, sql: str, entry: "CachedQuery") -> None:
+        """Store an execute_many query entry by raw SQL string."""
+        self._execute_many_cache.set(sql, entry)
+
+    def clear(self) -> None:
+        """Clear all cached entries."""
+        self.query_cache.clear()
+        self._execute_many_cache.clear()
+        with self._lock:
+            self._statement_cache.clear()
+            self._row_count_hints.clear()
+            self._bulk_insert_sql.clear()
+
     @staticmethod
     def _seed_passthrough_types(type_coercion_map: "dict[type, Any] | None") -> "set[type]":
         """Build the initial set of parameter types proven safe to pass without conversion."""
@@ -1557,47 +1598,6 @@ class StatementCacheHolder:
                 while len(cache) >= effective_max:
                     cache.popitem(last=False)
             cache[key] = value
-
-    def get_statement(self, sql: str) -> "SQL | None":
-        """Retrieve a cached SQL object, promoting under ``_lock`` only at capacity."""
-        return self._get_lru(self._statement_cache, sql)
-
-    def set_statement(self, sql: str, stmt: "SQL", max_size: int | None = None) -> None:
-        """Store a prepared SQL object in the bounded LRU cache."""
-        self._set_lru(self._statement_cache, sql, stmt, max_size)
-
-    def get_row_count_hint(self, compiled_sql: str) -> int | None:
-        """Return the last observed row count for a compiled SQL string."""
-        return self._get_lru(self._row_count_hints, compiled_sql)
-
-    def set_row_count_hint(self, compiled_sql: str, row_count: int) -> None:
-        """Record the observed row count for a compiled SQL string."""
-        self._set_lru(self._row_count_hints, compiled_sql, row_count)
-
-    def get_bulk_insert_sql(self, compiled_sql: str) -> "tuple[str, str] | None":
-        """Return cached (table_sql, columns_sql) fragments."""
-        return self._get_lru(self._bulk_insert_sql, compiled_sql)
-
-    def set_bulk_insert_sql(self, compiled_sql: str, entry: "tuple[str, str]") -> None:
-        """Cache (table_sql, columns_sql) fragments for a bulk INSERT statement."""
-        self._set_lru(self._bulk_insert_sql, compiled_sql, entry)
-
-    def get_execute_many(self, sql: str) -> "CachedQuery | None":
-        """Retrieve a cached execute_many query entry by raw SQL string."""
-        return self._execute_many_cache.get(sql)
-
-    def set_execute_many(self, sql: str, entry: "CachedQuery") -> None:
-        """Store an execute_many query entry by raw SQL string."""
-        self._execute_many_cache.set(sql, entry)
-
-    def clear(self) -> None:
-        """Clear all cached entries."""
-        self.query_cache.clear()
-        self._execute_many_cache.clear()
-        with self._lock:
-            self._statement_cache.clear()
-            self._row_count_hints.clear()
-            self._bulk_insert_sql.clear()
 
 
 def resolve_statement_cache_size(driver_features: "Mapping[str, object] | None") -> int:

@@ -45,8 +45,8 @@ _EXPLICIT_INSTALL_KEYS: Final[tuple[str, ...]] = ("version", "repository", "repo
 _DUCKDB_PROFILING_MODES: Final[frozenset[str]] = frozenset({"json", "query_tree", "no_output", "html", "graphviz"})
 
 
-logger = get_logger(POOL_LOGGER_NAME)
-_ADAPTER_NAME = "duckdb"
+logger: Final = get_logger(POOL_LOGGER_NAME)
+_ADAPTER_NAME: Final = "duckdb"
 
 POOL_RECYCLE: Final[int] = 86400
 HEALTH_CHECK_INTERVAL: Final[float] = 30.0

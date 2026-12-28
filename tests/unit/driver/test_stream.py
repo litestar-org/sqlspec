@@ -5,13 +5,14 @@ from typing import Any, cast
 
 import pytest
 
+from sqlspec.core.statement import SQL
 from sqlspec.driver._stream import (
     AsyncRowSource,
     AsyncRowStream,
-    EagerAsyncRowSource,
-    EagerSyncRowSource,
     SyncRowSource,
     SyncRowStream,
+    _LazyEagerAsyncRowSource,
+    _LazyEagerSyncRowSource,
     rows_to_dicts,
 )
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
@@ -286,8 +287,36 @@ async def test_async_close_does_not_retry_when_source_raises_type_error() -> Non
 # --------------------------------------------------------------------------- #
 
 
-def test_eager_sync_source_chunks_then_signals_exhaustion() -> None:
-    source = EagerSyncRowSource(_rows(0, 25), 10)
+class _FakeSyncDriver:
+    def __init__(self, rows: "list[dict[str, Any]]") -> None:
+        self._rows = rows
+
+    def execute(self, statement: Any) -> Any:
+        rows = self._rows
+
+        class _Result:
+            def get_data(self) -> "list[dict[str, Any]]":
+                return rows
+
+        return _Result()
+
+
+class _FakeAsyncDriver:
+    def __init__(self, rows: "list[dict[str, Any]]") -> None:
+        self._rows = rows
+
+    async def execute(self, statement: Any) -> Any:
+        rows = self._rows
+
+        class _Result:
+            def get_data(self) -> "list[dict[str, Any]]":
+                return rows
+
+        return _Result()
+
+
+def test_lazy_eager_sync_source_chunks_then_signals_exhaustion() -> None:
+    source = _LazyEagerSyncRowSource(_FakeSyncDriver(_rows(0, 25)), SQL("SELECT 1"), 10)
     source.start()
 
     assert source.fetch_chunk() == _rows(0, 10)
@@ -298,8 +327,8 @@ def test_eager_sync_source_chunks_then_signals_exhaustion() -> None:
     source.close()
 
 
-async def test_eager_async_source_chunks_then_signals_exhaustion() -> None:
-    source = EagerAsyncRowSource(_rows(0, 25), 10)
+async def test_lazy_eager_async_source_chunks_then_signals_exhaustion() -> None:
+    source = _LazyEagerAsyncRowSource(_FakeAsyncDriver(_rows(0, 25)), SQL("SELECT 1"), 10)
     await source.start()
 
     assert await source.fetch_chunk() == _rows(0, 10)
@@ -310,13 +339,13 @@ async def test_eager_async_source_chunks_then_signals_exhaustion() -> None:
     await source.close()
 
 
-def test_eager_sync_source_drives_sync_stream_end_to_end() -> None:
-    stream = _sync_stream(EagerSyncRowSource(_rows(0, 25), 10))
+def test_lazy_eager_sync_source_drives_sync_stream_end_to_end() -> None:
+    stream = _sync_stream(_LazyEagerSyncRowSource(_FakeSyncDriver(_rows(0, 25)), SQL("SELECT 1"), 10))
     assert list(stream) == _rows(0, 25)
 
 
-async def test_eager_async_source_drives_async_stream_end_to_end() -> None:
-    stream = _async_stream(EagerAsyncRowSource(_rows(0, 25), 10))
+async def test_lazy_eager_async_source_drives_async_stream_end_to_end() -> None:
+    stream = _async_stream(_LazyEagerAsyncRowSource(_FakeAsyncDriver(_rows(0, 25)), SQL("SELECT 1"), 10))
     assert [row async for row in stream] == _rows(0, 25)
 
 

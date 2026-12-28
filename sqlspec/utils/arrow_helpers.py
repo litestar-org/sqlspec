@@ -65,17 +65,17 @@ __all__ = (
     "sql_type_for_category",
     "sql_type_from_arrow_type",
 )
-logger = get_logger("sqlspec.utils.arrow_helpers")
+logger: Final = get_logger("sqlspec.utils.arrow_helpers")
 _DEFERRED_CLOSE_READER_CLS: "type[Any] | None" = None
-_ARROW_SCHEMA_DECISION_CACHE_SIZE = 512
-_CONFIG_CATEGORY_DEFAULTS: "dict[str, str]" = {
+_ARROW_SCHEMA_DECISION_CACHE_SIZE: Final = 512
+_CONFIG_CATEGORY_DEFAULTS: Final["dict[str, str]"] = {
     "uuid": "UUID",
     "boolean": "BOOLEAN",
     "blob": "BLOB",
     "json": "JSON",
     "text": "TEXT",
 }
-_PLAIN_CATEGORY_TYPES: "dict[str, str]" = {
+_PLAIN_CATEGORY_TYPES: Final["dict[str, str]"] = {
     "smallint": "SMALLINT",
     "integer": "INTEGER",
     "bigint": "BIGINT",
@@ -84,13 +84,13 @@ _PLAIN_CATEGORY_TYPES: "dict[str, str]" = {
     "time": "TIME",
     "interval": "INTERVAL",
 }
-_NAIVE_TIMESTAMP_TYPES: "dict[str, str]" = {
+_NAIVE_TIMESTAMP_TYPES: Final["dict[str, str]"] = {
     "mssql": "DATETIME2(6)",
     "bigquery": "DATETIME",
     "sybase": "BIGDATETIME",
     "databricks": "TIMESTAMP_NTZ",
 }
-_AWARE_TIMESTAMP_TYPES: "dict[str, str]" = {
+_AWARE_TIMESTAMP_TYPES: Final["dict[str, str]"] = {
     "postgres": "TIMESTAMP WITH TIME ZONE",
     "cockroachdb": "TIMESTAMPTZ",
     "duckdb": "TIMESTAMP WITH TIME ZONE",
@@ -101,7 +101,7 @@ _AWARE_TIMESTAMP_TYPES: "dict[str, str]" = {
     "snowflake": "TIMESTAMP_TZ",
     "teradata": "TIMESTAMP(6) WITH TIME ZONE",
 }
-_BOUNDED_KEY_TEXT_DIALECTS: "frozenset[str]" = frozenset({
+_BOUNDED_KEY_TEXT_DIALECTS: Final["frozenset[str]"] = frozenset({
     "mysql",
     "mariadb",
     "oracle",
@@ -111,10 +111,10 @@ _BOUNDED_KEY_TEXT_DIALECTS: "frozenset[str]" = frozenset({
     "sqlanywhere",
     "teradata",
 })
-_KEY_TEXT_LENGTH = 255
-_DEFAULT_DECIMAL_PRECISION = 38
-_DEFAULT_DECIMAL_SCALE = 9
-_DECIMAL_MAX_PRECISION: "dict[str, int]" = {
+_KEY_TEXT_LENGTH: Final = 255
+_DEFAULT_DECIMAL_PRECISION: Final = 38
+_DEFAULT_DECIMAL_SCALE: Final = 9
+_DECIMAL_MAX_PRECISION: Final["dict[str, int]"] = {
     "databricks": 38,
     "snowflake": 38,
     "sybase": 38,
@@ -130,12 +130,12 @@ _DECIMAL_MAX_PRECISION: "dict[str, int]" = {
     "bigquery": 76,
     "teradata": 38,
 }
-_SPANNER_NUMERIC_SCALE = 9
-_SPANNER_NUMERIC_INTEGER_DIGITS = 29
-_BIGQUERY_NUMERIC_MAX_PRECISION = 38
-_BIGQUERY_NUMERIC_MAX_SCALE = 9
-_BIGQUERY_BIGNUMERIC_MAX_PRECISION = 76
-_ARROW_TOKEN_FACTORIES: "dict[str, Callable[[Any], Any]]" = {
+_SPANNER_NUMERIC_SCALE: Final = 9
+_SPANNER_NUMERIC_INTEGER_DIGITS: Final = 29
+_BIGQUERY_NUMERIC_MAX_PRECISION: Final = 38
+_BIGQUERY_NUMERIC_MAX_SCALE: Final = 9
+_BIGQUERY_BIGNUMERIC_MAX_PRECISION: Final = 76
+_ARROW_TOKEN_FACTORIES: Final["dict[str, Callable[[Any], Any]]"] = {
     "bool": lambda pa: pa.bool_(),
     "int16": lambda pa: pa.int16(),
     "int32": lambda pa: pa.int32(),
@@ -152,8 +152,8 @@ _ARROW_TOKEN_FACTORIES: "dict[str, Callable[[Any], Any]]" = {
     "duration": lambda pa: pa.duration("us"),
     "null": lambda pa: pa.null(),
 }
-_DECIMAL128_MAX_PRECISION = 38
-_DECIMAL256_MAX_PRECISION = 76
+_DECIMAL128_MAX_PRECISION: Final = 38
+_DECIMAL256_MAX_PRECISION: Final = 76
 _DECIMAL_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"^decimal\((\d+),(\d+)\)$")
 _PINNABLE_NULL_TOKENS: Final[frozenset[str]] = frozenset({
     "bool",

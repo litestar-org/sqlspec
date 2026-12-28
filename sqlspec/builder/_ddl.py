@@ -75,18 +75,18 @@ __all__ = (
     "compile_table_ddl_results",
 )
 
-CONSTRAINT_TYPE_PRIMARY_KEY = "PRIMARY KEY"
-CONSTRAINT_TYPE_FOREIGN_KEY = "FOREIGN KEY"
-CONSTRAINT_TYPE_UNIQUE = "UNIQUE"
-CONSTRAINT_TYPE_CHECK = "CHECK"
+CONSTRAINT_TYPE_PRIMARY_KEY: Final = "PRIMARY KEY"
+CONSTRAINT_TYPE_FOREIGN_KEY: Final = "FOREIGN KEY"
+CONSTRAINT_TYPE_UNIQUE: Final = "UNIQUE"
+CONSTRAINT_TYPE_CHECK: Final = "CHECK"
 
-FOREIGN_KEY_ACTION_CASCADE = "CASCADE"
-FOREIGN_KEY_ACTION_SET_NULL = "SET NULL"
-FOREIGN_KEY_ACTION_SET_DEFAULT = "SET DEFAULT"
-FOREIGN_KEY_ACTION_RESTRICT = "RESTRICT"
-FOREIGN_KEY_ACTION_NO_ACTION = "NO ACTION"
+FOREIGN_KEY_ACTION_CASCADE: Final = "CASCADE"
+FOREIGN_KEY_ACTION_SET_NULL: Final = "SET NULL"
+FOREIGN_KEY_ACTION_SET_DEFAULT: Final = "SET DEFAULT"
+FOREIGN_KEY_ACTION_RESTRICT: Final = "RESTRICT"
+FOREIGN_KEY_ACTION_NO_ACTION: Final = "NO ACTION"
 
-VALID_FOREIGN_KEY_ACTIONS = {
+VALID_FOREIGN_KEY_ACTIONS: Final = {
     FOREIGN_KEY_ACTION_CASCADE,
     FOREIGN_KEY_ACTION_SET_NULL,
     FOREIGN_KEY_ACTION_SET_DEFAULT,
@@ -94,18 +94,18 @@ VALID_FOREIGN_KEY_ACTIONS = {
     FOREIGN_KEY_ACTION_NO_ACTION,
 }
 
-VALID_CONSTRAINT_TYPES = {
+VALID_CONSTRAINT_TYPES: Final = {
     CONSTRAINT_TYPE_PRIMARY_KEY,
     CONSTRAINT_TYPE_FOREIGN_KEY,
     CONSTRAINT_TYPE_UNIQUE,
     CONSTRAINT_TYPE_CHECK,
 }
 
-CURRENT_TIMESTAMP_KEYWORD = "CURRENT_TIMESTAMP"
-CURRENT_DATE_KEYWORD = "CURRENT_DATE"
-CURRENT_TIME_KEYWORD = "CURRENT_TIME"
+CURRENT_TIMESTAMP_KEYWORD: Final = "CURRENT_TIMESTAMP"
+CURRENT_DATE_KEYWORD: Final = "CURRENT_DATE"
+CURRENT_TIME_KEYWORD: Final = "CURRENT_TIME"
 
-_IDENTITY_KEYWORDS = frozenset({
+_IDENTITY_KEYWORDS: Final = frozenset({
     "ALWAYS",
     "BY DEFAULT",
     "ALWAYS AS IDENTITY",
@@ -113,55 +113,55 @@ _IDENTITY_KEYWORDS = frozenset({
     "BY DEFAULT ON NULL",
     "BY DEFAULT ON NULL AS IDENTITY",
 })
-_IDENTITY_SEED_INC_RE = re.compile(r"^IDENTITY\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$", re.IGNORECASE)
-_ORDER_DIRECTION_SUFFIX_RE = re.compile(
+_IDENTITY_SEED_INC_RE: Final = re.compile(r"^IDENTITY\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$", re.IGNORECASE)
+_ORDER_DIRECTION_SUFFIX_RE: Final = re.compile(
     r"\s+(?:ASC|DESC|NULLS\s+(?:FIRST|LAST))(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", re.IGNORECASE
 )
-_PAREN_COLS_RE = re.compile(r"\(([^)]+)\)")
-_FK_DEF_RE = re.compile(
+_PAREN_COLS_RE: Final = re.compile(r"\(([^)]+)\)")
+_FK_DEF_RE: Final = re.compile(
     r"FOREIGN\s+KEY\s*\((?P<cols>[^)]+)\)\s*REFERENCES\s+(?P<ref_table>[^\s(]+)\s*\((?P<ref_cols>[^)]+)\)",
     re.IGNORECASE,
 )
-_FK_ON_DELETE_RE = re.compile(
+_FK_ON_DELETE_RE: Final = re.compile(
     r"\bON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)\b", re.IGNORECASE
 )
-_FK_ON_UPDATE_RE = re.compile(
+_FK_ON_UPDATE_RE: Final = re.compile(
     r"\bON\s+UPDATE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)\b", re.IGNORECASE
 )
-_UUID_STR_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_ISO_DATETIME_STR_RE = re.compile(
+_UUID_STR_RE: Final = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_ISO_DATETIME_STR_RE: Final = re.compile(
     r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$", re.IGNORECASE
 )
-_ISO_DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ISO_OFFSET_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
-_DEFAULT_INFERRED_DECIMAL_PRECISION = 38
-_DEFAULT_INFERRED_DECIMAL_SCALE = 9
-_ORACLE_NUMBER_MAX_PRECISION = 38
-_BARE_IDENTIFIER_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-_TYPE_NAME_PART = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[A-Za-z_][A-Za-z0-9_$]*)'
-_QUALIFIED_TYPE_NAME_RE = re.compile(rf"^{_TYPE_NAME_PART}(?:\s*\.\s*{_TYPE_NAME_PART}){{0,2}}$")
-_INLINE_ENUM_TYPE_RE = re.compile(r"^\s*ENUM\s*\(", re.IGNORECASE)
-_INLINE_ENUM_DIALECTS = frozenset({"duckdb", "mysql", "clickhouse"})
+_ISO_DATE_STR_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_OFFSET_SUFFIX_RE: Final = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
+_DEFAULT_INFERRED_DECIMAL_PRECISION: Final = 38
+_DEFAULT_INFERRED_DECIMAL_SCALE: Final = 9
+_ORACLE_NUMBER_MAX_PRECISION: Final = 38
+_BARE_IDENTIFIER_RE: Final = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_TYPE_NAME_PART: Final = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[A-Za-z_][A-Za-z0-9_$]*)'
+_QUALIFIED_TYPE_NAME_RE: Final = re.compile(rf"^{_TYPE_NAME_PART}(?:\s*\.\s*{_TYPE_NAME_PART}){{0,2}}$")
+_INLINE_ENUM_TYPE_RE: Final = re.compile(r"^\s*ENUM\s*\(", re.IGNORECASE)
+_INLINE_ENUM_DIALECTS: Final = frozenset({"duckdb", "mysql", "clickhouse"})
 _TABLESPACE_PROPERTY_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "oracle", "spangres"})
-_VERBATIM_TYPE_NAME_RE = re.compile(
+_VERBATIM_TYPE_NAME_RE: Final = re.compile(
     r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*(?:\s*\(\s*(?:\d+|MAX)(?:\s*,\s*\d+)?\s*\))?$", re.IGNORECASE
 )
-_QUOTED_IDENTIFIER_RE = re.compile(r'^(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])$')
-_INDEX_EXPRESSION_CHARS_RE = re.compile(r"[()+\-*/%|<>=!:,']")
-_INDEX_PLACEHOLDER_RE = re.compile(r"^<[^<>]*>$")
-_NATIVE_INDEX_SQL_RE = re.compile(r"^\s*CREATE\s+(?:UNIQUE\s+)?(?:\w+\s+)*INDEX\b", re.IGNORECASE)
-_NUMERIC_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_MYSQL_KEYWORD_DEFAULT_RE = re.compile(
+_QUOTED_IDENTIFIER_RE: Final = re.compile(r'^(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])$')
+_INDEX_EXPRESSION_CHARS_RE: Final = re.compile(r"[()+\-*/%|<>=!:,']")
+_INDEX_PLACEHOLDER_RE: Final = re.compile(r"^<[^<>]*>$")
+_NATIVE_INDEX_SQL_RE: Final = re.compile(r"^\s*CREATE\s+(?:UNIQUE\s+)?(?:\w+\s+)*INDEX\b", re.IGNORECASE)
+_NUMERIC_LITERAL_RE: Final = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_MYSQL_KEYWORD_DEFAULT_RE: Final = re.compile(
     r"^(?:CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP|CURRENT_DATE|CURRENT_TIME|CURDATE|CURTIME|UTC_TIMESTAMP)"
     r"(?:\(\s*\d*\s*\))?$",
     re.IGNORECASE,
 )
-_MYSQL_BIT_HEX_LITERAL_RE = re.compile(r"^[bBxX]'[0-9a-fA-F]*'$")
+_MYSQL_BIT_HEX_LITERAL_RE: Final = re.compile(r"^[bBxX]'[0-9a-fA-F]*'$")
 _WHITESPACE_RUN_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
 _FK_ACTION_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[\s_]+")
 _BASE_DDL_DIALECT: Final[Dialect] = Dialect()
 _UNPARSEABLE_DEFAULT: Final[object] = object()
-_RESERVED_IDENTIFIER_WORDS = frozenset({
+_RESERVED_IDENTIFIER_WORDS: Final = frozenset({
     "ACCESS",
     "ADD",
     "ALL",
@@ -271,7 +271,7 @@ _RESERVED_IDENTIFIER_WORDS = frozenset({
     "WHERE",
     "WITH",
 })
-_CHAR_LENGTH_TYPES = frozenset({
+_CHAR_LENGTH_TYPES: Final = frozenset({
     "binary",
     "bit",
     "bit varying",
@@ -292,22 +292,22 @@ _CHAR_LENGTH_TYPES = frozenset({
     "varchar",
     "varchar2",
 })
-_UNICODE_CHAR_TYPES = frozenset({"nchar", "nvarchar", "national character", "national character varying"})
-_DECIMAL_TYPES = frozenset({"dec", "decimal", "number", "numeric"})
-_TEMPORAL_SCALE_TYPES = frozenset({"datetime2", "datetimeoffset", "time"})
-_ORACLE_ON_DELETE_ACTIONS = frozenset({FOREIGN_KEY_ACTION_CASCADE, FOREIGN_KEY_ACTION_SET_NULL})
-_NO_PARTIAL_INDEX_DIALECTS = frozenset({"duckdb"})
-_NO_CASCADE_SEQUENCE_DIALECTS = frozenset({"tsql", "oracle", "spanner", "bigquery", "db2"})
-_COMMENT_ON_DIALECTS = frozenset({"postgres", "oracle", "db2", "duckdb", "snowflake"})
-_INCLUDE_INDEX_DIALECTS = frozenset({"postgres", "tsql", "db2"})
-_STORING_INDEX_DIALECTS = frozenset({"spanner", "spangres"})
-_PARENTHESIZED_DEFAULT_DIALECTS = frozenset({"sqlite", "mysql", "spanner"})
-_SELF_PARENTHESIZED_GENERATED_DIALECTS = frozenset({"postgres", "mysql", "sqlite"})
-_GENERIC_NORMALIZATION_DIALECTS = frozenset({"oracle", "db2", "snowflake"})
-_AUTO_INCREMENT_IDENTITY_DIALECTS = frozenset({"mysql", "sqlite", "duckdb"})
-_VIRTUAL_ONLY_GENERATED_DIALECTS = frozenset({"duckdb", "oracle"})
-_STORED_GENERATED_DEFAULT_DIALECTS = frozenset({"postgres", "spanner"})
-_MSSQL_STORAGE_INDEX_TYPES = frozenset({
+_UNICODE_CHAR_TYPES: Final = frozenset({"nchar", "nvarchar", "national character", "national character varying"})
+_DECIMAL_TYPES: Final = frozenset({"dec", "decimal", "number", "numeric"})
+_TEMPORAL_SCALE_TYPES: Final = frozenset({"datetime2", "datetimeoffset", "time"})
+_ORACLE_ON_DELETE_ACTIONS: Final = frozenset({FOREIGN_KEY_ACTION_CASCADE, FOREIGN_KEY_ACTION_SET_NULL})
+_NO_PARTIAL_INDEX_DIALECTS: Final = frozenset({"duckdb"})
+_NO_CASCADE_SEQUENCE_DIALECTS: Final = frozenset({"tsql", "oracle", "spanner", "bigquery", "db2"})
+_COMMENT_ON_DIALECTS: Final = frozenset({"postgres", "oracle", "db2", "duckdb", "snowflake"})
+_INCLUDE_INDEX_DIALECTS: Final = frozenset({"postgres", "tsql", "db2"})
+_STORING_INDEX_DIALECTS: Final = frozenset({"spanner", "spangres"})
+_PARENTHESIZED_DEFAULT_DIALECTS: Final = frozenset({"sqlite", "mysql", "spanner"})
+_SELF_PARENTHESIZED_GENERATED_DIALECTS: Final = frozenset({"postgres", "mysql", "sqlite"})
+_GENERIC_NORMALIZATION_DIALECTS: Final = frozenset({"oracle", "db2", "snowflake"})
+_AUTO_INCREMENT_IDENTITY_DIALECTS: Final = frozenset({"mysql", "sqlite", "duckdb"})
+_VIRTUAL_ONLY_GENERATED_DIALECTS: Final = frozenset({"duckdb", "oracle"})
+_STORED_GENERATED_DEFAULT_DIALECTS: Final = frozenset({"postgres", "spanner"})
+_MSSQL_STORAGE_INDEX_TYPES: Final = frozenset({
     "CLUSTERED",
     "NONCLUSTERED",
     "HEAP",

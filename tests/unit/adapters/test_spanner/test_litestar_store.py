@@ -24,7 +24,7 @@ def test_set_uses_run_in_transaction() -> None:
     config.get_database.return_value = mock_db
 
     store = SpannerSyncStore(config)
-    store._set("s1", b"data", None)  # pyright: ignore
+    store._set("s1", b"data", None)  # pyright: ignore[reportPrivateUsage]
 
     mock_db.run_in_transaction.assert_called_once()
 
@@ -38,7 +38,7 @@ def test_delete_uses_run_in_transaction() -> None:
     config.get_database.return_value = mock_db
 
     store = SpannerSyncStore(config)
-    store._delete("s1")  # pyright: ignore
+    store._delete("s1")  # pyright: ignore[reportPrivateUsage]
 
     mock_db.run_in_transaction.assert_called_once()
 
@@ -52,7 +52,7 @@ def test_delete_all_uses_run_in_transaction() -> None:
     config.get_database.return_value = mock_db
 
     store = SpannerSyncStore(config)
-    store._delete_all()  # pyright: ignore
+    store._delete_all()  # pyright: ignore[reportPrivateUsage]
 
     mock_db.execute_partitioned_dml.assert_called_once()
 
@@ -66,7 +66,7 @@ def test_delete_expired_uses_run_in_transaction() -> None:
     config.get_database.return_value = mock_db
 
     store = SpannerSyncStore(config)
-    store._delete_expired()  # pyright: ignore
+    store._delete_expired()  # pyright: ignore[reportPrivateUsage]
 
     mock_db.execute_partitioned_dml.assert_called_once()
 
@@ -88,7 +88,7 @@ def test_set_single_dml_upsert() -> None:
     config.get_database.return_value = mock_db
 
     store = SpannerSyncStore(config)
-    store._set("s1", b"data", None)  # pyright: ignore
+    store._set("s1", b"data", None)  # pyright: ignore[reportPrivateUsage]
 
     assert len(executed_statements) == 1
     assert "INSERT OR UPDATE INTO" in executed_statements[0]
@@ -146,7 +146,7 @@ def test_get_uses_snapshot_session() -> None:
     config.provide_replica_session.return_value = cm
 
     store = SpannerSyncStore(config)
-    result = store._get("s1")  # pyright: ignore
+    result = store._get("s1")  # pyright: ignore[reportPrivateUsage]
 
     config.provide_replica_session.assert_called_once_with()
     assert result is None
@@ -163,7 +163,7 @@ def test_exists_uses_snapshot_session() -> None:
     config.provide_replica_session.return_value = cm
 
     store = SpannerSyncStore(config)
-    result = store._exists("s1")  # pyright: ignore
+    result = store._exists("s1")  # pyright: ignore[reportPrivateUsage]
 
     config.provide_replica_session.assert_called_once_with()
     assert result is True

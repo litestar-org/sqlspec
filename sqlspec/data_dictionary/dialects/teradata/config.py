@@ -38,7 +38,7 @@ __all__ = (
 
 TERADATA_VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
-TERADATA_FEATURE_VERSIONS: FeatureVersions = {
+TERADATA_FEATURE_VERSIONS: Final[FeatureVersions] = {
     "supports_cte": VersionInfo(15, 10, 0),
     "supports_window_functions": VersionInfo(15, 10, 0),
     "supports_merge": VersionInfo(15, 10, 0),
@@ -47,7 +47,7 @@ TERADATA_FEATURE_VERSIONS: FeatureVersions = {
     "supports_partitioning": VersionInfo(15, 10, 0),
 }
 
-TERADATA_FEATURE_FLAGS: FeatureFlags = {
+TERADATA_FEATURE_FLAGS: Final[FeatureFlags] = {
     "supports_transactions": True,
     "supports_prepared_statements": True,
     "supports_schemas": True,
@@ -68,7 +68,7 @@ TERADATA_FEATURE_FLAGS: FeatureFlags = {
     "supports_sequences": False,
 }
 
-TERADATA_TYPE_MAPPINGS: dict[str, str] = {
+TERADATA_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "json": "JSON",
     "boolean": "BYTEINT",
     "varchar": "VARCHAR({length})",
@@ -114,7 +114,7 @@ TERADATA_COLUMN_TYPE_CODES: Final[dict[str, str]] = {
     "N": "NUMBER",
 }
 
-TERADATA_CONFIG = DialectConfig(
+TERADATA_CONFIG: Final = DialectConfig(
     name="teradata",
     feature_versions=TERADATA_FEATURE_VERSIONS,
     feature_flags=TERADATA_FEATURE_FLAGS,

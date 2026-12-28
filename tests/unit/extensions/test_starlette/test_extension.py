@@ -29,7 +29,6 @@ from sqlspec.extensions.starlette.extension import DEFAULT_SESSION_KEY
 from sqlspec.extensions.starlette.middleware import (
     SQLSpecTransactionMiddleware,
     _finalize_request_transaction,
-    _response_completion_key,
     _ResponseCompletion,
     ensure_request_connection_async,
 )
@@ -757,7 +756,7 @@ def test_starlette_session_lifecycle_events_detachment_and_response_completion()
         session = await plugin.get_session_async(request)
         assert await plugin.get_session_async(request) is session
         retained_sessions.append(session)
-        owner = get_state_value(request.state, _response_completion_key("db_connection"))
+        owner = get_state_value(request.state, plugin._config_states[0].response_completion_key)
         seen_completions.append(owner)
 
         async def chunks() -> "AsyncIterator[bytes]":

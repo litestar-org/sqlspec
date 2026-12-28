@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PymssqlConnectionPool",)
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pymssql"
 pymssql = PYMSSQL_MODULE
 

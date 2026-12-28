@@ -38,9 +38,9 @@ if TYPE_CHECKING:
 __all__ = ("Merge",)
 
 
-MERGE_UNSUPPORTED_DIALECTS = frozenset({"mysql", "sqlite", "duckdb", "sybase"})
-_POSTGRES_TYPE_DISPATCHER = TypeDispatcher[str]()
-_ORACLE_TYPE_DISPATCHER = TypeDispatcher[str]()
+MERGE_UNSUPPORTED_DIALECTS: Final = frozenset({"mysql", "sqlite", "duckdb", "sybase"})
+_POSTGRES_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
+_ORACLE_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
 
 _POSTGRES_TYPE_DISPATCHER.register(bool, "BOOLEAN")
 _POSTGRES_TYPE_DISPATCHER.register(int, "INTEGER")
@@ -65,7 +65,7 @@ _TERADATA_VARCHAR_MAX_LENGTH: Final[int] = 32000
 
 _DB2_VARCHAR_MAX_LENGTH: Final[int] = 32672
 _DB2_DEFAULT_TYPE: Final[str] = f"VARCHAR({_DB2_VARCHAR_MAX_LENGTH})"
-_DB2_TYPE_DISPATCHER = TypeDispatcher[str]()
+_DB2_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
 _DB2_TYPE_DISPATCHER.register(bool, "BOOLEAN")
 _DB2_TYPE_DISPATCHER.register(int, "BIGINT")
 _DB2_TYPE_DISPATCHER.register(float, "DOUBLE")

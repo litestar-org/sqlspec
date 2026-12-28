@@ -59,7 +59,7 @@ _COM_SET_OPTION: Final[int] = 0x1B
 _MYSQL_OPTION_MULTI_STATEMENTS_OFF: Final[bytes] = b"\x01\x00"
 _CLIENT_MULTI_STATEMENTS: Final[int] = 1 << 16
 _COM_RESET_CONNECTION: Final[int] = 0x1F
-_POOL_ONLY_CONFIG_KEYS = frozenset({"maxsize", "minsize", "pool_recycle"})
+_POOL_ONLY_CONFIG_KEYS: Final = frozenset({"maxsize", "minsize", "pool_recycle"})
 aiomysql: "AiomysqlModule" = cast("AiomysqlModule", AiomysqlModule)
 
 

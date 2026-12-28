@@ -29,7 +29,7 @@ Class hierarchy
 """
 
 import sys
-from typing import TYPE_CHECKING, Any, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
 from mypy_extensions import mypyc_attr
 
@@ -46,7 +46,7 @@ __all__ = ("BaseAsyncExceptionHandler", "BaseSyncExceptionHandler")
 
 _AsyncResultT = TypeVar("_AsyncResultT")
 _SyncResultT = TypeVar("_SyncResultT")
-logger = get_logger("sqlspec.driver")
+logger: Final = get_logger("sqlspec.driver")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

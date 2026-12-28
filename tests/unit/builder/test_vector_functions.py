@@ -4,8 +4,11 @@ Tests VectorDistance expression creation, dialect-specific SQL generation,
 and Column.vector_distance()/Column.cosine_similarity() methods.
 """
 
+import operator
 import subprocess
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from sqlglot import exp
@@ -35,40 +38,27 @@ def test_vector_distance_expression_creation() -> None:
     assert vector_distance_metric(distance_expr) == "euclidean"
 
 
-def test_vector_distance_metric_extraction() -> None:
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "inner_product", "euclidean_squared"])
+def test_vector_distance_metric_extraction(metric: str) -> None:
     """Test metric property extracts metric from Literal expression."""
     col_expr = exp.Column(this=exp.Identifier(this="embedding"))
     vec_expr = exp.Array(expressions=[exp.Literal.number(0.5)])
 
-    for metric in ["euclidean", "cosine", "inner_product", "euclidean_squared"]:
-        distance_expr = VectorDistance(this=col_expr, expression=vec_expr, metric=exp.Literal.string(metric))
-        assert vector_distance_metric(distance_expr) == metric
+    distance_expr = VectorDistance(this=col_expr, expression=vec_expr, metric=exp.Literal.string(metric))
+    assert vector_distance_metric(distance_expr) == metric
 
 
-def test_column_vector_distance_with_list() -> None:
-    """Test Column.vector_distance() with Python list."""
-    col = Column("embedding")
-    distance = col.vector_distance([0.1, 0.2, 0.3])
-
-    assert is_vector_distance_expression(distance._expression)  # pyright: ignore[reportPrivateUsage]
-    assert vector_distance_metric(distance._expression) == "euclidean"  # pyright: ignore[reportPrivateUsage]
-
-
-def test_column_vector_distance_with_column() -> None:
-    """Test Column.vector_distance() with another Column."""
-    col1 = Column("embedding1")
-    col2 = Column("embedding2")
-    distance = col1.vector_distance(col2)
-
-    assert is_vector_distance_expression(distance._expression)  # pyright: ignore[reportPrivateUsage]
-    assert vector_distance_metric(distance._expression) == "euclidean"  # pyright: ignore[reportPrivateUsage]
-
-
-def test_column_vector_distance_with_expression() -> None:
-    """Test Column.vector_distance() with SQLGlot expression."""
-    col = Column("embedding")
-    vec_expr = exp.Array(expressions=[exp.Literal.number(0.5)])
-    distance = col.vector_distance(vec_expr)
+@pytest.mark.parametrize(
+    "vector",
+    [
+        pytest.param([0.1, 0.2, 0.3], id="list"),
+        pytest.param(Column("embedding2"), id="column"),
+        pytest.param(exp.Array(expressions=[exp.Literal.number(0.5)]), id="expression"),
+    ],
+)
+def test_column_vector_distance_input_types(vector: Any) -> None:
+    """Test Column.vector_distance() accepts lists, Columns, and SQLGlot expressions."""
+    distance = Column("embedding").vector_distance(vector)
 
     assert is_vector_distance_expression(distance._expression)  # pyright: ignore[reportPrivateUsage]
     assert vector_distance_metric(distance._expression) == "euclidean"  # pyright: ignore[reportPrivateUsage]
@@ -90,21 +80,20 @@ def test_column_vector_distance_invalid_vector_type() -> None:
         col.vector_distance("not_a_vector")  # type: ignore[arg-type]
 
 
-def test_column_vector_distance_all_metrics() -> None:
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "inner_product", "euclidean_squared"])
+def test_column_vector_distance_all_metrics(metric: str) -> None:
     """Test all supported distance metrics."""
-    col = Column("embedding")
-    valid_metrics = ["euclidean", "cosine", "inner_product", "euclidean_squared"]
-
-    for metric in valid_metrics:
-        distance = col.vector_distance([0.1, 0.2], metric=metric)
-        assert is_vector_distance_expression(distance._expression)  # pyright: ignore[reportPrivateUsage]
-        assert vector_distance_metric(distance._expression) == metric  # pyright: ignore[reportPrivateUsage]
+    distance = Column("embedding").vector_distance([0.1, 0.2], metric=metric)
+    assert is_vector_distance_expression(distance._expression)  # pyright: ignore[reportPrivateUsage]
+    assert vector_distance_metric(distance._expression) == metric  # pyright: ignore[reportPrivateUsage]
 
 
-def test_cosine_similarity_basic() -> None:
-    """Test Column.cosine_similarity() creates proper expression."""
-    col = Column("embedding")
-    similarity = col.cosine_similarity([0.1, 0.2, 0.3])
+@pytest.mark.parametrize(
+    "vector", [pytest.param([0.1, 0.2, 0.3], id="list"), pytest.param(Column("embedding2"), id="column")]
+)
+def test_cosine_similarity_expression(vector: Any) -> None:
+    """Test Column.cosine_similarity() builds ``1 - (cosine_distance)`` expression."""
+    similarity = Column("embedding").cosine_similarity(vector)
 
     assert isinstance(similarity._expression, exp.Sub)  # pyright: ignore[reportPrivateUsage]
 
@@ -114,288 +103,71 @@ def test_cosine_similarity_basic() -> None:
 
     right_operand = similarity._expression.expression  # pyright: ignore[reportPrivateUsage]
     assert isinstance(right_operand, exp.Paren)
-
-    inner_expr = right_operand.this
-    assert is_vector_distance_expression(inner_expr)
-    assert vector_distance_metric(inner_expr) == "cosine"
-
-
-def test_cosine_similarity_with_column() -> None:
-    """Test Column.cosine_similarity() with another Column."""
-    col1 = Column("embedding1")
-    col2 = Column("embedding2")
-    similarity = col1.cosine_similarity(col2)
-
-    assert isinstance(similarity._expression, exp.Sub)  # pyright: ignore[reportPrivateUsage]
-
-    right_operand = similarity._expression.expression  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(right_operand, exp.Paren)
     assert is_vector_distance_expression(right_operand.this)
-
-
-def test_postgres_euclidean_distance_sql() -> None:
-    """Test PostgreSQL euclidean distance generates correct operator."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="postgres")
-
-    assert "<->" in stmt.sql
-    assert "embedding" in stmt.sql
-    assert "ARRAY[" in stmt.sql
-
-
-def test_postgres_cosine_distance_sql() -> None:
-    """Test PostgreSQL cosine distance generates vector distance operator."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric="cosine") < 0.5)
-
-    stmt = query.build(dialect="postgres")
-
-    assert "<->" in stmt.sql or "<=>" in stmt.sql or "<#>" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_postgres_inner_product_sql() -> None:
-    """Test PostgreSQL inner product generates vector distance operator."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="inner_product") < 0.5)
-    )
-
-    stmt = query.build(dialect="postgres")
-
-    assert "<->" in stmt.sql or "<=>" in stmt.sql or "<#>" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_postgres_euclidean_squared_fallback() -> None:
-    """Test PostgreSQL euclidean_squared metric is captured."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="euclidean_squared") < 0.5)
-    )
-
-    stmt = query.build(dialect="postgres")
-
-    assert "<->" in stmt.sql or "VECTOR_DISTANCE" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_mysql_euclidean_distance_sql() -> None:
-    """Test MySQL euclidean distance generates DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="mysql")
-
-    assert "DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_mysql_cosine_distance_sql() -> None:
-    """Test MySQL cosine distance generates DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric="cosine") < 0.5)
-
-    stmt = query.build(dialect="mysql")
-
-    assert "DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_mysql_inner_product_sql() -> None:
-    """Test MySQL inner product generates DISTANCE with DOT metric."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="inner_product") < 0.5)
-    )
-
-    stmt = query.build(dialect="mysql")
-
-    assert "DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_mysql_string_to_vector_wrapping() -> None:
-    """Test MySQL wraps array literals with STRING_TO_VECTOR."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="mysql")
-
-    assert "STRING_TO_VECTOR" in stmt.sql
-
-
-def test_oracle_euclidean_distance_sql() -> None:
-    """Test Oracle euclidean distance generates VECTOR_DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="oracle")
-
-    assert "VECTOR_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_oracle_cosine_distance_sql() -> None:
-    """Test Oracle cosine distance generates VECTOR_DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric="cosine") < 0.5)
-
-    stmt = query.build(dialect="oracle")
-
-    assert "VECTOR_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_oracle_inner_product_sql() -> None:
-    """Test Oracle inner product generates VECTOR_DISTANCE with DOT."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="inner_product") < 0.5)
-    )
-
-    stmt = query.build(dialect="oracle")
-
-    assert "VECTOR_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_oracle_euclidean_squared_sql() -> None:
-    """Test Oracle euclidean_squared generates VECTOR_DISTANCE function."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="euclidean_squared") < 0.5)
-    )
-
-    stmt = query.build(dialect="oracle")
-
-    assert "VECTOR_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_oracle_to_vector_wrapping() -> None:
-    """Test Oracle wraps array literals with TO_VECTOR."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="oracle")
-
-    assert "TO_VECTOR" in stmt.sql
-
-
-def test_bigquery_euclidean_distance_sql() -> None:
-    """Test BigQuery euclidean distance generates EUCLIDEAN_DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="bigquery")
-
-    assert "EUCLIDEAN_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_bigquery_cosine_distance_sql() -> None:
-    """Test BigQuery cosine distance metric is captured."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric="cosine") < 0.5)
-
-    stmt = query.build(dialect="bigquery")
-
-    assert "EUCLIDEAN_DISTANCE(" in stmt.sql or "COSINE_DISTANCE(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_bigquery_inner_product_sql() -> None:
-    """Test BigQuery inner product metric is captured."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="inner_product") < 0.5)
-    )
-
-    stmt = query.build(dialect="bigquery")
-
-    assert "EUCLIDEAN_DISTANCE(" in stmt.sql or "DOT_PRODUCT(" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_bigquery_euclidean_squared_fallback() -> None:
-    """Test BigQuery euclidean_squared metric is captured."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="euclidean_squared") < 0.5)
-    )
-
-    stmt = query.build(dialect="bigquery")
-
-    assert "EUCLIDEAN_DISTANCE(" in stmt.sql or "VECTOR_DISTANCE" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_duckdb_euclidean_distance_sql() -> None:
-    """Test DuckDB euclidean distance uses array_distance function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build(dialect="duckdb")
-
-    assert "array_distance" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_duckdb_cosine_distance_sql() -> None:
-    """Test DuckDB cosine distance uses array_cosine_distance function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric="cosine") < 0.5)
-
-    stmt = query.build(dialect="duckdb")
-
-    assert "array_cosine_distance" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_duckdb_inner_product_sql() -> None:
-    """Test DuckDB inner product uses array_negative_inner_product function."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="inner_product") < 0.5)
-    )
-
-    stmt = query.build(dialect="duckdb")
-
-    assert "array_negative_inner_product" in stmt.sql
-    assert "embedding" in stmt.sql
-
-
-def test_duckdb_euclidean_squared_fallback() -> None:
-    """Test DuckDB euclidean_squared uses generic VECTOR_DISTANCE function."""
-    query = (
-        sql
-        .select("*")
-        .from_("docs")
-        .where(Column("embedding").vector_distance([0.1, 0.2], metric="euclidean_squared") < 0.5)
-    )
-
-    stmt = query.build(dialect="duckdb")
-
-    assert "VECTOR_DISTANCE" in stmt.sql
-    assert "embedding" in stmt.sql
-    assert "EUCLIDEAN_SQUARED" in stmt.sql
-
-
-def test_generic_dialect_fallback() -> None:
-    """Test generic dialect generates VECTOR_DISTANCE function."""
-    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2]) < 0.5)
-
-    stmt = query.build()
-
-    assert "VECTOR_DISTANCE(" in stmt.sql
-    assert "EUCLIDEAN" in stmt.sql
+    assert vector_distance_metric(right_operand.this) == "cosine"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "metric", "expected_any", "expected_all"),
+    [
+        pytest.param("postgres", "euclidean", ("<->",), ("embedding", "ARRAY["), id="postgres-euclidean"),
+        pytest.param("postgres", "cosine", ("<->", "<=>", "<#>"), ("embedding",), id="postgres-cosine"),
+        pytest.param("postgres", "inner_product", ("<->", "<=>", "<#>"), ("embedding",), id="postgres-inner-product"),
+        pytest.param(
+            "postgres", "euclidean_squared", ("<->", "VECTOR_DISTANCE"), ("embedding",), id="postgres-euclidean-squared"
+        ),
+        pytest.param("mysql", "euclidean", ("DISTANCE(",), ("embedding", "STRING_TO_VECTOR"), id="mysql-euclidean"),
+        pytest.param("mysql", "cosine", ("DISTANCE(",), ("embedding",), id="mysql-cosine"),
+        pytest.param("mysql", "inner_product", ("DISTANCE(",), ("embedding",), id="mysql-inner-product"),
+        pytest.param("oracle", "euclidean", ("VECTOR_DISTANCE(",), ("embedding", "TO_VECTOR"), id="oracle-euclidean"),
+        pytest.param("oracle", "cosine", ("VECTOR_DISTANCE(",), ("embedding",), id="oracle-cosine"),
+        pytest.param("oracle", "inner_product", ("VECTOR_DISTANCE(",), ("embedding",), id="oracle-inner-product"),
+        pytest.param(
+            "oracle", "euclidean_squared", ("VECTOR_DISTANCE(",), ("embedding",), id="oracle-euclidean-squared"
+        ),
+        pytest.param("bigquery", "euclidean", ("EUCLIDEAN_DISTANCE(",), ("embedding",), id="bigquery-euclidean"),
+        pytest.param(
+            "bigquery", "cosine", ("EUCLIDEAN_DISTANCE(", "COSINE_DISTANCE("), ("embedding",), id="bigquery-cosine"
+        ),
+        pytest.param(
+            "bigquery",
+            "inner_product",
+            ("EUCLIDEAN_DISTANCE(", "DOT_PRODUCT("),
+            ("embedding",),
+            id="bigquery-inner-product",
+        ),
+        pytest.param(
+            "bigquery",
+            "euclidean_squared",
+            ("EUCLIDEAN_DISTANCE(", "VECTOR_DISTANCE"),
+            ("embedding",),
+            id="bigquery-euclidean-squared",
+        ),
+        pytest.param("duckdb", "euclidean", ("array_distance",), ("embedding",), id="duckdb-euclidean"),
+        pytest.param("duckdb", "cosine", ("array_cosine_distance",), ("embedding",), id="duckdb-cosine"),
+        pytest.param(
+            "duckdb", "inner_product", ("array_negative_inner_product",), ("embedding",), id="duckdb-inner-product"
+        ),
+        pytest.param(
+            "duckdb",
+            "euclidean_squared",
+            ("VECTOR_DISTANCE",),
+            ("embedding", "EUCLIDEAN_SQUARED"),
+            id="duckdb-euclidean-squared",
+        ),
+        pytest.param(None, "euclidean", ("VECTOR_DISTANCE(",), ("EUCLIDEAN",), id="generic-euclidean"),
+    ],
+)
+def test_vector_distance_dialect_sql(
+    dialect: str | None, metric: str, expected_any: tuple[str, ...], expected_all: tuple[str, ...]
+) -> None:
+    """Verify vector distance renders dialect-specific operators, functions, and literal wrappers."""
+    query = sql.select("*").from_("docs").where(Column("embedding").vector_distance([0.1, 0.2], metric=metric) < 0.5)
+    stmt = query.build() if dialect is None else query.build(dialect=dialect)
+
+    assert any(token in stmt.sql for token in expected_any)
+    for token in expected_all:
+        assert token in stmt.sql
 
 
 def test_distance_in_select_clause() -> None:
@@ -472,24 +244,22 @@ def test_column_to_column_distance() -> None:
     assert "vec2" in stmt.sql
 
 
-def test_comparison_operators_on_distance() -> None:
+@pytest.mark.parametrize(
+    ("op", "expected_operators"),
+    [
+        pytest.param(operator.lt, ("<", ">"), id="lt"),
+        pytest.param(operator.le, ("<=", ">="), id="le"),
+        pytest.param(operator.gt, (">", "<"), id="gt"),
+        pytest.param(operator.ge, (">=", "<="), id="ge"),
+        pytest.param(operator.eq, ("=",), id="eq"),
+        pytest.param(operator.ne, ("<>", "!="), id="ne"),
+    ],
+)
+def test_comparison_operators_on_distance(op: Callable[[Any, float], Any], expected_operators: tuple[str, ...]) -> None:
     """Test comparison operators work on distance FunctionColumn."""
-    col = Column("embedding")
-    vector = [0.1, 0.2]
-
-    test_cases = [
-        (col.vector_distance(vector) < 0.5, ["<", ">"]),
-        (col.vector_distance(vector) <= 0.5, ["<=", ">="]),
-        (col.vector_distance(vector) > 0.5, [">", "<"]),
-        (col.vector_distance(vector) >= 0.5, [">=", "<="]),
-        (col.vector_distance(vector) == 0.5, ["="]),
-        (col.vector_distance(vector) != 0.5, ["<>", "!="]),
-    ]
-
-    for expression, expected_operators in test_cases:
-        query = sql.select("*").from_("docs").where(expression)
-        stmt = query.build(dialect="postgres")
-        assert any(op in stmt.sql for op in expected_operators)
+    expression = op(Column("embedding").vector_distance([0.1, 0.2]), 0.5)
+    stmt = sql.select("*").from_("docs").where(expression).build(dialect="postgres")
+    assert any(token in stmt.sql for token in expected_operators)
 
 
 def test_nested_expression_support() -> None:
@@ -575,6 +345,7 @@ def test_distance_with_null_handling() -> None:
 
 
 def test_oracle_select_approx_limit_and_hybrid_rrf_builders() -> None:
+    """Verify Oracle approximate FETCH FIRST and hybrid RRF SQL builders."""
     dist_col = Column("embedding").vector_distance([0.1, 0.2], metric="cosine")
     query = (
         sql

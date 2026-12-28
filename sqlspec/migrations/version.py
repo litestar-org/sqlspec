@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Final, final
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,11 +29,11 @@ __all__ = (
     "parse_version",
 )
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
-SEQUENTIAL_PATTERN = re.compile(r"^(?!\d{14}$)\d+$")
-TIMESTAMP_PATTERN = re.compile(r"^(\d{14})$")
-_WORD_SEGMENT_RE = re.compile(r"\A\w+\Z")
+SEQUENTIAL_PATTERN: Final = re.compile(r"^(?!\d{14}$)\d+$")
+TIMESTAMP_PATTERN: Final = re.compile(r"^(\d{14})$")
+_WORD_SEGMENT_RE: Final = re.compile(r"\A\w+\Z")
 
 
 class VersionType(Enum):
@@ -259,16 +259,6 @@ def parse_version(version_str: "str | None") -> MigrationVersion:
     raise ValueError(msg)
 
 
-def _parse_extension_version(version_str: str) -> "tuple[str, str] | None":
-    """Split ``ext_<name>_<version>`` deterministically without regex backtracking."""
-    if not version_str.startswith("ext_"):
-        return None
-    extension_name, sep, base_version = version_str[4:].rpartition("_")
-    if not sep or not base_version or _WORD_SEGMENT_RE.fullmatch(extension_name) is None:
-        return None
-    return extension_name, base_version
-
-
 def parse_extension_stem(stem: str) -> "tuple[str, str] | None":
     """Split an extension migration filename stem into its extension name and version.
 
@@ -427,6 +417,16 @@ def generate_conversion_map(migrations: "list[tuple[str, Path]]") -> "dict[str, 
             next_seq += 1
 
     return conversion_map
+
+
+def _parse_extension_version(version_str: str) -> "tuple[str, str] | None":
+    """Split ``ext_<name>_<version>`` deterministically without regex backtracking."""
+    if not version_str.startswith("ext_"):
+        return None
+    extension_name, sep, base_version = version_str[4:].rpartition("_")
+    if not sep or not base_version or _WORD_SEGMENT_RE.fullmatch(extension_name) is None:
+        return None
+    return extension_name, base_version
 
 
 def _try_parse_version(version_str: str) -> "MigrationVersion | None":

@@ -10,7 +10,7 @@ import re
 import time
 from abc import abstractmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import MigrationError, with_cause
@@ -48,11 +48,11 @@ __all__ = (
     "extract_replaces_versions",
 )
 
-logger = get_logger("sqlspec.migrations.runner")
+logger: Final = get_logger("sqlspec.migrations.runner")
 
-_TRANSACTIONAL_HEADER_PATTERN = re.compile(r"^transactional:\s*(true|false)\s*$", re.IGNORECASE)
-_SCHEMA_HEADER_PATTERN = re.compile(r"^schema:\s*(\S+)\s*$", re.IGNORECASE)
-_SCHEMA_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_TRANSACTIONAL_HEADER_PATTERN: Final = re.compile(r"^transactional:\s*(true|false)\s*$", re.IGNORECASE)
+_SCHEMA_HEADER_PATTERN: Final = re.compile(r"^schema:\s*(\S+)\s*$", re.IGNORECASE)
+_SCHEMA_IDENTIFIER_PATTERN: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 
 class BaseMigrationRunner:

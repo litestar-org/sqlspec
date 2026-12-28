@@ -46,10 +46,6 @@ class DuckDBStore(SyncCursorSQLSpecStore["DuckDBConfig"]):
     def _encode_expires_at(self, expires_at: "datetime | None") -> "str | None":
         return expires_at.isoformat() if expires_at is not None else None
 
-    def _timestamp_to_datetime(self, ts: "str | datetime | None") -> "datetime | None":
-        """Convert TIMESTAMP string back to UTC-aware datetime."""
-        return self._normalize_utc(ts, parse_iso=True)
-
     def _table_ddl(self) -> str:
         return f"""
         CREATE TABLE IF NOT EXISTS {self._table_name} (

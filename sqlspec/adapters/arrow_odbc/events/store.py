@@ -11,7 +11,7 @@ from sqlspec.utils.text import split_qualified_identifier
 
 __all__ = ("ArrowOdbcEventQueueStore",)
 
-_QUALIFIED_IDENTIFIER_MIN_PARTS = 2
+_QUALIFIED_IDENTIFIER_MIN_PARTS: Final = 2
 _DB2_EVENT_TABLE_DDL: Final[str] = (
     "CREATE TABLE {table} (event_id VARCHAR(64) NOT NULL PRIMARY KEY, channel VARCHAR(128) NOT NULL, "
     "payload_json CLOB NOT NULL, metadata_json CLOB, status VARCHAR(32) NOT NULL DEFAULT 'pending', "

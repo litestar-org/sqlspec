@@ -28,7 +28,6 @@ from litestar.utils.scope.state import ScopeState
 from sqlspec.driver import DeferredAsyncSession
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions._web_common import (
-    LAZY_BEGIN_ADAPTERS,
     has_tenant_strategy,
     should_auto_begin_on_write,
     should_commit_status,
@@ -57,7 +56,6 @@ if TYPE_CHECKING:
     from sqlspec.typing import ConnectionT, PoolT
 
 __all__ = (
-    "SESSION_TERMINUS_ASGI_EVENTS",
     "autocommit_handler_maker",
     "build_db_session",
     "connection_provider_maker",
@@ -78,9 +76,7 @@ __all__ = (
 )
 
 _REQUEST_EXCEPTION_KEY: Final = "request_exception"
-SESSION_TERMINUS_ASGI_EVENTS = {HTTP_RESPONSE_START, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT}
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
-_PROVIDER_CLS: Any = getattr(_litestar_di, "Provider", None)
+_PROVIDER_CLS: Final[Any] = getattr(_litestar_di, "Provider", None)
 _HAS_V3_DI: Final[bool] = _PROVIDER_CLS is not None
 _COPYABLE_PROVIDER_CLS: Any = None
 
@@ -417,7 +413,7 @@ def db_session_provider_maker(
             if existing is not None and getattr(existing, "connection", None) is connection_obj:
                 set_sqlspec_scope_state(scope, connection_session_key, existing)
                 publish_request_session(config, existing, manual=is_manual)
-                yield cast("DriverT", existing)  # pyright: ignore
+                yield cast("DriverT", existing)
                 return
         session = build_db_session(config, connection_obj, commit_mode, auto_begin_on_write=auto_begin)
         if scope is not None:
@@ -428,7 +424,7 @@ def db_session_provider_maker(
         runtime = session.observability
         if not runtime.is_idle:
             await runtime.emit_session_start_async(session)
-        yield cast("DriverT", session)  # pyright: ignore
+        yield cast("DriverT", session)
 
     conn_type_annotation = config.connection_type
     injected_conn_annotation = SkipValidation[NamedDependency[conn_type_annotation]]  # type: ignore[valid-type]

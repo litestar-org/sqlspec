@@ -7,7 +7,7 @@ POLICY`` form is accepted on parse and normalized to the canonical policy
 node so generation always emits the valid PostgreSQL-dialect ``TTL`` form.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlglot import generator
 from sqlglot.dialects.postgres import Postgres
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 __all__ = ("Spangres",)
 
-_DISPATCH_ATTR = "_dispatch"
+_DISPATCH_ATTR: Final = "_dispatch"
 
 
 class Spangres(Postgres):

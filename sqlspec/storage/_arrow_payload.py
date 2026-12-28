@@ -8,7 +8,7 @@ import itertools
 import os
 import threading
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from sqlspec.exceptions import StorageCapabilityError
 from sqlspec.storage._staging_sql import compute_worker_thread_budget
@@ -41,17 +41,17 @@ __all__ = (
 
 StorageFormat = Literal["jsonl", "json", "parquet", "arrow-ipc", "csv"]
 
-_PYARROW_JSON_BLOCK_SIZE = 1 << 20
-_SMALL_READ_BUCKET_4K = 4096
-_SMALL_READ_BUCKET_8K = 8192
-_SMALL_READ_BUCKET_16K = 16384
-_SMALL_READ_BUCKET_32K = 32768
-_SMALL_READ_BUCKET_64K = 65536
-_READ_OPTIONS_CACHE: "dict[tuple[str, int], Any]" = {}
-_MAX_PENDING_CHUNKS = 2
-_END = object()
+_PYARROW_JSON_BLOCK_SIZE: Final = 1 << 20
+_SMALL_READ_BUCKET_4K: Final = 4096
+_SMALL_READ_BUCKET_8K: Final = 8192
+_SMALL_READ_BUCKET_16K: Final = 16384
+_SMALL_READ_BUCKET_32K: Final = 32768
+_SMALL_READ_BUCKET_64K: Final = 65536
+_READ_OPTIONS_CACHE: Final["dict[tuple[str, int], Any]"] = {}
+_MAX_PENDING_CHUNKS: Final = 2
+_END: Final = object()
 
-_PARQUET_ALLOWED_WRITE_OPTIONS = frozenset({
+_PARQUET_ALLOWED_WRITE_OPTIONS: Final = frozenset({
     "allow_truncated_timestamps",
     "bloom_filter_options",
     "coerce_timestamps",
@@ -82,7 +82,7 @@ _PARQUET_ALLOWED_WRITE_OPTIONS = frozenset({
     "writer_engine_version",
 })
 
-_ARROW_IPC_ALLOWED_WRITE_OPTIONS = frozenset({
+_ARROW_IPC_ALLOWED_WRITE_OPTIONS: Final = frozenset({
     "allow_64bit",
     "compression",
     "emit_dictionary_deltas",
@@ -92,9 +92,15 @@ _ARROW_IPC_ALLOWED_WRITE_OPTIONS = frozenset({
     "use_threads",
 })
 
-_CSV_ALLOWED_WRITE_OPTIONS = frozenset({"batch_size", "delimiter", "include_header", "quoting_header", "quoting_style"})
+_CSV_ALLOWED_WRITE_OPTIONS: Final = frozenset({
+    "batch_size",
+    "delimiter",
+    "include_header",
+    "quoting_header",
+    "quoting_style",
+})
 
-_ALLOWED_WRITE_OPTIONS: dict[str, frozenset[str]] = {
+_ALLOWED_WRITE_OPTIONS: Final[dict[str, frozenset[str]]] = {
     "arrow-ipc": _ARROW_IPC_ALLOWED_WRITE_OPTIONS,
     "csv": _CSV_ALLOWED_WRITE_OPTIONS,
     "parquet": _PARQUET_ALLOWED_WRITE_OPTIONS,

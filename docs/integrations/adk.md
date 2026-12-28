@@ -1,7 +1,7 @@
 # Google ADK Integration
 
 !!! warning "Deprecated in SQLSpec 0.77.0"
-    `sqlspec.extensions.adk`, the `sqlspec[adk]` extra, adapter `*ADKStore` / `*ADKMemoryStore` / `*ADKArtifactStore` classes, `extension_config["adk"]`, and `sqlspec adk` CLI commands are deprecated in SQLSpec `0.77.0` and will be removed in `0.78.0`.
+    `sqlspec.extensions.adk`, the `sqlspec[adk]` extra, adapter `*ADKStore` / `*ADKMemoryStore` / `*ADKArtifactStore` classes, `extension_config["adk"]`, and `sqlspec adk` CLI commands are deprecated in SQLSpec `0.77.0` and will be removed in `0.80.0`.
 
     Migrate to `google-adk`'s built-in persistence services:
 

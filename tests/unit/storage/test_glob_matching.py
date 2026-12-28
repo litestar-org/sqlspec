@@ -5,10 +5,14 @@ semantics, so they are the reference. The obstore backend filters client-side
 and must produce the same answers.
 """
 
+import contextlib
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import pytest
 
+from sqlspec.exceptions import StorageOperationFailedError
 from sqlspec.storage._paths import glob_to_regex, has_glob_magic, match_glob, strip_glob_root
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
@@ -290,3 +294,61 @@ def test_obstore_glob_accepts_uppercase_file_scheme(populated_root: Path) -> Non
     assert store.protocol == "file"
     assert store._is_local_store is True
     assert store.glob_sync("data/**/*.parquet") == ["data/a.parquet", "data/sub/b.parquet", "data/x/y/z.parquet"]
+
+
+def _make_parity_store(backend_kind: str, tmp_path: Path) -> Any:
+    if backend_kind == "local":
+        return LocalStore(str(tmp_path / "local"))
+    if backend_kind == "fsspec_memory":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        from sqlspec.storage.backends.fsspec import FSSpecBackend
+
+        return FSSpecBackend("memory", base_path=f"/sqlspec-parity-{uuid4().hex}")
+    if backend_kind == "fsspec_file":
+        if not FSSPEC_INSTALLED:
+            pytest.skip("fsspec missing")
+        from sqlspec.storage.backends.fsspec import FSSpecBackend
+
+        root = tmp_path / "fsspec_file"
+        root.mkdir(parents=True, exist_ok=True)
+        return FSSpecBackend(f"file://{root}")
+    if not OBSTORE_INSTALLED:
+        pytest.skip("obstore missing")
+    from sqlspec.storage.backends.obstore import ObStoreBackend
+
+    return ObStoreBackend("memory://")
+
+
+@pytest.mark.parametrize("backend_kind", ["local", "fsspec_memory", "fsspec_file", "obstore_memory"])
+def test_cross_backend_storage_parity_contract(backend_kind: str, tmp_path: Path) -> None:
+    """All storage backends agree on relative keys, files-only globs, self-move, nested copy/move, and root delete."""
+    store = _make_parity_store(backend_kind, tmp_path)
+    try:
+        store.write_bytes_sync("data/a.parquet", b"alpha")
+        store.write_bytes_sync("data/sub/b.parquet", b"beta")
+        store.write_bytes_sync("top.parquet", b"top")
+
+        expected_all = ["data/a.parquet", "data/sub/b.parquet", "top.parquet"]
+        assert store.list_objects_sync() == expected_all
+        assert store.glob_sync("**") == expected_all
+        assert store.glob_sync("data/**") == ["data/a.parquet", "data/sub/b.parquet"]
+        assert store.glob_sync("data/**/*.parquet") == ["data/a.parquet", "data/sub/b.parquet"]
+
+        store.move_sync("top.parquet", "top.parquet")
+        assert store.read_bytes_sync("top.parquet") == b"top"
+
+        store.copy_sync("top.parquet", "archive/deep/copied.parquet")
+        assert store.read_bytes_sync("archive/deep/copied.parquet") == b"top"
+        assert store.read_bytes_sync("top.parquet") == b"top"
+
+        store.move_sync("data/a.parquet", "moved/nested/a.parquet")
+        assert store.exists_sync("data/a.parquet") is False
+        assert store.read_bytes_sync("moved/nested/a.parquet") == b"alpha"
+
+        with pytest.raises(StorageOperationFailedError):
+            store.delete_sync("", recursive=True)
+    finally:
+        if backend_kind == "fsspec_memory":
+            with contextlib.suppress(FileNotFoundError):
+                store.fs.rm(store.base_path, recursive=True)

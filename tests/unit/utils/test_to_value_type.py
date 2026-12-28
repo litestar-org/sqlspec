@@ -40,14 +40,14 @@ from sqlspec.utils.schema import (
     to_value_type,
 )
 from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
-from sqlspec.utils.schema._hydration import SCHEMA_CONVERTER_REGISTRY, _get_schema_converter
+from sqlspec.utils.schema._hydration import SCHEMA_CONVERTER_REGISTRY
 from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC
 from sqlspec.utils.schema._pydantic import PYDANTIC_CODEC
 
 
 def test_foreign_key_metadata_recognized_via_issubclass() -> None:
     """Real ForeignKeyMetadata resolves to a schema converter."""
-    assert _get_schema_converter(ForeignKeyMetadata) is not None
+    assert SCHEMA_CONVERTER_REGISTRY.get_converter(ForeignKeyMetadata) is not None
 
 
 def test_foreign_key_metadata_conversion_roundtrip() -> None:
@@ -76,7 +76,7 @@ def test_unrelated_class_named_foreign_key_metadata_not_matched() -> None:
     class LocalForeignKeyMetadata:
         __slots__ = ("column_name", "referenced_column", "referenced_table", "table_name")
 
-    assert _get_schema_converter(LocalForeignKeyMetadata) is None
+    assert SCHEMA_CONVERTER_REGISTRY.get_converter(LocalForeignKeyMetadata) is None
 
 
 def test_foreign_key_metadata_list_conversion() -> None:

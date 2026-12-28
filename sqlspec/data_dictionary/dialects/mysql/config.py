@@ -1,6 +1,7 @@
 """MySQL and MariaDB dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import (
@@ -42,9 +43,9 @@ __all__ = (
 )
 
 
-MYSQL_VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+MYSQL_VERSION_PATTERN: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
-MYSQL_FEATURE_VERSIONS: "FeatureVersions" = {
+MYSQL_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(5, 7, 8),
     "supports_cte": VersionInfo(8, 0, 1),
     "supports_window_functions": VersionInfo(8, 0, 2),
@@ -59,7 +60,7 @@ MYSQL_FEATURE_VERSIONS: "FeatureVersions" = {
     "supports_histograms": VersionInfo(8, 0, 2),
 }
 
-MYSQL_FEATURE_FLAGS: "FeatureFlags" = {
+MYSQL_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_returning": False,
     "supports_upsert": True,
     "supports_transactions": True,
@@ -74,7 +75,7 @@ MYSQL_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": False,
 }
 
-MYSQL_TYPE_MAPPINGS: dict[str, str] = {
+MYSQL_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "VARCHAR(36)",
     "boolean": "TINYINT(1)",
     "timestamp": "TIMESTAMP",
@@ -88,7 +89,7 @@ MYSQL_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-MYSQL_CONFIG = DialectConfig(
+MYSQL_CONFIG: Final = DialectConfig(
     name="mysql",
     feature_versions=MYSQL_FEATURE_VERSIONS,
     feature_flags=MYSQL_FEATURE_FLAGS,
@@ -99,7 +100,7 @@ MYSQL_CONFIG = DialectConfig(
 register_dialect(MYSQL_CONFIG)
 
 
-MARIADB_FEATURE_VERSIONS: "FeatureVersions" = {
+MARIADB_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(10, 2, 7),
     "supports_cte": VersionInfo(10, 2, 1),
     "supports_window_functions": VersionInfo(10, 2, 0),
@@ -113,7 +114,7 @@ MARIADB_FEATURE_VERSIONS: "FeatureVersions" = {
     "supports_vectors": VersionInfo(11, 7, 0),
 }
 
-MARIADB_FEATURE_FLAGS: "FeatureFlags" = {
+MARIADB_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_returning": True,
     "supports_upsert": True,
     "supports_transactions": True,
@@ -129,7 +130,7 @@ MARIADB_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": False,
 }
 
-MARIADB_CONFIG = DialectConfig(
+MARIADB_CONFIG: Final = DialectConfig(
     name="mariadb",
     feature_versions=MARIADB_FEATURE_VERSIONS,
     feature_flags=MARIADB_FEATURE_FLAGS,
@@ -161,7 +162,7 @@ class MySQLEngineVersion:
         )
 
 
-MYSQL_METADATA_DOMAINS: "tuple[str, ...]" = (
+MYSQL_METADATA_DOMAINS: Final["tuple[str, ...]"] = (
     "schemas",
     "objects",
     "tables",
@@ -219,7 +220,7 @@ def format_mysql_identifier(identifier: str) -> str:
     return formatted or quote_backtick_identifier(cleaned)
 
 
-MYSQL_SHOW_CREATE_OBJECT_TYPES: "frozenset[str]" = frozenset({
+MYSQL_SHOW_CREATE_OBJECT_TYPES: Final["frozenset[str]"] = frozenset({
     "TABLE",
     "VIEW",
     "TRIGGER",

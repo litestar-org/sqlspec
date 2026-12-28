@@ -35,7 +35,7 @@ from sqlspec.data_dictionary._registry import get_dialect_config
 from sqlspec.data_dictionary._types import DialectConfig
 from sqlspec.exceptions import SQLBuilderError, with_cause
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.type_guards import has_expression_and_parameters, is_expression
+from sqlspec.utils.type_guards import is_expression
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
@@ -55,12 +55,12 @@ __all__ = (
     "register_subquery_fragment",
 )
 
-MAX_PARAMETER_COLLISION_ATTEMPTS = 1000
-PARAMETER_INDEX_PATTERN = re.compile(r"\A(?:.+_)?param_(?P<index>\d+)\Z")
-_PARAMETER_SUFFIX_PATTERN = re.compile(r"\A(?P<base>.+)_(?P<index>\d+)\Z")
+MAX_PARAMETER_COLLISION_ATTEMPTS: Final = 1000
+PARAMETER_INDEX_PATTERN: Final = re.compile(r"\A(?:.+_)?param_(?P<index>\d+)\Z")
+_PARAMETER_SUFFIX_PATTERN: Final = re.compile(r"\A(?P<base>.+)_(?P<index>\d+)\Z")
 _UPPER_FOLDING_DIALECTS: Final[frozenset[str]] = frozenset({"oracle", "db2"})
 _UNNEST_CROSS_JOIN_DIALECT_CLASSES: Final[frozenset[str]] = frozenset({"Athena", "Presto"})
-_UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][\w$#]*$")
+_UNQUOTED_IDENTIFIER_PATTERN: Final = re.compile(r"^[A-Za-z_][\w$#]*$")
 SUBQUERY_PARAMETERS_META_KEY: Final[str] = "sqlspec_subquery_parameters"
 _SUBQUERY_FRAGMENTS_ISSUED = False
 _PLACEHOLDER_SCANNER: Final[ParameterValidator] = ParameterValidator()
@@ -71,7 +71,7 @@ _DEFAULT_STATEMENT_CONFIG_CACHE: dict[str | None, StatementConfig] = {}
 _DEFAULT_STATEMENT_CONFIG_CACHE_LOCK: Final = _Lock()
 _BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
 @final
@@ -1535,20 +1535,6 @@ class QueryBuilder:
             return None, tuple(raw_parameters)
 
         return None, None
-
-    def _merge_parameters(self, sql_obj: Any) -> dict[str, str]:
-        """Merge parameters from a SQL object into the builder.
-
-        Args:
-            sql_obj: Object with parameters attribute containing parameter mappings
-
-        Returns:
-            Mapping of original parameter names to renamed parameter names.
-        """
-        if not has_expression_and_parameters(sql_obj):
-            return {}
-
-        return self._merge_parameter_dict(sql_obj.parameters)
 
     def _folds_unquoted_to_upper(self, dialect: "DialectType | str | None") -> bool:
         """Check if the target dialect folds unquoted identifiers to uppercase."""

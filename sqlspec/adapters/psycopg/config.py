@@ -98,11 +98,11 @@ __all__ = (
 
 
 PsycopgSSLMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
-logger = get_logger("sqlspec.adapters.psycopg")
+logger: Final = get_logger("sqlspec.adapters.psycopg")
 _ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
 _FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
 _free_threaded_runtime_logged = False
-_ALLOYDB_DIRECT_CONNECTION_KEYS = ("conninfo", "host", "hostaddr", "port", "user", "password", "dbname", "db")
+_ALLOYDB_DIRECT_CONNECTION_KEYS: Final = ("conninfo", "host", "hostaddr", "port", "user", "password", "dbname", "db")
 _PSYCOPG_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "conninfo",
     "dsn",
@@ -140,7 +140,7 @@ _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "reset",
     "timeout",
 })
-_ALLOYDB_CONNECTOR_PACKAGE = "google-cloud-alloydb-connector"
+_ALLOYDB_CONNECTOR_PACKAGE: Final = "google-cloud-alloydb-connector"
 _DEFAULT_PSYCOPG_PREPARE_THRESHOLD: Final[int] = 5
 _AUTH_TOKEN_DEFAULT_MAX_LIFETIME: Final[float] = 1800.0
 _RUNTIME_FEATURE_KEYS: Final[frozenset[str]] = frozenset({

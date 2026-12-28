@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlglot.dialects.dialect import Dialect
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = ("MigrationContext",)
 
-logger = get_logger("sqlspec.migrations.context")
+logger: Final = get_logger("sqlspec.migrations.context")
 
 
 @dataclass(slots=True)

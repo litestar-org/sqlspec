@@ -1,6 +1,7 @@
 """CockroachDB dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import DialectConfig, FeatureFlags, FeatureVersions, VersionInfo
@@ -16,7 +17,7 @@ __all__ = (
     "resolve_cockroachdb_json_type",
 )
 
-COCKROACH_METADATA_DOMAINS: tuple[str, ...] = (
+COCKROACH_METADATA_DOMAINS: Final[tuple[str, ...]] = (
     "schemas",
     "objects",
     "tables",
@@ -32,14 +33,14 @@ COCKROACH_METADATA_DOMAINS: tuple[str, ...] = (
     "crdb_internal",
     "system",
 )
-COCKROACH_SUPPORTED_DOMAINS: frozenset[str] = frozenset(
+COCKROACH_SUPPORTED_DOMAINS: Final[frozenset[str]] = frozenset(
     d for d in COCKROACH_METADATA_DOMAINS if d not in {"crdb_internal", "system"}
 )
 
 
-COCKROACHDB_VERSION_PATTERN = re.compile(r"CockroachDB (?:CCL )?v(\d+)\.(\d+)\.(\d+)")
+COCKROACHDB_VERSION_PATTERN: Final = re.compile(r"CockroachDB (?:CCL )?v(\d+)\.(\d+)\.(\d+)")
 
-COCKROACHDB_FEATURE_VERSIONS: "FeatureVersions" = {
+COCKROACHDB_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(20, 1, 0),
     "supports_returning": VersionInfo(20, 1, 0),
     "supports_upsert": VersionInfo(19, 2, 0),
@@ -48,7 +49,7 @@ COCKROACHDB_FEATURE_VERSIONS: "FeatureVersions" = {
     "supports_vectors": VersionInfo(24, 2, 0),
 }
 
-COCKROACHDB_FEATURE_FLAGS: "FeatureFlags" = {
+COCKROACHDB_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_uuid": True,
     "supports_arrays": True,
     "supports_transactions": True,
@@ -61,7 +62,7 @@ COCKROACHDB_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": True,
 }
 
-COCKROACHDB_TYPE_MAPPINGS: dict[str, str] = {
+COCKROACHDB_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "UUID",
     "boolean": "BOOL",
     "timestamp": "TIMESTAMPTZ",
@@ -75,7 +76,7 @@ COCKROACHDB_TYPE_MAPPINGS: dict[str, str] = {
     "varchar": "VARCHAR({length})",
 }
 
-COCKROACHDB_CONFIG = DialectConfig(
+COCKROACHDB_CONFIG: Final = DialectConfig(
     name="cockroachdb",
     feature_versions=COCKROACHDB_FEATURE_VERSIONS,
     feature_flags=COCKROACHDB_FEATURE_FLAGS,

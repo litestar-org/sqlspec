@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, cast, final
+from typing import TYPE_CHECKING, Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
 
@@ -48,11 +48,11 @@ __all__ = (
     "resolve_poll_interval",
 )
 
-logger = get_logger("sqlspec.events.channel")
-_LISTENER_SHUTDOWN_TIMEOUT = 0.5
-_POSTGRES_ADAPTERS = frozenset({"asyncpg", "psycopg", "psqlpy"})
-_EVENT_BACKENDS = frozenset({"notify", "notify_queue", "poll_queue", "aq", "txeventq"})
-_RETIRED_EVENT_BACKENDS = {
+logger: Final = get_logger("sqlspec.events.channel")
+_LISTENER_SHUTDOWN_TIMEOUT: float = 0.5
+_POSTGRES_ADAPTERS: Final = frozenset({"asyncpg", "psycopg", "psqlpy"})
+_EVENT_BACKENDS: Final = frozenset({"notify", "notify_queue", "poll_queue", "aq", "txeventq"})
+_RETIRED_EVENT_BACKENDS: Final = {
     "listen_notify": "notify",
     "listen_notify_durable": "notify_queue",
     "table_queue": "poll_queue",

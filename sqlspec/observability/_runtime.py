@@ -33,12 +33,12 @@ except ImportError:
 __all__ = ("ObservabilityRuntime", "compute_sql_hash")
 
 
-logger = get_logger("sqlspec.observability.runtime")
+logger: Final = get_logger("sqlspec.observability.runtime")
 
-_MIN_WALL_CLOCK_EPOCH_S = 1_000_000_000.0
+_MIN_WALL_CLOCK_EPOCH_S: Final = 1_000_000_000.0
 _SPAN_SQL_MAX_CHARS: Final[int] = 4096
 _CORRELATION_UNSET: Final[Any] = object()
-_LAST_QUERY_REDACTION: ContextVar[tuple[str, str, bool, str, str | None] | None] = ContextVar(
+_LAST_QUERY_REDACTION: Final[ContextVar[tuple[str, str, bool, str, str | None] | None]] = ContextVar(
     "sqlspec_last_query_redaction", default=None
 )
 

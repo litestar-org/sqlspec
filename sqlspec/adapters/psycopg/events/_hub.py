@@ -13,7 +13,7 @@ import asyncio
 import contextlib
 import queue as stdlib_queue
 import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from weakref import WeakKeyDictionary
 
 from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgSQL
@@ -39,11 +39,11 @@ except ImportError:
 
 __all__ = ("PsycopgAsyncListenerHub", "PsycopgSyncListenerHub")
 
-logger = get_logger("sqlspec.adapters.psycopg.events.hub")
+logger: Final = get_logger("sqlspec.adapters.psycopg.events.hub")
 
 
-_PUMP_TIMEOUT = 0.05
-_PUMP_BATCH = 32
+_PUMP_TIMEOUT: Final = 0.05
+_PUMP_BATCH: Final = 32
 
 
 class PsycopgAsyncListenerHub:

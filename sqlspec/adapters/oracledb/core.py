@@ -98,12 +98,9 @@ __all__ = (
     "ORACLEDB_VERSION",
     "ORACLE_ACTION_MAX_BYTES",
     "ORACLE_CLIENT_IDENTIFIER_MAX_BYTES",
-    "ORACLE_CLIENT_INFO_MAX_BYTES",
-    "ORACLE_DBOP_MAX_BYTES",
     "ORACLE_ECID_MAX_BYTES",
     "ORACLE_MODULE_MAX_BYTES",
     "ORACLE_SESSIONLESS_TXN_ID_MAX_BYTES",
-    "SPARSE_VECTOR_MIN_DATABASE_MAJOR",
     "VALID_ORACLE_DRIVER_FEATURE_KEYS",
     "OracleAcquireOptions",
     "OracleAsyncStreamSource",
@@ -236,9 +233,9 @@ def chain_output_handler(inner: Any, fallback: "Any | None") -> Any:
     return partial(_chained_output_handler, inner, fallback)
 
 
-IMPLICIT_UPPER_COLUMN_PATTERN: "re.Pattern[str]" = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
-_UNQUOTED_ORACLE_IDENTIFIER_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Za-z][A-Za-z0-9_$#]*\Z")
-_ORACLE_RESERVED_COLUMN_NAMES: "frozenset[str]" = frozenset({
+IMPLICIT_UPPER_COLUMN_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
+_UNQUOTED_ORACLE_IDENTIFIER_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\A[A-Za-z][A-Za-z0-9_$#]*\Z")
+_ORACLE_RESERVED_COLUMN_NAMES: Final["frozenset[str]"] = frozenset({
     "ACCESS",
     "ADD",
     "ALL",
@@ -348,20 +345,20 @@ _ORACLE_RESERVED_COLUMN_NAMES: "frozenset[str]" = frozenset({
     "WHERE",
     "WITH",
 })
-_VERSION_COMPONENTS: int = 3
-_LOB_TYPE_NAME_MARKERS: "tuple[str, ...]" = ("LOB", "BFILE")
-_SCALAR_PASSTHROUGH_TYPES: "tuple[type[Any], ...]" = (bool, int, float, str, bytes, bytearray, type(None))
-_BIND_PASSTHROUGH_TYPES: "tuple[type[Any], ...]" = (bool, int, float, type(None))
-ROW_CACHE_MAX_SIZE: int = 256
+_VERSION_COMPONENTS: Final[int] = 3
+_LOB_TYPE_NAME_MARKERS: Final["tuple[str, ...]"] = ("LOB", "BFILE")
+_SCALAR_PASSTHROUGH_TYPES: Final["tuple[type[Any], ...]"] = (bool, int, float, str, bytes, bytearray, type(None))
+_BIND_PASSTHROUGH_TYPES: Final["tuple[type[Any], ...]"] = (bool, int, float, type(None))
+ROW_CACHE_MAX_SIZE: Final[int] = 256
 
-ORA_STANDBY_MAX_DATA_DELAY = 3172
-ORA_CHECK_CONSTRAINT = 2290
-ORA_INTEGRITY_RANGE_START = 2200
-ORA_INTEGRITY_RANGE_END = 2300
-ORA_PARSING_RANGE_START = 900
-ORA_PARSING_RANGE_END = 1000
+ORA_STANDBY_MAX_DATA_DELAY: Final = 3172
+ORA_CHECK_CONSTRAINT: Final = 2290
+ORA_INTEGRITY_RANGE_START: Final = 2200
+ORA_INTEGRITY_RANGE_END: Final = 2300
+ORA_PARSING_RANGE_START: Final = 900
+ORA_PARSING_RANGE_END: Final = 1000
 
-_ERROR_CODE_MAPPING: "dict[int, tuple[type[SQLSpecError], str]]" = {
+_ERROR_CODE_MAPPING: Final["dict[int, tuple[type[SQLSpecError], str]]"] = {
     372: (ReadOnlyTransactionError, "file is read-only"),
     1456: (ReadOnlyTransactionError, "read-only transaction"),
     16000: (ReadOnlyTransactionError, "database is read-only"),
@@ -420,7 +417,7 @@ _ERROR_CODE_MAPPING: "dict[int, tuple[type[SQLSpecError], str]]" = {
     51803: (DataError, "vector operation error"),
 }
 
-_DPY_ERROR_CODE_MAPPING: "dict[str, tuple[type[SQLSpecError], str]]" = {
+_DPY_ERROR_CODE_MAPPING: Final["dict[str, tuple[type[SQLSpecError], str]]"] = {
     "DPI-1050": (OperationalError, "Oracle Client library version does not support feature"),
     "DPI-1066": (OperationalError, "database version does not support feature"),
     "DPY-1001": (DatabaseConnectionError, "not connected to database"),
@@ -450,9 +447,7 @@ _DPY_ERROR_CODE_MAPPING: "dict[str, tuple[type[SQLSpecError], str]]" = {
 }
 
 
-SPARSE_VECTOR_MIN_DATABASE_MAJOR: int = 23
-
-ORACLEDB_SUPPORTS_SPARSE_VECTORS: bool = True
+ORACLEDB_SUPPORTS_SPARSE_VECTORS: Final[bool] = True
 
 VALID_ORACLE_DRIVER_FEATURE_KEYS: Final[frozenset[str]] = frozenset({
     "retry_on_standby_lag",
@@ -505,7 +500,7 @@ _DBMS_CLOUD_FORMAT_MAP: Final[dict[str, str]] = {
     "ndjson": "json",
 }
 
-_ORACLE_UPPER_SIMPLE_IDENTIFIER_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Z][A-Z0-9_$#]*\Z")
+_ORACLE_UPPER_SIMPLE_IDENTIFIER_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\A[A-Z][A-Z0-9_$#]*\Z")
 _WALLET_DIR_MODE: Final[int] = 0o700
 _WALLET_FILE_MODE: Final[int] = 0o600
 _MAX_WALLET_ARCHIVE_ENTRIES: Final[int] = 64
@@ -516,11 +511,11 @@ _QUALIFIED_TABLE_PARTS: Final[int] = 2
 _WALLET_DIR_LOCK: Final = _Lock()
 _WALLET_DIR_REFCOUNTS: Final[dict[Path, int]] = {}
 _ATEXIT_WALLET_DIRS: Final[set[Path]] = set()
-_ATEXIT_WALLET_HOOK_REGISTERED: list[bool] = [False]
+_ATEXIT_WALLET_HOOK_REGISTERED: Final[list[bool]] = [False]
 
-_ORACLE_TIME_ZONE_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Za-z0-9_+\-/:]{1,64}\Z")
-_ORACLE_NLS_KEY_PATTERN: "re.Pattern[str]" = re.compile(r"\ANLS_[A-Z0-9_]{1,60}\Z")
-_ORACLE_TEXT_TOKEN_PATTERN: "re.Pattern[str]" = re.compile(r"[A-Za-z0-9_]+")
+_ORACLE_TIME_ZONE_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\A[A-Za-z0-9_+\-/:]{1,64}\Z")
+_ORACLE_NLS_KEY_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\ANLS_[A-Z0-9_]{1,60}\Z")
+_ORACLE_TEXT_TOKEN_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z0-9_]+")
 _ORA_CODE_PATTERN: Final["re.Pattern[str]"] = re.compile(r"ORA-(\d+)")
 _ORACLE_SERVICE_NAME_SEARCH_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(SERVICE_NAME\s*=", re.IGNORECASE)
 _ORACLE_SERVICE_NAME_SUB_PATTERN: Final["re.Pattern[str]"] = re.compile(r"(\(SERVICE_NAME\s*=)[^)]*(\))", re.IGNORECASE)
@@ -537,7 +532,7 @@ _ORACLE_DSN_PARAM_PATTERNS: Final[tuple[tuple[str, "re.Pattern[str]"], ...]] = t
 _ORACLE_TEXT_OPERATORS: Final[frozenset[str]] = frozenset({"ACCUM", "AND", "OR", "NEAR"})
 
 
-_MAX_TCP_PORT: int = 65535
+_MAX_TCP_PORT: Final[int] = 65535
 
 
 class OracleEndpoint:
@@ -849,13 +844,13 @@ def clear_end_user_security_release(connection: Any) -> None:
         raise with_cause(create_mapped_exception(exc), exc) from exc
 
 
-_INITIAL_SCHEMA_BY_CONN_ID: dict[int, str] = {}
-_INITIAL_PRIORITY_BY_CONN_ID: dict[int, Any] = {}
-_INITIAL_ALTER_SESSION_BY_CONN_ID: dict[int, dict[str, Any]] = {}
-_ACTIVE_ALTER_FIELDS_BY_CONN_ID: dict[int, tuple[bool, bool, tuple[str, ...]]] = {}
-_TAGGED_ALTER_CONN_IDS: set[int] = set()
-_UNSUPPORTED_TX_PRIORITY_CONN_IDS: set[int] = set()
-_REGISTERED_SESSION_CLEANUP_IDS: set[int] = set()
+_INITIAL_SCHEMA_BY_CONN_ID: Final[dict[int, str]] = {}
+_INITIAL_PRIORITY_BY_CONN_ID: Final[dict[int, Any]] = {}
+_INITIAL_ALTER_SESSION_BY_CONN_ID: Final[dict[int, dict[str, Any]]] = {}
+_ACTIVE_ALTER_FIELDS_BY_CONN_ID: Final[dict[int, tuple[bool, bool, tuple[str, ...]]]] = {}
+_TAGGED_ALTER_CONN_IDS: Final[set[int]] = set()
+_UNSUPPORTED_TX_PRIORITY_CONN_IDS: Final[set[int]] = set()
+_REGISTERED_SESSION_CLEANUP_IDS: Final[set[int]] = set()
 _UNSUPPORTED_TRANSACTION_PRIORITY_CODES: Final[frozenset[str]] = frozenset({"DPI-1050", "DPI-1066", "DPY-3043"})
 _UNSET_SESSION_FIELD: Final = object()
 _MISSING_TRANSACTION_PRIORITY: Final = object()
@@ -1379,7 +1374,7 @@ def oracle_df_batches_to_arrow_reader(
     return build_record_batch_reader(schema, (), pa_module=pa)
 
 
-_FETCH_KWARGS_CACHE: dict[tuple[object, object], dict[str, object]] = {}
+_FETCH_KWARGS_CACHE: Final[dict[tuple[object, object], dict[str, object]]] = {}
 
 
 def build_fetch_kwargs(driver_features: "dict[str, Any]") -> "dict[str, object]":
@@ -1774,12 +1769,10 @@ def normalize_lastrowid(cursor: Any) -> int | str | None:
     return None
 
 
-ORACLE_CLIENT_INFO_MAX_BYTES: int = 64
-ORACLE_DBOP_MAX_BYTES: int = 64
-ORACLE_MODULE_MAX_BYTES: int = 48
-ORACLE_ACTION_MAX_BYTES: int = 64
-ORACLE_CLIENT_IDENTIFIER_MAX_BYTES: int = 64
-ORACLE_ECID_MAX_BYTES: int = 64
+ORACLE_MODULE_MAX_BYTES: Final[int] = 48
+ORACLE_ACTION_MAX_BYTES: Final[int] = 64
+ORACLE_CLIENT_IDENTIFIER_MAX_BYTES: Final[int] = 64
+ORACLE_ECID_MAX_BYTES: Final[int] = 64
 
 
 def truncate_utf8_bytes(value: str, max_bytes: int) -> str:
@@ -5373,7 +5366,7 @@ def _parse_version_tuple(version: str) -> "tuple[int, int, int]":
     return parts[0], parts[1], parts[2]
 
 
-ORACLEDB_VERSION: "tuple[int, int, int]" = _parse_version_tuple(oracledb_module.__version__)
+ORACLEDB_VERSION: Final["tuple[int, int, int]"] = _parse_version_tuple(oracledb_module.__version__)
 
 
 def _string_exceeds_byte_limit(value: str, limit: int) -> bool:
@@ -5830,8 +5823,8 @@ def _coerce_oracle_df(oracle_df: Any, pa_module: Any, arrow_schema: Any) -> "tup
     return coerce_arrow_stream_or_table(oracle_df, arrow_schema=arrow_schema, pa_module=pa)
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()
 register_param_wrapper(("json", "jsonb"), OracleJson, unwrap=_unwrap_oracle_param)
 register_param_wrapper(("str", "bytes"), OracleClob, unwrap=_unwrap_oracle_param)
 register_param_wrapper(("bytes", "str"), OracleBlob, unwrap=_unwrap_oracle_param)

@@ -4,7 +4,7 @@
 import logging
 import threading
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.adapters.psycopg.events._hub import PsycopgAsyncListenerHub, PsycopgSyncListenerHub
 from sqlspec.core import SQL
@@ -35,9 +35,9 @@ __all__ = (
     "create_event_backend",
 )
 
-logger = get_logger("sqlspec.adapters.psycopg.events.backend")
-_MIN_LISTENER_POOL_SIZE = 2
-_MAX_SEEN_MARKERS = 1_024
+logger: Final = get_logger("sqlspec.adapters.psycopg.events.backend")
+_MIN_LISTENER_POOL_SIZE: Final = 2
+_MAX_SEEN_MARKERS: Final = 1_024
 
 
 class _MarkerDrainState:

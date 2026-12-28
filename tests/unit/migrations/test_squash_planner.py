@@ -11,13 +11,7 @@ from sqlspec.data_dictionary import DDLResult, MetadataResult, ObjectIdentity
 from sqlspec.exceptions import MigrationError, SquashValidationError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner, extract_replaces_versions
-from sqlspec.migrations.squash import (
-    MigrationSquasher,
-    SquashPlan,
-    group_migrations_by_type,
-    parse_version_range,
-    schema_ddl_statements,
-)
+from sqlspec.migrations.squash import MigrationSquasher, SquashPlan, parse_version_range, schema_ddl_statements
 from sqlspec.migrations.templates import (
     MigrationTemplateProfile,
     MigrationTemplateSettings,
@@ -82,36 +76,6 @@ def test_migration_squasher_instantiation_and_defaults(tmp_path: Path) -> None:
     assert plan.strategy == "concat"
     with pytest.raises(SquashValidationError, match="Expected 'concat', 'ddl', or 'schema'"):
         MigrationSquasher(tmp_path, runner, strategy="fold")
-
-
-def test_group_migrations_by_type_variants() -> None:
-    """group_migrations_by_type groups consecutive SQL/Python runs and handles empty input."""
-    assert group_migrations_by_type([]) == []
-
-    all_sql = [("0001", Path("0001_a.sql")), ("0002", Path("0002_b.sql")), ("0003", Path("0003_c.sql"))]
-    sql_groups = group_migrations_by_type(all_sql)
-    assert len(sql_groups) == 1
-    assert sql_groups[0][0] == "sql"
-    assert len(sql_groups[0][1]) == 3
-
-    all_py = [("0001", Path("0001_a.py")), ("0002", Path("0002_b.py"))]
-    py_groups = group_migrations_by_type(all_py)
-    assert len(py_groups) == 1
-    assert py_groups[0][0] == "py"
-    assert len(py_groups[0][1]) == 2
-
-    alternating = [("0001", Path("0001_a.sql")), ("0002", Path("0002_b.py")), ("0003", Path("0003_c.sql"))]
-    alt_groups = group_migrations_by_type(alternating)
-    assert [kind for kind, _ in alt_groups] == ["sql", "py", "sql"]
-
-    consecutive = [
-        ("0001", Path("0001_a.sql")),
-        ("0002", Path("0002_b.sql")),
-        ("0003", Path("0003_c.py")),
-        ("0004", Path("0004_d.py")),
-    ]
-    consec_groups = group_migrations_by_type(consecutive)
-    assert [(kind, len(items)) for kind, items in consec_groups] == [("sql", 2), ("py", 2)]
 
 
 def test_plan_squash_valid_partial_and_single_ranges(tmp_path: Path) -> None:

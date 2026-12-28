@@ -39,10 +39,10 @@ if TYPE_CHECKING:
 
 __all__ = ("SQLSpecPlugin",)
 
-logger = get_logger("sqlspec.extensions.flask")
+logger: Final = get_logger("sqlspec.extensions.flask")
 
-DEFAULT_COMMIT_MODE: Literal["autocommit"] = "autocommit"
-DEFAULT_SESSION_KEY = "db_session"
+DEFAULT_COMMIT_MODE: Final = "autocommit"
+DEFAULT_SESSION_KEY: Final = "db_session"
 _ROUTING_SCOPE_KEY: Final = "sqlspec_routing_token"
 _RESOURCE_CONTEXTS_KEY: Final = "sqlspec_read_routing_contexts"
 _TENANT_SCOPE_KEY: Final = "sqlspec_tenant_token"

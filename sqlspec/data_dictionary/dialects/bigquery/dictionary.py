@@ -1,7 +1,7 @@
 """Shared BigQuery data dictionary implementations for sync and async drivers."""
 
 import re
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = ("BigQueryAsyncDataDictionary", "BigQueryMetadataScope", "BigQuerySyncDataDictionary")
 
-_DEFAULT_METADATA_DOMAINS = (
+_DEFAULT_METADATA_DOMAINS: Final = (
     "schemas",
     "objects",
     "tables",
@@ -51,20 +51,20 @@ _DEFAULT_METADATA_DOMAINS = (
     "system",
 )
 
-_BIGQUERY_INFORMATION_SCHEMA_WARNINGS = (
+_BIGQUERY_INFORMATION_SCHEMA_WARNINGS: Final = (
     "BigQuery INFORMATION_SCHEMA queries require a dataset or region qualifier.",
     "BigQuery INFORMATION_SCHEMA query results are not cached and may be billed.",
     "Region-qualified INFORMATION_SCHEMA views cannot be joined across regions.",
 )
 
-_BIGQUERY_PRIVILEGE_WARNINGS = ("BigQuery OBJECT_PRIVILEGES omits inherited IAM and routine-level IAM grants.",)
+_BIGQUERY_PRIVILEGE_WARNINGS: Final = ("BigQuery OBJECT_PRIVILEGES omits inherited IAM and routine-level IAM grants.",)
 
-_BIGQUERY_SYSTEM_WARNINGS = (
+_BIGQUERY_SYSTEM_WARNINGS: Final = (
     "BigQuery system views are region scoped and require the query job location to match that region.",
     "BigQuery system views are not cached, may be billed, and require elevated IAM permissions.",
 )
 
-_BIGQUERY_PROJECT_DATASET_PART_COUNT = 2
+_BIGQUERY_PROJECT_DATASET_PART_COUNT: Final = 2
 
 
 class BigQueryMetadataScope:

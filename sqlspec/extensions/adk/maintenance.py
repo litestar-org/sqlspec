@@ -1,6 +1,6 @@
 """Retention helpers for ADK stores.
 
-Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0 along with
+Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0 along with
 the rest of ``sqlspec.extensions.adk``.
 
 Standalone functions to prune aged sessions, purge expired events, sweep scoped

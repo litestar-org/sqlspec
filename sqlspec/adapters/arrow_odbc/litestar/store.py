@@ -1,7 +1,7 @@
 """arrow-odbc Litestar Store implementation."""
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.arrow_odbc.core import (
     DB2_INDEX_EXISTS_SQL,
@@ -28,8 +28,8 @@ except ImportError:
 
 __all__ = ("ArrowOdbcStore",)
 
-_MAX_INLINE_DATA_LENGTH = 3500
-_QUALIFIED_PARTS_MIN = 2
+_MAX_INLINE_DATA_LENGTH: Final = 3500
+_QUALIFIED_PARTS_MIN: Final = 2
 
 
 class ArrowOdbcStore(BaseSyncSQLSpecStore["ArrowOdbcConfig"]):

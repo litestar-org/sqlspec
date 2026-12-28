@@ -85,7 +85,7 @@ __all__ = (
     "MysqlConnectorSyncSessionContext",
 )
 
-logger = get_logger("sqlspec.adapters.mysqlconnector")
+logger: Final = get_logger("sqlspec.adapters.mysqlconnector")
 
 json_type_value = MysqlConnectorFieldType.JSON if supports_json_type(MysqlConnectorFieldType) else None
 MYSQLCONNECTOR_JSON_TYPE_CODES: Final[set[int]] = {json_type_value} if json_type_value is not None else set()

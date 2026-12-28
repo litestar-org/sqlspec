@@ -75,7 +75,7 @@ __all__ = (
     "validate_async_pool_options",
 )
 
-logger = get_logger("sqlspec.adapters.pydrda")
+logger: Final = get_logger("sqlspec.adapters.pydrda")
 
 TABLE_EXISTS_SQL: Final[str] = (
     "SELECT 1 FROM SYSCAT.TABLES WHERE TABSCHEMA = COALESCE(CAST(? AS VARCHAR(128)), CURRENT SCHEMA) AND TABNAME = ?"
@@ -1255,5 +1255,5 @@ def _strip_leading_sql_comments(sql: str) -> str:
     return text
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

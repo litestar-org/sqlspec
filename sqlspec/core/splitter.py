@@ -50,7 +50,7 @@ __all__ = (
     "tokenize_sql_script",
 )
 
-logger = get_logger("sqlspec.core.splitter")
+logger: Final = get_logger("sqlspec.core.splitter")
 
 _BEGIN_BLOCK_KEYWORD: Final[str] = "BEGIN"
 _SNOWFLAKE_KEYWORD_GAP: Final[str] = r"(?:\s|/\*[\s\S]*?\*/|--[^\r\n]*|(?<!:)//[^\r\n]*)*"

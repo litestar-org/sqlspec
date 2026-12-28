@@ -127,9 +127,9 @@ ConfigT = TypeVar(
 
 DriverT = TypeVar("DriverT", bound="SyncDriverAdapterBase | AsyncDriverAdapterBase")
 
-logger = get_logger("sqlspec.config")
+logger: Final = get_logger("sqlspec.config")
 
-DRIVER_FEATURE_LIFECYCLE_HOOKS: dict[str, str | None] = {
+DRIVER_FEATURE_LIFECYCLE_HOOKS: Final[dict[str, str | None]] = {
     "on_connection_create": "connection",
     "on_connection_destroy": "connection",
     "on_pool_create": "pool",
@@ -145,8 +145,8 @@ _ReadAsyncContext = ReadAsyncContext
 _DriverFeatureHookWrapper = DriverFeatureHookWrapper
 _get_reusable_primary_session = get_reusable_primary_session
 _UNSET: Final = object()
-_SESSION_CONTEXT_DRIVER_PARAM: "dict[type[Any], str | None]" = {}
-_STATELESS_SESSION_FACTORIES: "dict[type[Any], bool]" = {}
+_SESSION_CONTEXT_DRIVER_PARAM: Final["dict[type[Any], str | None]"] = {}
+_STATELESS_SESSION_FACTORIES: Final["dict[type[Any], bool]"] = {}
 
 ExtensionMigrationMode: TypeAlias = Literal["versioned", "reconcile"]
 
@@ -384,7 +384,7 @@ class MigrationConfig(TypedDict):
 
 MIGRATION_CONFIG_KEYS: "frozenset[str]" = MigrationConfig.__required_keys__ | MigrationConfig.__optional_keys__
 MIGRATION_TEMPLATES_KEYS: "frozenset[str]" = MigrationTemplates.__required_keys__ | MigrationTemplates.__optional_keys__
-_TEMPLATE_FRAGMENT_KEYS: "dict[str, frozenset[str]]" = {
+_TEMPLATE_FRAGMENT_KEYS: Final["dict[str, frozenset[str]]"] = {
     "sql": SQLTemplateOverride.__required_keys__ | SQLTemplateOverride.__optional_keys__,
     "py": PythonTemplateOverride.__required_keys__ | PythonTemplateOverride.__optional_keys__,
 }
@@ -799,7 +799,7 @@ class SanicConfig(TypedDict):
 class ADKConfig(TypedDict):
     """Configuration options for ADK session and memory store extension.
 
-    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
     ``google-adk``'s built-in ``DatabaseSessionService``, ``SqliteSessionService``,
     ``SqliteMemoryService``, and ``FsspecArtifactService`` / ``GcsArtifactService``
     / ``FileArtifactService`` instead.
@@ -1828,7 +1828,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
 
         exclude_extensions = migration_config.get("exclude_extensions", [])
         if isinstance(exclude_extensions, tuple):
-            exclude_extensions = list(exclude_extensions)  # pyright: ignore
+            exclude_extensions = list(exclude_extensions)
 
         extensions_to_add: list[str] = []
 
@@ -1847,7 +1847,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
                 version="0.77.0",
                 deprecated_name='extension_config["adk"]',
                 kind="parameter",
-                removal_in="0.78.0",
+                removal_in="0.80.0",
                 info=(
                     "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
                     "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"
@@ -1866,7 +1866,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
                 version="0.77.0",
                 deprecated_name='migration_config["include_extensions"]["adk"]',
                 kind="parameter",
-                removal_in="0.78.0",
+                removal_in="0.80.0",
                 info=(
                     "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
                     "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"
@@ -1969,8 +1969,8 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             callback = self.driver_features.pop(hook_name, None)
             if callback is None:
                 continue
-            callbacks = callback if isinstance(callback, (list, tuple)) else (callback,)  # pyright: ignore
-            wrapped_callbacks = [self._adapt_lifecycle_hook(cb, context_key) for cb in callbacks]  # pyright: ignore
+            callbacks = callback if isinstance(callback, (list, tuple)) else (callback,)
+            wrapped_callbacks = [self._adapt_lifecycle_hook(cb, context_key) for cb in callbacks]
             lifecycle_hooks.setdefault(hook_name, []).extend(wrapped_callbacks)
 
         if not lifecycle_hooks:
@@ -2057,7 +2057,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             if commands is None:
                 from sqlspec.migrations.commands import create_migration_commands
 
-                commands = create_migration_commands(self)  # pyright: ignore
+                commands = create_migration_commands(cast("Any", self))
                 self._migration_commands = commands
             return commands
 
@@ -3026,7 +3026,7 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
         raise NotImplementedError
 
 
-_BASE_REPLICA_SESSION_PROVIDERS: "frozenset[Any]" = frozenset({
+_BASE_REPLICA_SESSION_PROVIDERS: Final["frozenset[Any]"] = frozenset({
     DatabaseConfigProtocol.provide_replica_session,
     NoPoolSyncConfig.provide_replica_session,
     NoPoolAsyncConfig.provide_replica_session,

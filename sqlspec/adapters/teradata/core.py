@@ -60,20 +60,20 @@ __all__ = (
 )
 
 
-_MAX_PORT = 65535
-_IDENTIFIER_PARTS = 2
+_MAX_PORT: Final = 65535
+_IDENTIFIER_PARTS: Final = 2
 _TERADATA_RAW_PART_PATTERN: Final[re.Pattern[str]] = re.compile(r'"(?:[^"]|"")*"|\[(?:[^\]]|\]\])*\]|[^.\s]+')
-_COLUMN_CACHE_SIZE = 256
-_LEADING_COMMENT_PATTERN = re.compile(r"\A\s*(?:(?:/\*.*?\*/|--[^\n]*(?:\n|$))\s*)*", re.DOTALL)
-_DDL_PREFIX_PATTERN = re.compile(
+_COLUMN_CACHE_SIZE: Final = 256
+_LEADING_COMMENT_PATTERN: Final = re.compile(r"\A\s*(?:(?:/\*.*?\*/|--[^\n]*(?:\n|$))\s*)*", re.DOTALL)
+_DDL_PREFIX_PATTERN: Final = re.compile(
     r"(?:CREATE|ALTER|DROP|RENAME|REPLACE|DATABASE|MODIFY|GIVE|GRANT|REVOKE)\b|COMMENT\s+ON\b|COLLECT\s+STATISTICS\b"
 )
-_QUERY_BAND_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
-_ERROR_CODE_PATTERN = re.compile(r"\[Error\s+(\d+)\]", re.IGNORECASE)
+_QUERY_BAND_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9_.-]+")
+_ERROR_CODE_PATTERN: Final = re.compile(r"\[Error\s+(\d+)\]", re.IGNORECASE)
 _READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:\[25006\]|\bSQLSTATE[=:\s]+['\"]?25006\b)", re.IGNORECASE
 )
-_ERROR_CODE_MAPPING: dict[int, type[SQLSpecError]] = {
+_ERROR_CODE_MAPPING: Final[dict[int, type[SQLSpecError]]] = {
     **dict.fromkeys((2801, 2802, 2803), UniqueViolationError),
     **dict.fromkeys((2700, 2701, 5312, 5313), ForeignKeyViolationError),
     **dict.fromkeys((3604, 3811), NotNullViolationError),
@@ -86,7 +86,7 @@ _ERROR_CODE_MAPPING: dict[int, type[SQLSpecError]] = {
     **dict.fromkeys((2616, 2620, 2621, 2665, 6706, 6758, 6760), DataError),
     **dict.fromkeys((2644, 2646, 2843, 3932), OperationalError),
 }
-_CONNECTION_ERROR_MARKERS = (
+_CONNECTION_ERROR_MARKERS: Final = (
     "unable to connect",
     "connection refused",
     "connection reset",
@@ -96,15 +96,15 @@ _CONNECTION_ERROR_MARKERS = (
     "closed connection",
 )
 
-DEFAULT_TERADATA_PORT = "1025"
-IMPLICIT_UPPER_COLUMN_PATTERN = re.compile(r"\A(?!\d)[A-Z0-9_]+\Z")
-TABLE_EXISTS_SQL = (
+DEFAULT_TERADATA_PORT: Final = "1025"
+IMPLICIT_UPPER_COLUMN_PATTERN: Final = re.compile(r"\A(?!\d)[A-Z0-9_]+\Z")
+TABLE_EXISTS_SQL: Final = (
     "LOCKING ROW FOR ACCESS SELECT 1 FROM DBC.TablesV "
     "WHERE UPPER(TRIM(DatabaseName)) = UPPER(TRIM(COALESCE(CAST(? AS VARCHAR(128)), DATABASE))) "
     "AND UPPER(TRIM(TableName)) = UPPER(TRIM(?)) "
     "AND TableKind IN ('T', 'O')"
 )
-SCHEMA_EXISTS_SQL = (
+SCHEMA_EXISTS_SQL: Final = (
     "LOCKING ROW FOR ACCESS SELECT 1 FROM DBC.DatabasesV WHERE UPPER(TRIM(DatabaseName)) = UPPER(TRIM(?))"
 )
 
@@ -384,9 +384,9 @@ def create_mapped_exception(error: BaseException, *, logger: Logger | None = Non
     return mapped
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 _ = _VantageDialect
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 
 def merge_teradata_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:

@@ -82,11 +82,11 @@ __all__ = (
     "resolve_runtime_statement_config",
 )
 
-ASYNC_PG_STATUS_REGEX: "re.Pattern[str]" = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
+ASYNC_PG_STATUS_REGEX: Final["re.Pattern[str]"] = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
 
-logger = get_logger("sqlspec.adapters.asyncpg.core")
+logger: Final = get_logger("sqlspec.adapters.asyncpg.core")
 _PGVECTOR_MISSING_LOGGED = False
-_JSONB_BINARY_VERSION = b"\x01"
+_JSONB_BINARY_VERSION: Final = b"\x01"
 _SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
 _MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
 DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
@@ -163,7 +163,7 @@ class NormalizedStackOperation(NamedTuple):
     parameters: "tuple[Any, ...] | list[Any] | dict[str, Any] | None"
 
 
-_EXCEPTION_MAPPING_DISPATCHER = TypeDispatcher["tuple[str, type[SQLSpecError], str]"]()
+_EXCEPTION_MAPPING_DISPATCHER: Final = TypeDispatcher["tuple[str, type[SQLSpecError], str]"]()
 
 
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
@@ -556,20 +556,6 @@ def collect_rows(records: "list[Any] | None") -> "tuple[list[Any], list[str]]":
     return records, column_names
 
 
-def _cache_hit_timeout(statement_config: "StatementConfig") -> "float | None":
-    """Return the per-statement timeout configured in the statement execution arguments."""
-    options = statement_config.execution_args
-    if not options:
-        return None
-    if "timeout" in options:
-        value = options["timeout"]
-        return float(value) if value is not None else None
-    if "command_timeout" in options:
-        value = options["command_timeout"]
-        return float(value) if value is not None else None
-    return None
-
-
 async def execute_cache_hit(
     connection: Any, sql: str, params: Any, cached: "CachedQuery", statement_config: "StatementConfig", state: Any
 ) -> "SQLResult":
@@ -845,6 +831,20 @@ class AsyncpgStreamSource:
                 with contextlib.suppress(Exception):
                     await connection.close()
         raise cursor_error
+
+
+def _cache_hit_timeout(statement_config: "StatementConfig") -> "float | None":
+    """Return the per-statement timeout configured in the statement execution arguments."""
+    options = statement_config.execution_args
+    if not options:
+        return None
+    if "timeout" in options:
+        value = options["timeout"]
+        return float(value) if value is not None else None
+    if "command_timeout" in options:
+        value = options["command_timeout"]
+        return float(value) if value is not None else None
+    return None
 
 
 def _convert_datetime_param(value: Any) -> Any:
@@ -1136,6 +1136,6 @@ def _next_connector_error_causes(error: BaseException) -> "list[BaseException]":
     return causes
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()

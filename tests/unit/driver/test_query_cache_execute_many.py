@@ -12,11 +12,13 @@ from sqlspec.core import SQL, StatementConfig
 from sqlspec.core.cache import CachedQuery
 from sqlspec.core.result import SQLResult
 from sqlspec.driver import BaseSyncExceptionHandler
-from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.driver._common import _raise_database_exception, run_cached_execution
-from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import MultipleResultsFoundError, NotFoundError, SQLSpecError
 from sqlspec.observability import ObservabilityRuntime, StatementEvent
+from tests.unit.driver._query_cache_helpers import BaseAsyncRawSelectDriver as _BaseAsyncRawSelectDriver
+from tests.unit.driver._query_cache_helpers import BaseSyncRawSelectDriver as _BaseSyncRawSelectDriver
+from tests.unit.driver._query_cache_helpers import make_raw_async_driver as _make_raw_async_driver
+from tests.unit.driver._query_cache_helpers import make_raw_sync_driver as _make_raw_sync_driver
 
 
 def test_raise_database_exception_guards_against_self_cause() -> None:
@@ -69,46 +71,6 @@ class _RawSelectRecord(dict[str, Any]):
 
 class _RawSqlSubclass(str):
     __slots__ = ()
-
-
-class _BaseSyncRawSelectDriver(SqliteDriver):
-    _execute_cache_hit = SyncDriverAdapterBase._execute_cache_hit
-    _execute_cache_hit_with_cursor = SyncDriverAdapterBase._execute_cache_hit_with_cursor
-
-    def __init__(self, connection: Any, statement_config: StatementConfig) -> None:
-        super().__init__(connection=connection, statement_config=statement_config)
-        self._cache_hit_executor = None
-        self._raw_select_executor = None
-
-
-class _BaseAsyncRawSelectDriver(AiosqliteDriver):
-    _execute_cache_hit = AsyncDriverAdapterBase._execute_cache_hit
-    _execute_cache_hit_with_cursor = AsyncDriverAdapterBase._execute_cache_hit_with_cursor
-
-    def __init__(self, connection: Any, statement_config: StatementConfig) -> None:
-        super().__init__(connection=connection, statement_config=statement_config)
-        self._cache_hit_executor = None
-        self._raw_select_executor = None
-
-
-def _make_raw_sync_driver(base_driver: SqliteDriver) -> _BaseSyncRawSelectDriver:
-    driver = _BaseSyncRawSelectDriver(connection=base_driver.connection, statement_config=base_driver.statement_config)
-    driver._stmt_cache_enabled = True
-    driver.execute("CREATE TABLE raw_items (id INTEGER PRIMARY KEY, name TEXT, score TEXT)")
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (1, "alpha", "42"))
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (2, "beta", None))
-    driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (3, "gamma", "99"))
-    return driver
-
-
-async def _make_raw_async_driver(base_driver: AiosqliteDriver) -> _BaseAsyncRawSelectDriver:
-    driver = _BaseAsyncRawSelectDriver(connection=base_driver.connection, statement_config=base_driver.statement_config)
-    driver._stmt_cache_enabled = True
-    await driver.execute("CREATE TABLE raw_items (id INTEGER PRIMARY KEY, name TEXT, score TEXT)")
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (1, "alpha", "42"))
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (2, "beta", None))
-    await driver.execute("INSERT INTO raw_items (id, name, score) VALUES (?, ?, ?)", (3, "gamma", "99"))
-    return driver
 
 
 @pytest.mark.parametrize(

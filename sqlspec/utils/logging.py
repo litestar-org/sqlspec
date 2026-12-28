@@ -7,7 +7,7 @@ SQLSpec provides StructuredFormatter for JSON-formatted logs if desired.
 
 import logging
 from logging import LogRecord
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -30,7 +30,7 @@ __all__ = (
     "suppress_erroneous_sqlglot_log_messages",
 )
 
-POOL_LOGGER_NAME = "sqlspec.pool"
+POOL_LOGGER_NAME: Final = "sqlspec.pool"
 """
 Logger name for connection pool operations.
 
@@ -43,7 +43,7 @@ Use this constant to configure pool log levels independently::
  logging.getLogger(POOL_LOGGER_NAME).setLevel(logging.DEBUG)
 """
 
-SQL_LOGGER_NAME = "sqlspec.sql"
+SQL_LOGGER_NAME: Final = "sqlspec.sql"
 """
 Logger name for SQL execution logs.
 

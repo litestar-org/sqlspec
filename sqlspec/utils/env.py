@@ -24,7 +24,7 @@ class _UnsetType:
     __slots__ = ()
 
 
-_UNSET = _UnsetType()
+_UNSET: Final = _UnsetType()
 
 
 @overload

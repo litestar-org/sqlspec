@@ -17,7 +17,7 @@ sqlglot through the ``sqlglot.dialects`` entry-point group in
 ``pyproject.toml`` and by the ``Dialect`` metaclass on import.
 """
 
-from typing import Any
+from typing import Any, Final
 
 from sqlglot import generator
 from sqlglot.dialects.postgres import Postgres
@@ -32,7 +32,7 @@ from sqlspec.dialects.postgres._operators import (
 
 __all__ = ("ParadeDB",)
 
-_DISPATCH_ATTR = "_dispatch"
+_DISPATCH_ATTR: Final = "_dispatch"
 
 register_postgres_extension_operators()
 

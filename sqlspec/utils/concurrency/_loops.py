@@ -43,7 +43,7 @@ __all__ = (
     "unregister_loop_backend",
 )
 
-logger = get_logger("sqlspec.utils.concurrency")
+logger: Final = get_logger("sqlspec.utils.concurrency")
 
 ReturnT = TypeVar("ReturnT")
 
@@ -108,77 +108,6 @@ class LoopBackendSpec:
         if self.factory is None and (self.module is None or not self.module.strip()):
             msg = f"LoopBackendSpec {self.name!r} must specify either 'module' or 'factory'"
             raise ValueError(msg)
-
-
-def _new_stdlib_event_loop() -> asyncio.AbstractEventLoop:
-    """Create a stdlib asyncio event loop directly, bypassing mutated global policies."""
-    if sys.platform == "win32":
-        proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
-        if proactor_cls is not None:
-            return cast("asyncio.AbstractEventLoop", proactor_cls())
-    return asyncio.SelectorEventLoop()
-
-
-_ASYNCIO_SPEC: Final[LoopBackendSpec] = LoopBackendSpec(
-    name=LoopBackend.ASYNCIO.value,
-    module="asyncio",
-    factory_attr="new_event_loop",
-    factory=_new_stdlib_event_loop,
-    platforms=(),
-    min_python=_MIN_PYTHON_311,
-    supports_free_threading=True,
-    supports_eager_tasks=True,
-    priority=_ASYNCIO_PRIORITY,
-)
-
-_BUILTIN_SPECS: Final[tuple[LoopBackendSpec, ...]] = (
-    LoopBackendSpec(
-        name=LoopBackend.WINLOOP.value,
-        module="winloop",
-        factory_attr="new_event_loop",
-        platforms=("win32",),
-        min_python=_MIN_PYTHON_311,
-        supports_free_threading=False,
-        supports_eager_tasks=False,
-        priority=10,
-    ),
-    LoopBackendSpec(
-        name=LoopBackend.UVLOOP.value,
-        module="uvloop",
-        factory_attr="new_event_loop",
-        platforms=("posix",),
-        min_python=_MIN_PYTHON_311,
-        supports_free_threading=False,
-        supports_eager_tasks=False,
-        priority=10,
-    ),
-    LoopBackendSpec(
-        name=LoopBackend.ZUVLOOP.value,
-        module="zuvloop",
-        factory_attr="new_event_loop",
-        platforms=("posix", "win32"),
-        min_python=_MIN_PYTHON_311,
-        supports_free_threading=False,
-        supports_eager_tasks=False,
-        priority=20,
-    ),
-    LoopBackendSpec(
-        name=LoopBackend.RLOOP.value,
-        module="rloop",
-        factory_attr="new_event_loop",
-        platforms=("posix", "win32"),
-        min_python=_MIN_PYTHON_311,
-        supports_free_threading=False,
-        supports_eager_tasks=False,
-        priority=30,
-    ),
-    _ASYNCIO_SPEC,
-)
-
-_BUILTIN_SPEC_MAP: Final[dict[str, LoopBackendSpec]] = {spec.name: spec for spec in _BUILTIN_SPECS}
-_LOOP_LOCK: Final = _Lock()
-_custom_backends: dict[str, LoopBackendSpec] = {}
-_quarantined_loops: set[str] = set()
 
 
 def is_free_threaded() -> bool:
@@ -585,3 +514,74 @@ def _resolve_module_factory_spec(
 
     logger.warning("Event loop specification %r could not be loaded; falling back to asyncio", requested)
     return _ASYNCIO_SPEC
+
+
+def _new_stdlib_event_loop() -> asyncio.AbstractEventLoop:
+    """Create a stdlib asyncio event loop directly, bypassing mutated global policies."""
+    if sys.platform == "win32":
+        proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
+        if proactor_cls is not None:
+            return cast("asyncio.AbstractEventLoop", proactor_cls())
+    return asyncio.SelectorEventLoop()
+
+
+_ASYNCIO_SPEC: Final[LoopBackendSpec] = LoopBackendSpec(
+    name=LoopBackend.ASYNCIO.value,
+    module="asyncio",
+    factory_attr="new_event_loop",
+    factory=_new_stdlib_event_loop,
+    platforms=(),
+    min_python=_MIN_PYTHON_311,
+    supports_free_threading=True,
+    supports_eager_tasks=True,
+    priority=_ASYNCIO_PRIORITY,
+)
+
+_BUILTIN_SPECS: Final[tuple[LoopBackendSpec, ...]] = (
+    LoopBackendSpec(
+        name=LoopBackend.WINLOOP.value,
+        module="winloop",
+        factory_attr="new_event_loop",
+        platforms=("win32",),
+        min_python=_MIN_PYTHON_311,
+        supports_free_threading=False,
+        supports_eager_tasks=False,
+        priority=10,
+    ),
+    LoopBackendSpec(
+        name=LoopBackend.UVLOOP.value,
+        module="uvloop",
+        factory_attr="new_event_loop",
+        platforms=("posix",),
+        min_python=_MIN_PYTHON_311,
+        supports_free_threading=False,
+        supports_eager_tasks=False,
+        priority=10,
+    ),
+    LoopBackendSpec(
+        name=LoopBackend.ZUVLOOP.value,
+        module="zuvloop",
+        factory_attr="new_event_loop",
+        platforms=("posix", "win32"),
+        min_python=_MIN_PYTHON_311,
+        supports_free_threading=False,
+        supports_eager_tasks=False,
+        priority=20,
+    ),
+    LoopBackendSpec(
+        name=LoopBackend.RLOOP.value,
+        module="rloop",
+        factory_attr="new_event_loop",
+        platforms=("posix", "win32"),
+        min_python=_MIN_PYTHON_311,
+        supports_free_threading=False,
+        supports_eager_tasks=False,
+        priority=30,
+    ),
+    _ASYNCIO_SPEC,
+)
+
+_BUILTIN_SPEC_MAP: Final[dict[str, LoopBackendSpec]] = {spec.name: spec for spec in _BUILTIN_SPECS}
+_LOOP_LOCK: Final = _Lock()
+_custom_backends: dict[str, LoopBackendSpec] = {}
+_quarantined_loops: set[str] = set()

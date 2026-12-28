@@ -72,7 +72,7 @@ if TYPE_CHECKING:
 
 __all__ = ("AsyncmyCursor", "AsyncmyDriver", "AsyncmyExceptionHandler")
 
-logger = get_logger("sqlspec.adapters.asyncmy")
+logger: Final = get_logger("sqlspec.adapters.asyncmy")
 
 json_type_value = (
     AsyncmyFieldType.JSON if AsyncmyFieldType is not None and supports_json_type(AsyncmyFieldType) else None

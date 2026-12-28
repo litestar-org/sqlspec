@@ -1,7 +1,7 @@
 """Shared IBM Db2 data dictionary implementations for sync and async drivers."""
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -39,7 +39,7 @@ __all__ = (
     "parse_db2_version",
 )
 
-logger = get_logger("sqlspec.data_dictionary.dialects.db2.dictionary")
+logger: Final = get_logger("sqlspec.data_dictionary.dialects.db2.dictionary")
 
 
 def parse_db2_version(row: "dict[str, Any] | None") -> "Db2VersionInfo | None":

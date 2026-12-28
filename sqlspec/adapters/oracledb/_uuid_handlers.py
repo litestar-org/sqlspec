@@ -27,10 +27,10 @@ __all__ = (
 )
 
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
-UUID_BINARY_SIZE = 16
+UUID_BINARY_SIZE: Final = 16
 _MIN_FETCH_INFO_LEN: Final = 4
 
 

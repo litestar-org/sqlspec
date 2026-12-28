@@ -56,7 +56,7 @@ _UNSAFE_PATH_CHARS: Final[re.Pattern[str]] = re.compile(r"[/\\\x00*?\[\]]")
 class SQLSpecArtifactService(BaseArtifactService):
     """SQLSpec-backed implementation of BaseArtifactService.
 
-    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
     ``google.adk.artifacts.GcsArtifactService``, ``FileArtifactService``, or
     ``google.adk.integrations.fsspec.FsspecArtifactService`` instead.
 

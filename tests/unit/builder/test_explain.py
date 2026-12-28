@@ -8,15 +8,10 @@ This module tests the EXPLAIN statement building functionality including:
 5. Integration with QueryBuilders (Select, Insert, Update, Delete, Merge)
 6. SQLFactory integration
 7. SQL class integration
-
-Test Coverage:
-- ExplainOptions creation and methods (__init__, copy, to_dict, __eq__, __hash__, __repr__)
-- ExplainFormat enumeration values
-- Explain builder construction and method chaining
-- Dialect-specific EXPLAIN SQL generation (PostgreSQL, MySQL, SQLite, DuckDB, Oracle, BigQuery)
-- Parameter preservation from underlying statements
-- Integration with all query builders that use ExplainMixin
 """
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from sqlglot import exp
@@ -50,59 +45,35 @@ from sqlspec.exceptions import SQLBuilderError
 # mypy: disable-error-code="comparison-overlap,arg-type"
 
 
-# -----------------------------------------------------------------------------
-# ExplainFormat Tests
-# -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("fmt", "expected"),
+    [
+        pytest.param(ExplainFormat.TEXT, "text", id="text"),
+        pytest.param(ExplainFormat.JSON, "json", id="json"),
+        pytest.param(ExplainFormat.XML, "xml", id="xml"),
+        pytest.param(ExplainFormat.YAML, "yaml", id="yaml"),
+        pytest.param(ExplainFormat.TREE, "tree", id="tree"),
+        pytest.param(ExplainFormat.TRADITIONAL, "traditional", id="traditional"),
+    ],
+)
+def test_explain_format_values(fmt: ExplainFormat, expected: str) -> None:
+    """Verify ExplainFormat enumeration members expose expected string values."""
+    assert fmt.value == expected
 
 
-def test_explain_format_text_value():
-    """Test ExplainFormat.TEXT has correct value."""
-    assert ExplainFormat.TEXT.value == "text"
-
-
-def test_explain_format_json_value():
-    """Test ExplainFormat.JSON has correct value."""
-    assert ExplainFormat.JSON.value == "json"
-
-
-def test_explain_format_xml_value():
-    """Test ExplainFormat.XML has correct value."""
-    assert ExplainFormat.XML.value == "xml"
-
-
-def test_explain_format_yaml_value():
-    """Test ExplainFormat.YAML has correct value."""
-    assert ExplainFormat.YAML.value == "yaml"
-
-
-def test_explain_format_tree_value():
-    """Test ExplainFormat.TREE has correct value."""
-    assert ExplainFormat.TREE.value == "tree"
-
-
-def test_explain_format_traditional_value():
-    """Test ExplainFormat.TRADITIONAL has correct value."""
-    assert ExplainFormat.TRADITIONAL.value == "traditional"
-
-
-def test_explain_format_is_string_enum():
+def test_explain_format_is_string_enum() -> None:
     """Test ExplainFormat inherits from str."""
     assert isinstance(ExplainFormat.TEXT, str)
     assert ExplainFormat.JSON == "json"
 
 
-def test_explain_format_creation_from_string():
+def test_explain_format_creation_from_string() -> None:
     """Test ExplainFormat can be created from lowercase string."""
     assert ExplainFormat("json") == ExplainFormat.JSON
     assert ExplainFormat("xml") == ExplainFormat.XML
 
 
-# -----------------------------------------------------------------------------
-# ExplainOptions Tests
-# -----------------------------------------------------------------------------
-
-
-def test_explain_options_default_values():
+def test_explain_options_default_values() -> None:
     """Test ExplainOptions has correct default values."""
     options = ExplainOptions()
 
@@ -119,44 +90,25 @@ def test_explain_options_default_values():
     assert options.generic_plan is None
 
 
-def test_explain_options_with_analyze():
-    """Test ExplainOptions with analyze=True."""
-    options = ExplainOptions(analyze=True)
-
-    assert options.analyze is True
-    assert options.verbose is False
-
-
-def test_explain_options_with_verbose():
-    """Test ExplainOptions with verbose=True."""
-    options = ExplainOptions(verbose=True)
-
-    assert options.verbose is True
-    assert options.analyze is False
-
-
-def test_explain_options_with_format_enum():
-    """Test ExplainOptions with format as ExplainFormat enum."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-
-    assert options.format == ExplainFormat.JSON
+@pytest.mark.parametrize(
+    ("kwargs", "expected_attrs"),
+    [
+        pytest.param({"analyze": True}, {"analyze": True, "verbose": False}, id="analyze"),
+        pytest.param({"verbose": True}, {"verbose": True, "analyze": False}, id="verbose"),
+        pytest.param({"format": ExplainFormat.JSON}, {"format": ExplainFormat.JSON}, id="format-enum"),
+        pytest.param({"format": "json"}, {"format": ExplainFormat.JSON}, id="format-lowercase-str"),
+        pytest.param({"format": "JSON"}, {"format": ExplainFormat.JSON}, id="format-uppercase-str"),
+        pytest.param({"costs": False, "buffers": False}, {"costs": False, "buffers": False}, id="explicit-false"),
+    ],
+)
+def test_explain_options_init_overrides(kwargs: dict[str, Any], expected_attrs: dict[str, Any]) -> None:
+    """Verify ExplainOptions normalizes format strings and stores boolean overrides."""
+    options = ExplainOptions(**kwargs)
+    for attr, expected in expected_attrs.items():
+        assert getattr(options, attr) == expected
 
 
-def test_explain_options_with_format_string():
-    """Test ExplainOptions with format as string (converted to enum)."""
-    options = ExplainOptions(format="json")
-
-    assert options.format == ExplainFormat.JSON
-
-
-def test_explain_options_with_format_uppercase_string():
-    """Test ExplainOptions with uppercase format string (converted to lowercase)."""
-    options = ExplainOptions(format="JSON")
-
-    assert options.format == ExplainFormat.JSON
-
-
-def test_explain_options_with_all_boolean_options():
+def test_explain_options_with_all_boolean_options() -> None:
     """Test ExplainOptions with all boolean options set."""
     options = ExplainOptions(
         analyze=True,
@@ -183,141 +135,113 @@ def test_explain_options_with_all_boolean_options():
     assert options.generic_plan is True
 
 
-def test_explain_options_with_false_boolean_options():
-    """Test ExplainOptions with explicitly False boolean options."""
-    options = ExplainOptions(costs=False, buffers=False)
+@pytest.mark.parametrize(
+    ("init_kwargs", "copy_kwargs", "expected_copy", "expected_original"),
+    [
+        pytest.param(
+            {"analyze": True, "format": ExplainFormat.JSON},
+            {},
+            {"analyze": True, "format": ExplainFormat.JSON},
+            {"analyze": True, "format": ExplainFormat.JSON},
+            id="no-overrides",
+        ),
+        pytest.param({"analyze": False}, {"analyze": True}, {"analyze": True}, {"analyze": False}, id="analyze"),
+        pytest.param(
+            {"format": ExplainFormat.TEXT},
+            {"format": ExplainFormat.JSON},
+            {"format": ExplainFormat.JSON},
+            {"format": ExplainFormat.TEXT},
+            id="format",
+        ),
+        pytest.param(
+            {"analyze": False, "verbose": False, "costs": None},
+            {"analyze": True, "verbose": True, "buffers": True},
+            {"analyze": True, "verbose": True, "buffers": True, "costs": None},
+            {"analyze": False, "verbose": False, "buffers": None, "costs": None},
+            id="multiple",
+        ),
+    ],
+)
+def test_explain_options_copy(
+    init_kwargs: dict[str, Any],
+    copy_kwargs: dict[str, Any],
+    expected_copy: dict[str, Any],
+    expected_original: dict[str, Any],
+) -> None:
+    """Verify ExplainOptions.copy() returns a new instance without mutating the original."""
+    original = ExplainOptions(**init_kwargs)
+    copied = original.copy(**copy_kwargs)
 
-    assert options.costs is False
-    assert options.buffers is False
-
-
-def test_explain_options_copy_no_modifications():
-    """Test ExplainOptions.copy() with no modifications returns equivalent object."""
-    original = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
-    copied = original.copy()
-
-    assert copied == original
     assert copied is not original
+    if not copy_kwargs:
+        assert copied == original
+    for attr, expected in expected_copy.items():
+        assert getattr(copied, attr) == expected
+    for attr, expected in expected_original.items():
+        assert getattr(original, attr) == expected
 
 
-def test_explain_options_copy_with_analyze_override():
-    """Test ExplainOptions.copy() with analyze override."""
-    original = ExplainOptions(analyze=False)
-    copied = original.copy(analyze=True)
-
-    assert copied.analyze is True
-    assert original.analyze is False
-
-
-def test_explain_options_copy_with_format_override():
-    """Test ExplainOptions.copy() with format override."""
-    original = ExplainOptions(format=ExplainFormat.TEXT)
-    copied = original.copy(format=ExplainFormat.JSON)
-
-    assert copied.format == ExplainFormat.JSON
-    assert original.format == ExplainFormat.TEXT
-
-
-def test_explain_options_copy_with_multiple_overrides():
-    """Test ExplainOptions.copy() with multiple overrides."""
-    original = ExplainOptions(analyze=False, verbose=False, costs=None)
-    copied = original.copy(analyze=True, verbose=True, buffers=True)
-
-    assert copied.analyze is True
-    assert copied.verbose is True
-    assert copied.buffers is True
-    assert copied.costs is None
-
-
-def test_explain_options_to_dict_empty():
-    """Test ExplainOptions.to_dict() with default options returns empty dict."""
-    options = ExplainOptions()
-    result = options.to_dict()
-
-    assert result == {}
-
-
-def test_explain_options_to_dict_with_analyze():
-    """Test ExplainOptions.to_dict() includes analyze when True."""
-    options = ExplainOptions(analyze=True)
-    result = options.to_dict()
-
-    assert result == {"analyze": True}
-
-
-def test_explain_options_to_dict_with_verbose():
-    """Test ExplainOptions.to_dict() includes verbose when True."""
-    options = ExplainOptions(verbose=True)
-    result = options.to_dict()
-
-    assert result == {"verbose": True}
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param({}, {}, id="empty"),
+        pytest.param({"analyze": True}, {"analyze": True}, id="analyze"),
+        pytest.param({"verbose": True}, {"verbose": True}, id="verbose"),
+        pytest.param({"format": ExplainFormat.JSON}, {"format": "JSON"}, id="format"),
+        pytest.param(
+            {"costs": True, "buffers": False, "timing": True},
+            {"costs": True, "buffers": False, "timing": True},
+            id="booleans",
+        ),
+        pytest.param(
+            {
+                "analyze": True,
+                "verbose": True,
+                "format": ExplainFormat.JSON,
+                "costs": True,
+                "buffers": True,
+                "timing": True,
+                "summary": True,
+                "memory": True,
+                "settings": True,
+                "wal": True,
+                "generic_plan": True,
+            },
+            {
+                "analyze": True,
+                "verbose": True,
+                "format": "JSON",
+                "costs": True,
+                "buffers": True,
+                "timing": True,
+                "summary": True,
+                "memory": True,
+                "settings": True,
+                "wal": True,
+                "generic_plan": True,
+            },
+            id="full",
+        ),
+    ],
+)
+def test_explain_options_to_dict(kwargs: dict[str, Any], expected: dict[str, Any]) -> None:
+    """Verify ExplainOptions.to_dict() emits only configured options with uppercase format names."""
+    assert ExplainOptions(**kwargs).to_dict() == expected
 
 
-def test_explain_options_to_dict_with_format():
-    """Test ExplainOptions.to_dict() includes format value as uppercase string."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = options.to_dict()
-
-    assert result == {"format": "JSON"}
-
-
-def test_explain_options_to_dict_with_boolean_options():
-    """Test ExplainOptions.to_dict() includes boolean options when set."""
-    options = ExplainOptions(costs=True, buffers=False, timing=True)
-    result = options.to_dict()
-
-    assert result == {"costs": True, "buffers": False, "timing": True}
-
-
-def test_explain_options_to_dict_full():
-    """Test ExplainOptions.to_dict() with all options set."""
-    options = ExplainOptions(
-        analyze=True,
-        verbose=True,
-        format=ExplainFormat.JSON,
-        costs=True,
-        buffers=True,
-        timing=True,
-        summary=True,
-        memory=True,
-        settings=True,
-        wal=True,
-        generic_plan=True,
-    )
-    result = options.to_dict()
-
-    assert result == {
-        "analyze": True,
-        "verbose": True,
-        "format": "JSON",
-        "costs": True,
-        "buffers": True,
-        "timing": True,
-        "summary": True,
-        "memory": True,
-        "settings": True,
-        "wal": True,
-        "generic_plan": True,
-    }
-
-
-def test_explain_options_equality_same_values():
+def test_explain_options_equality_same_values() -> None:
     """Test ExplainOptions equality with same values."""
-    options1 = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
-    options2 = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
+    assert ExplainOptions(analyze=True, format=ExplainFormat.JSON) == ExplainOptions(
+        analyze=True, format=ExplainFormat.JSON
+    )
 
-    assert options1 == options2
 
-
-def test_explain_options_equality_different_values():
+def test_explain_options_equality_different_values() -> None:
     """Test ExplainOptions inequality with different values."""
-    options1 = ExplainOptions(analyze=True)
-    options2 = ExplainOptions(analyze=False)
-
-    assert options1 != options2
+    assert ExplainOptions(analyze=True) != ExplainOptions(analyze=False)
 
 
-def test_explain_options_equality_non_explain_options():
+def test_explain_options_equality_non_explain_options() -> None:
     """Test ExplainOptions inequality with non-ExplainOptions object."""
     options = ExplainOptions()
 
@@ -327,73 +251,51 @@ def test_explain_options_equality_non_explain_options():
     assert (options == None) is False  # noqa: E711
 
 
-def test_explain_options_hash_same_values():
+def test_explain_options_hash_same_values() -> None:
     """Test ExplainOptions hash is same for equal objects."""
-    options1 = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
-    options2 = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
+    assert hash(ExplainOptions(analyze=True, format=ExplainFormat.JSON)) == hash(
+        ExplainOptions(analyze=True, format=ExplainFormat.JSON)
+    )
 
-    assert hash(options1) == hash(options2)
 
-
-def test_explain_options_hash_different_values():
+def test_explain_options_hash_different_values() -> None:
     """Test ExplainOptions hash differs for different objects."""
-    options1 = ExplainOptions(analyze=True)
-    options2 = ExplainOptions(analyze=False)
-
-    assert hash(options1) != hash(options2)
+    assert hash(ExplainOptions(analyze=True)) != hash(ExplainOptions(analyze=False))
 
 
-def test_explain_options_hash_usable_in_set():
+def test_explain_options_hash_usable_in_set() -> None:
     """Test ExplainOptions can be used in sets."""
-    options1 = ExplainOptions(analyze=True)
-    options2 = ExplainOptions(analyze=True)
-    options3 = ExplainOptions(analyze=False)
-
-    option_set = {options1, options2, options3}
+    option_set = {ExplainOptions(analyze=True), ExplainOptions(analyze=True), ExplainOptions(analyze=False)}
 
     assert len(option_set) == 2
 
 
-def test_explain_options_repr_empty():
-    """Test ExplainOptions.__repr__ with default options."""
-    options = ExplainOptions()
-    repr_str = repr(options)
-
-    assert repr_str == "ExplainOptions()"
-
-
-def test_explain_options_repr_with_analyze():
-    """Test ExplainOptions.__repr__ with analyze=True."""
-    options = ExplainOptions(analyze=True)
-    repr_str = repr(options)
-
-    assert "analyze=True" in repr_str
-
-
-def test_explain_options_repr_with_format():
-    """Test ExplainOptions.__repr__ with format."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    repr_str = repr(options)
-
-    assert "format='json'" in repr_str
-
-
-def test_explain_options_repr_with_multiple_options():
-    """Test ExplainOptions.__repr__ with multiple options."""
-    options = ExplainOptions(analyze=True, verbose=True, costs=True)
-    repr_str = repr(options)
-
-    assert "analyze=True" in repr_str
-    assert "verbose=True" in repr_str
-    assert "costs=True" in repr_str
+@pytest.mark.parametrize(
+    ("kwargs", "expected_exact", "expected_substrings"),
+    [
+        pytest.param({}, "ExplainOptions()", (), id="empty"),
+        pytest.param({"analyze": True}, None, ("analyze=True",), id="analyze"),
+        pytest.param({"format": ExplainFormat.JSON}, None, ("format='json'",), id="format"),
+        pytest.param(
+            {"analyze": True, "verbose": True, "costs": True},
+            None,
+            ("analyze=True", "verbose=True", "costs=True"),
+            id="multiple",
+        ),
+    ],
+)
+def test_explain_options_repr(
+    kwargs: dict[str, Any], expected_exact: str | None, expected_substrings: tuple[str, ...]
+) -> None:
+    """Verify ExplainOptions.__repr__ formats empty and populated option sets."""
+    repr_str = repr(ExplainOptions(**kwargs))
+    if expected_exact is not None:
+        assert repr_str == expected_exact
+    for token in expected_substrings:
+        assert token in repr_str
 
 
-# -----------------------------------------------------------------------------
-# Explain Builder Tests - Basic Construction
-# -----------------------------------------------------------------------------
-
-
-def test_explain_basic_construction_from_string():
+def test_explain_basic_construction_from_string() -> None:
     """Test Explain construction from SQL string."""
     explain = Explain("SELECT * FROM users")
 
@@ -402,14 +304,14 @@ def test_explain_basic_construction_from_string():
     assert explain._options == ExplainOptions()
 
 
-def test_explain_construction_with_dialect():
+def test_explain_construction_with_dialect() -> None:
     """Test Explain construction with dialect."""
     explain = Explain("SELECT * FROM users", dialect="postgres")
 
     assert explain._dialect == "postgres"
 
 
-def test_explain_construction_with_options():
+def test_explain_construction_with_options() -> None:
     """Test Explain construction with ExplainOptions."""
     options = ExplainOptions(analyze=True, verbose=True)
     explain = Explain("SELECT * FROM users", options=options)
@@ -417,7 +319,7 @@ def test_explain_construction_with_options():
     assert explain._options == options
 
 
-def test_explain_construction_from_sql_object():
+def test_explain_construction_from_sql_object() -> None:
     """Test Explain construction from SQL object."""
     sql_obj = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
     explain = Explain(sql_obj)
@@ -426,7 +328,7 @@ def test_explain_construction_from_sql_object():
     assert explain._parameters == {"id": 1}
 
 
-def test_explain_construction_from_sqlglot_expression():
+def test_explain_construction_from_sqlglot_expression() -> None:
     """Test Explain construction from sqlglot expression."""
     expression = exp.Select().select("*").from_("users")
     explain = Explain(expression, dialect="postgres")
@@ -435,7 +337,7 @@ def test_explain_construction_from_sqlglot_expression():
     assert "SELECT" in explain._statement_sql.upper()
 
 
-def test_explain_construction_from_query_builder():
+def test_explain_construction_from_query_builder() -> None:
     """Test Explain construction from QueryBuilder."""
     builder = Select("*").from_("users").where_eq("id", 1)
     explain = Explain(builder)  # pyright: ignore[reportArgumentType]
@@ -444,123 +346,35 @@ def test_explain_construction_from_query_builder():
     assert "SELECT" in explain._statement_sql.upper()
 
 
-# -----------------------------------------------------------------------------
-# Explain Builder Tests - Method Chaining
-# -----------------------------------------------------------------------------
-
-
-def test_explain_analyze_method_chaining():
-    """Test Explain.analyze() returns self for chaining."""
+@pytest.mark.parametrize(
+    "option_name",
+    ["analyze", "verbose", "costs", "buffers", "timing", "summary", "memory", "settings", "wal", "generic_plan"],
+)
+def test_explain_boolean_method_chaining(option_name: str) -> None:
+    """Verify every boolean Explain builder method returns self and enables the corresponding option."""
     explain = Explain("SELECT * FROM users")
-    result = explain.analyze()
+    result = getattr(explain, option_name)()
 
     assert result is explain
-    assert explain._options.analyze is True
+    assert getattr(explain._options, option_name) is True
 
 
-def test_explain_analyze_disabled():
+def test_explain_analyze_disabled() -> None:
     """Test Explain.analyze(False) disables analyze."""
     explain = Explain("SELECT * FROM users").analyze(True).analyze(False)
 
     assert explain._options.analyze is False
 
 
-def test_explain_verbose_method_chaining():
-    """Test Explain.verbose() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.verbose()
-
-    assert result is explain
-    assert explain._options.verbose is True
-
-
-def test_explain_format_method_chaining_with_enum():
-    """Test Explain.format() with ExplainFormat enum."""
-    explain = Explain("SELECT * FROM users").format(ExplainFormat.JSON)
+@pytest.mark.parametrize("fmt", [ExplainFormat.JSON, "json"], ids=["enum", "string"])
+def test_explain_format_method_chaining(fmt: ExplainFormat | str) -> None:
+    """Test Explain.format() accepts both ExplainFormat enum values and strings."""
+    explain = Explain("SELECT * FROM users").format(fmt)
 
     assert explain._options.format == ExplainFormat.JSON
 
 
-def test_explain_format_method_chaining_with_string():
-    """Test Explain.format() with string converts to enum."""
-    explain = Explain("SELECT * FROM users").format("json")
-
-    assert explain._options.format == ExplainFormat.JSON
-
-
-def test_explain_costs_method_chaining():
-    """Test Explain.costs() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.costs()
-
-    assert result is explain
-    assert explain._options.costs is True
-
-
-def test_explain_buffers_method_chaining():
-    """Test Explain.buffers() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.buffers()
-
-    assert result is explain
-    assert explain._options.buffers is True
-
-
-def test_explain_timing_method_chaining():
-    """Test Explain.timing() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.timing()
-
-    assert result is explain
-    assert explain._options.timing is True
-
-
-def test_explain_summary_method_chaining():
-    """Test Explain.summary() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.summary()
-
-    assert result is explain
-    assert explain._options.summary is True
-
-
-def test_explain_memory_method_chaining():
-    """Test Explain.memory() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.memory()
-
-    assert result is explain
-    assert explain._options.memory is True
-
-
-def test_explain_settings_method_chaining():
-    """Test Explain.settings() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.settings()
-
-    assert result is explain
-    assert explain._options.settings is True
-
-
-def test_explain_wal_method_chaining():
-    """Test Explain.wal() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.wal()
-
-    assert result is explain
-    assert explain._options.wal is True
-
-
-def test_explain_generic_plan_method_chaining():
-    """Test Explain.generic_plan() returns self for chaining."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.generic_plan()
-
-    assert result is explain
-    assert explain._options.generic_plan is True
-
-
-def test_explain_with_options_method():
+def test_explain_with_options_method() -> None:
     """Test Explain.with_options() replaces all options."""
     new_options = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
     explain = Explain("SELECT * FROM users").with_options(new_options)
@@ -568,7 +382,7 @@ def test_explain_with_options_method():
     assert explain._options is new_options
 
 
-def test_explain_full_chaining():
+def test_explain_full_chaining() -> None:
     """Test full method chaining on Explain builder."""
     explain = (
         Explain("SELECT * FROM users", dialect="postgres")
@@ -588,12 +402,7 @@ def test_explain_full_chaining():
     assert explain._options.timing is True
 
 
-# -----------------------------------------------------------------------------
-# Explain Builder Tests - Properties
-# -----------------------------------------------------------------------------
-
-
-def test_explain_options_property():
+def test_explain_options_property() -> None:
     """Test Explain.options property returns current options."""
     options = ExplainOptions(analyze=True)
     explain = Explain("SELECT * FROM users", options=options)
@@ -601,21 +410,21 @@ def test_explain_options_property():
     assert explain.options == options
 
 
-def test_explain_dialect_property():
+def test_explain_dialect_property() -> None:
     """Test Explain.dialect property returns current dialect."""
     explain = Explain("SELECT * FROM users", dialect="postgres")
 
     assert explain.dialect == "postgres"
 
 
-def test_explain_parameters_property_empty():
+def test_explain_parameters_property_empty() -> None:
     """Test Explain.parameters returns empty dict when no parameters."""
     explain = Explain("SELECT * FROM users")
 
     assert explain.parameters == {}
 
 
-def test_explain_parameters_property_from_sql_object():
+def test_explain_parameters_property_from_sql_object() -> None:
     """Test Explain.parameters returns parameters from SQL object."""
     sql_obj = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
     explain = Explain(sql_obj)
@@ -623,7 +432,7 @@ def test_explain_parameters_property_from_sql_object():
     assert explain.parameters == {"id": 1}
 
 
-def test_explain_parameters_property_is_copy():
+def test_explain_parameters_property_is_copy() -> None:
     """Test Explain.parameters returns a copy."""
     sql_obj = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
     explain = Explain(sql_obj)
@@ -634,20 +443,12 @@ def test_explain_parameters_property_is_copy():
     assert "new_key" not in explain._parameters
 
 
-# -----------------------------------------------------------------------------
-# Explain Builder Tests - Build Methods
-# -----------------------------------------------------------------------------
-
-
-def test_explain_build_returns_sql_object():
+def test_explain_build_returns_sql_object() -> None:
     """Test Explain.build() returns SQL object."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.build()
-
-    assert isinstance(result, SQL)
+    assert isinstance(Explain("SELECT * FROM users").build(), SQL)
 
 
-def test_explain_build_with_dialect_override():
+def test_explain_build_with_dialect_override() -> None:
     """Test Explain.build() respects dialect override."""
     explain = Explain("SELECT * FROM users", dialect="postgres")
     result = explain.build(dialect="mysql")
@@ -655,489 +456,209 @@ def test_explain_build_with_dialect_override():
     assert "EXPLAIN" in result.raw_sql.upper()
 
 
-def test_explain_build_preserves_parameters():
+def test_explain_build_preserves_parameters() -> None:
     """Test Explain.build() preserves parameters from SQL object."""
-    sql_obj = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
-    explain = Explain(sql_obj)
-    result = explain.build()
+    explain = Explain(SQL("SELECT * FROM users WHERE id = :id", {"id": 1}))
 
-    assert result.named_parameters == {"id": 1}
+    assert explain.build().named_parameters == {"id": 1}
 
 
-def test_explain_to_sql_returns_string():
+def test_explain_to_sql_returns_string() -> None:
     """Test Explain.to_sql() returns SQL string."""
-    explain = Explain("SELECT * FROM users")
-    result = explain.to_sql()
+    result = Explain("SELECT * FROM users").to_sql()
 
     assert isinstance(result, str)
     assert "EXPLAIN" in result.upper()
 
 
-def test_explain_to_sql_with_dialect_override():
+def test_explain_to_sql_with_dialect_override() -> None:
     """Test Explain.to_sql() respects dialect override."""
     explain = Explain("SELECT * FROM users", dialect="postgres")
-    result_postgres = explain.to_sql()
-    result_mysql = explain.to_sql(dialect="mysql")
 
-    assert "EXPLAIN" in result_postgres.upper()
-    assert "EXPLAIN" in result_mysql.upper()
+    assert "EXPLAIN" in explain.to_sql().upper()
+    assert "EXPLAIN" in explain.to_sql(dialect="mysql").upper()
 
 
-def test_explain_repr():
+def test_explain_repr() -> None:
     """Test Explain.__repr__() returns useful string."""
-    explain = Explain("SELECT * FROM users", dialect="postgres")
-    repr_str = repr(explain)
+    repr_str = repr(Explain("SELECT * FROM users", dialect="postgres"))
 
     assert "Explain" in repr_str
     assert "SELECT * FROM users" in repr_str
     assert "postgres" in repr_str
 
 
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - PostgreSQL
-# -----------------------------------------------------------------------------
-
-
-def test_build_postgres_explain_basic():
-    """Test PostgreSQL basic EXPLAIN generation."""
-    options = ExplainOptions()
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-def test_build_postgres_explain_analyze():
-    """Test PostgreSQL EXPLAIN ANALYZE generation."""
-    options = ExplainOptions(analyze=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN (ANALYZE)" in result
-    assert "SELECT * FROM users" in result
-
-
-def test_build_postgres_explain_verbose():
-    """Test PostgreSQL EXPLAIN VERBOSE generation."""
-    options = ExplainOptions(verbose=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN (VERBOSE)" in result
-
-
-def test_build_postgres_explain_format_json():
-    """Test PostgreSQL EXPLAIN FORMAT JSON generation."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN (FORMAT JSON)" in result
-
-
-def test_build_postgres_explain_format_xml():
-    """Test PostgreSQL EXPLAIN FORMAT XML generation."""
-    options = ExplainOptions(format=ExplainFormat.XML)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "FORMAT XML" in result
-
-
-def test_build_postgres_explain_format_yaml():
-    """Test PostgreSQL EXPLAIN FORMAT YAML generation."""
-    options = ExplainOptions(format=ExplainFormat.YAML)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "FORMAT YAML" in result
-
-
-def test_build_postgres_explain_costs_true():
-    """Test PostgreSQL EXPLAIN COSTS TRUE generation."""
-    options = ExplainOptions(costs=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "COSTS TRUE" in result
-
-
-def test_build_postgres_explain_costs_false():
-    """Test PostgreSQL EXPLAIN COSTS FALSE generation."""
-    options = ExplainOptions(costs=False)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "COSTS FALSE" in result
-
-
-def test_build_postgres_explain_buffers():
-    """Test PostgreSQL EXPLAIN BUFFERS generation."""
-    options = ExplainOptions(buffers=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "BUFFERS TRUE" in result
-
-
-def test_build_postgres_explain_timing():
-    """Test PostgreSQL EXPLAIN TIMING generation."""
-    options = ExplainOptions(timing=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "TIMING TRUE" in result
-
-
-def test_build_postgres_explain_summary():
-    """Test PostgreSQL EXPLAIN SUMMARY generation."""
-    options = ExplainOptions(summary=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "SUMMARY TRUE" in result
-
-
-def test_build_postgres_explain_memory():
-    """Test PostgreSQL EXPLAIN MEMORY generation."""
-    options = ExplainOptions(memory=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "MEMORY TRUE" in result
-
-
-def test_build_postgres_explain_settings():
-    """Test PostgreSQL EXPLAIN SETTINGS generation."""
-    options = ExplainOptions(settings=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "SETTINGS TRUE" in result
-
-
-def test_build_postgres_explain_wal():
-    """Test PostgreSQL EXPLAIN WAL generation."""
-    options = ExplainOptions(wal=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "WAL TRUE" in result
-
-
-def test_build_postgres_explain_generic_plan():
-    """Test PostgreSQL EXPLAIN GENERIC_PLAN generation."""
-    options = ExplainOptions(generic_plan=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "GENERIC_PLAN TRUE" in result
-
-
-def test_build_postgres_explain_full_options():
-    """Test PostgreSQL EXPLAIN with multiple options."""
-    options = ExplainOptions(analyze=True, verbose=True, format=ExplainFormat.JSON, costs=True, buffers=True)
-    result = build_postgres_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN (" in result
-    assert "ANALYZE" in result
-    assert "VERBOSE" in result
-    assert "FORMAT JSON" in result
-    assert "COSTS TRUE" in result
-    assert "BUFFERS TRUE" in result
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - MySQL
-# -----------------------------------------------------------------------------
-
-
-def test_build_mysql_explain_basic():
-    """Test MySQL basic EXPLAIN generation."""
-    options = ExplainOptions()
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-def test_build_mysql_explain_analyze():
-    """Test MySQL EXPLAIN ANALYZE generation."""
-    options = ExplainOptions(analyze=True)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN ANALYZE SELECT * FROM users"
-
-
-def test_build_mysql_explain_format_json():
-    """Test MySQL EXPLAIN FORMAT JSON generation."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN FORMAT = JSON" in result
-
-
-def test_build_mysql_explain_format_tree():
-    """Test MySQL EXPLAIN FORMAT TREE generation."""
-    options = ExplainOptions(format=ExplainFormat.TREE)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN FORMAT = TREE" in result
-
-
-def test_build_mysql_explain_format_traditional():
-    """Test MySQL EXPLAIN FORMAT TRADITIONAL generation."""
-    options = ExplainOptions(format=ExplainFormat.TRADITIONAL)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN FORMAT = TRADITIONAL" in result
-
-
-def test_build_mysql_explain_format_text_maps_to_traditional():
-    """Test MySQL maps TEXT format to TRADITIONAL."""
-    options = ExplainOptions(format=ExplainFormat.TEXT)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN FORMAT = TRADITIONAL" in result
-
-
-def test_build_mysql_explain_analyze_ignores_format():
-    """Test MySQL EXPLAIN ANALYZE ignores format (always uses TREE)."""
-    options = ExplainOptions(analyze=True, format=ExplainFormat.JSON)
-    result = build_mysql_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN ANALYZE SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - SQLite
-# -----------------------------------------------------------------------------
-
-
-def test_build_sqlite_explain_basic():
-    """Test SQLite basic EXPLAIN QUERY PLAN generation."""
-    options = ExplainOptions()
-    result = build_sqlite_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN QUERY PLAN SELECT * FROM users"
-
-
-def test_build_sqlite_explain_ignores_analyze():
-    """Test SQLite EXPLAIN ignores analyze option."""
-    options = ExplainOptions(analyze=True)
-    result = build_sqlite_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN QUERY PLAN SELECT * FROM users"
-
-
-def test_build_sqlite_explain_ignores_format():
-    """Test SQLite EXPLAIN ignores format option."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_sqlite_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN QUERY PLAN SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - DuckDB
-# -----------------------------------------------------------------------------
-
-
-def test_build_duckdb_explain_basic():
-    """Test DuckDB basic EXPLAIN generation."""
-    options = ExplainOptions()
-    result = build_duckdb_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-def test_build_duckdb_explain_analyze():
-    """Test DuckDB EXPLAIN ANALYZE generation."""
-    options = ExplainOptions(analyze=True)
-    result = build_duckdb_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN ANALYZE SELECT * FROM users"
-
-
-def test_build_duckdb_explain_format_json():
-    """Test DuckDB EXPLAIN FORMAT JSON generation."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_duckdb_explain("SELECT * FROM users", options)
-
-    assert "EXPLAIN (FORMAT JSON)" in result
-
-
-def test_build_duckdb_explain_format_text_no_parentheses():
-    """Test DuckDB EXPLAIN with TEXT format uses plain EXPLAIN."""
-    options = ExplainOptions(format=ExplainFormat.TEXT)
-    result = build_duckdb_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - Oracle
-# -----------------------------------------------------------------------------
-
-
-def test_build_oracle_explain_basic():
-    """Test Oracle EXPLAIN PLAN FOR generation."""
-    options = ExplainOptions()
-    result = build_oracle_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN PLAN FOR SELECT * FROM users"
-
-
-def test_build_oracle_explain_ignores_analyze():
-    """Test Oracle EXPLAIN PLAN ignores analyze option."""
-    options = ExplainOptions(analyze=True)
-    result = build_oracle_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN PLAN FOR SELECT * FROM users"
-
-
-def test_build_oracle_explain_ignores_format():
-    """Test Oracle EXPLAIN PLAN ignores format option."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_oracle_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN PLAN FOR SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - BigQuery
-# -----------------------------------------------------------------------------
-
-
-def test_build_bigquery_explain_basic():
-    """Test BigQuery basic EXPLAIN generation."""
-    options = ExplainOptions()
-    result = build_bigquery_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-def test_build_bigquery_explain_analyze():
-    """Test BigQuery EXPLAIN ANALYZE generation."""
-    options = ExplainOptions(analyze=True)
-    result = build_bigquery_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN ANALYZE SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# Dialect-Specific SQL Generation Tests - Generic
-# -----------------------------------------------------------------------------
-
-
-def test_build_generic_explain_basic():
-    """Test generic EXPLAIN generation."""
-    options = ExplainOptions()
-    result = build_generic_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN SELECT * FROM users"
-
-
-def test_build_generic_explain_analyze():
-    """Test generic EXPLAIN ANALYZE generation."""
-    options = ExplainOptions(analyze=True)
-    result = build_generic_explain("SELECT * FROM users", options)
-
-    assert result == "EXPLAIN ANALYZE SELECT * FROM users"
-
-
-# -----------------------------------------------------------------------------
-# build_explain_sql Tests
-# -----------------------------------------------------------------------------
-
-
-def test_build_explain_sql_postgres():
-    """Test build_explain_sql dispatches to PostgreSQL builder."""
-    options = ExplainOptions(analyze=True)
-    result = build_explain_sql("SELECT 1", options, dialect="postgres")
-
-    assert "EXPLAIN (ANALYZE)" in result
-
-
-def test_build_explain_sql_postgresql():
-    """Test build_explain_sql handles 'postgresql' dialect."""
-    options = ExplainOptions(analyze=True)
-    result = build_explain_sql("SELECT 1", options, dialect="postgresql")
-
-    assert "EXPLAIN (ANALYZE)" in result
-
-
-def test_build_explain_sql_mysql():
-    """Test build_explain_sql dispatches to MySQL builder."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_explain_sql("SELECT 1", options, dialect="mysql")
-
-    assert "FORMAT = JSON" in result
-
-
-def test_build_explain_sql_mariadb():
-    """Test build_explain_sql handles 'mariadb' dialect."""
-    options = ExplainOptions(analyze=True)
-    result = build_explain_sql("SELECT 1", options, dialect="mariadb")
-
-    assert "EXPLAIN ANALYZE" in result
-
-
-def test_build_explain_sql_sqlite():
-    """Test build_explain_sql dispatches to SQLite builder."""
-    options = ExplainOptions()
-    result = build_explain_sql("SELECT 1", options, dialect="sqlite")
-
-    assert "EXPLAIN QUERY PLAN" in result
-
-
-def test_build_explain_sql_duckdb():
-    """Test build_explain_sql dispatches to DuckDB builder."""
-    options = ExplainOptions(format=ExplainFormat.JSON)
-    result = build_explain_sql("SELECT 1", options, dialect="duckdb")
-
-    assert "FORMAT JSON" in result
-
-
-def test_build_explain_sql_oracle():
-    """Test build_explain_sql dispatches to Oracle builder."""
-    options = ExplainOptions()
-    result = build_explain_sql("SELECT 1", options, dialect="oracle")
-
-    assert "EXPLAIN PLAN FOR" in result
-
-
-def test_build_explain_sql_bigquery():
-    """Test build_explain_sql dispatches to BigQuery builder."""
-    options = ExplainOptions(analyze=True)
-    result = build_explain_sql("SELECT 1", options, dialect="bigquery")
-
-    assert "EXPLAIN ANALYZE" in result
-
-
-def test_build_explain_sql_unknown_dialect():
-    """Test build_explain_sql uses generic builder for unknown dialect."""
-    options = ExplainOptions(analyze=True)
-    result = build_explain_sql("SELECT 1", options, dialect="unknown_db")
-
-    assert "EXPLAIN ANALYZE" in result
-
-
-def test_build_explain_sql_none_dialect():
-    """Test build_explain_sql uses generic builder when dialect is None."""
-    options = ExplainOptions()
-    result = build_explain_sql("SELECT 1", options, dialect=None)
-
-    assert result == "EXPLAIN SELECT 1"
-
-
-# -----------------------------------------------------------------------------
-# normalize_dialect_name Tests
-# -----------------------------------------------------------------------------
-
-
-def test_normalize_dialect_name_none():
-    """Test normalize_dialect_name with None."""
-    assert normalize_dialect_name(None) is None
-
-
-def test_normalize_dialect_name_lowercase_string():
-    """Test normalize_dialect_name with lowercase string."""
-    assert normalize_dialect_name("postgres") == "postgres"
-
-
-def test_normalize_dialect_name_uppercase_string():
-    """Test normalize_dialect_name converts to lowercase."""
-    assert normalize_dialect_name("POSTGRES") == "postgres"
-
-
-def test_normalize_dialect_name_mixed_case_string():
-    """Test normalize_dialect_name converts mixed case to lowercase."""
-    assert normalize_dialect_name("PostgreSQL") == "postgresql"
+@pytest.mark.parametrize(
+    ("kwargs", "expected_exact", "expected_substrings"),
+    [
+        pytest.param({}, "EXPLAIN SELECT * FROM users", (), id="basic"),
+        pytest.param({"analyze": True}, None, ("EXPLAIN (ANALYZE)", "SELECT * FROM users"), id="analyze"),
+        pytest.param({"verbose": True}, None, ("EXPLAIN (VERBOSE)",), id="verbose"),
+        pytest.param({"format": ExplainFormat.JSON}, None, ("EXPLAIN (FORMAT JSON)",), id="format-json"),
+        pytest.param({"format": ExplainFormat.XML}, None, ("FORMAT XML",), id="format-xml"),
+        pytest.param({"format": ExplainFormat.YAML}, None, ("FORMAT YAML",), id="format-yaml"),
+        pytest.param({"costs": True}, None, ("COSTS TRUE",), id="costs-true"),
+        pytest.param({"costs": False}, None, ("COSTS FALSE",), id="costs-false"),
+        pytest.param({"buffers": True}, None, ("BUFFERS TRUE",), id="buffers"),
+        pytest.param({"timing": True}, None, ("TIMING TRUE",), id="timing"),
+        pytest.param({"summary": True}, None, ("SUMMARY TRUE",), id="summary"),
+        pytest.param({"memory": True}, None, ("MEMORY TRUE",), id="memory"),
+        pytest.param({"settings": True}, None, ("SETTINGS TRUE",), id="settings"),
+        pytest.param({"wal": True}, None, ("WAL TRUE",), id="wal"),
+        pytest.param({"generic_plan": True}, None, ("GENERIC_PLAN TRUE",), id="generic-plan"),
+        pytest.param(
+            {"analyze": True, "verbose": True, "format": ExplainFormat.JSON, "costs": True, "buffers": True},
+            None,
+            ("EXPLAIN (", "ANALYZE", "VERBOSE", "FORMAT JSON", "COSTS TRUE", "BUFFERS TRUE"),
+            id="full-options",
+        ),
+        pytest.param(
+            {"costs": False, "buffers": False, "timing": False},
+            None,
+            ("COSTS FALSE", "BUFFERS FALSE", "TIMING FALSE"),
+            id="all-false-booleans",
+        ),
+    ],
+)
+def test_build_postgres_explain(
+    kwargs: dict[str, Any], expected_exact: str | None, expected_substrings: tuple[str, ...]
+) -> None:
+    """Verify PostgreSQL EXPLAIN SQL generation for single, combined, and false boolean options."""
+    result = build_postgres_explain("SELECT * FROM users", ExplainOptions(**kwargs))
+    if expected_exact is not None:
+        assert result == expected_exact
+    for token in expected_substrings:
+        assert token in result
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_exact", "expected_substring"),
+    [
+        pytest.param({}, "EXPLAIN SELECT * FROM users", None, id="basic"),
+        pytest.param({"analyze": True}, "EXPLAIN ANALYZE SELECT * FROM users", None, id="analyze"),
+        pytest.param({"format": ExplainFormat.JSON}, None, "EXPLAIN FORMAT = JSON", id="format-json"),
+        pytest.param({"format": ExplainFormat.TREE}, None, "EXPLAIN FORMAT = TREE", id="format-tree"),
+        pytest.param(
+            {"format": ExplainFormat.TRADITIONAL}, None, "EXPLAIN FORMAT = TRADITIONAL", id="format-traditional"
+        ),
+        pytest.param(
+            {"format": ExplainFormat.TEXT}, None, "EXPLAIN FORMAT = TRADITIONAL", id="format-text-maps-to-traditional"
+        ),
+        pytest.param(
+            {"analyze": True, "format": ExplainFormat.JSON},
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            None,
+            id="analyze-ignores-format",
+        ),
+    ],
+)
+def test_build_mysql_explain(
+    kwargs: dict[str, Any], expected_exact: str | None, expected_substring: str | None
+) -> None:
+    """Verify MySQL EXPLAIN SQL generation across formats and ANALYZE precedence."""
+    result = build_mysql_explain("SELECT * FROM users", ExplainOptions(**kwargs))
+    if expected_exact is not None:
+        assert result == expected_exact
+    if expected_substring is not None:
+        assert expected_substring in result
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="basic"),
+        pytest.param({"analyze": True}, id="ignores-analyze"),
+        pytest.param({"format": ExplainFormat.JSON}, id="ignores-format"),
+    ],
+)
+def test_build_sqlite_explain(kwargs: dict[str, Any]) -> None:
+    """Verify SQLite always renders EXPLAIN QUERY PLAN regardless of unsupported options."""
+    assert (
+        build_sqlite_explain("SELECT * FROM users", ExplainOptions(**kwargs))
+        == "EXPLAIN QUERY PLAN SELECT * FROM users"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_exact", "expected_substring"),
+    [
+        pytest.param({}, "EXPLAIN SELECT * FROM users", None, id="basic"),
+        pytest.param({"analyze": True}, "EXPLAIN ANALYZE SELECT * FROM users", None, id="analyze"),
+        pytest.param({"format": ExplainFormat.JSON}, None, "EXPLAIN (FORMAT JSON)", id="format-json"),
+        pytest.param({"format": ExplainFormat.TEXT}, "EXPLAIN SELECT * FROM users", None, id="format-text-plain"),
+    ],
+)
+def test_build_duckdb_explain(
+    kwargs: dict[str, Any], expected_exact: str | None, expected_substring: str | None
+) -> None:
+    """Verify DuckDB EXPLAIN SQL generation across analyze and format options."""
+    result = build_duckdb_explain("SELECT * FROM users", ExplainOptions(**kwargs))
+    if expected_exact is not None:
+        assert result == expected_exact
+    if expected_substring is not None:
+        assert expected_substring in result
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="basic"),
+        pytest.param({"analyze": True}, id="ignores-analyze"),
+        pytest.param({"format": ExplainFormat.JSON}, id="ignores-format"),
+    ],
+)
+def test_build_oracle_explain(kwargs: dict[str, Any]) -> None:
+    """Verify Oracle always renders EXPLAIN PLAN FOR regardless of unsupported options."""
+    assert (
+        build_oracle_explain("SELECT * FROM users", ExplainOptions(**kwargs)) == "EXPLAIN PLAN FOR SELECT * FROM users"
+    )
+
+
+@pytest.mark.parametrize(
+    ("builder_fn", "kwargs", "expected"),
+    [
+        pytest.param(build_bigquery_explain, {}, "EXPLAIN SELECT * FROM users", id="bigquery-basic"),
+        pytest.param(
+            build_bigquery_explain, {"analyze": True}, "EXPLAIN ANALYZE SELECT * FROM users", id="bigquery-analyze"
+        ),
+        pytest.param(build_generic_explain, {}, "EXPLAIN SELECT * FROM users", id="generic-basic"),
+        pytest.param(
+            build_generic_explain, {"analyze": True}, "EXPLAIN ANALYZE SELECT * FROM users", id="generic-analyze"
+        ),
+    ],
+)
+def test_build_bigquery_and_generic_explain(
+    builder_fn: Callable[[str, ExplainOptions], str], kwargs: dict[str, Any], expected: str
+) -> None:
+    """Verify BigQuery and generic EXPLAIN builders honor basic and ANALYZE modes."""
+    assert builder_fn("SELECT * FROM users", ExplainOptions(**kwargs)) == expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "dialect", "expected_exact", "expected_substring"),
+    [
+        pytest.param({"analyze": True}, "postgres", None, "EXPLAIN (ANALYZE)", id="postgres"),
+        pytest.param({"analyze": True}, "postgresql", None, "EXPLAIN (ANALYZE)", id="postgresql"),
+        pytest.param({"format": ExplainFormat.JSON}, "mysql", None, "FORMAT = JSON", id="mysql"),
+        pytest.param({"analyze": True}, "mariadb", None, "EXPLAIN ANALYZE", id="mariadb"),
+        pytest.param({}, "sqlite", None, "EXPLAIN QUERY PLAN", id="sqlite"),
+        pytest.param({"format": ExplainFormat.JSON}, "duckdb", None, "FORMAT JSON", id="duckdb"),
+        pytest.param({}, "oracle", None, "EXPLAIN PLAN FOR", id="oracle"),
+        pytest.param({"analyze": True}, "bigquery", None, "EXPLAIN ANALYZE", id="bigquery"),
+        pytest.param({"analyze": True}, "unknown_db", None, "EXPLAIN ANALYZE", id="unknown-dialect"),
+        pytest.param({}, None, "EXPLAIN SELECT 1", None, id="none-dialect"),
+        pytest.param({"analyze": True}, Postgres, "EXPLAIN (ANALYZE) SELECT 1", None, id="postgres-class"),
+    ],
+)
+def test_build_explain_sql_dispatch(
+    kwargs: dict[str, Any], dialect: Any, expected_exact: str | None, expected_substring: str | None
+) -> None:
+    """Verify build_explain_sql dispatches dialect names, classes, aliases, and None to expected builders."""
+    result = build_explain_sql("SELECT 1", ExplainOptions(**kwargs), dialect=dialect)
+    if expected_exact is not None:
+        assert result == expected_exact
+    if expected_substring is not None:
+        assert expected_substring in result
 
 
 @pytest.mark.parametrize(
@@ -1145,170 +666,110 @@ def test_normalize_dialect_name_mixed_case_string():
     [
         ("postgres", "postgres"),
         ("POSTGRES", "postgres"),
+        ("PostgreSQL", "postgresql"),
         (Postgres, "postgres"),
         (Postgres(), "postgres"),
         (None, None),
     ],
 )
-def test_normalize_dialect_name_handles_postgres_dialect_inputs(dialect, expected):
+def test_normalize_dialect_name_handles_postgres_dialect_inputs(dialect: Any, expected: str | None) -> None:
     """Test normalize_dialect_name handles dialect strings, classes, instances, and None."""
     assert normalize_dialect_name(dialect) == expected
 
 
-def test_build_explain_sql_uses_postgres_builder_for_dialect_class():
-    """Dialect classes should dispatch to the concrete EXPLAIN builder."""
-    result = build_explain_sql("SELECT 1", ExplainOptions(analyze=True), Postgres)
-
-    assert result == "EXPLAIN (ANALYZE) SELECT 1"
-
-
-# -----------------------------------------------------------------------------
-# QueryBuilder Integration Tests - ExplainMixin
-# -----------------------------------------------------------------------------
-
-
-def test_select_has_explain_method():
-    """Test Select has explain() method from ExplainMixin."""
-    query = Select("*").from_("users")
+@pytest.mark.parametrize(
+    "builder_factory",
+    [
+        pytest.param(lambda: Select("*").from_("users"), id="select"),
+        pytest.param(lambda: Insert().into("users"), id="insert"),
+        pytest.param(lambda: Update("users"), id="update"),
+        pytest.param(lambda: Delete("users"), id="delete"),
+        pytest.param(lambda: Merge("products"), id="merge"),
+    ],
+)
+def test_query_builder_has_explain_method(builder_factory: Callable[[], Any]) -> None:
+    """Verify every ExplainMixin query builder exposes a callable explain() method."""
+    query = builder_factory()
 
     assert hasattr(query, "explain")
     assert callable(query.explain)
 
 
-def test_insert_has_explain_method():
-    """Test Insert has explain() method from ExplainMixin."""
-    query = Insert().into("users")
-
-    assert hasattr(query, "explain")
-    assert callable(query.explain)
-
-
-def test_update_has_explain_method():
-    """Test Update has explain() method from ExplainMixin."""
-    query = Update("users")
-
-    assert hasattr(query, "explain")
-    assert callable(query.explain)
-
-
-def test_delete_has_explain_method():
-    """Test Delete has explain() method from ExplainMixin."""
-    query = Delete("users")
-
-    assert hasattr(query, "explain")
-    assert callable(query.explain)
-
-
-def test_merge_has_explain_method():
-    """Test Merge has explain() method from ExplainMixin."""
-    query = Merge("products")
-
-    assert hasattr(query, "explain")
-    assert callable(query.explain)
-
-
-def test_select_explain_returns_explain_builder():
+def test_select_explain_returns_explain_builder() -> None:
     """Test Select.explain() returns Explain builder."""
-    query = Select("*").from_("users")
-    explain = query.explain()
-
-    assert isinstance(explain, Explain)
+    assert isinstance(Select("*").from_("users").explain(), Explain)
 
 
-def test_select_explain_with_options():
+def test_select_explain_with_options() -> None:
     """Test Select.explain() accepts options."""
-    query = Select("*").from_("users")
-    explain = query.explain(analyze=True, verbose=True, format="json")
+    explain = Select("*").from_("users").explain(analyze=True, verbose=True, format="json")
 
     assert explain._options.analyze is True
     assert explain._options.verbose is True
     assert explain._options.format == ExplainFormat.JSON
 
 
-def test_select_explain_preserves_parameters():
+def test_select_explain_preserves_parameters() -> None:
     """Test Select.explain() preserves query parameters."""
-    query = Select("*").from_("users").where_eq("id", 1)
-    explain = query.explain()
+    explain = Select("*").from_("users").where_eq("id", 1).explain()
 
     assert explain._parameters.get("id") == 1
 
 
-def test_select_explain_build_generates_sql():
-    """Test Select.explain().build() generates EXPLAIN SQL."""
-    query = Select("*", dialect="postgres").from_("users")
-    explain_sql = query.explain().build()
+@pytest.mark.parametrize(
+    ("builder_factory", "expected_keyword"),
+    [
+        pytest.param(lambda: Select("*", dialect="postgres").from_("users"), "SELECT", id="select"),
+        pytest.param(
+            lambda: (
+                Insert(dialect="postgres").into("users").columns("name", "email").values("John", "john@example.com")
+            ),
+            "INSERT",
+            id="insert",
+        ),
+        pytest.param(
+            lambda: Update("users", dialect="postgres").set("name", "John").where_eq("id", 1), "UPDATE", id="update"
+        ),
+        pytest.param(lambda: Delete("users", dialect="postgres").where_eq("id", 1), "DELETE", id="delete"),
+    ],
+)
+def test_query_builder_explain_build_generates_sql(builder_factory: Callable[[], Any], expected_keyword: str) -> None:
+    """Verify Select, Insert, Update, and Delete builders generate EXPLAIN SQL statements."""
+    explain_sql = builder_factory().explain().build()
 
     assert "EXPLAIN" in explain_sql.raw_sql.upper()
-    assert "SELECT" in explain_sql.raw_sql.upper()
+    assert expected_keyword in explain_sql.raw_sql.upper()
 
 
-def test_insert_explain_build_generates_sql():
-    """Test Insert.explain().build() generates EXPLAIN SQL."""
-    query = Insert(dialect="postgres").into("users").columns("name", "email").values("John", "john@example.com")
-    explain_sql = query.explain().build()
+@pytest.mark.parametrize(
+    ("dialect", "kwargs", "expected"),
+    [
+        pytest.param("postgres", {"analyze": True}, "EXPLAIN (ANALYZE)", id="postgres"),
+        pytest.param("mysql", {"format": "json"}, "FORMAT = JSON", id="mysql"),
+    ],
+)
+def test_select_explain_with_dialect(dialect: str, kwargs: dict[str, Any], expected: str) -> None:
+    """Test Select.explain() uses the query dialect when building EXPLAIN SQL."""
+    explain_sql = Select("*", dialect=dialect).from_("users").explain(**kwargs).build()
 
-    assert "EXPLAIN" in explain_sql.raw_sql.upper()
-    assert "INSERT" in explain_sql.raw_sql.upper()
-
-
-def test_update_explain_build_generates_sql():
-    """Test Update.explain().build() generates EXPLAIN SQL."""
-    query = Update("users", dialect="postgres").set("name", "John").where_eq("id", 1)
-    explain_sql = query.explain().build()
-
-    assert "EXPLAIN" in explain_sql.raw_sql.upper()
-    assert "UPDATE" in explain_sql.raw_sql.upper()
+    assert expected in explain_sql.raw_sql
 
 
-def test_delete_explain_build_generates_sql():
-    """Test Delete.explain().build() generates EXPLAIN SQL."""
-    query = Delete("users", dialect="postgres").where_eq("id", 1)
-    explain_sql = query.explain().build()
-
-    assert "EXPLAIN" in explain_sql.raw_sql.upper()
-    assert "DELETE" in explain_sql.raw_sql.upper()
-
-
-def test_select_explain_with_dialect_postgres():
-    """Test Select.explain() uses query dialect for PostgreSQL."""
-    query = Select("*", dialect="postgres").from_("users")
-    explain_sql = query.explain(analyze=True).build()
-
-    assert "EXPLAIN (ANALYZE)" in explain_sql.raw_sql
-
-
-def test_select_explain_with_dialect_mysql():
-    """Test Select.explain() uses query dialect for MySQL."""
-    query = Select("*", dialect="mysql").from_("users")
-    explain_sql = query.explain(format="json").build()
-
-    assert "FORMAT = JSON" in explain_sql.raw_sql
-
-
-# -----------------------------------------------------------------------------
-# SQLFactory Integration Tests
-# -----------------------------------------------------------------------------
-
-
-def test_sqlfactory_explain_with_string():
+def test_sqlfactory_explain_with_string() -> None:
     """Test SQLFactory.explain() with SQL string."""
-    factory = SQLFactory(dialect="postgres")
-    explain = factory.explain("SELECT * FROM users")
-
-    assert isinstance(explain, Explain)
+    assert isinstance(SQLFactory(dialect="postgres").explain("SELECT * FROM users"), Explain)
 
 
-def test_sqlfactory_explain_with_options():
+def test_sqlfactory_explain_with_options() -> None:
     """Test SQLFactory.explain() with options."""
-    factory = SQLFactory(dialect="postgres")
-    explain = factory.explain("SELECT * FROM users", analyze=True, verbose=True, format="json")
+    explain = SQLFactory(dialect="postgres").explain("SELECT * FROM users", analyze=True, verbose=True, format="json")
 
     assert explain._options.analyze is True
     assert explain._options.verbose is True
     assert explain._options.format == ExplainFormat.JSON
 
 
-def test_sqlfactory_explain_with_query_builder():
+def test_sqlfactory_explain_with_query_builder() -> None:
     """Test SQLFactory.explain() with QueryBuilder."""
     factory = SQLFactory(dialect="postgres")
     query = factory.select("*").from_("users")
@@ -1317,54 +778,39 @@ def test_sqlfactory_explain_with_query_builder():
     assert isinstance(explain, Explain)
 
 
-def test_sqlfactory_explain_with_sql_object():
+def test_sqlfactory_explain_with_sql_object() -> None:
     """Test SQLFactory.explain() with SQL object."""
     factory = SQLFactory(dialect="postgres")
     sql_obj = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
-    explain = factory.explain(sql_obj, analyze=True)
-    result = explain.build()
+    result = factory.explain(sql_obj, analyze=True).build()
 
     assert result.named_parameters == {"id": 1}
 
 
-def test_sqlfactory_explain_with_dialect_override():
+def test_sqlfactory_explain_with_dialect_override() -> None:
     """Test SQLFactory.explain() with dialect override."""
-    factory = SQLFactory(dialect="postgres")
-    explain = factory.explain("SELECT * FROM users", dialect="mysql")
-
-    assert explain._dialect == "mysql"
+    assert SQLFactory(dialect="postgres").explain("SELECT * FROM users", dialect="mysql")._dialect == "mysql"
 
 
-def test_sqlfactory_explain_uses_factory_dialect():
+def test_sqlfactory_explain_uses_factory_dialect() -> None:
     """Test SQLFactory.explain() uses factory dialect when not overridden."""
-    factory = SQLFactory(dialect="postgres")
-    explain = factory.explain("SELECT * FROM users")
-
-    assert explain._dialect == "postgres"
+    assert SQLFactory(dialect="postgres").explain("SELECT * FROM users")._dialect == "postgres"
 
 
-def test_sql_global_instance_explain():
+def test_sql_global_instance_explain() -> None:
     """Test global sql instance has explain() method."""
-    explain = sql.explain("SELECT * FROM users")
-
-    assert isinstance(explain, Explain)
+    assert isinstance(sql.explain("SELECT * FROM users"), Explain)
 
 
-def test_sql_global_instance_explain_with_builder():
+def test_sql_global_instance_explain_with_builder() -> None:
     """Test global sql instance explain() with builder."""
     query = sql.select("*").from_("users")
-    explain = sql.explain(query, analyze=True)  # pyright: ignore[reportArgumentType]
-    result = explain.build()
+    result = sql.explain(query, analyze=True).build()  # pyright: ignore[reportArgumentType]
 
     assert "EXPLAIN" in result.raw_sql.upper()
 
 
-# -----------------------------------------------------------------------------
-# SQL Class Integration Tests
-# -----------------------------------------------------------------------------
-
-
-def test_sql_class_explain_method():
+def test_sql_class_explain_method() -> None:
     """Test SQL class has explain() method."""
     stmt = SQL("SELECT * FROM users")
 
@@ -1372,71 +818,39 @@ def test_sql_class_explain_method():
     assert callable(stmt.explain)
 
 
-def test_sql_class_explain_returns_sql_object():
+def test_sql_class_explain_returns_sql_object() -> None:
     """Test SQL.explain() returns SQL object."""
-    stmt = SQL("SELECT * FROM users")
-    result = stmt.explain()
-
-    assert isinstance(result, SQL)
+    assert isinstance(SQL("SELECT * FROM users").explain(), SQL)
 
 
-def test_sql_class_explain_with_analyze():
-    """Test SQL.explain() with analyze=True."""
-    stmt = SQL("SELECT * FROM users", statement_config=None)
-    result = stmt.explain(analyze=True)
-
-    assert "EXPLAIN" in result.raw_sql.upper()
-
-
-def test_sql_class_explain_with_verbose():
-    """Test SQL.explain() with verbose=True."""
-    stmt = SQL("SELECT * FROM users")
-    result = stmt.explain(verbose=True)
-
-    assert "EXPLAIN" in result.raw_sql.upper()
-
-
-def test_sql_class_explain_with_format():
-    """Test SQL.explain() with format."""
-    stmt = SQL("SELECT * FROM users")
-    result = stmt.explain(format="json")
-
-    assert "EXPLAIN" in result.raw_sql.upper()
+@pytest.mark.parametrize(
+    ("statement_config", "kwargs"),
+    [
+        pytest.param(None, {"analyze": True}, id="analyze"),
+        pytest.param(None, {"verbose": True}, id="verbose"),
+        pytest.param(None, {"format": "json"}, id="format"),
+        pytest.param(StatementConfig(dialect="postgres"), {"analyze": True}, id="with-dialect"),
+    ],
+)
+def test_sql_class_explain_options(statement_config: StatementConfig | None, kwargs: dict[str, Any]) -> None:
+    """Verify SQL.explain() generates EXPLAIN SQL across option flags and explicit statement configs."""
+    stmt = SQL("SELECT * FROM users", statement_config=statement_config)
+    assert "EXPLAIN" in stmt.explain(**kwargs).raw_sql.upper()
 
 
-def test_sql_class_explain_preserves_parameters():
+def test_sql_class_explain_preserves_parameters() -> None:
     """Test SQL.explain() preserves parameters."""
-    stmt = SQL("SELECT * FROM users WHERE id = :id", {"id": 1})
-    result = stmt.explain()
+    result = SQL("SELECT * FROM users WHERE id = :id", {"id": 1}).explain()
 
     assert result.named_parameters == {"id": 1}
 
 
-def test_sql_class_explain_with_dialect():
-    """Test SQL.explain() respects statement dialect."""
-
-    config = StatementConfig(dialect="postgres")
-    stmt = SQL("SELECT * FROM users", statement_config=config)
-    result = stmt.explain(analyze=True)
-
-    assert "EXPLAIN" in result.raw_sql.upper()
-
-
-# -----------------------------------------------------------------------------
-# Edge Cases and Error Handling Tests
-# -----------------------------------------------------------------------------
-
-
-def test_explain_empty_parameters_dict():
+def test_explain_empty_parameters_dict() -> None:
     """Test Explain handles empty parameters dict."""
-    sql_obj = SQL("SELECT * FROM users", {})
-    explain = Explain(sql_obj)
-    result = explain.build()
-
-    assert result.named_parameters == {}
+    assert Explain(SQL("SELECT * FROM users", {})).build().named_parameters == {}
 
 
-def test_explain_complex_sql_with_joins():
+def test_explain_complex_sql_with_joins() -> None:
     """Test Explain handles complex SQL with joins."""
     sql_str = """
     SELECT u.name, o.order_id
@@ -1444,92 +858,53 @@ def test_explain_complex_sql_with_joins():
     JOIN orders o ON u.id = o.user_id
     WHERE u.active = true
     """
-    explain = Explain(sql_str, dialect="postgres")
-    result = explain.analyze().build()
+    result = Explain(sql_str, dialect="postgres").analyze().build()
 
     assert "EXPLAIN (ANALYZE)" in result.raw_sql
 
 
-def test_explain_with_cte():
+def test_explain_with_cte() -> None:
     """Test Explain handles SQL with CTEs."""
     sql_str = """
     WITH active_users AS (SELECT * FROM users WHERE active = true)
     SELECT * FROM active_users
     """
-    explain = Explain(sql_str, dialect="postgres")
-    result = explain.build()
+    result = Explain(sql_str, dialect="postgres").build()
 
     assert "EXPLAIN" in result.raw_sql.upper()
 
 
-def test_explain_builder_dialect_case_insensitive():
+def test_explain_builder_dialect_case_insensitive() -> None:
     """Test Explain handles mixed case dialect names."""
-    explain = Explain("SELECT 1", dialect="PostgreSQL")
-    result = explain.to_sql()
-
-    assert "EXPLAIN" in result.upper()
+    assert "EXPLAIN" in Explain("SELECT 1", dialect="PostgreSQL").to_sql().upper()
 
 
-def test_explain_options_immutable_through_copy():
-    """Test ExplainOptions.copy() does not modify original."""
-    original = ExplainOptions(analyze=True)
-    _ = original.copy(verbose=True)
-
-    assert original.verbose is False
-
-
-def test_explain_builder_from_select_with_subquery():
+def test_explain_builder_from_select_with_subquery() -> None:
     """Test Explain handles Select with subquery."""
     subquery = Select("id").from_("users").where("active = true")
-    main_query = Select("*").from_(subquery, alias="active_users")
-    explain = main_query.explain()
-    result = explain.build()
+    result = Select("*").from_(subquery, alias="active_users").explain().build()
 
     assert "EXPLAIN" in result.raw_sql.upper()
 
 
-def test_explain_postgres_all_false_booleans():
-    """Test PostgreSQL EXPLAIN with all boolean options set to False."""
-    options = ExplainOptions(costs=False, buffers=False, timing=False)
-    result = build_postgres_explain("SELECT 1", options)
-
-    assert "COSTS FALSE" in result
-    assert "BUFFERS FALSE" in result
-    assert "TIMING FALSE" in result
-
-
-def test_normalize_dialect_name_with_dialect_object():
-    """Test normalize_dialect_name with dialect instance (non-string)."""
-    from sqlglot.dialects import postgres
-
-    dialect_instance = postgres.Postgres()
-    result = normalize_dialect_name(dialect_instance)
-
-    assert result == "postgres"
-
-
-def test_explain_construction_invalid_statement_raises():
+def test_explain_construction_invalid_statement_raises() -> None:
     """Test Explain raises SQLBuilderError for unsupported statement type."""
 
     class UnsupportedType:
         pass
 
-    unsupported = UnsupportedType()
-
     with pytest.raises(SQLBuilderError, match="Cannot resolve statement to SQL"):
-        Explain(unsupported)  # pyright: ignore[reportArgumentType]
+        Explain(UnsupportedType())  # pyright: ignore[reportArgumentType]
 
 
-def test_explain_construction_with_has_expression_and_sql():
+def test_explain_construction_with_has_expression_and_sql() -> None:
     """Test Explain construction from object with expression and sql attributes."""
-    from sqlglot import exp as glot_exp
 
     class MockSQLObject:
-        expression = glot_exp.Select()
+        expression = exp.Select()
         sql = "SELECT * FROM mock_table"
 
-    mock_obj = MockSQLObject()
-    explain = Explain(mock_obj)  # pyright: ignore[reportArgumentType]
+    explain = Explain(MockSQLObject())  # pyright: ignore[reportArgumentType]
 
     assert "SELECT * FROM mock_table" in explain._statement_sql
 

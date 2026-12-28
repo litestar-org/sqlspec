@@ -2,7 +2,7 @@
 
 import contextlib
 import threading
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.adapters.arrow_odbc._typing import (
     ArrowOdbcConnection,
@@ -45,7 +45,7 @@ __all__ = ("ArrowOdbcConfig", "ArrowOdbcConnectionParams", "ArrowOdbcDriverFeatu
 
 
 _DRIVER_POOLING_ENABLED = False
-_DRIVER_POOLING_LOCK = threading.Lock()
+_DRIVER_POOLING_LOCK: Final = threading.Lock()
 
 
 class ArrowOdbcConnectionParams(TypedDict):

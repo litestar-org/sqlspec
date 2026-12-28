@@ -50,9 +50,9 @@ _COOKIE_HEADER_BYTES: Final[bytes] = b"cookie"
 _COOKIE_HEADER_LEN: Final[int] = len(_COOKIE_HEADER_BYTES)
 _ASGI_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
 _EMPTY_ENTRIES: Final[Mapping[str, "RoutingEntry"]] = MappingProxyType({})
-logger = get_logger("sqlspec.routing")
-_ROUTING_VAR: ContextVar["RoutingContextPayload | None"] = ContextVar("sqlspec_routing_context", default=None)
-_REUSABLE_PRIMARY_SESSION_VAR: ContextVar[tuple[Any, Any] | None] = ContextVar(
+logger: Final = get_logger("sqlspec.routing")
+_ROUTING_VAR: Final[ContextVar["RoutingContextPayload | None"]] = ContextVar("sqlspec_routing_context", default=None)
+_REUSABLE_PRIMARY_SESSION_VAR: Final[ContextVar[tuple[Any, Any] | None]] = ContextVar(
     "sqlspec_routing_reusable_primary_session", default=None
 )
 

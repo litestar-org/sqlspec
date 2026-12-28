@@ -9,10 +9,8 @@ import pytest
 from sqlspec.adapters.asyncpg import AsyncpgConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS
 from sqlspec.extensions.sanic import SanicConfigState, get_connection_from_request, get_or_create_db_session
 from sqlspec.extensions.sanic._utils import (
-    _LAZY_BEGIN_ADAPTERS,
     get_context_value,
     get_request_tenant,
     pop_context_value,
@@ -73,11 +71,6 @@ def test_get_or_create_session_creates_and_caches_session() -> None:
     config.driver_type.assert_called_once_with(
         connection=connection, statement_config={"test": "config"}, driver_features={"feature": True}
     )
-
-
-def test_sanic_utils_reexports_shared_lazy_begin_adapters() -> None:
-    """Sanic utils should re-export the shared LAZY_BEGIN_ADAPTERS set from _web_common."""
-    assert _LAZY_BEGIN_ADAPTERS is LAZY_BEGIN_ADAPTERS
 
 
 def test_set_request_tenant_merges_variables() -> None:

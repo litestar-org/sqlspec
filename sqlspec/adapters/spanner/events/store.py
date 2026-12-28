@@ -29,7 +29,7 @@ from sqlspec.utils.logging import get_logger, log_with_context
 
 __all__ = ("SpannerAsyncEventQueueStore", "SpannerSyncEventQueueStore")
 
-logger = get_logger("sqlspec.adapters.spanner.events.store")
+logger: Final = get_logger("sqlspec.adapters.spanner.events.store")
 _SPANNER_GENERATED_NOT_NULL: Final = re.compile(r"\s+NOT NULL\s+AS\s*\(", re.IGNORECASE)
 
 

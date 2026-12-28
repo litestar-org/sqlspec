@@ -27,46 +27,46 @@ class MockSyncDriver(SyncDriverAdapterBase):
         self.statement_config = StatementConfig()
 
     @property
-    def connection(self) -> "Any":
+    def connection(self) -> Any:
         return None
 
-    def dispatch_execute(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def dispatch_execute_many(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def with_cursor(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def handle_database_exceptions(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def create_connection(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def close_connection(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def begin(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def commit(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def rollback(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
-    def dispatch_special_handling(self, *args: "Any", **kwargs: "Any") -> "Any":
-        raise NotImplementedError("Mock driver - not implemented")
-
     @property
-    def data_dictionary(self) -> "Any":
+    def data_dictionary(self) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def dispatch_execute(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def dispatch_execute_many(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def with_cursor(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def handle_database_exceptions(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def create_connection(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def close_connection(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def begin(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def commit(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def rollback(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Mock driver - not implemented")
+
+    def dispatch_special_handling(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError("Mock driver - not implemented")
 
 
 @pytest.fixture()
-def sqlite_driver() -> "Iterator[SqliteDriver]":
+def sqlite_driver() -> Iterator[SqliteDriver]:
     connection = sqlite3.connect(":memory:")
     statement_config = get_default_config()
     driver = SqliteDriver(connection, statement_config)
@@ -77,11 +77,11 @@ def sqlite_driver() -> "Iterator[SqliteDriver]":
 
 
 @pytest.fixture()
-def mock_driver() -> "MockSyncDriver":
+def mock_driver() -> MockSyncDriver:
     return MockSyncDriver()
 
 
-def test_count_query_compiles_missing_expression(sqlite_driver: "SqliteDriver") -> None:
+def test_count_query_compiles_missing_expression(sqlite_driver: SqliteDriver) -> None:
     """Ensure count query generation parses SQL lacking prebuilt expression."""
     sql_statement = SQL("SELECT id FROM users WHERE active = true")
 
@@ -97,7 +97,7 @@ def test_count_query_compiles_missing_expression(sqlite_driver: "SqliteDriver") 
     assert "count" in compiled_sql.lower()
 
 
-def test_count_query_with_cte_keeps_with_clause(sqlite_driver: "SqliteDriver") -> None:
+def test_count_query_with_cte_keeps_with_clause(sqlite_driver: SqliteDriver) -> None:
     """Ensure count query preserves CTE at the top level."""
     sql_statement = SQL(
         """
@@ -121,392 +121,475 @@ def test_count_query_with_cte_keeps_with_clause(sqlite_driver: "SqliteDriver") -
     assert "FROM (WITH" not in normalized
 
 
-def test_count_query_missing_from_clause_with_order_by(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query fails with clear error when FROM clause missing (ORDER BY only)."""
-    sql = mock_driver.prepare_statement(SQL("SELECT * ORDER BY id"), statement_config=mock_driver.statement_config)
-    sql.compile()
-
-    with pytest.raises(ImproperConfigurationError, match="missing FROM clause"):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_missing_from_clause_with_where(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query fails when only WHERE clause present (no FROM)."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * WHERE active = true"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    with pytest.raises(ImproperConfigurationError, match="missing FROM clause"):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_select_star_no_from(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query fails for SELECT * without FROM clause."""
-    sql = mock_driver.prepare_statement(SQL("SELECT *"), statement_config=mock_driver.statement_config)
-    sql.compile()
-
-    with pytest.raises(ImproperConfigurationError, match="missing FROM clause"):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_select_columns_no_from(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query fails for SELECT columns without FROM clause."""
-    sql = mock_driver.prepare_statement(SQL("SELECT id, name"), statement_config=mock_driver.statement_config)
-    sql.compile()
-
-    with pytest.raises(ImproperConfigurationError, match="missing FROM clause"):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_does_not_infer_nested_table_as_outer_from(mock_driver: "MockSyncDriver") -> None:
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT (SELECT count(*) FROM audit_log) AS total"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    with pytest.raises(ImproperConfigurationError, match="missing FROM clause"):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_valid_select_with_from(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query succeeds with valid SELECT...FROM."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users ORDER BY id"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "FROM users" in count_str or "FROM USERS" in count_str.upper()
-    assert "ORDER BY" not in count_str.upper()
-
-
-def test_count_query_with_where_and_from(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query preserves WHERE clause when FROM present."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users WHERE active = true ORDER BY id"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "FROM users" in count_str or "FROM USERS" in count_str.upper()
-    assert "WHERE" in count_str.upper()
-    assert "active" in count_str or "ACTIVE" in count_str.upper()
-    assert "ORDER BY" not in count_str.upper()
-
-
-def test_count_query_with_group_by(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query wraps grouped query in subquery."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT status, COUNT(*) FROM users GROUP BY status"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "grouped_data" in count_str.lower()
-
-
-def test_count_query_removes_limit_offset(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query removes LIMIT and OFFSET clauses."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users ORDER BY id LIMIT 10 OFFSET 20"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "LIMIT" not in count_str.upper()
-    assert "OFFSET" not in count_str.upper()
-    assert "ORDER BY" not in count_str.upper()
-
-
-def test_count_query_with_having(mock_driver: "MockSyncDriver") -> None:
-    """Test COUNT query preserves HAVING clause."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT status, COUNT(*) as cnt FROM users GROUP BY status HAVING cnt > 5"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-
-
-def test_complex_select_with_join(mock_driver: "MockSyncDriver") -> None:
-    """Test complex SELECT with JOIN generates correct COUNT."""
-    sql = mock_driver.prepare_statement(
-        SQL(
-            """
-            SELECT u.id, u.name, o.total
-            FROM users u
-            JOIN orders o ON u.id = o.user_id
-            WHERE u.active = true
-            AND o.total > 100
-            ORDER BY o.total DESC
-            LIMIT 10
-            """
+@pytest.mark.parametrize(
+    ("query_sql", "match"),
+    [
+        pytest.param("SELECT * ORDER BY id", "missing FROM clause", id="order-by-only"),
+        pytest.param("SELECT * WHERE active = true", "missing FROM clause", id="where-only"),
+        pytest.param("SELECT *", "missing FROM clause", id="select-star-only"),
+        pytest.param("SELECT id, name", "missing FROM clause", id="columns-only"),
+        pytest.param("SELECT (SELECT count(*) FROM audit_log) AS total", "missing FROM clause", id="nested-from-only"),
+        pytest.param(
+            "SELECT * ORDER BY id",
+            "COUNT queries require a FROM clause to determine which table to count rows from",
+            id="error-message-clarity",
         ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
+    ],
+)
+def test_count_query_missing_from_clause_raises(mock_driver: MockSyncDriver, query_sql: str, match: str) -> None:
+    """Verify _count_query fails with a clear error when the outer FROM clause is missing."""
+    prepared = mock_driver.prepare_statement(SQL(query_sql), statement_config=mock_driver.statement_config)
+    prepared.compile()
 
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "FROM users" in count_str or "FROM USERS" in count_str.upper()
-    assert "ORDER BY" not in count_str.upper()
-    assert "LIMIT" not in count_str.upper()
+    with pytest.raises(ImproperConfigurationError, match=match):
+        mock_driver._count_query(prepared)
 
 
-def test_select_with_subquery_in_from(mock_driver: "MockSyncDriver") -> None:
-    """Test SELECT with subquery in FROM clause."""
-    sql = mock_driver.prepare_statement(
-        SQL(
-            """
-            SELECT t.id
-            FROM (SELECT id FROM users WHERE active = true) t
-            ORDER BY t.id
-            """
+@pytest.mark.parametrize(
+    ("query_sql", "required", "forbidden", "use_sql_attr"),
+    [
+        pytest.param("SELECT * FROM users ORDER BY id", ("COUNT(*)", "FROM USERS"), ("ORDER BY",), False, id="basic"),
+        pytest.param(
+            "SELECT * FROM users WHERE active = true ORDER BY id",
+            ("COUNT(*)", "FROM USERS", "WHERE", "ACTIVE"),
+            ("ORDER BY",),
+            False,
+            id="where-and-from",
         ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
+        pytest.param(
+            "SELECT status, COUNT(*) FROM users GROUP BY status", ("COUNT(*)", "GROUPED_DATA"), (), False, id="group-by"
+        ),
+        pytest.param(
+            "SELECT * FROM users ORDER BY id LIMIT 10 OFFSET 20",
+            (),
+            ("LIMIT", "OFFSET", "ORDER BY"),
+            False,
+            id="removes-limit-offset",
+        ),
+        pytest.param(
+            "SELECT status, COUNT(*) as cnt FROM users GROUP BY status HAVING cnt > 5",
+            ("COUNT(*)",),
+            (),
+            False,
+            id="having",
+        ),
+        pytest.param(
+            (
+                "SELECT u.id, u.name, o.total "
+                "FROM users u "
+                "JOIN orders o ON u.id = o.user_id "
+                "WHERE u.active = true AND o.total > 100 "
+                "ORDER BY o.total DESC LIMIT 10"
+            ),
+            ("COUNT(*)", "FROM USERS"),
+            ("ORDER BY", "LIMIT"),
+            False,
+            id="join",
+        ),
+        pytest.param(
+            "SELECT t.id FROM (SELECT id FROM users WHERE active = true) t ORDER BY t.id",
+            ("COUNT(*)",),
+            (),
+            False,
+            id="subquery-in-from",
+        ),
+        pytest.param(
+            "SELECT id, name FROM users WHERE active = true",
+            ("COUNT(*)", "FROM USERS"),
+            (),
+            False,
+            id="sqlglot-from-key-regression",
+        ),
+        pytest.param("SELECT id, name FROM users", ("COUNT(*)", "FROM USERS"), (), False, id="explicit-columns"),
+        pytest.param(
+            "SELECT id, name FROM users WHERE active = 1 LIMIT 10 OFFSET 20",
+            ("COUNT(*)",),
+            ("LIMIT", "OFFSET"),
+            True,
+            id="simple-select-clears-offset",
+        ),
+        pytest.param(
+            "SELECT id FROM users UNION ALL SELECT id FROM admins",
+            ("COUNT(*)", "TOTAL_QUERY"),
+            (),
+            False,
+            id="union-all",
+        ),
+        pytest.param(
+            "SELECT id FROM users UNION ALL SELECT id FROM admins ORDER BY id",
+            ("COUNT(*)",),
+            ("ORDER BY",),
+            False,
+            id="union-all-strips-order-by",
+        ),
+        pytest.param(
+            "SELECT id FROM users UNION ALL SELECT id FROM admins LIMIT 10 OFFSET 20",
+            ("COUNT(*)",),
+            ("LIMIT", "OFFSET"),
+            False,
+            id="union-all-strips-limit-offset",
+        ),
+        pytest.param(
+            "SELECT id FROM users EXCEPT SELECT id FROM banned_users", ("COUNT(*)", "EXCEPT"), (), False, id="except"
+        ),
+        pytest.param(
+            "SELECT id FROM users INTERSECT SELECT id FROM premium_users",
+            ("COUNT(*)", "INTERSECT"),
+            (),
+            False,
+            id="intersect",
+        ),
+        pytest.param(
+            (
+                "WITH active AS (SELECT id FROM users WHERE active = true) "
+                "SELECT id FROM active UNION ALL SELECT id FROM admins"
+            ),
+            ("COUNT(*)", "WITH"),
+            (),
+            False,
+            id="union-all-with-cte",
+        ),
+    ],
+)
+def test_count_query_sql_shape(
+    mock_driver: MockSyncDriver,
+    query_sql: str,
+    required: tuple[str, ...],
+    forbidden: tuple[str, ...],
+    use_sql_attr: bool,
+) -> None:
+    """Verify _count_query wraps, preserves, and strips SQL clauses across SELECT and set operations.
 
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-
-
-def test_error_message_clarity(mock_driver: "MockSyncDriver") -> None:
-    """Test that error message explains why FROM clause is required."""
-    sql = mock_driver.prepare_statement(SQL("SELECT * ORDER BY id"), statement_config=mock_driver.statement_config)
-    sql.compile()
-
-    with pytest.raises(
-        ImproperConfigurationError,
-        match="COUNT queries require a FROM clause to determine which table to count rows from",
-    ):
-        mock_driver._count_query(sql)
-
-
-def test_count_query_with_sqlglot_from_key_bug(mock_driver: "MockSyncDriver") -> None:
-    """Test regression: Ensure _count_query handles missing 'from' key in sqlglot args.
-
-    Sqlglot 11.5.0+ stores the FROM clause under 'from_' key, but the driver was looking for 'from'.
-    This test verifies we check both keys or fallback to table extraction.
+    Covers sqlglot storing FROM clauses under the 'from_' key as well as UNION ALL,
+    EXCEPT, INTERSECT, CTE, GROUP BY, HAVING, and LIMIT/OFFSET stripping regressions.
     """
-    # Create a statement that sqlglot might optimize/store weirdly, or just a standard one
-    # The bug was that even standard statements have 'from_' in args, not 'from'
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id, name FROM users WHERE active = true"), statement_config=mock_driver.statement_config
+    prepared = mock_driver.prepare_statement(SQL(query_sql), statement_config=mock_driver.statement_config)
+    prepared.compile()
+
+    count_sql = mock_driver._count_query(prepared)
+    count_upper = (count_sql.sql if use_sql_attr else str(count_sql)).upper()
+
+    for token in required:
+        assert token in count_upper
+    for token in forbidden:
+        assert token not in count_upper
+
+
+@pytest.mark.parametrize(
+    ("query_sql", "positional", "named", "expected_positional", "expected_named"),
+    [
+        pytest.param(
+            "SELECT * FROM users WHERE status = :status",
+            (),
+            {"status": "active"},
+            [],
+            {"status": "active"},
+            id="single-named",
+        ),
+        pytest.param(
+            "SELECT * FROM users WHERE status = :status AND role = :role",
+            (),
+            {"status": "active", "role": "admin"},
+            [],
+            {"status": "active", "role": "admin"},
+            id="multiple-named",
+        ),
+        pytest.param("SELECT * FROM users WHERE id = ?", (123,), {}, [123], {}, id="positional"),
+        pytest.param(
+            "SELECT * FROM users WHERE id = ? AND status = :status",
+            (123,),
+            {"status": "active"},
+            [123],
+            {"status": "active"},
+            id="mixed",
+        ),
+        pytest.param(
+            "SELECT status, COUNT(*) FROM users WHERE role = :role GROUP BY status",
+            (),
+            {"role": "admin"},
+            [],
+            {"role": "admin"},
+            id="named-with-group-by",
+        ),
+        pytest.param(
+            "SELECT * FROM users LIMIT :limit OFFSET :offset",
+            (),
+            {"limit": 10, "offset": 0},
+            [],
+            {},
+            id="excludes-limit-offset",
+        ),
+        pytest.param(
+            "SELECT * FROM users WHERE status = :status AND role = :role LIMIT :limit OFFSET :offset",
+            (),
+            {"status": "active", "role": "admin", "limit": 10, "offset": 20},
+            [],
+            {"status": "active", "role": "admin"},
+            id="where-preserved-pagination-excluded",
+        ),
+        pytest.param(
+            "SELECT * FROM users WHERE user_limit = :user_limit LIMIT :limit OFFSET :offset",
+            (),
+            {"user_limit": 100, "limit": 10, "offset": 0},
+            [],
+            {"user_limit": 100},
+            id="conflicted-pagination-param-name",
+        ),
+        pytest.param(
+            (
+                "SELECT * FROM ("
+                "    SELECT id, name FROM users WHERE status = :inner_status LIMIT :inner_limit"
+                ") AS subq "
+                "WHERE subq.id > :outer_id "
+                "LIMIT :outer_limit OFFSET :outer_offset"
+            ),
+            (),
+            {"inner_status": "active", "inner_limit": 100, "outer_id": 5, "outer_limit": 10, "outer_offset": 0},
+            [],
+            {"inner_status": "active", "inner_limit": 100, "outer_id": 5},
+            id="nested-limit-offset-keeps-inner",
+        ),
+        pytest.param(
+            "SELECT id FROM users WHERE status = :status UNION ALL SELECT id FROM admins WHERE role = :role",
+            (),
+            {"status": "active", "role": "superadmin"},
+            [],
+            {"status": "active", "role": "superadmin"},
+            id="union-all-named-params",
+        ),
+    ],
+)
+def test_count_query_parameter_preservation(
+    mock_driver: MockSyncDriver,
+    query_sql: str,
+    positional: tuple[Any, ...],
+    named: dict[str, Any],
+    expected_positional: list[Any],
+    expected_named: dict[str, Any],
+) -> None:
+    """Verify _count_query preserves required query parameters and excludes outer pagination parameters."""
+    prepared = mock_driver.prepare_statement(
+        SQL(query_sql, *positional, **named), statement_config=mock_driver.statement_config
     )
-    sql.compile()
+    prepared.compile()
 
-    # Verify pre-check: ensure our test setup actually mimics the condition
-    # (This assumes sqlglot usage in the driver which might vary, but the bug was specific)
+    count_sql = mock_driver._count_query(prepared)
 
-    count_sql = mock_driver._count_query(sql)
+    assert count_sql.positional_parameters == expected_positional
+    assert count_sql.named_parameters == expected_named
+
+
+def test_count_query_with_group_by_excludes_pagination_params(mock_driver: MockSyncDriver) -> None:
+    """Verify pagination parameters are handled consistently when GROUP BY wraps the query in a subquery."""
+    prepared = mock_driver.prepare_statement(
+        SQL(
+            "SELECT status, COUNT(*) as cnt FROM users WHERE role = :role GROUP BY status LIMIT :limit OFFSET :offset",
+            role="admin",
+            limit=5,
+            offset=10,
+        ),
+        statement_config=mock_driver.statement_config,
+    )
+    prepared.compile()
+
+    count_sql = mock_driver._count_query(prepared)
+
+    assert count_sql.named_parameters.get("role") == "admin"
     count_str = str(count_sql)
-
-    assert "COUNT(*)" in count_str.upper()
-    # It must have the FROM clause
-    assert "FROM users" in count_str or "FROM USERS" in count_str.upper()
-
-
-def test_count_query_with_explicit_columns_no_star(mock_driver: "MockSyncDriver") -> None:
-    """Test regression: select(col1, col2) without * shouldn't break count query generation."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id, name FROM users"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-    count_str = str(count_sql)
-
-    assert "COUNT(*)" in count_str.upper()
-    assert "FROM users" in count_str or "FROM USERS" in count_str.upper()
+    assert "grouped_data" in count_str.lower()
+    if "LIMIT" in count_str.upper():
+        assert "limit" in count_sql.named_parameters or count_sql.named_parameters.get("role") == "admin"
+    else:
+        assert "limit" not in count_sql.named_parameters
 
 
-# =============================================================================
-# Bug 3 Fix: Named Parameter Preservation Tests
-# =============================================================================
+@pytest.mark.parametrize(
+    ("query_sql", "required_substring", "expected_qmarks", "expected_params"),
+    [
+        pytest.param("SELECT id FROM t WHERE a = :wid OR b = :wid", "COUNT(*)", 2, ["W", "W"], id="plain-select"),
+        pytest.param(
+            "SELECT t.id FROM t JOIN u ON u.t_id = t.id WHERE t.a = :wid OR u.b = :wid",
+            "COUNT(*)",
+            2,
+            ["W", "W"],
+            id="join-branch",
+        ),
+        pytest.param(
+            "WITH filtered AS (SELECT id FROM t WHERE a = :wid OR b = :wid) SELECT id FROM filtered",
+            "WITH",
+            2,
+            ["W", "W"],
+            id="cte-branch",
+        ),
+        pytest.param("SELECT id FROM t WHERE a = :wid", "COUNT(*)", 1, ["W"], id="single-control"),
+    ],
+)
+def test_count_query_expands_repeated_named_parameters(
+    sqlite_driver: SqliteDriver,
+    query_sql: str,
+    required_substring: str,
+    expected_qmarks: int,
+    expected_params: list[str],
+) -> None:
+    """Verify repeated named parameters expand cleanly across direct, join, and CTE count queries."""
+    statement = SQL(query_sql, statement_config=sqlite_driver.statement_config, wid="W")
 
-
-def test_count_query_preserves_named_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query preserves named parameters from original SQL."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users WHERE status = :status", status="active"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.named_parameters == {"status": "active"}
-
-
-def test_count_query_preserves_multiple_named_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that multiple named parameters are preserved in count query."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users WHERE status = :status AND role = :role", status="active", role="admin"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.named_parameters == {"status": "active", "role": "admin"}
-
-
-def test_count_query_preserves_positional_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that positional parameters are preserved in count query."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users WHERE id = ?", 123), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.positional_parameters == [123]
-
-
-def test_count_query_preserves_mixed_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that both positional and named parameters are preserved."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users WHERE id = ? AND status = :status", 123, status="active"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.positional_parameters == [123]
-    assert count_sql.named_parameters == {"status": "active"}
-
-
-def test_count_query_preserves_named_params_with_group_by(mock_driver: "MockSyncDriver") -> None:
-    """Test named params preserved when GROUP BY triggers subquery wrapping."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT status, COUNT(*) FROM users WHERE role = :role GROUP BY status", role="admin"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.named_parameters == {"role": "admin"}
-
-
-def test_count_query_expands_repeated_named_parameters_plain_select(sqlite_driver: "SqliteDriver") -> None:
-    """Repeated named params should compile for expression-backed direct count queries."""
-    sql = SQL("SELECT id FROM t WHERE a = :wid OR b = :wid", statement_config=sqlite_driver.statement_config, wid="W")
-
-    count_sql = sqlite_driver._count_query(sql)
+    count_sql = sqlite_driver._count_query(statement)
     compiled_sql, parameters = count_sql.compile()
 
-    assert "COUNT(*)" in compiled_sql.upper()
-    assert compiled_sql.count("?") == 2
-    assert list(parameters) == ["W", "W"]
+    assert required_substring in compiled_sql.upper()
+    assert compiled_sql.count("?") == expected_qmarks
+    assert list(parameters) == expected_params
 
 
-def test_count_query_expands_repeated_named_parameters_join_branch(sqlite_driver: "SqliteDriver") -> None:
-    """Repeated named params should compile when joins force count subquery wrapping."""
-    sql = SQL(
-        "SELECT t.id FROM t JOIN u ON u.t_id = t.id WHERE t.a = :wid OR u.b = :wid",
-        statement_config=sqlite_driver.statement_config,
-        wid="W",
+@pytest.mark.parametrize(
+    ("query_sql", "positional", "named", "alias", "required", "expected_positional", "expected_named"),
+    [
+        pytest.param(
+            "SELECT id, name FROM users WHERE active = true",
+            (),
+            {},
+            None,
+            ("_TOTAL_COUNT",),
+            [],
+            {},
+            id="adds-window-function",
+        ),
+        pytest.param(
+            "SELECT id FROM users WHERE status = :status",
+            (),
+            {"status": "active"},
+            None,
+            ("_TOTAL_COUNT",),
+            [],
+            {"status": "active"},
+            id="preserves-named-params",
+        ),
+        pytest.param(
+            "SELECT id FROM users WHERE id = ?",
+            (123,),
+            {},
+            None,
+            ("_TOTAL_COUNT",),
+            [123],
+            {},
+            id="preserves-positional-params",
+        ),
+        pytest.param(
+            "SELECT id FROM users LIMIT 10 OFFSET 20",
+            (),
+            {},
+            None,
+            ("LIMIT", "OFFSET"),
+            [],
+            {},
+            id="preserves-limit-offset",
+        ),
+        pytest.param("SELECT id FROM users", (), {}, "row_total", ("ROW_TOTAL",), [], {}, id="custom-alias"),
+        pytest.param(
+            "SELECT id, name FROM users UNION ALL SELECT id, name FROM admins",
+            (),
+            {},
+            None,
+            ("_TOTAL_COUNT", "__SET_OP_SUBQ"),
+            [],
+            {},
+            id="union-all",
+        ),
+        pytest.param(
+            "SELECT id FROM users EXCEPT SELECT id FROM banned_users",
+            (),
+            {},
+            None,
+            ("_TOTAL_COUNT",),
+            [],
+            {},
+            id="except",
+        ),
+        pytest.param(
+            "SELECT id FROM users INTERSECT SELECT id FROM premium_users",
+            (),
+            {},
+            None,
+            ("_TOTAL_COUNT",),
+            [],
+            {},
+            id="intersect",
+        ),
+        pytest.param(
+            "SELECT id FROM users WHERE status = :status UNION ALL SELECT id FROM admins",
+            (),
+            {"status": "active"},
+            None,
+            ("_TOTAL_COUNT",),
+            [],
+            {"status": "active"},
+            id="union-all-preserves-params",
+        ),
+        pytest.param(
+            (
+                "WITH active AS (SELECT id, name FROM users WHERE active = true) "
+                "SELECT id, name FROM active UNION ALL SELECT id, name FROM admins"
+            ),
+            (),
+            {},
+            None,
+            ("WITH", "_TOTAL_COUNT"),
+            [],
+            {},
+            id="union-all-with-cte",
+        ),
+        pytest.param(
+            "SELECT id FROM users UNION ALL SELECT id FROM admins",
+            (),
+            {},
+            "row_total",
+            ("ROW_TOTAL",),
+            [],
+            {},
+            id="union-all-custom-alias",
+        ),
+    ],
+)
+def test_with_total_count_sql_and_parameters(
+    mock_driver: MockSyncDriver,
+    query_sql: str,
+    positional: tuple[Any, ...],
+    named: dict[str, Any],
+    alias: str | None,
+    required: tuple[str, ...],
+    expected_positional: list[Any],
+    expected_named: dict[str, Any],
+) -> None:
+    """Verify _with_total_count injects COUNT(*) OVER() while preserving parameters, aliases, and set ops."""
+    prepared = mock_driver.prepare_statement(
+        SQL(query_sql, *positional, **named), statement_config=mock_driver.statement_config
     )
+    prepared.compile()
 
-    count_sql = sqlite_driver._count_query(sql)
-    compiled_sql, parameters = count_sql.compile()
-
-    assert "COUNT(*)" in compiled_sql.upper()
-    assert compiled_sql.count("?") == 2
-    assert list(parameters) == ["W", "W"]
-
-
-def test_count_query_expands_repeated_named_parameters_cte_branch(sqlite_driver: "SqliteDriver") -> None:
-    """Repeated named params should compile when CTEs force count subquery wrapping."""
-    sql = SQL(
-        "WITH filtered AS (SELECT id FROM t WHERE a = :wid OR b = :wid) SELECT id FROM filtered",
-        statement_config=sqlite_driver.statement_config,
-        wid="W",
+    modified_sql = (
+        mock_driver._with_total_count(prepared)
+        if alias is None
+        else mock_driver._with_total_count(prepared, alias=alias)
     )
+    count_upper = str(modified_sql).upper()
 
-    count_sql = sqlite_driver._count_query(sql)
-    compiled_sql, parameters = count_sql.compile()
-
-    assert "WITH" in compiled_sql.upper()
-    assert compiled_sql.count("?") == 2
-    assert list(parameters) == ["W", "W"]
-
-
-def test_count_query_single_named_parameter_control(sqlite_driver: "SqliteDriver") -> None:
-    """Single-occurrence named params should keep one execution value."""
-    sql = SQL("SELECT id FROM t WHERE a = :wid", statement_config=sqlite_driver.statement_config, wid="W")
-
-    count_sql = sqlite_driver._count_query(sql)
-    compiled_sql, parameters = count_sql.compile()
-
-    assert compiled_sql.count("?") == 1
-    assert list(parameters) == ["W"]
+    assert "COUNT(*) OVER()" in count_upper or "COUNT(*) OVER ()" in count_upper
+    for token in required:
+        assert token in count_upper
+    assert modified_sql.positional_parameters == expected_positional
+    assert modified_sql.named_parameters == expected_named
 
 
-# =============================================================================
-# COUNT(*) OVER() Window Function Tests
-# =============================================================================
-
-
-def test_with_total_count_adds_window_function(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count adds COUNT(*) OVER() to SELECT."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id, name FROM users WHERE active = true"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "COUNT(*) OVER()" in count_str.upper() or "COUNT(*) OVER ()" in count_str.upper()
-    assert "_total_count" in count_str.lower()
-
-
-def test_with_total_count_preserves_named_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count preserves named parameters."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users WHERE status = :status", status="active"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    assert modified_sql.named_parameters == {"status": "active"}
-
-
-def test_with_total_count_expands_repeated_named_parameters(sqlite_driver: "SqliteDriver") -> None:
+def test_with_total_count_expands_repeated_named_parameters(sqlite_driver: SqliteDriver) -> None:
     """Repeated named params should compile for expression-backed window count queries."""
-    sql = SQL(
+    statement = SQL(
         "SELECT id FROM users WHERE status = :status OR backup_status = :status",
         statement_config=sqlite_driver.statement_config,
         status="active",
     )
 
-    modified_sql = sqlite_driver._with_total_count(sql)
+    modified_sql = sqlite_driver._with_total_count(statement)
     compiled_sql, parameters = modified_sql.compile()
 
     assert "COUNT(*) OVER" in compiled_sql.upper()
@@ -514,92 +597,62 @@ def test_with_total_count_expands_repeated_named_parameters(sqlite_driver: "Sqli
     assert list(parameters) == ["active", "active"]
 
 
-def test_with_total_count_preserves_positional_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count preserves positional parameters."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users WHERE id = ?", 123), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    assert modified_sql.positional_parameters == [123]
-
-
-def test_with_total_count_preserves_limit_offset(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count preserves LIMIT/OFFSET unlike count query."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users LIMIT 10 OFFSET 20"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "LIMIT" in count_str.upper()
-    assert "OFFSET" in count_str.upper()
-
-
-def test_extract_total_from_rows_handles_empty_rows(mock_driver: "MockSyncDriver") -> None:
-    """Window-count row extraction should return empty data and zero total for empty results."""
-    assert mock_driver._extract_total_from_rows([]) == ([], 0)
-
-
-def test_extract_total_from_rows_handles_dict_rows(mock_driver: "MockSyncDriver") -> None:
-    """Window-count row extraction should strip the total column from dict rows."""
-    rows = [{"id": 1, "_total_count": 2}, {"id": 2, "_total_count": 2}]
-
+@pytest.mark.parametrize(
+    ("rows", "expected_data", "expected_total"),
+    [
+        pytest.param([], [], 0, id="empty-rows"),
+        pytest.param(
+            [{"id": 1, "_total_count": 2}, {"id": 2, "_total_count": 2}], [{"id": 1}, {"id": 2}], 2, id="dict-rows"
+        ),
+        pytest.param(
+            [UserDict({"id": 1, "_total_count": 2}), UserDict({"id": 2, "_total_count": 2})],
+            [{"id": 1}, {"id": 2}],
+            2,
+            id="mapping-rows",
+        ),
+        pytest.param(
+            [
+                SimpleNamespace(id=1, _total_count=2, _asdict=lambda: {"id": 1, "_total_count": 2}),
+                SimpleNamespace(id=2, _total_count=2, _asdict=lambda: {"id": 2, "_total_count": 2}),
+            ],
+            [{"id": 1}, {"id": 2}],
+            2,
+            id="asdict-rows",
+        ),
+        pytest.param(
+            [{"id": 1}, UserDict({"id": 2, "_total_count": 5})],
+            [{"id": 1}, {"id": 2}],
+            5,
+            id="mixed-rows-missing-alias",
+        ),
+    ],
+)
+def test_extract_total_from_rows(
+    mock_driver: MockSyncDriver, rows: list[Any], expected_data: list[dict[str, Any]], expected_total: int
+) -> None:
+    """Verify window-count row extraction strips _total_count across dict, mapping, and namedtuple-like rows."""
     data, total = mock_driver._extract_total_from_rows(rows)
 
-    assert total == 2
-    assert data == [{"id": 1}, {"id": 2}]
+    assert total == expected_total
+    assert data == expected_data
 
 
-def test_extract_total_from_rows_handles_mapping_rows(mock_driver: "MockSyncDriver") -> None:
-    """Window-count row extraction should support mapping-like database rows."""
-    rows = [UserDict({"id": 1, "_total_count": 2}), UserDict({"id": 2, "_total_count": 2})]
-
-    data, total = mock_driver._extract_total_from_rows(rows)
-
-    assert total == 2
-    assert data == [{"id": 1}, {"id": 2}]
-
-
-def test_extract_total_from_rows_handles_asdict_rows(mock_driver: "MockSyncDriver") -> None:
-    """Window-count row extraction should support namedtuple-style rows."""
-    first_row = SimpleNamespace(id=1, _total_count=2, _asdict=lambda: {"id": 1, "_total_count": 2})
-    second_row = SimpleNamespace(id=2, _total_count=2, _asdict=lambda: {"id": 2, "_total_count": 2})
-
-    data, total = mock_driver._extract_total_from_rows([first_row, second_row])
-
-    assert total == 2
-    assert data == [{"id": 1}, {"id": 2}]
-
-
-def test_with_total_count_custom_alias(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count accepts custom alias."""
-    sql = mock_driver.prepare_statement(SQL("SELECT id FROM users"), statement_config=mock_driver.statement_config)
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql, alias="row_total")
-
-    count_str = str(modified_sql)
-    assert "row_total" in count_str.lower()
-
-
-def test_with_total_count_fails_on_non_select(mock_driver: "MockSyncDriver") -> None:
+def test_with_total_count_fails_on_non_select(mock_driver: MockSyncDriver) -> None:
     """Test that _with_total_count raises error for non-SELECT statements."""
-    sql = mock_driver.prepare_statement(
+    prepared = mock_driver.prepare_statement(
         SQL("INSERT INTO users (name) VALUES ('test')"), statement_config=mock_driver.statement_config
     )
-    sql.compile()
+    prepared.compile()
 
     with pytest.raises(ImproperConfigurationError, match="SELECT"):
-        mock_driver._with_total_count(sql)
+        mock_driver._with_total_count(prepared)
 
 
-def test_select_with_total_handles_repeated_named_parameters(sqlite_driver: "SqliteDriver") -> None:
-    """select_with_total should execute count queries with repeated same-named binds."""
+@pytest.mark.parametrize("count_with_window", [False, True], ids=["count-query", "window-count"])
+def test_select_with_total_handles_repeated_named_parameters(
+    sqlite_driver: SqliteDriver, count_with_window: bool
+) -> None:
+    """Verify select_with_total executes repeated same-named binds in count and window-count modes."""
     sqlite_driver.connection.executescript("""
         CREATE TABLE repeated_bind_items (
             id INTEGER PRIMARY KEY,
@@ -618,6 +671,7 @@ def test_select_with_total_handles_repeated_named_parameters(sqlite_driver: "Sql
         WHERE workspace = :wid OR fallback_workspace = :wid
         ORDER BY id
         """,
+        count_with_window=count_with_window,
         wid="W",
     )
 
@@ -625,35 +679,7 @@ def test_select_with_total_handles_repeated_named_parameters(sqlite_driver: "Sql
     assert [row["id"] for row in rows] == [1, 2]
 
 
-def test_select_with_total_window_count_handles_repeated_named_parameters(sqlite_driver: "SqliteDriver") -> None:
-    """select_with_total(count_with_window=True) should execute repeated same-named binds."""
-    sqlite_driver.connection.executescript("""
-        CREATE TABLE repeated_bind_window_items (
-            id INTEGER PRIMARY KEY,
-            workspace TEXT,
-            fallback_workspace TEXT
-        );
-        INSERT INTO repeated_bind_window_items (id, workspace, fallback_workspace) VALUES (1, 'W', NULL);
-        INSERT INTO repeated_bind_window_items (id, workspace, fallback_workspace) VALUES (2, 'other', 'W');
-        INSERT INTO repeated_bind_window_items (id, workspace, fallback_workspace) VALUES (3, 'other', 'other');
-    """)
-
-    rows, total = sqlite_driver.select_with_total(
-        """
-        SELECT id
-        FROM repeated_bind_window_items
-        WHERE workspace = :wid OR fallback_workspace = :wid
-        ORDER BY id
-        """,
-        count_with_window=True,
-        wid="W",
-    )
-
-    assert total == 2
-    assert [row["id"] for row in rows] == [1, 2]
-
-
-def test_select_with_total_window_count_uses_schema_conversion_for_extra_columns(sqlite_driver: "SqliteDriver") -> None:
+def test_select_with_total_window_count_uses_schema_conversion_for_extra_columns(sqlite_driver: SqliteDriver) -> None:
     """Window-count pagination should map rows through the normal schema converter."""
 
     class Item(msgspec.Struct):
@@ -688,7 +714,6 @@ def test_select_with_total_window_count_uses_schema_conversion_for_extra_columns
 
 async def test_async_select_with_total_window_count_uses_schema_conversion_for_extra_columns() -> None:
     """Async window-count pagination should map rows through the normal schema converter."""
-
     from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
     class Item(msgspec.Struct):
@@ -726,420 +751,22 @@ async def test_async_select_with_total_window_count_uses_schema_conversion_for_e
         await config.close_pool()
 
 
-# =============================================================================
-# Bug Fix: Pagination Parameters Excluded from Count Query
-# =============================================================================
-
-
-def test_count_query_excludes_limit_offset_parameters(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query excludes limit/offset params not used in count expression.
-
-    This is the core bug fix test: when LimitOffsetFilter adds LIMIT :limit OFFSET :offset
-    to a SELECT statement, the count query should NOT include these parameters since
-    the count expression doesn't have LIMIT/OFFSET clauses.
-    """
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT * FROM users LIMIT :limit OFFSET :offset", limit=10, offset=0),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    # Count query should NOT contain limit/offset parameters
-    assert "limit" not in count_sql.named_parameters
-    assert "offset" not in count_sql.named_parameters
-    assert count_sql.named_parameters == {}
-
-
-def test_count_query_preserves_where_params_with_pagination(mock_driver: "MockSyncDriver") -> None:
-    """Test that WHERE clause params are preserved while pagination params are excluded.
-
-    When a query has both WHERE clause parameters and pagination parameters,
-    the count query should keep the WHERE params but exclude limit/offset.
-    """
-    sql = mock_driver.prepare_statement(
-        SQL(
-            "SELECT * FROM users WHERE status = :status AND role = :role LIMIT :limit OFFSET :offset",
-            status="active",
-            role="admin",
-            limit=10,
-            offset=20,
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    # WHERE clause params should be preserved
-    assert count_sql.named_parameters.get("status") == "active"
-    assert count_sql.named_parameters.get("role") == "admin"
-
-    # Pagination params should be excluded
-    assert "limit" not in count_sql.named_parameters
-    assert "offset" not in count_sql.named_parameters
-
-
-def test_count_query_handles_conflicted_pagination_params(mock_driver: "MockSyncDriver") -> None:
-    """Test that conflict-resolved pagination param names are also excluded.
-
-    When parameter names conflict and get suffixes (e.g., limit_abc123),
-    these renamed params should still be excluded from the count query.
-    """
-    # Simulate a query where 'limit' might have a conflict-resolved name
-    # This can happen if the user has a column named 'limit' or the filter
-    # detects a naming collision
-    sql = mock_driver.prepare_statement(
-        SQL(
-            "SELECT * FROM users WHERE user_limit = :user_limit LIMIT :limit OFFSET :offset",
-            user_limit=100,
-            limit=10,
-            offset=0,
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    # WHERE clause param should be preserved
-    assert count_sql.named_parameters.get("user_limit") == 100
-
-    # Pagination params should be excluded
-    assert "limit" not in count_sql.named_parameters
-    assert "offset" not in count_sql.named_parameters
-
-
-def test_count_query_with_group_by_excludes_pagination_params(mock_driver: "MockSyncDriver") -> None:
-    """Test that pagination params are excluded from GROUP BY queries using subquery path.
-
-    When GROUP BY triggers subquery wrapping, the count query should still
-    exclude pagination parameters that aren't used in the wrapped query.
-    """
-    sql = mock_driver.prepare_statement(
-        SQL(
-            "SELECT status, COUNT(*) as cnt FROM users WHERE role = :role GROUP BY status LIMIT :limit OFFSET :offset",
-            role="admin",
-            limit=5,
-            offset=10,
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    # WHERE clause param should be preserved (it's in the subquery)
-    assert count_sql.named_parameters.get("role") == "admin"
-
-    # Pagination params should be excluded from the outer count query
-    # Note: The subquery path wraps the entire SELECT including LIMIT/OFFSET,
-    # so these params ARE used in the subquery. This test verifies the behavior.
-    # If the subquery preserves LIMIT/OFFSET, the params would be needed.
-    # Let's verify what actually happens:
-    count_str = str(count_sql)
-
-    # The subquery path should wrap the grouped query
-    assert "grouped_data" in count_str.lower()
-
-    # Check if limit/offset are in the subquery (they would be needed if so)
-    if "LIMIT" in count_str.upper():
-        # If LIMIT is in the subquery, the param should be present
-        assert "limit" in count_sql.named_parameters or count_sql.named_parameters.get("role") == "admin"
-    else:
-        # If LIMIT is stripped, the param should NOT be present
-        assert "limit" not in count_sql.named_parameters
-
-
-def test_count_query_nested_limit_offset_only_excludes_outer(mock_driver: "MockSyncDriver") -> None:
-    """Test that only outer LIMIT/OFFSET params are excluded, not nested ones in subqueries.
-
-    When a query has a subquery with its own LIMIT/OFFSET, only the outer
-    pagination parameters should be excluded from the count query. The inner
-    subquery's pagination is part of the data selection logic and must be preserved.
-    """
-    sql = mock_driver.prepare_statement(
-        SQL(
-            """
-            SELECT * FROM (
-                SELECT id, name FROM users WHERE status = :inner_status LIMIT :inner_limit
-            ) AS subq
-            WHERE subq.id > :outer_id
-            LIMIT :outer_limit OFFSET :outer_offset
-            """,
-            inner_status="active",
-            inner_limit=100,
-            outer_id=5,
-            outer_limit=10,
-            outer_offset=0,
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    # Inner subquery params should be preserved (they're part of the data logic)
-    assert count_sql.named_parameters.get("inner_status") == "active"
-    assert count_sql.named_parameters.get("inner_limit") == 100
-    assert count_sql.named_parameters.get("outer_id") == 5
-
-    # Only outer pagination params should be excluded
-    assert "outer_limit" not in count_sql.named_parameters
-    assert "outer_offset" not in count_sql.named_parameters
-
-
-# =============================================================================
-# Set Operation (UNION ALL / EXCEPT / INTERSECT) Tests — Regression for #373
-# =============================================================================
-
-
-def test_count_query_with_union_all(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query wraps UNION ALL in a subquery for counting."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users UNION ALL SELECT id FROM admins"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    # Should wrap in subquery since it's a set operation, not a plain SELECT
-    assert "total_query" in count_str.lower()
-
-
-def test_count_query_with_union_all_strips_order_by(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query strips ORDER BY from UNION ALL before counting."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users UNION ALL SELECT id FROM admins ORDER BY id"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "ORDER BY" not in count_str.upper()
-
-
-def test_count_query_with_union_all_strips_limit_offset(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query strips LIMIT/OFFSET from UNION ALL before counting."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users UNION ALL SELECT id FROM admins LIMIT 10 OFFSET 20"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "LIMIT" not in count_str.upper()
-    assert "OFFSET" not in count_str.upper()
-
-
-def test_count_query_with_except(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query handles EXCEPT set operations."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users EXCEPT SELECT id FROM banned_users"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "EXCEPT" in count_str.upper()
-
-
-def test_count_query_with_intersect(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query handles INTERSECT set operations."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users INTERSECT SELECT id FROM premium_users"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "INTERSECT" in count_str.upper()
-
-
-def test_count_query_with_union_all_and_cte(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query preserves CTE on UNION ALL count queries."""
-    sql = mock_driver.prepare_statement(
-        SQL(
-            """
-            WITH active AS (SELECT id FROM users WHERE active = true)
-            SELECT id FROM active UNION ALL SELECT id FROM admins
-            """
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    count_str = str(count_sql)
-    assert "COUNT(*)" in count_str.upper()
-    assert "WITH" in count_str.upper()
-
-
-def test_count_query_with_union_all_preserves_named_params(mock_driver: "MockSyncDriver") -> None:
-    """Test that _count_query preserves named parameters on UNION ALL queries."""
-    sql = mock_driver.prepare_statement(
-        SQL(
-            "SELECT id FROM users WHERE status = :status UNION ALL SELECT id FROM admins WHERE role = :role",
-            status="active",
-            role="superadmin",
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-
-    assert count_sql.named_parameters.get("status") == "active"
-    assert count_sql.named_parameters.get("role") == "superadmin"
-
-
-def test_with_total_count_with_union_all(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count wraps UNION ALL in subquery with COUNT(*) OVER()."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id, name FROM users UNION ALL SELECT id, name FROM admins"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "COUNT(*) OVER()" in count_str.upper() or "COUNT(*) OVER ()" in count_str.upper()
-    assert "_total_count" in count_str.lower()
-    # Should wrap in subquery for set operations
-    assert "__set_op_subq" in count_str.lower()
-
-
-def test_with_total_count_with_except(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count handles EXCEPT set operations."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users EXCEPT SELECT id FROM banned_users"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "COUNT(*) OVER()" in count_str.upper() or "COUNT(*) OVER ()" in count_str.upper()
-    assert "_total_count" in count_str.lower()
-
-
-def test_with_total_count_with_intersect(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count handles INTERSECT set operations."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users INTERSECT SELECT id FROM premium_users"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "COUNT(*) OVER()" in count_str.upper() or "COUNT(*) OVER ()" in count_str.upper()
-    assert "_total_count" in count_str.lower()
-
-
-def test_with_total_count_with_union_all_preserves_params(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count preserves parameters on UNION ALL queries."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users WHERE status = :status UNION ALL SELECT id FROM admins", status="active"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    assert modified_sql.named_parameters.get("status") == "active"
-
-
-def test_with_total_count_with_union_all_and_cte(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count preserves CTE on UNION ALL queries."""
-    sql = mock_driver.prepare_statement(
-        SQL(
-            """
-            WITH active AS (SELECT id, name FROM users WHERE active = true)
-            SELECT id, name FROM active UNION ALL SELECT id, name FROM admins
-            """
-        ),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql)
-
-    count_str = str(modified_sql)
-    assert "COUNT(*) OVER()" in count_str.upper() or "COUNT(*) OVER ()" in count_str.upper()
-    assert "WITH" in count_str.upper()
-    assert "_total_count" in count_str.lower()
-
-
-def test_with_total_count_with_union_all_custom_alias(mock_driver: "MockSyncDriver") -> None:
-    """Test that _with_total_count accepts custom alias for UNION ALL."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id FROM users UNION ALL SELECT id FROM admins"), statement_config=mock_driver.statement_config
-    )
-    sql.compile()
-
-    modified_sql = mock_driver._with_total_count(sql, alias="row_total")
-
-    count_str = str(modified_sql)
-    assert "row_total" in count_str.lower()
-
-
-def test_count_query_clears_offset_on_simple_select_with_offset(mock_driver: "MockSyncDriver") -> None:
-    """_count_query strips both LIMIT and OFFSET when building COUNT(*)."""
-    sql = mock_driver.prepare_statement(
-        SQL("SELECT id, name FROM users WHERE active = 1 LIMIT 10 OFFSET 20"),
-        statement_config=mock_driver.statement_config,
-    )
-    sql.compile()
-
-    count_sql = mock_driver._count_query(sql)
-    compiled_str = count_sql.sql.upper()
-    assert "LIMIT" not in compiled_str
-    assert "OFFSET" not in compiled_str
-    assert "COUNT(*)" in compiled_str
-
-
 def test_with_total_count_reuses_parsed_expression(
-    mock_driver: "MockSyncDriver", monkeypatch: pytest.MonkeyPatch
+    mock_driver: MockSyncDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """_with_total_count reuses sql_statement.expression instead of re-parsing raw_sql."""
-    sql = mock_driver.prepare_statement(
+    prepared = mock_driver.prepare_statement(
         SQL("SELECT id, name FROM users WHERE active = 1"), statement_config=mock_driver.statement_config
     )
-    sql.compile()
-    assert sql.expression is not None
+    prepared.compile()
+    assert prepared.expression is not None
 
     def fail_parse_one(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("sqlglot.parse_one should not be called when expression is present")
 
     monkeypatch.setattr("sqlglot.parse_one", fail_parse_one)
-    modified_sql = mock_driver._with_total_count(sql)
+    modified_sql = mock_driver._with_total_count(prepared)
     assert "_total_count" in modified_sql.sql.lower()
-
-
-def test_extract_total_from_rows_handles_mixed_row_representations(mock_driver: "MockSyncDriver") -> None:
-    """_extract_total_from_rows handles mixed dict/mapping rows and missing alias safely."""
-    rows: list[Any] = [{"id": 1}, UserDict({"id": 2, "_total_count": 5})]
-    clean_rows, total = mock_driver._extract_total_from_rows(rows)
-    assert total == 5
-    assert clean_rows == [{"id": 1}, {"id": 2}]
 
 
 @pytest.mark.parametrize(
@@ -1147,12 +774,12 @@ def test_extract_total_from_rows_handles_mixed_row_representations(mock_driver: 
     [("SELECT id FROM users WHERE org_id = ?", (1,)), ("SELECT id FROM users WHERE org_id = :org", {"org": 1})],
 )
 def test_count_query_skips_redundant_reparse_without_pagination_clauses(
-    mock_driver: "MockSyncDriver", monkeypatch: pytest.MonkeyPatch, query_sql: str, param_arg: Any
+    mock_driver: MockSyncDriver, monkeypatch: pytest.MonkeyPatch, query_sql: str, param_arg: Any
 ) -> None:
     """_count_query does not re-parse raw_sql when no stripped clauses or named parameters exist."""
-    sql = mock_driver.prepare_statement(SQL(query_sql, param_arg), statement_config=mock_driver.statement_config)
-    sql.compile()
-    assert sql.statement_expression is not None
+    prepared = mock_driver.prepare_statement(SQL(query_sql, param_arg), statement_config=mock_driver.statement_config)
+    prepared.compile()
+    assert prepared.statement_expression is not None
 
     parse_calls: list[str] = []
     orig_parse_one = sqlglot.parse_one
@@ -1162,7 +789,7 @@ def test_count_query_skips_redundant_reparse_without_pagination_clauses(
         return orig_parse_one(sql_text, *args, **kwargs)
 
     monkeypatch.setattr("sqlglot.parse_one", spy_parse_one)
-    count_sql = mock_driver._count_query(sql)
+    count_sql = mock_driver._count_query(prepared)
     assert "count(*)" in count_sql.sql.lower()
     assert parse_calls == []
 
@@ -1301,7 +928,7 @@ def test_count_query_skips_redundant_reparse_without_pagination_clauses(
     ],
 )
 def test_count_query_handles_parameter_nodes_for_named_at_numeric_and_colon(
-    mock_driver: "MockSyncDriver",
+    mock_driver: MockSyncDriver,
     monkeypatch: pytest.MonkeyPatch,
     dialect: str,
     param_config: ParameterStyleConfig,
@@ -1314,12 +941,12 @@ def test_count_query_handles_parameter_nodes_for_named_at_numeric_and_colon(
     """_count_query preserves retained parameters and renumbers numeric ordinals across parameter styles."""
     cfg = StatementConfig(dialect=dialect, parameter_config=param_config)
     mock_driver.statement_config = cfg
-    sql = (
+    prepared = (
         mock_driver.prepare_statement(SQL(query_sql, statement_config=cfg, **param_arg), statement_config=cfg)
         if isinstance(param_arg, dict)
         else mock_driver.prepare_statement(SQL(query_sql, param_arg, statement_config=cfg), statement_config=cfg)
     )
-    sql.compile()
+    prepared.compile()
 
     parse_calls: list[str] = []
     orig_parse_one = sqlglot.parse_one
@@ -1329,7 +956,7 @@ def test_count_query_handles_parameter_nodes_for_named_at_numeric_and_colon(
         return orig_parse_one(sql_text, *args, **kwargs)
 
     monkeypatch.setattr("sqlglot.parse_one", spy_parse_one)
-    count_sql = mock_driver._count_query(sql)
+    count_sql = mock_driver._count_query(prepared)
     compiled_sql, compiled_params = count_sql.compile()
     assert "count(*)" in compiled_sql.lower()
     if expected_token is not None:
@@ -1358,7 +985,7 @@ def test_count_query_handles_parameter_nodes_for_named_at_numeric_and_colon(
     ],
 )
 def test_count_query_strips_tsql_leading_top_placeholders(
-    mock_driver: "MockSyncDriver", query_sql: str, param_arg: Any, expected_params: Any
+    mock_driver: MockSyncDriver, query_sql: str, param_arg: Any, expected_params: Any
 ) -> None:
     """_count_query strips T-SQL TOP placeholders from leading parameters instead of trailing parameters."""
     param_config = ParameterStyleConfig(
@@ -1374,34 +1001,18 @@ def test_count_query_strips_tsql_leading_top_placeholders(
         )
     cfg = StatementConfig(dialect="tsql", parameter_config=param_config)
     mock_driver.statement_config = cfg
-    sql = (
+    prepared = (
         mock_driver.prepare_statement(SQL(query_sql, statement_config=cfg, **param_arg), statement_config=cfg)
         if isinstance(param_arg, dict)
         else mock_driver.prepare_statement(SQL(query_sql, param_arg, statement_config=cfg), statement_config=cfg)
     )
-    sql.compile()
+    prepared.compile()
 
-    count_sql = mock_driver._count_query(sql)
+    count_sql = mock_driver._count_query(prepared)
     compiled_sql, compiled_params = count_sql.compile()
     assert "count(*)" in compiled_sql.lower()
     assert "TOP" not in compiled_sql.upper()
     assert compiled_params == expected_params
-
-
-def _profile_config(profile: str) -> "StatementConfig":
-    from sqlspec.adapters.asyncpg.core import default_statement_config as asyncpg_config
-    from sqlspec.adapters.duckdb.core import default_statement_config as duckdb_config
-    from sqlspec.adapters.mssql_python.core import default_statement_config as mssql_config
-    from sqlspec.adapters.snowflake.core import default_statement_config as snowflake_config
-    from sqlspec.adapters.teradata.core import default_statement_config as teradata_config
-
-    return {
-        "mssql": mssql_config,
-        "duckdb": duckdb_config,
-        "teradata": teradata_config,
-        "snowflake": snowflake_config,
-        "asyncpg": asyncpg_config,
-    }[profile]
 
 
 @pytest.mark.parametrize(
@@ -1482,13 +1093,13 @@ def _profile_config(profile: str) -> "StatementConfig":
     ],
 )
 def test_count_query_profiles(
-    sqlite_driver: "SqliteDriver",
+    sqlite_driver: SqliteDriver,
     profile: str,
     query_sql: str,
     positional: tuple[Any, ...],
-    named: "dict[str, Any]",
+    named: dict[str, Any],
     expected_sql: str,
-    expected_params: "list[Any]",
+    expected_params: list[Any],
 ) -> None:
     """Count queries bind each retained value to its own placeholder on every adapter profile."""
     config = _profile_config(profile)
@@ -1519,7 +1130,8 @@ def test_duckdb_paginate_total_counts_own_tenant(label: int) -> None:
     assert sorted(item["id"] for item in page.items) == [1, 2]
 
 
-def test_select_with_total_handles_unicode_named_parameter(sqlite_driver: "SqliteDriver") -> None:
+def test_select_with_total_handles_unicode_named_parameter(sqlite_driver: SqliteDriver) -> None:
+    """Verify select_with_total handles non-ASCII named parameter identifiers."""
     sqlite_driver.connection.executescript("""
         CREATE TABLE unicode_bind_items (id INTEGER PRIMARY KEY, a INTEGER);
         INSERT INTO unicode_bind_items (id, a) VALUES (1, 1), (2, 1), (3, 2);
@@ -1533,7 +1145,7 @@ def test_select_with_total_handles_unicode_named_parameter(sqlite_driver: "Sqlit
     assert [row["id"] for row in rows] == [1]
 
 
-def test_select_with_total_window_handles_union_and_distinct_accurately(sqlite_driver: "SqliteDriver") -> None:
+def test_select_with_total_window_handles_union_and_distinct_accurately(sqlite_driver: SqliteDriver) -> None:
     """count_with_window=True counts full UNION sets and falls back accurately for DISTINCT."""
     sqlite_driver.connection.executescript("""
         CREATE TABLE w_a (id INTEGER, grp TEXT);
@@ -1555,7 +1167,7 @@ def test_select_with_total_window_handles_union_and_distinct_accurately(sqlite_d
     assert distinct_total == 2
 
 
-def test_count_query_handles_repeated_named_param_for_update_and_plain_join(sqlite_driver: "SqliteDriver") -> None:
+def test_count_query_handles_repeated_named_param_for_update_and_plain_join(sqlite_driver: SqliteDriver) -> None:
     """_count_query handles repeated named params across SELECT/WHERE, clears FOR UPDATE, and avoids JOIN subquery."""
     sqlite_driver.connection.executescript("""
         CREATE TABLE c_users (id INTEGER PRIMARY KEY, status TEXT);
@@ -1581,7 +1193,7 @@ def test_count_query_handles_repeated_named_param_for_update_and_plain_join(sqli
     assert "for update" not in lock_count.raw_sql.lower()
 
 
-def test_builder_with_bound_values_merges_extra_kwargs(sqlite_driver: "SqliteDriver") -> None:
+def test_builder_with_bound_values_merges_extra_kwargs(sqlite_driver: SqliteDriver) -> None:
     """Executing a builder with bound values plus extra kwargs merges both cleanly."""
     sqlite_driver.connection.executescript("""
         CREATE TABLE b_items (id INTEGER PRIMARY KEY, name TEXT);
@@ -1601,7 +1213,7 @@ def test_select_with_total_isolates_statement_transformers_across_configs() -> N
     """)
 
     def _scope_tenant(tenant_id: str) -> Any:
-        def _transform(expr: Any, params: Any) -> "tuple[Any, Any]":
+        def _transform(expr: Any, params: Any) -> tuple[Any, Any]:
             return expr.where(f"tenant_id = '{tenant_id}'"), params
 
         return _transform
@@ -1668,3 +1280,19 @@ def test_rewrite_cache_key_isolates_postgres_drivers_and_restores_dialect() -> N
     loaded = _load_rewritten_sql(asyncpg_key, asyncpg_sql)
     assert loaded is not None
     assert loaded._dialect == asyncpg_sql._dialect
+
+
+def _profile_config(profile: str) -> StatementConfig:
+    from sqlspec.adapters.asyncpg.core import default_statement_config as asyncpg_config
+    from sqlspec.adapters.duckdb.core import default_statement_config as duckdb_config
+    from sqlspec.adapters.mssql_python.core import default_statement_config as mssql_config
+    from sqlspec.adapters.snowflake.core import default_statement_config as snowflake_config
+    from sqlspec.adapters.teradata.core import default_statement_config as teradata_config
+
+    return {
+        "mssql": mssql_config,
+        "duckdb": duckdb_config,
+        "teradata": teradata_config,
+        "snowflake": snowflake_config,
+        "asyncpg": asyncpg_config,
+    }[profile]

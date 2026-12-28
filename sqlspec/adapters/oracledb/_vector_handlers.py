@@ -11,7 +11,7 @@ as a follow-up.
 """
 
 import array
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlspec.adapters.oracledb._typing import DB_TYPE_VECTOR, OracleSparseVector
 from sqlspec.adapters.oracledb.core import chain_input_handler, chain_output_handler, resolve_oracle_connection_major
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from sqlspec.adapters.oracledb._typing import OracleSyncConnection as Connection
     from sqlspec.adapters.oracledb._typing import OracleSyncRawCursor as Cursor
 
-SPARSE_VECTOR_TYPE = OracleSparseVector
+SPARSE_VECTOR_TYPE: Final = OracleSparseVector
 
 
 __all__ = (
@@ -37,22 +37,22 @@ __all__ = (
 )
 
 
-_TYPECODE_FLOAT64 = "d"
-_TYPECODE_FLOAT32 = "f"
-_TYPECODE_FLOAT16 = "e"
-_TYPECODE_UINT8 = "B"
-_TYPECODE_INT8 = "b"
-_TYPECODE_INT16 = "h"
-_TYPECODE_INT32 = "i"
+_TYPECODE_FLOAT64: Final = "d"
+_TYPECODE_FLOAT32: Final = "f"
+_TYPECODE_FLOAT16: Final = "e"
+_TYPECODE_UINT8: Final = "B"
+_TYPECODE_INT8: Final = "b"
+_TYPECODE_INT16: Final = "h"
+_TYPECODE_INT32: Final = "i"
 
-_ORACLE_VECTOR_MIN_MAJOR = 23
+_ORACLE_VECTOR_MIN_MAJOR: Final = 23
 
-_VECTOR_RETURN_NUMPY = "numpy"
-_VECTOR_RETURN_LIST = "list"
-_VECTOR_RETURN_ARRAY = "array"
-_VECTOR_RETURN_FORMATS = frozenset({_VECTOR_RETURN_NUMPY, _VECTOR_RETURN_LIST, _VECTOR_RETURN_ARRAY})
+_VECTOR_RETURN_NUMPY: Final = "numpy"
+_VECTOR_RETURN_LIST: Final = "list"
+_VECTOR_RETURN_ARRAY: Final = "array"
+_VECTOR_RETURN_FORMATS: Final = frozenset({_VECTOR_RETURN_NUMPY, _VECTOR_RETURN_LIST, _VECTOR_RETURN_ARRAY})
 
-DTYPE_TO_ARRAY_CODE: "dict[str, str]" = {
+DTYPE_TO_ARRAY_CODE: Final["dict[str, str]"] = {
     "float64": _TYPECODE_FLOAT64,
     "float32": _TYPECODE_FLOAT32,
     "uint8": _TYPECODE_UINT8,
@@ -66,11 +66,6 @@ except ValueError:
     pass
 else:
     DTYPE_TO_ARRAY_CODE["float16"] = _TYPECODE_FLOAT16
-
-
-def _numpy_module() -> Any:
-    """Return the ``numpy`` module when installed, otherwise ``None``."""
-    return import_optional("numpy")
 
 
 def numpy_converter_in(value: Any) -> "array.array[Any]":
@@ -143,6 +138,11 @@ def register_numpy_handlers(connection: "Connection | AsyncConnection") -> None:
 
     connection.inputtypehandler = chain_input_handler(_input_type_handler, existing_input)
     connection.outputtypehandler = chain_output_handler(_output_type_handler, existing_output)
+
+
+def _numpy_module() -> Any:
+    """Return the ``numpy`` module when installed, otherwise ``None``."""
+    return import_optional("numpy")
 
 
 def _is_vector_payload(value: Any) -> bool:

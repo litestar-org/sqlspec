@@ -12,7 +12,7 @@ other's callbacks mid-iteration.
 
 import asyncio
 import contextlib
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from weakref import WeakKeyDictionary
 
 from sqlspec.core.statement import SQL
@@ -37,12 +37,12 @@ if TYPE_CHECKING:
 
 __all__ = ("PsqlpyListenerHub",)
 
-logger = get_logger("sqlspec.adapters.psqlpy.events.hub")
+logger: Final = get_logger("sqlspec.adapters.psqlpy.events.hub")
 
 
-_PSQLPY_CALLBACK_MIN_ARGS = 3
-_READY_TIMEOUT = 5.0
-_READY_PAYLOAD_PREFIX = "__sqlspec_psqlpy_ready__:"
+_PSQLPY_CALLBACK_MIN_ARGS: Final = 3
+_READY_TIMEOUT: Final = 5.0
+_READY_PAYLOAD_PREFIX: Final = "__sqlspec_psqlpy_ready__:"
 
 
 class _PsqlpyHubCallback:

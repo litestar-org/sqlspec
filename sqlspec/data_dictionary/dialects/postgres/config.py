@@ -1,6 +1,7 @@
 """PostgreSQL dialect static configuration and reflection helpers."""
 
 import re
+from typing import Final
 
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import DialectConfig, FeatureFlags, FeatureVersions, VersionInfo
@@ -17,7 +18,7 @@ __all__ = (
     "resolve_postgres_json_type",
 )
 
-POSTGRES_METADATA_DOMAINS: tuple[str, ...] = (
+POSTGRES_METADATA_DOMAINS: Final[tuple[str, ...]] = (
     "schemas",
     "objects",
     "tables",
@@ -38,8 +39,8 @@ POSTGRES_METADATA_DOMAINS: tuple[str, ...] = (
     "ddl",
     "system",
 )
-POSTGRES_SUPPORTED_DOMAINS: frozenset[str] = frozenset(d for d in POSTGRES_METADATA_DOMAINS if d != "system")
-POSTGRES_SYSTEM_METADATA_QUERIES: dict[str, str] = {
+POSTGRES_SUPPORTED_DOMAINS: Final[frozenset[str]] = frozenset(d for d in POSTGRES_METADATA_DOMAINS if d != "system")
+POSTGRES_SYSTEM_METADATA_QUERIES: Final[dict[str, str]] = {
     "settings": "settings",
     "statement_history": "pg_stat_statements",
     "pg_stat_statements": "pg_stat_statements",
@@ -48,9 +49,9 @@ POSTGRES_SYSTEM_METADATA_QUERIES: dict[str, str] = {
 }
 
 
-POSTGRES_VERSION_PATTERN = re.compile(r"PostgreSQL (\d+)\.(\d+)(?:\.(\d+))?")
+POSTGRES_VERSION_PATTERN: Final = re.compile(r"PostgreSQL (\d+)\.(\d+)(?:\.(\d+))?")
 
-POSTGRES_FEATURE_VERSIONS: "FeatureVersions" = {
+POSTGRES_FEATURE_VERSIONS: Final["FeatureVersions"] = {
     "supports_json": VersionInfo(9, 2, 0),
     "supports_jsonb": VersionInfo(9, 4, 0),
     "supports_returning": VersionInfo(8, 2, 0),
@@ -61,7 +62,7 @@ POSTGRES_FEATURE_VERSIONS: "FeatureVersions" = {
     "supports_skip_locked": VersionInfo(9, 5, 0),
 }
 
-POSTGRES_FEATURE_FLAGS: "FeatureFlags" = {
+POSTGRES_FEATURE_FLAGS: Final["FeatureFlags"] = {
     "supports_uuid": True,
     "supports_arrays": True,
     "supports_transactions": True,
@@ -72,7 +73,7 @@ POSTGRES_FEATURE_FLAGS: "FeatureFlags" = {
     "supports_update_from": True,
 }
 
-POSTGRES_TYPE_MAPPINGS: dict[str, str] = {
+POSTGRES_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "UUID",
     "boolean": "BOOLEAN",
     "timestamp": "TIMESTAMP WITH TIME ZONE",
@@ -87,7 +88,7 @@ POSTGRES_TYPE_MAPPINGS: dict[str, str] = {
 }
 
 
-POSTGRES_CONFIG = DialectConfig(
+POSTGRES_CONFIG: Final = DialectConfig(
     name="postgres",
     feature_versions=POSTGRES_FEATURE_VERSIONS,
     feature_flags=POSTGRES_FEATURE_FLAGS,

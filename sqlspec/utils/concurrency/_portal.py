@@ -28,41 +28,12 @@ except ImportError:
 
 __all__ = ("Portal", "PortalManager", "PortalProvider", "get_global_portal")
 
-logger = get_logger("sqlspec.utils.portal")
+logger: Final = get_logger("sqlspec.utils.portal")
 
 _R = TypeVar("_R")
 
 DEFAULT_PORTAL_TIMEOUT: Final[float] = 300.0
 _PORTAL_STOP_JOIN_TIMEOUT: Final[float] = 5.0
-
-
-def _validate_timeout(timeout: object) -> float:
-    """Validate and normalize a portal call timeout in seconds.
-
-    Args:
-        timeout: Positive finite timeout value in seconds.
-
-    Returns:
-        Normalized finite float timeout strictly greater than zero.
-
-    Raises:
-        ValueError: If ``timeout`` is a ``bool``, non-numeric, non-finite, or ``<= 0``.
-    """
-    if type(timeout) is bool:
-        msg = "Portal timeout must be a positive finite number, not bool"
-        raise ValueError(msg)
-    if isinstance(timeout, (int, float)):
-        parsed = float(timeout)
-    else:
-        try:
-            parsed = float(cast("Any", timeout))
-        except (TypeError, ValueError) as exc:
-            msg = f"Portal timeout must be a positive finite number, got {timeout!r}"
-            raise with_cause(ValueError(msg), exc) from exc
-    if not math.isfinite(parsed) or parsed <= 0.0:
-        msg = f"Portal timeout must be a positive finite number, got {timeout!r}"
-        raise ValueError(msg)
-    return parsed
 
 
 class PortalProvider:
@@ -676,3 +647,32 @@ def get_global_portal() -> Portal:
         Global portal instance.
     """
     return PortalManager().get_or_create_portal()
+
+
+def _validate_timeout(timeout: object) -> float:
+    """Validate and normalize a portal call timeout in seconds.
+
+    Args:
+        timeout: Positive finite timeout value in seconds.
+
+    Returns:
+        Normalized finite float timeout strictly greater than zero.
+
+    Raises:
+        ValueError: If ``timeout`` is a ``bool``, non-numeric, non-finite, or ``<= 0``.
+    """
+    if type(timeout) is bool:
+        msg = "Portal timeout must be a positive finite number, not bool"
+        raise ValueError(msg)
+    if isinstance(timeout, (int, float)):
+        parsed = float(timeout)
+    else:
+        try:
+            parsed = float(cast("Any", timeout))
+        except (TypeError, ValueError) as exc:
+            msg = f"Portal timeout must be a positive finite number, got {timeout!r}"
+            raise with_cause(ValueError(msg), exc) from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        msg = f"Portal timeout must be a positive finite number, got {timeout!r}"
+        raise ValueError(msg)
+    return parsed

@@ -6,7 +6,7 @@ to handle Oracle's unique SQL syntax requirements.
 
 import getpass
 import importlib
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr, trait
 
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = ("OracleAsyncMigrationTracker", "OracleSyncMigrationTracker")
 
-logger = get_logger("sqlspec.migrations.oracle")
+logger: Final = get_logger("sqlspec.migrations.oracle")
 _console: Any = None
 
 

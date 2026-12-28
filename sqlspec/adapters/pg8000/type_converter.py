@@ -51,7 +51,7 @@ _PGVECTOR_OID_QUERY: Final[str] = (
     "WHERE oid IN (to_regtype('vector'), to_regtype('halfvec'), to_regtype('sparsevec'))"
 )
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
 
 def resolve_column_types(description: Any) -> "dict[str, str] | None":

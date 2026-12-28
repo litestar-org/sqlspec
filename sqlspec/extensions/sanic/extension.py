@@ -51,18 +51,18 @@ if TYPE_CHECKING:
 
 __all__ = ("SQLSpecPlugin",)
 
-logger = get_logger("sqlspec.extensions.sanic")
+logger: Final = get_logger("sqlspec.extensions.sanic")
 _ROUTING_SCOPE_KEY: Final = "sqlspec_routing_token"
 _RESOURCE_CONTEXTS_KEY: Final = "sqlspec_read_routing_contexts"
 _TENANT_SCOPE_KEY: Final = "sqlspec_tenant_token"
 
 _REQUEST_EXCEPTION_KEY: Final = "sqlspec_request_exception"
 _ACTIVE_REQUEST_KEY: Final = "_sqlspec_active_request"
-_CURRENT_REQUEST: ContextVar[Any | None] = ContextVar("_sqlspec_sanic_active_request", default=None)
-DEFAULT_COMMIT_MODE: CommitMode = "autocommit"
-DEFAULT_CONNECTION_KEY = "db_connection"
-DEFAULT_POOL_KEY = "db_pool"
-DEFAULT_SESSION_KEY = "db_session"
+_CURRENT_REQUEST: Final[ContextVar[Any | None]] = ContextVar("_sqlspec_sanic_active_request", default=None)
+DEFAULT_COMMIT_MODE: Final[CommitMode] = "autocommit"
+DEFAULT_CONNECTION_KEY: Final = "db_connection"
+DEFAULT_POOL_KEY: Final = "db_pool"
+DEFAULT_SESSION_KEY: Final = "db_session"
 
 
 class SQLSpecPlugin:
@@ -1165,17 +1165,6 @@ class SQLSpecPlugin:
             HTTP status code.
         """
         return int(getattr(response, "status", getattr(response, "status_code", 500)))
-
-    def _connection_manager_key(self, config_state: SanicConfigState) -> str:
-        """Return the request context key for a connection manager.
-
-        Args:
-            config_state: Configuration state.
-
-        Returns:
-            Request context key.
-        """
-        return config_state.connection_manager_key
 
     async def _before_server_start(self, app: Any, *_: Any) -> None:
         """Create configured connection pools before the worker starts.

@@ -3,7 +3,7 @@
 import contextlib
 import sys
 from collections.abc import Sized
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 __all__ = ("PymssqlCursor", "PymssqlDriver", "PymssqlExceptionHandler", "PymssqlSessionContext")
 
-logger = get_logger("sqlspec.adapters.pymssql")
+logger: Final = get_logger("sqlspec.adapters.pymssql")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

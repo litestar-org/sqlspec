@@ -35,15 +35,15 @@ __all__ = (
     "validate_builtin_reconcile_adapter",
 )
 
-logger = get_logger(__name__)
+logger: Final = get_logger(__name__)
 
-_MIN_MODULE_NAME_LENGTH = 2
-_MIN_LS_TREE_META_FIELDS = 2
+_MIN_MODULE_NAME_LENGTH: Final = 2
+_MIN_LS_TREE_META_FIELDS: Final = 2
 
 ExtensionMigrationMode = Literal["versioned", "reconcile"]
 DEFAULT_EXTENSION_MIGRATION_MODE: Final[ExtensionMigrationMode] = "reconcile"
-VALID_EXTENSION_MIGRATION_MODES: frozenset[str] = frozenset({"versioned", "reconcile"})
-UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS: frozenset[str] = frozenset({
+VALID_EXTENSION_MIGRATION_MODES: Final[frozenset[str]] = frozenset({"versioned", "reconcile"})
+UNCONDITIONAL_BUILTIN_RECONCILE_ADAPTERS: Final[frozenset[str]] = frozenset({
     "sqlite",
     "aiosqlite",
     "asyncpg",

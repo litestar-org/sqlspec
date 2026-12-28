@@ -12,6 +12,9 @@ from sqlspec.migrations.checksum import MigrationChecksums, canonicalize_python_
 from sqlspec.migrations.runner import BaseMigrationRunner, SyncMigrationRunner
 from sqlspec.migrations.utils import read_git_ref_migration_files
 
+LEGACY_SQL = "-- Version: 0001\n-- name: migrate-0001-up\n\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nDROP TABLE a;\n"
+LEGACY_PY = '"""Migration.\n\nVersion: 0001\n"""\n\n\ndef up(context=None):\n    return ["CREATE TABLE a (id INT)"]\n'
+
 
 @pytest.fixture
 def temp_migrations_dir(tmp_path: Path) -> Path:
@@ -21,199 +24,151 @@ def temp_migrations_dir(tmp_path: Path) -> Path:
     return migrations_dir
 
 
-def test_checksum_ignores_timestamp_version_in_up_header(temp_migrations_dir: Path) -> None:
-    """Test the up header digest ignores a timestamp version number."""
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+            "-- name: migrate-20260101000000-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+            id="timestamp-version-in-up-header",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-down\nDROP TABLE users;\n",
+            "-- name: migrate-20260101000000-down\nDROP TABLE users;\n",
+            id="timestamp-version-in-down-header",
+        ),
+        pytest.param(
+            "-- name: migrate-0001-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+            "-- name: migrate-0002-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+            id="sequential-version-in-up-header",
+        ),
+        pytest.param(
+            "-- name: migrate-0001-down\nDROP TABLE users;\n",
+            "-- name: migrate-0002-down\nDROP TABLE users;\n",
+            id="sequential-version-in-down-header",
+        ),
+        pytest.param(
+            (
+                "-- name: migrate-20251011120000-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n"
+                "    name TEXT NOT NULL\n);\n\n-- name: migrate-20251011120000-down\nDROP TABLE users;\n"
+            ),
+            (
+                "-- name: migrate-0001-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n"
+                "    name TEXT NOT NULL\n);\n\n-- name: migrate-0001-down\nDROP TABLE users;\n"
+            ),
+            id="timestamp-to-sequential-conversion",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n\n-- name: migrate-20251011120000-down\nDROP TABLE users;\n",
+            "-- name: migrate-0007-up\nCREATE TABLE users (id INTEGER);\n\n-- name: migrate-0007-down\nDROP TABLE users;\n",
+            id="multiple-query-headers",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            "--    name:    migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            id="extra-whitespace-in-header",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            "--name:migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            id="compact-header-whitespace",
+        ),
+        pytest.param(
+            "-- name: migrate-ext_litestar_20251011120000-up\nCREATE TABLE sessions (id INTEGER);\n",
+            "-- name: migrate-ext_litestar_0001-up\nCREATE TABLE sessions (id INTEGER);\n",
+            id="extension-version-headers",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\n-- name: migrate-20251011120000-down\n",
+            "-- name: migrate-0001-up\n-- name: migrate-0001-down\n",
+            id="only-headers",
+        ),
+        pytest.param(
+            (
+                "-- name: migrate-20251011120000-up\n-- This is a regular comment\n/* block comment */\n"
+                "CREATE TABLE   users (\n    id INTEGER\n);;\n"
+            ),
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            id="plain-sql-comments-and-whitespace",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\n-- mentions migrate-20251011120000-up here\nSELECT 'migrate-20251011120000-up' as text;\n",
+            "-- name: migrate-0003-up\n-- mentions migrate-20251011120000-up here\nSELECT 'migrate-20251011120000-up' as text;\n",
+            id="only-real-header-normalized",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nSELECT 1;\n-- name: migrate-20251011120000-down\nSELECT 2;\n",
+            "-- name: migrate-0001-up\nSELECT 1;\n-- name: migrate-0001-down\nSELECT 2;\n",
+            id="matching-own-version-canonicalized",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nSELECT 1;\n",
+            "-- name: migrate-0001-up\nSELECT 1;\n",
+            id="marker-name-header-ignores-version",
+        ),
+        pytest.param(
+            "-- Version: 20251011120000\nSELECT 1;\n",
+            "-- Version: 0001\nSELECT 1;\n",
+            id="marker-version-header-ignores-version",
+        ),
+    ],
+)
+def test_checksum_equivalent_contents_produce_same_digest(temp_migrations_dir: Path, first: str, second: str) -> None:
+    """Verify header version numbers, whitespace, and plain SQL comments do not change the digest."""
     runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-20251011120000-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-"""
-    second = """-- name: migrate-20260101000000-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-"""
-
     assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
 
 
-def test_checksum_ignores_timestamp_version_in_down_header(temp_migrations_dir: Path) -> None:
-    """Test the down header digest ignores a timestamp version number."""
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            "-- name: migrate-20251011120000-up\nCREATE TABLE products (id INTEGER);\n",
+            id="different-table-name",
+        ),
+        pytest.param(
+            "-- name: get-users\nSELECT * FROM users;\n",
+            "\nSELECT * FROM users;\n",
+            id="non-migration-name-header-preserved",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (id INTEGER);\n",
+            "-- name: migrate-20251011120000-up\ncreate table users (id integer);\n",
+            id="case-sensitive-sql",
+        ),
+        pytest.param(
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n",
+            "-- name: migrate-20251011120000-up\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    email TEXT\n);\n",
+            id="added-column",
+        ),
+        pytest.param(
+            "-- name: migrate-0002-up\nCREATE TABLE orders(id int);\n",
+            (
+                "-- name: migrate-0002-up\nCREATE TABLE orders(id int);\n"
+                "-- name: migrate-0002_down\nDROP TABLE orders;\nDROP TABLE users;\n"
+                "CREATE TABLE tampered AS SELECT 1 AS up;\nSELECT 1 FROM tampered WHERE 0\n-up\n"
+            ),
+            id="injected-down-block",
+        ),
+        pytest.param(
+            '"""Users."""\nimport os\n\ndef up(context=None):\n    return ["CREATE TABLE users(id int)"]\n',
+            '"""Users."""\nimport os\nversion: __import__("os").getcwd()\ndef up(context=None):\n    return ["CREATE TABLE users(id int)"]\n',
+            id="python-version-assignment-preserved",
+        ),
+        pytest.param(
+            "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\nCREATE TABLE b (id INT);\n-- name: migrate-0001-down\nDROP TABLE a;\n",
+            "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nCREATE TABLE b (id INT);\nDROP TABLE a;\n",
+            id="moved-down-header",
+        ),
+    ],
+)
+def test_checksum_distinct_contents_produce_different_digests(
+    temp_migrations_dir: Path, first: str, second: str
+) -> None:
+    """Verify meaningful SQL, header, case, and Python content differences change the digest."""
     runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-20251011120000-down
-DROP TABLE users;
-"""
-    second = """-- name: migrate-20260101000000-down
-DROP TABLE users;
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_checksum_ignores_sequential_version_in_up_header(temp_migrations_dir: Path) -> None:
-    """Test the up header digest ignores a sequential version number."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-0001-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-"""
-    second = """-- name: migrate-0002-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_checksum_ignores_sequential_version_in_down_header(temp_migrations_dir: Path) -> None:
-    """Test the down header digest ignores a sequential version number."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-0001-down
-DROP TABLE users;
-"""
-    second = """-- name: migrate-0002-down
-DROP TABLE users;
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_checksum_includes_actual_sql_content(temp_migrations_dir: Path) -> None:
-    """Test checksum includes actual SQL statements."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    content1 = """-- name: migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    content2 = """-- name: migrate-20251011120000-up
-CREATE TABLE products (id INTEGER);
-"""
-
-    checksum1 = runner.calculate_checksum(content1)
-    checksum2 = runner.calculate_checksum(content2)
-
-    assert checksum1 != checksum2
-
-
-def test_checksum_stable_after_version_conversion(temp_migrations_dir: Path) -> None:
-    """Test checksum remains stable when converting timestamp to sequential."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    timestamp_content = """-- name: migrate-20251011120000-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-
--- name: migrate-20251011120000-down
-DROP TABLE users;
-"""
-
-    sequential_content = """-- name: migrate-0001-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-
--- name: migrate-0001-down
-DROP TABLE users;
-"""
-
-    timestamp_checksum = runner.calculate_checksum(timestamp_content)
-    sequential_checksum = runner.calculate_checksum(sequential_content)
-
-    assert timestamp_checksum == sequential_checksum
-
-
-def test_checksum_handles_multiple_query_headers(temp_migrations_dir: Path) -> None:
-    """Test every migrate-* header in a file is normalized independently."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-
--- name: migrate-20251011120000-down
-DROP TABLE users;
-"""
-    second = """-- name: migrate-0007-up
-CREATE TABLE users (id INTEGER);
-
--- name: migrate-0007-down
-DROP TABLE users;
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_checksum_preserves_non_migration_name_headers(temp_migrations_dir: Path) -> None:
-    """Test checksum preserves non-migrate query name headers."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    content1 = """-- name: get-users
-SELECT * FROM users;
-"""
-
-    content2 = """
-SELECT * FROM users;
-"""
-
-    checksum1 = runner.calculate_checksum(content1)
-    checksum2 = runner.calculate_checksum(content2)
-
-    assert checksum1 != checksum2
-
-
-def test_checksum_handles_whitespace_variations(temp_migrations_dir: Path) -> None:
-    """Test checksum handles variations in whitespace around name header."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    content1 = """-- name: migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    content2 = """--    name:    migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    content3 = """--name:migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    checksum1 = runner.calculate_checksum(content1)
-    checksum2 = runner.calculate_checksum(content2)
-    checksum3 = runner.calculate_checksum(content3)
-
-    assert checksum1 == checksum2 == checksum3
-
-
-def test_checksum_handles_extension_versions(temp_migrations_dir: Path) -> None:
-    """Test checksum excludes extension version headers."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    timestamp_content = """-- name: migrate-ext_litestar_20251011120000-up
-CREATE TABLE sessions (id INTEGER);
-"""
-
-    sequential_content = """-- name: migrate-ext_litestar_0001-up
-CREATE TABLE sessions (id INTEGER);
-"""
-
-    timestamp_checksum = runner.calculate_checksum(timestamp_content)
-    sequential_checksum = runner.calculate_checksum(sequential_content)
-
-    assert timestamp_checksum == sequential_checksum
+    assert runner.calculate_checksum(first) != runner.calculate_checksum(second)
 
 
 def test_checksum_empty_file(temp_migrations_dir: Path) -> None:
@@ -224,98 +179,6 @@ def test_checksum_empty_file(temp_migrations_dir: Path) -> None:
 
     assert isinstance(checksum, str)
     assert len(checksum) == 64
-
-
-def test_checksum_only_headers(temp_migrations_dir: Path) -> None:
-    """Test a file with only headers digests the same across version numbers."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-20251011120000-up
--- name: migrate-20251011120000-down
-"""
-    second = """-- name: migrate-0001-up
--- name: migrate-0001-down
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_checksum_ignores_plain_sql_comments(temp_migrations_dir: Path) -> None:
-    """Plain SQL comments, extra whitespace, and empty semicolons do not change the digest."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    content1 = """-- name: migrate-20251011120000-up
--- This is a regular comment
-/* block comment */
-CREATE TABLE   users (
-    id INTEGER
-);;
-"""
-
-    content2 = """-- name: migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    assert runner.calculate_checksum(content1) == runner.calculate_checksum(content2)
-
-
-def test_checksum_case_sensitive(temp_migrations_dir: Path) -> None:
-    """Test checksum is case-sensitive for SQL content."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    content1 = """-- name: migrate-20251011120000-up
-CREATE TABLE users (id INTEGER);
-"""
-
-    content2 = """-- name: migrate-20251011120000-up
-create table users (id integer);
-"""
-
-    checksum1 = runner.calculate_checksum(content1)
-    checksum2 = runner.calculate_checksum(content2)
-
-    assert checksum1 != checksum2
-
-
-def test_checksum_detects_content_changes(temp_migrations_dir: Path) -> None:
-    """Test checksum changes when SQL content is modified."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    original = """-- name: migrate-20251011120000-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-"""
-
-    modified = """-- name: migrate-20251011120000-up
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT
-);
-"""
-
-    original_checksum = runner.calculate_checksum(original)
-    modified_checksum = runner.calculate_checksum(modified)
-
-    assert original_checksum != modified_checksum
-
-
-def test_checksum_regex_pattern_matches_correctly(temp_migrations_dir: Path) -> None:
-    """Test only the real header is normalized, not text that mentions one."""
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    first = """-- name: migrate-20251011120000-up
--- mentions migrate-20251011120000-up here
-SELECT 'migrate-20251011120000-up' as text;
-"""
-    second = """-- name: migrate-0003-up
--- mentions migrate-20251011120000-up here
-SELECT 'migrate-20251011120000-up' as text;
-"""
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
 
 
 @pytest.mark.parametrize(
@@ -369,46 +232,13 @@ def test_verify_migration_checksum_supports_sha256_and_legacy_md5(
     assert BaseMigrationRunner.verify_migration_checksum(candidate_content, recorded) is expected
 
 
-def test_canonicalization_keeps_injected_down_block(temp_migrations_dir: Path) -> None:
-    runner = SyncMigrationRunner(temp_migrations_dir)
-    original = "-- name: migrate-0002-up\nCREATE TABLE orders(id int);\n"
-    tampered = (
-        original
-        + "-- name: migrate-0002_down\nDROP TABLE orders;\nDROP TABLE users;\n"
-        + "CREATE TABLE tampered AS SELECT 1 AS up;\nSELECT 1 FROM tampered WHERE 0\n-up\n"
-    )
-
-    assert runner.calculate_checksum(original) != runner.calculate_checksum(tampered)
-
-
-def test_canonicalization_keeps_python_version_assignment(temp_migrations_dir: Path) -> None:
-    runner = SyncMigrationRunner(temp_migrations_dir)
-    original = '"""Users."""\nimport os\n\ndef up(context=None):\n    return ["CREATE TABLE users(id int)"]\n'
-    tampered = original.replace("\n\ndef", '\nversion: __import__("os").getcwd()\ndef', 1)
-
-    assert runner.calculate_checksum(original) != runner.calculate_checksum(tampered)
-
-
 def test_canonicalization_header_never_crosses_lines(temp_migrations_dir: Path) -> None:
+    """Verify Version header matching does not consume SQL on the next line."""
     runner = SyncMigrationRunner(temp_migrations_dir)
 
     canonical = runner._canonicalize_migration_content("-- Version:\nDROP TABLE x;\n")  # pyright: ignore[reportPrivateUsage]
 
     assert "DROP TABLE x;" in canonical
-
-
-def test_moving_down_header_changes_digest(temp_migrations_dir: Path) -> None:
-    runner = SyncMigrationRunner(temp_migrations_dir)
-    original = (
-        "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\nCREATE TABLE b (id INT);\n"
-        "-- name: migrate-0001-down\nDROP TABLE a;\n"
-    )
-    moved = (
-        "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n"
-        "-- name: migrate-0001-down\nCREATE TABLE b (id INT);\nDROP TABLE a;\n"
-    )
-
-    assert runner.calculate_checksum(original) != runner.calculate_checksum(moved)
 
 
 @pytest.mark.parametrize(
@@ -417,6 +247,7 @@ def test_moving_down_header_changes_digest(temp_migrations_dir: Path) -> None:
     ids=["space", "other-version", "extra-dash"],
 )
 def test_editing_down_header_changes_digest(temp_migrations_dir: Path, edited_header: str) -> None:
+    """Verify altering a downgrade header changes the computed checksum."""
     runner = SyncMigrationRunner(temp_migrations_dir)
     original = "-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nDROP TABLE a;\n"
     edited = original.replace("-- name: migrate-0001-down", edited_header)
@@ -424,34 +255,13 @@ def test_editing_down_header_changes_digest(temp_migrations_dir: Path, edited_he
     assert runner.calculate_checksum(original) != runner.calculate_checksum(edited)
 
 
-def test_header_with_files_own_version_still_canonicalized(temp_migrations_dir: Path) -> None:
-    runner = SyncMigrationRunner(temp_migrations_dir)
-    first = "-- name: migrate-20251011120000-up\nSELECT 1;\n-- name: migrate-20251011120000-down\nSELECT 2;\n"
-    second = "-- name: migrate-0001-up\nSELECT 1;\n-- name: migrate-0001-down\nSELECT 2;\n"
-
-    assert runner.calculate_checksum(first) == runner.calculate_checksum(second)
-
-
-def test_marker_digest_ignores_version_numbers(temp_migrations_dir: Path) -> None:
-    runner = SyncMigrationRunner(temp_migrations_dir)
-
-    assert runner.calculate_checksum("-- name: migrate-20251011120000-up\nSELECT 1;\n") == runner.calculate_checksum(
-        "-- name: migrate-0001-up\nSELECT 1;\n"
-    )
-    assert runner.calculate_checksum("-- Version: 20251011120000\nSELECT 1;\n") == runner.calculate_checksum(
-        "-- Version: 0001\nSELECT 1;\n"
-    )
-
-
-LEGACY_SQL = "-- Version: 0001\n-- name: migrate-0001-up\n\nCREATE TABLE a (id INT);\n-- name: migrate-0001-down\nDROP TABLE a;\n"
-LEGACY_PY = '"""Migration.\n\nVersion: 0001\n"""\n\n\ndef up(context=None):\n    return ["CREATE TABLE a (id INT)"]\n'
-
-
 @pytest.mark.parametrize(("content", "form"), [(LEGACY_SQL, "legacy"), (LEGACY_PY, "marker")], ids=["sql", "py"])
 @pytest.mark.parametrize("digest", ["sha256", "md5"])
 def test_legacy_sha256_and_md5_rows_still_verify(
     temp_migrations_dir: Path, content: str, form: str, digest: str
 ) -> None:
+    """Verify legacy SHA-256 and MD5 checksums remain accepted with expected match kind."""
+    _ = temp_migrations_dir
     old_pattern = r"^(?:--\s*name:\s*migrate-[^-]+-(?:up|down)|--\s*Version:\s*.*|Version:\s*.*)\s*$"
     legacy_text = re.sub(old_pattern, "", content, flags=re.MULTILINE | re.IGNORECASE)
     if digest == "sha256":

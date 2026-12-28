@@ -79,7 +79,7 @@ __all__ = (
     "default_statement_config",
 )
 
-logger = get_logger("sqlspec.adapters.pg8000")
+logger: Final = get_logger("sqlspec.adapters.pg8000")
 
 _CLOUD_SQL_DIRECT_CONNECTION_KEYS: Final[frozenset[str]] = frozenset({
     "host",

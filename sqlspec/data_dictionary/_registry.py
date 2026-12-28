@@ -46,7 +46,7 @@ _BUILTIN_DIALECT_MODULES: Final[dict[str, str]] = {
     "teradata": "sqlspec.data_dictionary.dialects.teradata.config",
 }
 
-DIALECT_ALIASES: dict[str, str] = {
+DIALECT_ALIASES: Final[dict[str, str]] = {
     "postgresql": "postgres",
     "pg": "postgres",
     "cockroach": "cockroachdb",
@@ -60,7 +60,7 @@ DIALECT_ALIASES: dict[str, str] = {
     "databricks_sql": "databricks",
 }
 
-ADAPTER_DIALECT_ALIASES: dict[str, str] = {
+ADAPTER_DIALECT_ALIASES: Final[dict[str, str]] = {
     "aiomysql": "mysql",
     "aiosqlite": "sqlite",
     "asyncmy": "mysql",
@@ -75,7 +75,7 @@ ADAPTER_DIALECT_ALIASES: dict[str, str] = {
     "pymysql": "mysql",
 }
 
-DIALECT_MODE_ALIASES: dict[tuple[str, str], str] = {
+DIALECT_MODE_ALIASES: Final[dict[tuple[str, str], str]] = {
     ("spanner", "google_sql"): "googlesql",
     ("spanner", "google-sql"): "googlesql",
     ("spanner", "google"): "googlesql",

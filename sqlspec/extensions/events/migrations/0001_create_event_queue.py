@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 __all__ = ("down", "up")
 
-logger = get_logger("sqlspec.events.migrations.queue")
+logger: Final = get_logger("sqlspec.events.migrations.queue")
 
 _STATEMENTS_WITH_INDEX: Final = 2
 

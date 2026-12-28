@@ -52,7 +52,7 @@ _STALE_SESSION_MESSAGE = (
 class SQLSpecSessionService(BaseSessionService):
     """SQLSpec-backed implementation of BaseSessionService.
 
-    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
     ``google.adk.sessions.DatabaseSessionService`` or
     ``google.adk.sessions.SqliteSessionService`` instead.
 

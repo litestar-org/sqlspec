@@ -195,7 +195,7 @@ __all__ = (
 )
 
 
-logger = get_logger("sqlspec.driver")
+logger: Final = get_logger("sqlspec.driver")
 
 _DEFAULT_METADATA_DOMAINS: Final[tuple[str, ...]] = (
     "schemas",
@@ -212,8 +212,8 @@ _DEFAULT_METADATA_DOMAINS: Final[tuple[str, ...]] = (
 )
 _SAVEPOINT_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-VERSION_GROUPS_MIN_FOR_MINOR = 1
-VERSION_GROUPS_MIN_FOR_PATCH = 2
+VERSION_GROUPS_MIN_FOR_MINOR: Final = 1
+VERSION_GROUPS_MIN_FOR_PATCH: Final = 2
 _MIN_QUOTED_IDENTIFIER_LEN: Final[int] = 2
 _INT64_MIN: Final[int] = -9223372036854775808
 _INT64_MAX: Final[int] = 9223372036854775807
@@ -4096,9 +4096,9 @@ class CommonDriverAttributesMixin:
 
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256
-_PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int, set[type]]]" = {}
+_PASSTHROUGH_TYPES_CACHE: Final["dict[int, tuple[dict[type, Any], int, set[type]]]"] = {}
 _DRIVER_CLASS_FLAGS_MAX_SIZE: Final[int] = 256
-_DRIVER_CLASS_FLAGS_CACHE: "dict[type, tuple[bool, bool, bool]]" = {}
+_DRIVER_CLASS_FLAGS_CACHE: Final["dict[type, tuple[bool, bool, bool]]"] = {}
 
 _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
     "_execute_cache_hit",

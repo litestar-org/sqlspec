@@ -23,56 +23,8 @@ if TYPE_CHECKING:
 
 __all__ = ("Db2AsyncConnectionPool", "Db2AsyncPoolConnectionContext", "Db2SyncConnectionPool")
 
-logger = get_logger(POOL_LOGGER_NAME)
+logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "db2"
-
-
-def _build_connection_options(base: dict[int, Any], autocommit_mode: int, read_only: bool) -> dict[int, Any]:
-    """Prepare fresh native CLI attributes for one physical connection."""
-    options = dict(base)
-    options[typing_module.ibm_db_dbi.SQL_ATTR_AUTOCOMMIT] = autocommit_mode
-    if read_only:
-        options.setdefault(
-            getattr(typing_module.ibm_db, "SQL_ATTR_ACCESS_MODE", 101),
-            getattr(typing_module.ibm_db, "SQL_MODE_READ_ONLY", 1),
-        )
-    return options
-
-
-def _set_current_schema(connection: Any, schema: str) -> None:
-    """Set the SQL register and SDK catalog schema without CLI keyword quoting."""
-    cursor = connection.cursor()
-    pending_exception: BaseException | None = None
-    try:
-        cursor.execute("SET CURRENT SCHEMA = ?", (schema,))
-    except BaseException as exc:
-        pending_exception = exc
-    try:
-        cursor.close()
-    except BaseException as exc:
-        if pending_exception is None:
-            pending_exception = exc
-    if pending_exception is not None:
-        raise pending_exception
-    connection.set_current_schema(schema)
-
-
-async def _set_current_schema_async(connection: Any, schema: str) -> None:
-    """Set both schema states, closing the cursor outside the query's exception handler."""
-    cursor = await connection.cursor()
-    pending_exception: BaseException | None = None
-    try:
-        await cursor.execute("SET CURRENT SCHEMA = ?", (schema,))
-    except BaseException as exc:
-        pending_exception = exc
-    try:
-        await cursor.close()
-    except BaseException as exc:
-        if pending_exception is None:
-            pending_exception = exc
-    if pending_exception is not None:
-        raise pending_exception
-    await connection.set_current_schema(schema)
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -274,3 +226,51 @@ class Db2AsyncConnectionPool(AsyncBoundedConnectionPool):
         if pending_error is not None and not isinstance(pending_error, Exception):
             raise pending_error
         return pending_error is None
+
+
+def _build_connection_options(base: dict[int, Any], autocommit_mode: int, read_only: bool) -> dict[int, Any]:
+    """Prepare fresh native CLI attributes for one physical connection."""
+    options = dict(base)
+    options[typing_module.ibm_db_dbi.SQL_ATTR_AUTOCOMMIT] = autocommit_mode
+    if read_only:
+        options.setdefault(
+            getattr(typing_module.ibm_db, "SQL_ATTR_ACCESS_MODE", 101),
+            getattr(typing_module.ibm_db, "SQL_MODE_READ_ONLY", 1),
+        )
+    return options
+
+
+def _set_current_schema(connection: Any, schema: str) -> None:
+    """Set the SQL register and SDK catalog schema without CLI keyword quoting."""
+    cursor = connection.cursor()
+    pending_exception: BaseException | None = None
+    try:
+        cursor.execute("SET CURRENT SCHEMA = ?", (schema,))
+    except BaseException as exc:
+        pending_exception = exc
+    try:
+        cursor.close()
+    except BaseException as exc:
+        if pending_exception is None:
+            pending_exception = exc
+    if pending_exception is not None:
+        raise pending_exception
+    connection.set_current_schema(schema)
+
+
+async def _set_current_schema_async(connection: Any, schema: str) -> None:
+    """Set both schema states, closing the cursor outside the query's exception handler."""
+    cursor = await connection.cursor()
+    pending_exception: BaseException | None = None
+    try:
+        await cursor.execute("SET CURRENT SCHEMA = ?", (schema,))
+    except BaseException as exc:
+        pending_exception = exc
+    try:
+        await cursor.close()
+    except BaseException as exc:
+        if pending_exception is None:
+            pending_exception = exc
+    if pending_exception is not None:
+        raise pending_exception
+    await connection.set_current_schema(schema)

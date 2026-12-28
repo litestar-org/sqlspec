@@ -706,9 +706,9 @@ def _register_exception_mappings() -> None:
     })
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 register_param_wrapper(("json", "jsonb"), CockroachPsycopgJson, unwrap=_unwrap_psycopg_json)
 register_param_wrapper(("json", "jsonb"), CockroachPsycopgJsonb, unwrap=_unwrap_psycopg_json)

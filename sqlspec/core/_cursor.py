@@ -58,19 +58,19 @@ __all__ = (
     "resolve_plugin_cursor_settings",
 )
 
-CURSOR_TOKEN_MAX_LENGTH = 4096
-_DECIMAL_MAX_EXPONENT = 6144
-_TIMEDELTA_MAX_DAYS = 999_999_999
-_ENTRY_LENGTH = 2
-_NONCE_LENGTH = 16
-_HASH_BLOCK_SIZE = 32
-_SIGNED_PART_COUNT = 2
-_ENCRYPTED_PART_COUNT = 3
-_ENCRYPTED_PREFIX = "e1"
-_ENCRYPTION_KEY_INFO = b"sqlspec-cursor-enc-v1"
-_MAC_KEY_INFO = b"sqlspec-cursor-mac-v1"
-_B64_PART_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
-_CURSOR_TAG_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,15}")
+CURSOR_TOKEN_MAX_LENGTH: Final = 4096
+_DECIMAL_MAX_EXPONENT: Final = 6144
+_TIMEDELTA_MAX_DAYS: Final = 999_999_999
+_ENTRY_LENGTH: Final = 2
+_NONCE_LENGTH: Final = 16
+_HASH_BLOCK_SIZE: Final = 32
+_SIGNED_PART_COUNT: Final = 2
+_ENCRYPTED_PART_COUNT: Final = 3
+_ENCRYPTED_PREFIX: Final = "e1"
+_ENCRYPTION_KEY_INFO: Final = b"sqlspec-cursor-enc-v1"
+_MAC_KEY_INFO: Final = b"sqlspec-cursor-mac-v1"
+_B64_PART_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]+")
+_CURSOR_TAG_PATTERN: Final = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
 @final
@@ -88,7 +88,7 @@ class DecodedCursor:
         return (DecodedCursor, (self.values, self.backward))
 
 
-_ENCODERS: dict[type, tuple[str, Callable[[Any], str]]] = {
+_ENCODERS: Final[dict[type, tuple[str, Callable[[Any], str]]]] = {
     float: ("f", repr),
     str: ("s", str),
     bytes: ("y", lambda value: _b64encode(value).decode("ascii")),
@@ -457,7 +457,7 @@ def _timedelta(value: str) -> dt.timedelta:
     return dt.timedelta(days=days, seconds=seconds, microseconds=microseconds)
 
 
-_DECODERS: dict[str, Callable[[str], Any]] = {
+_DECODERS: Final[dict[str, Callable[[str], Any]]] = {
     "f": _float,
     "s": str,
     "y": lambda value: base64.b64decode(value, validate=True),

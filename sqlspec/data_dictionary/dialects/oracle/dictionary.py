@@ -3,7 +3,7 @@
 from collections import defaultdict
 from enum import StrEnum
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -58,7 +58,7 @@ __all__ = (
     "storage_type_from_version",
 )
 
-ORACLE_DEFAULT_CAPABILITY_DOMAINS = (
+ORACLE_DEFAULT_CAPABILITY_DOMAINS: Final = (
     "schemas",
     "objects",
     "tables",
@@ -84,19 +84,19 @@ ORACLE_DEFAULT_CAPABILITY_DOMAINS = (
     "scope:dba",
     "scope:cdb",
 )
-ORACLE_PARTIAL_VISIBILITY_WARNING = "ALL_* views can omit inaccessible objects."
-ORACLE_PRIVILEGED_SCOPE_WARNING = "DBA_* and CDB_* views require explicit privileged opt-in."
-ORACLE_DIAGNOSTICS_WARNING = (
+ORACLE_PARTIAL_VISIBILITY_WARNING: Final = "ALL_* views can omit inaccessible objects."
+ORACLE_PRIVILEGED_SCOPE_WARNING: Final = "DBA_* and CDB_* views require explicit privileged opt-in."
+ORACLE_DIAGNOSTICS_WARNING: Final = (
     "Oracle diagnostics, AWR/ASH/ADDM, Statspack, and DBA_HIST views require explicit opt-in, "
     "privileges, and license acknowledgement."
 )
-ORACLE_DDL_WARNINGS = (
+ORACLE_DDL_WARNINGS: Final = (
     "DBMS_METADATA output depends on caller privileges and session transform settings.",
     "Native DDL can expose source text, comments, grants, storage details, and security-sensitive metadata.",
 )
-ORACLE_SYSTEM_METADATA_DOMAINS = ("system", "diagnostics", "awr", "ash", "addm", "statspack")
-ORACLE_DISABLED_SYSTEM_METADATA_DOMAINS = ("no_diagnostics", "disabled")
-ORACLE_SYSTEM_REDACTION_FIELDS = ("query_text", "sql_text", "username", "user_name", "session_user")
+ORACLE_SYSTEM_METADATA_DOMAINS: Final = ("system", "diagnostics", "awr", "ash", "addm", "statspack")
+ORACLE_DISABLED_SYSTEM_METADATA_DOMAINS: Final = ("no_diagnostics", "disabled")
+ORACLE_SYSTEM_REDACTION_FIELDS: Final = ("query_text", "sql_text", "username", "user_name", "session_user")
 
 
 class OracleVersionInfo(VersionInfo):

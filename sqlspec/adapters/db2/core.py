@@ -66,7 +66,7 @@ __all__ = (
     "utc_now",
 )
 
-logger = get_logger("sqlspec.adapters.db2")
+logger: Final = get_logger("sqlspec.adapters.db2")
 
 TABLE_EXISTS_SQL: Final[str] = (
     "SELECT 1 FROM SYSCAT.TABLES WHERE TABSCHEMA = COALESCE(CAST(? AS VARCHAR(128)), CURRENT SCHEMA) AND TABNAME = ?"
@@ -1000,5 +1000,5 @@ def _split_db2_raw_parts(name: str) -> list[str]:
     return parts
 
 
-driver_profile = build_profile()
-default_statement_config = build_statement_config()
+driver_profile: Final = build_profile()
+default_statement_config: Final = build_statement_config()

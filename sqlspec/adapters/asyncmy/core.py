@@ -74,7 +74,7 @@ __all__ = (
     "resolve_rowcount",
 )
 
-logger = get_logger("sqlspec.adapters.asyncmy")
+logger: Final = get_logger("sqlspec.adapters.asyncmy")
 
 MYSQL_ER_OPTION_PREVENTS_STATEMENT: Final[int] = 1290
 MYSQL_ER_DUP_ENTRY: Final[int] = 1062
@@ -95,7 +95,7 @@ MYSQL_CR_SSL_CONNECTION_ERROR: Final[int] = 2026
 MYSQL_SYNTAX_ERROR_MIN: Final[int] = 1064
 MYSQL_SYNTAX_ERROR_MAX_EXCLUSIVE: Final[int] = 1100
 
-_MYSQL_DDL_ERROR_DISPATCH: dict[int, tuple[type[SQLSpecError], str]] = {
+_MYSQL_DDL_ERROR_DISPATCH: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     1061: (OperationalError, "duplicate key name"),
     1091: (OperationalError, "cannot drop column or key"),
 }
@@ -999,7 +999,7 @@ def _create_mysql_error(
     return exc
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
 _MYSQL_NEWDECIMAL_CODE: Final[int] = 246
 _MYSQL_DECIMAL_MIN_LEN: Final[int] = 6
@@ -1060,4 +1060,4 @@ def _resolve_column_types(description: Any) -> "dict[str, str] | None":
     return column_types or None
 
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()

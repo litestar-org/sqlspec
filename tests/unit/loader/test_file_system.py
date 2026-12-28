@@ -302,7 +302,7 @@ Just random text that should be gracefully skipped.
     loader.load_sql(corrupted_file)
 
     assert len(loader.list_queries()) == 0
-    assert str(corrupted_file) not in loader._files  # pyright: ignore
+    assert str(corrupted_file) not in loader._files  # pyright: ignore[reportPrivateUsage]
 
 
 def test_empty_file_handling(tmp_path: Path) -> None:
@@ -319,7 +319,7 @@ def test_empty_file_handling(tmp_path: Path) -> None:
     loader.load_sql(empty_file)
 
     assert len(loader.list_queries()) == 0
-    assert str(empty_file) not in loader._files  # pyright: ignore
+    assert str(empty_file) not in loader._files  # pyright: ignore[reportPrivateUsage]
 
 
 def test_binary_file_handling(tmp_path: Path) -> None:

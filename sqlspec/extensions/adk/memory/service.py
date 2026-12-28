@@ -34,7 +34,7 @@ logger = get_logger("sqlspec.extensions.adk.memory.service")
 class SQLSpecMemoryService(BaseMemoryService):
     """SQLSpec-backed implementation of BaseMemoryService.
 
-    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
     ``google.adk.memory.SqliteMemoryService`` or a custom ``BaseMemoryService``
     implementation instead.
 
@@ -277,7 +277,7 @@ class SQLSpecMemoryService(BaseMemoryService):
 class SQLSpecSyncMemoryService:
     """Synchronous SQLSpec-backed memory service.
 
-    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.78.0. Use
+    Deprecated in SQLSpec 0.77.0 and scheduled for removal in 0.80.0. Use
     ``google.adk.memory.SqliteMemoryService`` or a custom ``BaseMemoryService``
     implementation instead.
 

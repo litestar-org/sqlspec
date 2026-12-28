@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
-from sqlspec.extensions._web_common import LAZY_BEGIN_ADAPTERS, merge_tenant_payload, tenant_receipt_key
+from sqlspec.extensions._web_common import merge_tenant_payload, tenant_receipt_key
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
@@ -25,8 +25,7 @@ __all__ = (
     "set_request_tenant",
 )
 
-_MISSING = object()
-_LAZY_BEGIN_ADAPTERS: Final[frozenset[str]] = LAZY_BEGIN_ADAPTERS
+_MISSING: Final = object()
 
 
 def get_context_value(target: Any, key: str, default: Any = _MISSING) -> Any:

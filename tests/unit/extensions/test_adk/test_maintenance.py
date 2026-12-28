@@ -298,11 +298,11 @@ def test_invalid_target_resolution() -> None:
 async def test_adk_maintenance_helpers_emit_deprecation_warning(
     helper: Any, target_factory: Any, expected_name: str
 ) -> None:
-    """Calling ADK maintenance pruning helpers emits a DeprecationWarning for 0.78.0 removal."""
+    """Calling ADK maintenance pruning helpers emits a DeprecationWarning for 0.80.0 removal."""
     with pytest.warns(DeprecationWarning, match=expected_name) as record:
         await helper(target_factory())
 
     assert any(
-        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.78.0" in str(item.message)
+        "Deprecated in SQLSpec 0.77.0" in str(item.message) and "removed in 0.80.0" in str(item.message)
         for item in record
     )

@@ -91,17 +91,17 @@ __all__ = (
     "uses_local_bigquery_endpoint",
 )
 
-HTTP_CONFLICT = 409
-HTTP_NOT_FOUND = 404
-HTTP_BAD_REQUEST = 400
-HTTP_FORBIDDEN = 403
-HTTP_SERVER_ERROR = 500
-COLUMN_CACHE_MAX_SIZE = 256
-_CONNECTION_NAME_PARTS = 3
+HTTP_CONFLICT: Final = 409
+HTTP_NOT_FOUND: Final = 404
+HTTP_BAD_REQUEST: Final = 400
+HTTP_FORBIDDEN: Final = 403
+HTTP_SERVER_ERROR: Final = 500
+COLUMN_CACHE_MAX_SIZE: Final = 256
+_CONNECTION_NAME_PARTS: Final = 3
 none_type: Final = type(None)
 
 
-DEFAULT_REQUEST_TIMEOUT = 120.0
+DEFAULT_REQUEST_TIMEOUT: Final = 120.0
 """Fallback per-request HTTP timeout (seconds) for job API calls.
 
 ``google-cloud-bigquery`` defaults the transport timeout to ``None``, which
@@ -110,8 +110,8 @@ responds. Real BigQuery answers ``jobs.insert`` immediately, so a finite bound
 only converts hung servers (notably emulators that execute jobs synchronously
 inside the HTTP handler) into fast, retryable errors.
 """
-LOCAL_BIGQUERY_ENDPOINT_HOSTS = frozenset({"localhost", "127.0.0.1", ipaddress.IPv4Address(0).compressed, "::1"})
-BQ_STORAGE_WRITE_MAX_APPEND_REQUEST_BYTES = 20_000_000
+LOCAL_BIGQUERY_ENDPOINT_HOSTS: Final = frozenset({"localhost", "127.0.0.1", ipaddress.IPv4Address(0).compressed, "::1"})
+BQ_STORAGE_WRITE_MAX_APPEND_REQUEST_BYTES: Final = 20_000_000
 
 
 def storage_api_available() -> bool:
@@ -123,8 +123,8 @@ def storage_api_available() -> bool:
     return True
 
 
-_UUID_TYPES: tuple[type[Any], ...] = tuple(build_uuid_coercions().keys())
-_BQ_TYPE_MAP: "dict[type[Any], tuple[str, str | None]]" = {
+_UUID_TYPES: Final[tuple[type[Any], ...]] = tuple(build_uuid_coercions().keys())
+_BQ_TYPE_MAP: Final["dict[type[Any], tuple[str, str | None]]"] = {
     bool: ("BOOL", None),
     int: ("INT64", None),
     float: ("FLOAT64", None),
@@ -200,7 +200,7 @@ def try_bulk_insert(
         return None
 
 
-_MAX_INLINED_INSERT_ROWS = 500
+_MAX_INLINED_INSERT_ROWS: Final = 500
 
 
 def build_inlined_script(
@@ -247,7 +247,7 @@ def build_inlined_script(
     return ";\n".join(script_statements)
 
 
-logger = get_logger("sqlspec.adapters.bigquery.core")
+logger: Final = get_logger("sqlspec.adapters.bigquery.core")
 
 
 def create_parameters(parameters: Any, json_serializer: "Callable[[Any], str] | None" = None) -> "list[BigQueryParam]":
@@ -322,7 +322,7 @@ def build_retry(deadline: float) -> "Retry":
     return Retry(predicate=_should_retry_bigquery_job, deadline=deadline)
 
 
-_COPY_JOB_FIELDS: tuple[str, ...] = (
+_COPY_JOB_FIELDS: Final[tuple[str, ...]] = (
     "allow_large_results",
     "clustering_fields",
     "connection_properties",
@@ -1377,9 +1377,9 @@ def _coerce_declared_json(value: Any, declared_type: str) -> Any:
     return TypedParameter(value, type(value), "JSON")
 
 
-driver_profile = build_profile()
+driver_profile: Final = build_profile()
 
-default_statement_config = build_statement_config()
+default_statement_config: Final = build_statement_config()
 
 
 def _positive_int_or_none(value: object, key: str) -> "int | None":

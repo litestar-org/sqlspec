@@ -3,13 +3,13 @@
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 __all__ = ("coerce_teradata_row", "coerce_teradata_value", "extract_arrow_column_types", "prepare_teradata_parameters")
 
 
-_MAX_DECIMAL_PRECISION = 76
+_MAX_DECIMAL_PRECISION: Final = 76
 
 
 def coerce_teradata_value(value: Any, *, type_code: Any = None) -> Any:
@@ -37,16 +37,6 @@ def coerce_teradata_row(row: Sequence[Any], *, description: Sequence[Any] | None
         coerce_teradata_value(v, type_code=description[i][1] if description else None) for i, v in enumerate(row)
     )
     return row if isinstance(row, tuple) and all(a is b for a, b in zip(row, values, strict=False)) else values
-
-
-def _prepare(value: Any) -> Any:
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, UUID):
-        return str(value)
-    if isinstance(value, (memoryview, bytearray)):
-        return bytes(value)
-    return value
 
 
 def prepare_teradata_parameters(parameters: Any, *, is_many: bool = False) -> Any:
@@ -93,3 +83,13 @@ def extract_arrow_column_types(
             kind = "string"
         result[column_names[i] if column_names else col[0]] = kind
     return result
+
+
+def _prepare(value: Any) -> Any:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, (memoryview, bytearray)):
+        return bytes(value)
+    return value

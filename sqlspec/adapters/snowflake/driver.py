@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from mypy_extensions import mypyc_attr
 
@@ -67,76 +67,13 @@ if TYPE_CHECKING:
 
 __all__ = ("SnowflakeDriver", "SnowflakeExceptionHandler")
 
-_RESULT_SCAN_SQL = "SELECT * FROM TABLE(RESULT_SCAN(?))"
+_RESULT_SCAN_SQL: Final = "SELECT * FROM TABLE(RESULT_SCAN(?))"
 
 
-_SCALAR_MANY_TOKENS = re.compile(
+_SCALAR_MANY_TOKENS: Final = re.compile(
     r"'(?:''|\\.|[^'])*'|\"(?:\"\"|[^\"])*\"|\$\$.*?\$\$|--[^\r\n]*|//[^\r\n]*|/\*.*?\*/|(?P<paren>[()])|(?P<source>\b(?:INSERT|MERGE|SELECT|VALUES)\b)",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def _uses_scalar_execute_many(sql: str) -> bool:
-    """Return whether Snowflake must run ``execute_many`` per row instead of array-binding."""
-    depth = 0
-    insert_seen = False
-    for token in _SCALAR_MANY_TOKENS.finditer(sql):
-        if token.lastgroup == "paren":
-            depth += 1 if token.group() == "(" else -1
-        elif token.lastgroup == "source" and depth == 0:
-            keyword = token.group().upper()
-            if not insert_seen and keyword == "MERGE":
-                return True
-            if keyword == "INSERT":
-                insert_seen = True
-            elif insert_seen:
-                return keyword == "SELECT"
-    return False
-
-
-def _session_query_tag(connection: Any) -> str | None:
-    """Return the ``QUERY_TAG`` session parameter a connector session was opened with."""
-    session_parameters = getattr(getattr(connection, "config", None), "session_parameters", None)
-    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
-        session_parameters = getattr(connection, "_session_parameters", None)
-    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
-        return None
-    tag = session_parameters.get("QUERY_TAG")
-    return tag if isinstance(tag, str) and tag else None
-
-
-def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any]:
-    from snowflake.connector.errors import NotSupportedError
-
-    row_fallback = False
-    try:
-        for table in cursor.fetch_arrow_batches():
-            names = normalize_column_names(
-                table.column_names,
-                enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True)),
-            )
-            yield table.rename_columns(names) if names != table.column_names else table
-    except NotSupportedError:
-        row_fallback = True
-    if row_fallback:
-        raw_names = [descriptor_column_name(column) for column in cursor.description or ()]
-        names = normalize_column_names(
-            raw_names, enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True))
-        )
-        rows = cursor.fetchall()
-        if not rows:
-            yield build_empty_arrow_table_from_description(cursor.description, features)
-        else:
-            dictionaries = [
-                {
-                    name: (row[raw_name] if raw_name in row else row.get(name))
-                    for raw_name, name in zip(raw_names, names, strict=True)
-                }
-                if (type(row) is dict or isinstance(row, Mapping))
-                else dict(zip(names, row, strict=False))
-                for row in rows
-            ]
-            yield arrow_table_from_pylist(dictionaries)
 
 
 def build_arrow_reader_from_cursor(
@@ -222,13 +159,6 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             _session_query_tag(connection) if self.driver_features.get("enable_query_tag_correlation") else None
         )
 
-    def close(self) -> None:
-        """Close outstanding native Arrow cursors before returning the connection."""
-        cursors, self._active_stream_cursors = self._active_stream_cursors, {}
-        for cursor in cursors.values():
-            with contextlib.suppress(Exception):
-                cursor.close()
-
     @property
     def data_dictionary(self) -> "SnowflakeSyncDataDictionary":
         """Return the Snowflake catalog dictionary."""
@@ -238,6 +168,13 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             self._data_dictionary = SnowflakeSyncDataDictionary()
         return self._data_dictionary
 
+    def close(self) -> None:
+        """Close outstanding native Arrow cursors before returning the connection."""
+        cursors, self._active_stream_cursors = self._active_stream_cursors, {}
+        for cursor in cursors.values():
+            with contextlib.suppress(Exception):
+                cursor.close()
+
     def with_cursor(self, connection: Any) -> SnowflakeCursor:
         """Acquire a deterministically closed connector cursor."""
         return SnowflakeCursor(connection)
@@ -245,30 +182,6 @@ class SnowflakeDriver(SyncDriverAdapterBase):
     def handle_database_exceptions(self) -> SnowflakeExceptionHandler:
         """Create a deferred connector exception handler."""
         return SnowflakeExceptionHandler()
-
-    def _track_stream_cursor(self, cursor: Any) -> Callable[[], None]:
-        self._active_stream_cursors[id(cursor)] = cursor
-
-        def close_cursor() -> None:
-            owned = self._active_stream_cursors.pop(id(cursor), None)
-            if owned is not None:
-                owned.close()
-
-        return close_cursor
-
-    def _statement_execute_options(self) -> dict[str, Any]:
-        options: dict[str, Any] = {}
-        if self.driver_features.get("enable_query_tag_correlation") and (correlation := CorrelationContext.get()):
-            tag = self._session_query_tag
-            options["_statement_params"] = {"QUERY_TAG": f"{tag}:{correlation}" if tag else correlation}
-        return options
-
-    def _execute_cursor(self, cursor: Any, sql: str, params: Any) -> None:
-        normalized = normalize_execute_parameters(params, paramstyle=self._paramstyle)
-        exec_sql = escape_literal_percent(
-            sql, normalized, self.statement_config.parameter_validator, paramstyle=self._paramstyle
-        )
-        cursor.execute(exec_sql, normalized, **self._statement_execute_options())
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Materialize rows with consistent identifier casing."""
@@ -287,19 +200,6 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             enable_lowercase_column_names=bool(self.driver_features.get("enable_lowercase_column_names", True)),
         )
         return data, names, len(data)
-
-    def _execute_cache_hit_with_cursor(
-        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any], cached: "CachedQuery"
-    ) -> "SQLResult":
-        """Apply statement correlation and Snowflake row semantics on cache hits."""
-        statement = self._build_cached_statement(
-            sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
-        )
-        try:
-            with self.with_cursor(self.connection) as cursor:
-                return self.build_statement_result(statement, self.dispatch_execute(cursor, statement))
-        finally:
-            self._release_pooled_statement(statement)
 
     def resolve_rowcount(self, cursor: Any) -> int:
         """Return connector DML affected rows."""
@@ -403,19 +303,6 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         handler = self.handle_database_exceptions()
         self._run_with_exception_handler(handler, self.connection.rollback)
         self._check_pending_exception(handler)
-
-    def _connection_in_transaction(self) -> bool:
-        handler = self.handle_database_exceptions()
-        active = False
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT CURRENT_TRANSACTION()")
-            rows = cursor.fetchall()
-            if rows:
-                row = rows[0]
-                transaction_id = next(iter(row.values()), None) if isinstance(row, Mapping) else row[0]
-                active = transaction_id is not None
-        self._check_pending_exception(handler)
-        return active
 
     def create_savepoint(self, name: str) -> None:
         """Reject unsupported Snowflake savepoints."""
@@ -700,6 +587,56 @@ class SnowflakeDriver(SyncDriverAdapterBase):
             telemetry=telemetry,
         )
 
+    def _track_stream_cursor(self, cursor: Any) -> Callable[[], None]:
+        self._active_stream_cursors[id(cursor)] = cursor
+
+        def close_cursor() -> None:
+            owned = self._active_stream_cursors.pop(id(cursor), None)
+            if owned is not None:
+                owned.close()
+
+        return close_cursor
+
+    def _statement_execute_options(self) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        if self.driver_features.get("enable_query_tag_correlation") and (correlation := CorrelationContext.get()):
+            tag = self._session_query_tag
+            options["_statement_params"] = {"QUERY_TAG": f"{tag}:{correlation}" if tag else correlation}
+        return options
+
+    def _execute_cursor(self, cursor: Any, sql: str, params: Any) -> None:
+        normalized = normalize_execute_parameters(params, paramstyle=self._paramstyle)
+        exec_sql = escape_literal_percent(
+            sql, normalized, self.statement_config.parameter_validator, paramstyle=self._paramstyle
+        )
+        cursor.execute(exec_sql, normalized, **self._statement_execute_options())
+
+    def _execute_cache_hit_with_cursor(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any], cached: "CachedQuery"
+    ) -> "SQLResult":
+        """Apply statement correlation and Snowflake row semantics on cache hits."""
+        statement = self._build_cached_statement(
+            sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
+        )
+        try:
+            with self.with_cursor(self.connection) as cursor:
+                return self.build_statement_result(statement, self.dispatch_execute(cursor, statement))
+        finally:
+            self._release_pooled_statement(statement)
+
+    def _connection_in_transaction(self) -> bool:
+        handler = self.handle_database_exceptions()
+        active = False
+        with handler, self.with_cursor(self.connection) as cursor:
+            cursor.execute("SELECT CURRENT_TRANSACTION()")
+            rows = cursor.fetchall()
+            if rows:
+                row = rows[0]
+                transaction_id = next(iter(row.values()), None) if isinstance(row, Mapping) else row[0]
+                active = transaction_id is not None
+        self._check_pending_exception(handler)
+        return active
+
     def _load_from_arrow_physical(
         self,
         table: str,
@@ -799,6 +736,69 @@ class SnowflakeDriver(SyncDriverAdapterBase):
                 with contextlib.suppress(Exception):
                     cursor.execute(f"REMOVE {stage}")
         self._check_pending_exception(handler)
+
+
+def _uses_scalar_execute_many(sql: str) -> bool:
+    """Return whether Snowflake must run ``execute_many`` per row instead of array-binding."""
+    depth = 0
+    insert_seen = False
+    for token in _SCALAR_MANY_TOKENS.finditer(sql):
+        if token.lastgroup == "paren":
+            depth += 1 if token.group() == "(" else -1
+        elif token.lastgroup == "source" and depth == 0:
+            keyword = token.group().upper()
+            if not insert_seen and keyword == "MERGE":
+                return True
+            if keyword == "INSERT":
+                insert_seen = True
+            elif insert_seen:
+                return keyword == "SELECT"
+    return False
+
+
+def _session_query_tag(connection: Any) -> str | None:
+    """Return the ``QUERY_TAG`` session parameter a connector session was opened with."""
+    session_parameters = getattr(getattr(connection, "config", None), "session_parameters", None)
+    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
+        session_parameters = getattr(connection, "_session_parameters", None)
+    if type(session_parameters) is not dict and not isinstance(session_parameters, Mapping):
+        return None
+    tag = session_parameters.get("QUERY_TAG")
+    return tag if isinstance(tag, str) and tag else None
+
+
+def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any]:
+    from snowflake.connector.errors import NotSupportedError
+
+    row_fallback = False
+    try:
+        for table in cursor.fetch_arrow_batches():
+            names = normalize_column_names(
+                table.column_names,
+                enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True)),
+            )
+            yield table.rename_columns(names) if names != table.column_names else table
+    except NotSupportedError:
+        row_fallback = True
+    if row_fallback:
+        raw_names = [descriptor_column_name(column) for column in cursor.description or ()]
+        names = normalize_column_names(
+            raw_names, enable_lowercase_column_names=bool(features.get("enable_lowercase_column_names", True))
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            yield build_empty_arrow_table_from_description(cursor.description, features)
+        else:
+            dictionaries = [
+                {
+                    name: (row[raw_name] if raw_name in row else row.get(name))
+                    for raw_name, name in zip(raw_names, names, strict=True)
+                }
+                if (type(row) is dict or isinstance(row, Mapping))
+                else dict(zip(names, row, strict=False))
+                for row in rows
+            ]
+            yield arrow_table_from_pylist(dictionaries)
 
 
 class _SnowflakeArrowStreamSource:

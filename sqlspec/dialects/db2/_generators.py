@@ -52,7 +52,7 @@ __all__ = (
     "version_sql",
 )
 
-DB2_TYPE_MAPPING: dict[exp.DType, str] = {
+DB2_TYPE_MAPPING: Final[dict[exp.DType, str]] = {
     **generator.Generator.TYPE_MAPPING,
     exp.DType.BOOLEAN: "BOOLEAN",
     exp.DType.BLOB: "BLOB",

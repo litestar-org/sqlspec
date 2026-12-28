@@ -694,8 +694,8 @@ class PartitionMetadata(ObjectMetadata):
     __slots__ = ()
 
 
-_REDACTED_VALUE = "[REDACTED]"
-_SQL_TEXT_FIELDS = {
+_REDACTED_VALUE: Final = "[REDACTED]"
+_SQL_TEXT_FIELDS: Final = {
     "current_query",
     "query",
     "query_text",
@@ -706,7 +706,7 @@ _SQL_TEXT_FIELDS = {
     "statement_text",
     "text",
 }
-_USER_FIELDS = {
+_USER_FIELDS: Final = {
     "current_user",
     "login",
     "login_name",
@@ -719,7 +719,7 @@ _USER_FIELDS = {
     "username",
     "usename",
 }
-_HOST_FIELDS = {
+_HOST_FIELDS: Final = {
     "client_addr",
     "client_host",
     "client_hostname",
@@ -730,11 +730,20 @@ _HOST_FIELDS = {
     "program_host",
     "remote_addr",
 }
-_SETTING_VALUE_FIELDS = {"option_value", "parameter_value", "setting_value", "variable_value"}
-_SETTING_NAME_FIELDS = {"name", "option_name", "parameter_name", "setting_name", "variable_name"}
-_CONNECTION_STRING_FIELDS = {"connection_string", "database_url", "dsn", "jdbc_url", "url", "uri"}
-_GRANT_FIELDS = {"grant", "grant_sql", "grant_statement", "grantee", "grantor", "grants", "permission", "permissions"}
-_SENSITIVE_NAME_FRAGMENTS = {
+_SETTING_VALUE_FIELDS: Final = {"option_value", "parameter_value", "setting_value", "variable_value"}
+_SETTING_NAME_FIELDS: Final = {"name", "option_name", "parameter_name", "setting_name", "variable_name"}
+_CONNECTION_STRING_FIELDS: Final = {"connection_string", "database_url", "dsn", "jdbc_url", "url", "uri"}
+_GRANT_FIELDS: Final = {
+    "grant",
+    "grant_sql",
+    "grant_statement",
+    "grantee",
+    "grantor",
+    "grants",
+    "permission",
+    "permissions",
+}
+_SENSITIVE_NAME_FRAGMENTS: Final = {
     "api_key",
     "auth",
     "credential",

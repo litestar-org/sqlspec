@@ -37,7 +37,7 @@ def add_sysibm_dual(expression: exp.Select, *, copy: bool = True) -> exp.Select:
     return expression
 
 
-_EXPECTED_DATEADD_ARGS_LEN = 3
+_EXPECTED_DATEADD_ARGS_LEN: Final = 3
 _DURATION_LITERAL_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]+)?\s*$")
 _ATOMIC_DURATION_OPERANDS: Final[tuple[type[exp.Expr], ...]] = (
     exp.Column,

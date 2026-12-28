@@ -3,7 +3,7 @@
 import contextlib
 import sys
 from collections.abc import Sized
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -57,8 +57,8 @@ if TYPE_CHECKING:
 
 __all__ = ("MssqlPythonBulkCopyResult", "MssqlPythonDriver", "MssqlPythonExceptionHandler")
 
-logger = get_logger("sqlspec.adapters.mssql_python")
-_BULK_MAPPING_PAIR_LEN = 2
+logger: Final = get_logger("sqlspec.adapters.mssql_python")
+_BULK_MAPPING_PAIR_LEN: Final = 2
 
 
 class MssqlPythonBulkCopyResult(TypedDict):

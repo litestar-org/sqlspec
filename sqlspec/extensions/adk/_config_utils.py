@@ -33,7 +33,7 @@ __all__ = (
 )
 
 ADK_DEPRECATION_VERSION: Final[str] = "0.77.0"
-ADK_REMOVAL_VERSION: Final[str] = "0.78.0"
+ADK_REMOVAL_VERSION: Final[str] = "0.80.0"
 ADK_DEPRECATION_INFO: Final[str] = (
     "Use google-adk's built-in DatabaseSessionService, SqliteSessionService, "
     "SqliteMemoryService, or FsspecArtifactService/GcsArtifactService/FileArtifactService instead"

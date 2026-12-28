@@ -2,7 +2,7 @@
 
 import contextvars
 from collections.abc import AsyncIterator, Iterator
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp as _sqlglot_exp
@@ -86,24 +86,24 @@ _pending_spanner_options: contextvars.ContextVar[SpannerExecuteOptions | None] =
 )
 
 
-_READ_ONLY_SNAPSHOT_ERROR_MESSAGE = (
+_READ_ONLY_SNAPSHOT_ERROR_MESSAGE: Final = (
     "Cannot execute DML in a read-only Snapshot context. "
     "SpannerSyncConfig.provide_session() opens a write-capable Transaction by default; "
     "the current session must have been opened via SpannerSyncConfig.provide_replica_session()."
 )
 
-_READ_ONLY_ASYNC_SNAPSHOT_ERROR_MESSAGE = (
+_READ_ONLY_ASYNC_SNAPSHOT_ERROR_MESSAGE: Final = (
     "Cannot execute DML in a read-only Snapshot context. "
     "SpannerAsyncConfig.provide_session() opens a write-capable Transaction by default; "
     "the current session must have been opened via SpannerAsyncConfig.provide_replica_session()."
 )
 
-_READ_ONLY_SNAPSHOT_DDL_ERROR_MESSAGE = (
+_READ_ONLY_SNAPSHOT_DDL_ERROR_MESSAGE: Final = (
     "Cannot execute DDL in a read-only Snapshot context. "
     "Use SpannerSyncConfig.provide_session() or provide_write_session() for schema changes."
 )
 
-_READ_ONLY_ASYNC_SNAPSHOT_DDL_ERROR_MESSAGE = (
+_READ_ONLY_ASYNC_SNAPSHOT_DDL_ERROR_MESSAGE: Final = (
     "Cannot execute DDL in a read-only Snapshot context. "
     "Use SpannerAsyncConfig.provide_session() or provide_write_session() for schema changes."
 )

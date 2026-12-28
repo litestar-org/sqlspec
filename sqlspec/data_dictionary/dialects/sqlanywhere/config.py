@@ -35,15 +35,15 @@ __all__ = (
     "resolve_sqlanywhere_feature_flag",
 )
 
-SQLANYWHERE_VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+SQLANYWHERE_VERSION_PATTERN: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
-SQLANYWHERE_FEATURE_VERSIONS: FeatureVersions = {
+SQLANYWHERE_FEATURE_VERSIONS: Final[FeatureVersions] = {
     "supports_cte": VersionInfo(10, 0, 0),
     "supports_window_functions": VersionInfo(10, 0, 0),
     "supports_merge": VersionInfo(11, 0, 0),
 }
 
-SQLANYWHERE_FEATURE_FLAGS: FeatureFlags = {
+SQLANYWHERE_FEATURE_FLAGS: Final[FeatureFlags] = {
     "supports_clustering": False,
     "supports_returning": False,
     "supports_upsert": True,
@@ -65,7 +65,7 @@ SQLANYWHERE_FEATURE_FLAGS: FeatureFlags = {
     "supports_sequences": True,
 }
 
-SQLANYWHERE_TYPE_MAPPINGS: dict[str, str] = {
+SQLANYWHERE_TYPE_MAPPINGS: Final[dict[str, str]] = {
     "uuid": "UNIQUEIDENTIFIER",
     "boolean": "BIT",
     "timestamp": "TIMESTAMP",
@@ -86,7 +86,7 @@ SQLANYWHERE_TYPE_MAPPINGS: dict[str, str] = {
     "AutoIncrement": "INTEGER DEFAULT AUTOINCREMENT",
 }
 
-SQLANYWHERE_CONFIG = DialectConfig(
+SQLANYWHERE_CONFIG: Final = DialectConfig(
     name="sqlanywhere",
     feature_versions=SQLANYWHERE_FEATURE_VERSIONS,
     feature_flags=SQLANYWHERE_FEATURE_FLAGS,

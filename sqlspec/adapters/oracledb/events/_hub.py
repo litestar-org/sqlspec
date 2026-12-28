@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import logging
 from math import ceil
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.oracledb._typing import DatabaseError as OracleDatabaseError
 from sqlspec.exceptions import EventChannelError
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = ("OracleAsyncAQHub", "OracleSyncAQHub", "format_aq_correlation")
 
-logger = get_logger("sqlspec.adapters.oracledb.events.hub")
+logger: Final = get_logger("sqlspec.adapters.oracledb.events.hub")
 
 
 class OracleSyncAQHub:

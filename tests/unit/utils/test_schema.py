@@ -1077,3 +1077,128 @@ def test_dataclass_codec_convert_typed_dict_accepts_deque() -> None:
     assert result == [{"id": 1}, {"id": 2}]
     assert type(result[0]) is dict
     assert type(result[1]) is dict
+
+
+@pytest.mark.parametrize("library", ["dataclass", "msgspec", "pydantic", "attrs", "typed_dict"])
+def test_five_library_scalar_hydration_parity_over_sqlite(library: str) -> None:
+    """All five schema targets hydrate temporal, UUID, and Decimal columns identically on cold and warm SQLite calls."""
+    import datetime as dt
+    import sqlite3
+
+    from sqlspec.adapters.sqlite import SqliteDriver
+
+    @dataclass
+    class _RichDataclass:
+        id: int
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    class _RichMsgspec(msgspec.Struct):
+        id: int
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    class _RichPydantic(BaseModel):
+        id: int
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    @attrs.define
+    class _RichAttrs:
+        id: int
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    class _RichTypedDict(TypedDict):
+        id: int
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    schema_map: dict[str, type[Any]] = {
+        "dataclass": _RichDataclass,
+        "msgspec": _RichMsgspec,
+        "pydantic": _RichPydantic,
+        "attrs": _RichAttrs,
+        "typed_dict": _RichTypedDict,
+    }
+    schema_type = schema_map[library]
+    expected_ts = dt.datetime(2026, 4, 5, 6, 7, 8)
+    expected_day = dt.date(2026, 4, 5)
+    expected_tod = dt.time(6, 7, 8)
+    expected_uid = UUID("550e8400-e29b-41d4-a716-446655440000")
+    expected_amount = Decimal("42.75")
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        driver = SqliteDriver(connection=conn)
+        driver.execute(
+            "CREATE TABLE rich_items (id INTEGER PRIMARY KEY, ts TEXT, day TEXT, tod TEXT, uid TEXT, amount TEXT)"
+        )
+        driver.execute(
+            "INSERT INTO rich_items VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                1,
+                expected_ts.isoformat(),
+                expected_day.isoformat(),
+                expected_tod.isoformat(),
+                str(expected_uid),
+                str(expected_amount),
+            ),
+        )
+        select_all = "SELECT id, ts, day, tod, uid, amount FROM rich_items ORDER BY id"
+        select_one = "SELECT id, ts, day, tod, uid, amount FROM rich_items WHERE id = ?"
+
+        cold_all = driver.select(select_all, schema_type=schema_type)
+        warm_all = driver.select(select_all, schema_type=schema_type)
+        cold_one = driver.select_one(select_one, (1,), schema_type=schema_type)
+        warm_one = driver.select_one(select_one, (1,), schema_type=schema_type)
+
+        assert cold_all == warm_all
+        assert cold_one == warm_one
+        assert len(cold_all) == 1
+
+        if library == "typed_dict":
+            expected_dict = {
+                "id": 1,
+                "ts": expected_ts.isoformat(),
+                "day": expected_day.isoformat(),
+                "tod": expected_tod.isoformat(),
+                "uid": str(expected_uid),
+                "amount": str(expected_amount),
+            }
+            assert cold_one == expected_dict
+            assert cold_all == [expected_dict]
+        elif library == "dataclass":
+            expected_dc = schema_type(
+                id=1,
+                ts=expected_ts.isoformat(),
+                day=expected_day.isoformat(),
+                tod=expected_tod.isoformat(),
+                uid=str(expected_uid),
+                amount=str(expected_amount),
+            )
+            assert cold_one == expected_dc
+            assert cold_all == [expected_dc]
+        else:
+            expected_obj = schema_type(
+                id=1, ts=expected_ts, day=expected_day, tod=expected_tod, uid=expected_uid, amount=expected_amount
+            )
+            assert cold_one == expected_obj
+            assert cold_all == [expected_obj]
+    finally:
+        conn.close()

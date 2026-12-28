@@ -72,9 +72,9 @@ __all__ = (
     "WindowFunctionBuilder",
 )
 
-BETWEEN_BOUND_COUNT = 2
-PAIR_LENGTH = 2
-TRIPLE_LENGTH = 3
+BETWEEN_BOUND_COUNT: Final = 2
+PAIR_LENGTH: Final = 2
+TRIPLE_LENGTH: Final = 3
 _APPROX_LIMIT_FETCH_RE: Final[re.Pattern[str]] = re.compile(r"\bFETCH\s+FIRST\s+(\S+)\s+ROWS\s+ONLY\b", re.IGNORECASE)
 _SQL_VALUE_CARRIER_TYPES: Final[tuple[type[Any], ...]] = (
     exp.Expr,
@@ -1700,7 +1700,7 @@ def _expr_like_exp(col: "exp.Expr", operand: "exp.Expr") -> "exp.Expr":
 
 
 _EQUALITY_OPERATORS: Final[frozenset[str]] = frozenset({"=", "==", "!=", "<>"})
-_SIMPLE_OPERATOR_MAP: dict[str, Any] = {
+_SIMPLE_OPERATOR_MAP: Final[dict[str, Any]] = {
     "=": expr_eq,
     "==": expr_eq,
     "!=": expr_neq,

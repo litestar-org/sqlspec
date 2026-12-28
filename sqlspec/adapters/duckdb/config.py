@@ -5,7 +5,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.adapters.duckdb._typing import DuckDBConnection, DuckDBCursor, DuckDBSessionContext
 from sqlspec.adapters.duckdb.core import (
@@ -37,13 +37,13 @@ __all__ = (
     "DuckDBPoolParams",
     "DuckDBSecretConfig",
 )
-EXTENSION_FLAG_KEYS: "tuple[str, ...]" = (
+EXTENSION_FLAG_KEYS: Final["tuple[str, ...]"] = (
     "allow_community_extensions",
     "allow_unsigned_extensions",
     "enable_external_access",
 )
-_TEMP_DIR_LOCK = threading.Lock()
-_MANAGED_MEMORY_TEMP_DIRS: "dict[str, tuple[str, int]]" = {}
+_TEMP_DIR_LOCK: Final = threading.Lock()
+_MANAGED_MEMORY_TEMP_DIRS: Final["dict[str, tuple[str, int]]"] = {}
 
 
 class DuckDBConnectionParams(TypedDict):

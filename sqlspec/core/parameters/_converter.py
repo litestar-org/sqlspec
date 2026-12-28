@@ -93,7 +93,7 @@ _FIRST_PRINTABLE_ORDINAL: Final = 0x20
 _GOOGLESQL_LITERAL_DIALECTS: Final[frozenset[str]] = frozenset({"spanner", "bigquery"})
 _GOOGLESQL_ESCAPES: Final[dict[str, str]] = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
-_ORDERED_PARAM_INFO_MIN_SIZE = 2
+_ORDERED_PARAM_INFO_MIN_SIZE: Final = 2
 _PLACEHOLDER_CACHE_SIZE: Final[int] = 256
 _NUMERIC_PLACEHOLDERS: Final[tuple[str, ...]] = tuple(f"${i}" for i in range(1, _PLACEHOLDER_CACHE_SIZE + 1))
 _POS_COLON_PLACEHOLDERS: Final[tuple[str, ...]] = tuple(f":{i}" for i in range(1, _PLACEHOLDER_CACHE_SIZE + 1))

@@ -1,7 +1,7 @@
 """Shared Sybase ASE data dictionary implementation for sync drivers."""
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -42,7 +42,7 @@ __all__ = (
     "parse_sybase_version",
 )
 
-logger = get_logger("sqlspec.data_dictionary.dialects.sybase.dictionary")
+logger: Final = get_logger("sqlspec.data_dictionary.dialects.sybase.dictionary")
 
 
 def parse_sybase_version(row: "dict[str, Any] | None") -> "SybaseVersionInfo | None":

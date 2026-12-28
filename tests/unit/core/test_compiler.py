@@ -343,31 +343,31 @@ def test_cache_key_generation(basic_statement_config: "StatementConfig") -> None
     processor = SQLProcessor(basic_statement_config)
 
     fp1 = structural_fingerprint([123])
-    key1 = processor._make_cache_key("SELECT * FROM users", fp1)
-    key2 = processor._make_cache_key("SELECT * FROM users", fp1)
+    key1 = ("SELECT * FROM users", fp1, False)
+    key2 = ("SELECT * FROM users", fp1, False)
     assert key1 == key2
 
-    key3 = processor._make_cache_key("SELECT * FROM posts", fp1)
+    key3 = ("SELECT * FROM posts", fp1, False)
     assert key1 != key3
 
     fp4 = structural_fingerprint([456])
-    key4 = processor._make_cache_key("SELECT * FROM users", fp4)
+    key4 = ("SELECT * FROM users", fp4, False)
     assert key1 == key4
 
     fp5 = structural_fingerprint({"id": 123})
-    key5 = processor._make_cache_key("SELECT * FROM users", fp5)
+    key5 = ("SELECT * FROM users", fp5, False)
     assert key1 != key5
 
     fp6 = structural_fingerprint([123, "extra"])
-    key6 = processor._make_cache_key("SELECT * FROM users", fp6)
+    key6 = ("SELECT * FROM users", fp6, False)
     assert key1 != key6
 
     assert isinstance(key1, tuple)
     assert key1 == ("SELECT * FROM users", fp1, False)
 
-    expr_override = sqlglot.parse_one("SELECT * FROM users")
-    key_with_expr = processor._make_cache_key("SELECT * FROM users", fp1, expression=expr_override)
-    assert key_with_expr == ("SELECT * FROM users", fp1, False, hash(expr_override))
+    processor.compile("SELECT * FROM users", [123])
+    processor.compile("SELECT * FROM users", [456])
+    assert processor._cache_hits == 1
 
 
 def test_cache_eviction(basic_statement_config: "StatementConfig") -> None:
@@ -383,7 +383,7 @@ def test_cache_eviction(basic_statement_config: "StatementConfig") -> None:
     assert len(processor._cache) == 2
 
     cache_keys = list(processor._cache.keys())
-    key1 = processor._make_cache_key("SELECT 1", None)
+    key1 = ("SELECT 1", None, False)
     assert key1 not in cache_keys
 
 
@@ -399,9 +399,9 @@ def test_cache_lru_behavior(basic_statement_config: "StatementConfig") -> None:
 
     processor.compile("SELECT 3", None)
 
-    key1 = processor._make_cache_key("SELECT 1", None)
-    key2 = processor._make_cache_key("SELECT 2", None)
-    key3 = processor._make_cache_key("SELECT 3", None)
+    key1 = ("SELECT 1", None, False)
+    key2 = ("SELECT 2", None, False)
+    key3 = ("SELECT 3", None, False)
 
     assert key1 in processor._cache
     assert key2 not in processor._cache
@@ -1610,10 +1610,10 @@ def test_exact_lru_eviction_order_in_compiled_and_parse_caches(basic_statement_c
     processor.compile("SELECT 1", None)
     processor.compile("SELECT 4", None)
 
-    assert processor._make_cache_key("SELECT 1", None) in processor._cache
-    assert processor._make_cache_key("SELECT 2", None) not in processor._cache
-    assert processor._make_cache_key("SELECT 3", None) in processor._cache
-    assert processor._make_cache_key("SELECT 4", None) in processor._cache
+    assert ("SELECT 1", None, False) in processor._cache
+    assert ("SELECT 2", None, False) not in processor._cache
+    assert ("SELECT 3", None, False) in processor._cache
+    assert ("SELECT 4", None, False) in processor._cache
 
     parse_processor = SQLProcessor(basic_statement_config, cache_enabled=False, parse_cache_size=3)
     parse_processor.compile("SELECT 1", None)

@@ -969,10 +969,6 @@ class _RequestResourceSlot:
                     await context.__aexit__(None, None, None)
 
 
-def _response_completion_key(connection_key: str) -> str:
-    return f"sqlspec_response_owner_{connection_key}"
-
-
 def _completes_response(message: "Message") -> bool:
     return message["type"] == "http.response.pathsend" or (
         message["type"] == "http.response.body" and not message.get("more_body", False)

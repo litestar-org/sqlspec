@@ -4,7 +4,7 @@ import contextlib
 import copy
 import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import unquote, urlsplit
 
 from sqlspec.adapters.bigquery._typing import (
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = ("BigQueryConfig", "BigQueryConnectionParams", "BigQueryDriverFeatures", "build_connection_config")
 
-_JOB_CONFIG_OVERRIDE_KEYS: tuple[str, ...] = (
+_JOB_CONFIG_OVERRIDE_KEYS: Final[tuple[str, ...]] = (
     "dataset_id",
     "use_query_cache",
     "maximum_bytes_billed",

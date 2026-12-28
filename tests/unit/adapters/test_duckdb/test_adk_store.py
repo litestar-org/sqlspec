@@ -307,7 +307,7 @@ def test_duckdb_litestar_store_uses_timestamptz_and_normalizes_utc() -> None:
     ddl = store._table_ddl()
     assert "TIMESTAMPTZ" in ddl
     naive = datetime(2026, 1, 1, 12, 0, 0)
-    converted = store._timestamp_to_datetime(naive)
+    converted = store._normalize_utc(naive, parse_iso=True)
     assert converted is not None
     assert converted.tzinfo == UTC
 

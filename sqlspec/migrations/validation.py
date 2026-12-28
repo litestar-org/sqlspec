@@ -8,7 +8,7 @@ staging and production environments.
 import importlib
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sqlspec.exceptions import OutOfOrderMigrationError, SquashValidationError, with_cause
 from sqlspec.migrations.version import VersionType, parse_version
@@ -29,7 +29,7 @@ __all__ = (
     "validate_squash_range",
 )
 
-logger = get_logger("sqlspec.migrations.validation")
+logger: Final = get_logger("sqlspec.migrations.validation")
 
 
 @dataclass(frozen=True, slots=True)

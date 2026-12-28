@@ -3,7 +3,7 @@
 import contextlib
 import re
 import sys
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -71,8 +71,8 @@ __all__ = (
     "TeradataStreamSource",
 )
 
-logger = get_logger("sqlspec.adapters.teradata")
-_SESSION_QUERY_BAND_SQL_PATTERN = re.compile(r"\bQUERY_BAND\b.*\bFOR\s+SESSION\b", re.IGNORECASE | re.DOTALL)
+logger: Final = get_logger("sqlspec.adapters.teradata")
+_SESSION_QUERY_BAND_SQL_PATTERN: Final = re.compile(r"\bQUERY_BAND\b.*\bFOR\s+SESSION\b", re.IGNORECASE | re.DOTALL)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -141,18 +141,6 @@ class TeradataStreamSource:
         self._cursor_manager = cursor_manager
         self._driver._stream_sources.append(self)
 
-    def _execute(self, cursor: Any) -> None:
-        """Prepare the stream parameters and execute the query on the cursor.
-
-        Args:
-            cursor: The open Teradata cursor.
-        """
-        normalized_params = prepare_teradata_parameters(self._parameters)
-        if normalized_params:
-            cursor.execute(self._sql, normalized_params)
-        else:
-            cursor.execute(self._sql)
-
     def fetch_chunk(self) -> "list[dict[str, Any]]":
         cursor_manager = self._cursor_manager
         if cursor_manager is None or cursor_manager.cursor is None:
@@ -187,6 +175,18 @@ class TeradataStreamSource:
         if cursor_manager is not None:
             with contextlib.suppress(Exception):
                 cursor_manager.__exit__(None, None, None)
+
+    def _execute(self, cursor: Any) -> None:
+        """Prepare the stream parameters and execute the query on the cursor.
+
+        Args:
+            cursor: The open Teradata cursor.
+        """
+        normalized_params = prepare_teradata_parameters(self._parameters)
+        if normalized_params:
+            cursor.execute(self._sql, normalized_params)
+        else:
+            cursor.execute(self._sql)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)

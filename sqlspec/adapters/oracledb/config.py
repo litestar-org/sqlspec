@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from inspect import isawaitable
 from pathlib import Path
 from ssl import TLSVersion
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypeAlias, TypedDict, cast
 
 from sqlspec.adapters.oracledb._json_handlers import register_json_handlers
 from sqlspec.adapters.oracledb._plugins import (
@@ -136,8 +136,8 @@ OracleEventsBackend = Literal["aq", "poll_queue", "txeventq"]
 OracleTenantStrategyShorthand: TypeAlias = TenantStrategyShorthand | Literal["client_context"]
 OraclePurityInput: TypeAlias = Purity | Literal["DEFAULT", "NEW", "SELF"] | int
 OracleTransactionPriority: TypeAlias = Literal["DEFAULT", "LOW", "MEDIUM", "HIGH"]
-_ORACLE_VECTOR_MIN_MAJOR = 23
-logger = logging.getLogger(__name__)
+_ORACLE_VECTOR_MIN_MAJOR: Final = 23
+logger: Final = logging.getLogger(__name__)
 
 
 class OracleConnectionParams(TypedDict):
