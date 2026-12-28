@@ -12,6 +12,7 @@ import contextlib
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
+from sqlspec.adapters.asyncpg._typing import AsyncpgInterfaceError
 from sqlspec.exceptions import EventChannelError
 from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
 from sqlspec.extensions.events._store import (
@@ -120,9 +121,13 @@ class AsyncpgListenerHub:
                 await connection.execute(f"UNLISTEN {quote_postgres_channel_identifier(validated)}")
 
     async def dequeue(self, channel: str, poll_interval: float) -> "str | None":
+        if self._shutting_down:
+            return None
         if channel not in self._queues:
             await self.subscribe(channel)
         async with self._lock:
+            if self._shutting_down:
+                return None
             await self._ensure_connection_locked()
         queue = self._get_consumer_queue(channel)
         if queue is None:
@@ -149,29 +154,31 @@ class AsyncpgListenerHub:
             self._connection = None
             self._connection_cm = None
             self._record_queue_depth()
-        if connection is not None:
-            for channel in channels:
-                callback = callbacks.get(channel)
-                if callback is not None:
+        try:
+            if connection is not None:
+                for channel in channels:
+                    callback = callbacks.get(channel)
+                    if callback is not None:
+                        with contextlib.suppress(Exception):
+                            await connection.remove_listener(channel, callback)
+                    validated = normalize_event_channel_name(channel)
                     with contextlib.suppress(Exception):
-                        await connection.remove_listener(channel, callback)
-                validated = normalize_event_channel_name(channel)
+                        await connection.execute(f"UNLISTEN {quote_postgres_channel_identifier(validated)}")
+            if connection_cm is not None:
                 with contextlib.suppress(Exception):
-                    await connection.execute(f"UNLISTEN {quote_postgres_channel_identifier(validated)}")
-        if connection_cm is not None:
-            with contextlib.suppress(Exception):
-                await connection_cm.__aexit__(None, None, None)
-            _record_listener_lifecycle(self._config, self._backend_name, "release")
-        listener_config = self._listener_config
-        self._listener_config = None
-        if (
-            listener_config is not None
-            and listener_config is not self._config
-            and callable(getattr(listener_config, "close_pool", None))
-        ):
-            with contextlib.suppress(Exception):
-                await listener_config.close_pool()
-        self._shutting_down = False
+                    await connection_cm.__aexit__(None, None, None)
+                _record_listener_lifecycle(self._config, self._backend_name, "release")
+            listener_config = self._listener_config
+            self._listener_config = None
+            if (
+                listener_config is not None
+                and listener_config is not self._config
+                and callable(getattr(listener_config, "close_pool", None))
+            ):
+                with contextlib.suppress(Exception):
+                    await listener_config.close_pool()
+        finally:
+            self._shutting_down = False
 
     def is_subscribed(self, channel: str) -> bool:
         return channel in self._queues
@@ -196,15 +203,18 @@ class AsyncpgListenerHub:
         return self._listener_config
 
     async def _ensure_connection_locked(self) -> None:
-        if self._connection is not None and not self._connection.is_closed():
+        if self._connection is not None and self._is_connection_open(self._connection):
             return
-        reconnecting = self._connection_cm is not None
-        if self._connection_cm is not None:
+        previous_cm = self._connection_cm
+        reconnecting = previous_cm is not None
+        self._connection = None
+        self._connection_cm = None
+        if previous_cm is not None:
             with contextlib.suppress(Exception):
-                await self._connection_cm.__aexit__(None, None, None)
+                await previous_cm.__aexit__(None, None, None)
             _record_listener_lifecycle(self._config, self._backend_name, "release")
-            self._connection = None
-            self._connection_cm = None
+        if self._shutting_down:
+            return
         listener_config = self._resolve_listener_config()
         connection_cm = listener_config.provide_connection()
         connection = await connection_cm.__aenter__()
@@ -261,6 +271,13 @@ class AsyncpgListenerHub:
 
     def _record_queue_depth(self) -> None:
         record_listener_queue_depth(self._config, self._queues.values())
+
+    @staticmethod
+    def _is_connection_open(connection: Any) -> bool:
+        try:
+            return not connection.is_closed()
+        except AsyncpgInterfaceError:
+            return False
 
 
 def _record_listener_lifecycle(config: "AsyncpgConfig", backend_name: str, status: str) -> None:

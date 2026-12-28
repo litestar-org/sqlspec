@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp_dir:
 ```
 
 - **Direct result writes**: Call `arrow_result.write_to_storage_sync(...)` or `await arrow_result.write_to_storage_async(...)` with `write_options` and `overwrite=False` (`FileExistsInStorageError` on collision).
-- **Safe local deletion and redaction**: Built-in local backends refuse deleting their root directory, require `delete_sync(path, recursive=True)` (or `delete_async`) for directories, and redact URI credentials, query strings, and fragments in logs and errors.
+- **Safe deletion and batch pruning**: Built-in backends refuse deleting their root directory, require `delete_sync(path, recursive=True)` (or `delete_async`) for directories and prefixes, accept `missing_ok=True` for idempotent deletion, expose `delete_many_sync(paths)` and `delete_many_async(paths)` for batch deletes with per-key 404 fallback, and redact URI credentials, query strings, and fragments in logs and errors.
 
 ## Streaming RecordBatch Coercion and Schema Validation
 

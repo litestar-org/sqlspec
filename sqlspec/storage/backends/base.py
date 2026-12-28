@@ -3,11 +3,12 @@
 import asyncio
 import contextlib
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.exceptions import FileNotFoundInStorageError
 from sqlspec.utils.sync_tools import get_default_async_executor
 
 if TYPE_CHECKING:
@@ -214,9 +215,24 @@ class ObjectStoreBase:
         raise NotImplementedError
 
     @abstractmethod
-    def delete_sync(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    def delete_sync(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete object from storage synchronously."""
         raise NotImplementedError
+
+    def delete_many_sync(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects from storage synchronously.
+
+        Subclasses with native batch deletion override this method. The default
+        implementation deletes each key via ``delete_sync()``.
+        """
+        for path in paths:
+            if missing_ok:
+                with contextlib.suppress(FileNotFoundInStorageError):
+                    self.delete_sync(path, missing_ok=True, **kwargs)
+            else:
+                self.delete_sync(path, missing_ok=False, **kwargs)
 
     @abstractmethod
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
@@ -324,9 +340,24 @@ class ObjectStoreBase:
         raise NotImplementedError
 
     @abstractmethod
-    async def delete_async(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    async def delete_async(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete object from storage asynchronously."""
         raise NotImplementedError
+
+    async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects from storage asynchronously.
+
+        Subclasses with native batch deletion override this method. The default
+        implementation deletes each key via ``delete_async()``.
+        """
+        for path in paths:
+            if missing_ok:
+                with contextlib.suppress(FileNotFoundInStorageError):
+                    await self.delete_async(path, missing_ok=True, **kwargs)
+            else:
+                await self.delete_async(path, missing_ok=False, **kwargs)
 
     @abstractmethod
     async def copy_async(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:

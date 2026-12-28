@@ -15,6 +15,7 @@ from weakref import WeakKeyDictionary
 
 import pytest
 
+from sqlspec.adapters.asyncpg._typing import AsyncpgInterfaceError, AsyncpgNativePoolConnectionProxy
 from sqlspec.adapters.asyncpg.events._hub import AsyncpgListenerHub
 from sqlspec.adapters.asyncpg.events.backend import AsyncpgEventsBackend, AsyncpgHybridEventsBackend
 from sqlspec.adapters.oracledb.events import _hub as oracle_hub
@@ -1839,3 +1840,90 @@ def test_oracle_sync_aq_hub_shutdown_resets_flag_after_interrupted_or_queued_wai
     assert hub._shutting_down is False
     assert hub._shutdown_active is False
     assert hub._shutdown_waiters == 0
+
+
+class _ReleasedProxyAsyncpgConnection(_AsyncpgConnection):
+    """Test double that raises asyncpg.InterfaceError from is_closed() after release."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.released = False
+
+    def is_closed(self) -> bool:
+        if self.released:
+            msg = "cannot call Connection.is_closed(): connection has been released back to the pool"
+            raise AsyncpgInterfaceError(msg)
+        return self.closed
+
+
+class _FailingExitAsyncConnectionContext(_AsyncConnectionContext):
+    """Context manager whose __aexit__ raises InterfaceError when releasing an already-released proxy."""
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        await super().__aexit__(*_exc_info)
+        msg = "connection already released back to the pool"
+        raise AsyncpgInterfaceError(msg)
+
+
+async def test_asyncpg_hub_reconnects_when_is_closed_raises_interface_error_on_released_proxy() -> None:
+    """dequeue() and subscribe() recover when PoolConnectionProxy.is_closed() raises asyncpg.InterfaceError."""
+    first = _ReleasedProxyAsyncpgConnection()
+    replacement = _ReleasedProxyAsyncpgConnection()
+    config = _AsyncpgConfig(first, replacement)
+    first_cm = _FailingExitAsyncConnectionContext(first, config)
+    second_cm = _AsyncConnectionContext(replacement, config)
+    contexts = [first_cm, second_cm]
+
+    def _provide_connection() -> Any:
+        return contexts.pop(0)
+
+    config.provide_connection = _provide_connection  # type: ignore[method-assign]
+    hub = AsyncpgListenerHub(config)  # type: ignore[arg-type]
+
+    await hub.subscribe("alerts")
+    first.released = True
+
+    assert await hub.dequeue("alerts", 0.01) is None
+    assert hub._connection is replacement
+    assert config.connection_enters == 2
+    assert config.connection_exits == 1
+    assert "alerts" in replacement.callbacks
+    assert 'LISTEN "alerts"' in replacement.executed
+
+    replacement.callbacks["alerts"](replacement, 1, "alerts", "after-reconnect")
+    assert await hub.dequeue("alerts", 0.05) == "after-reconnect"
+    await hub.shutdown()
+
+
+async def test_asyncpg_hub_guards_detached_native_pool_connection_proxy_and_skips_reconnect_on_shutdown() -> None:
+    """Detached native asyncpg PoolConnectionProxy is treated as closed and not reconnected during shutdown."""
+    detached_proxy: Any = object.__new__(AsyncpgNativePoolConnectionProxy)
+    detached_proxy._con = None
+    detached_proxy._holder = None
+    replacement = _ReleasedProxyAsyncpgConnection()
+    config = _AsyncpgConfig(replacement)
+    hub = AsyncpgListenerHub(config)  # type: ignore[arg-type]
+
+    stale_cm = _FailingExitAsyncConnectionContext(detached_proxy, config)
+    hub._connection = detached_proxy
+    hub._connection_cm = stale_cm
+    hub._shutting_down = True
+
+    async with hub._lock:
+        await hub._ensure_connection_locked()
+
+    assert hub._connection is None
+    assert hub._connection_cm is None
+    assert config.connection_exits == 1
+    assert config.connection_enters == 0
+    assert await hub.dequeue("alerts", 0.01) is None
+
+    hub._shutting_down = False
+    hub._connection = detached_proxy
+    hub._connection_cm = _FailingExitAsyncConnectionContext(detached_proxy, config)
+    await hub.subscribe("alerts")
+
+    assert hub._connection is replacement
+    assert config.connection_enters == 1
+    assert "alerts" in replacement.callbacks
+    await hub.shutdown()

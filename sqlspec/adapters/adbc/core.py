@@ -1063,6 +1063,10 @@ _ADBC_STATUS_CODE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
     "INTERNAL": (OperationalError, "internal error"),
     "NOT_IMPLEMENTED": (SQLSpecError, "not implemented"),
 }
+_IO_ERROR_HEADER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:^|:\s*)io error:")
+_OUT_OF_MEMORY_HEADER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:^|:\s*)out of memory(?: error)?:")
+_IO_ERROR_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bio error\b")
+_OUT_OF_MEMORY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bout of memory\b")
 _MIN_QUALIFIED_PARTS: Final = 2
 _MAX_TERADATA_QUALIFIED_PARTS: Final[int] = 2
 
@@ -1908,6 +1912,17 @@ def _create_mapped_exception(error: Any, *, assume_teradata: bool) -> SQLSpecErr
     if sqlstate:
         return _map_sqlstate_exception(error, sqlstate)
 
+    is_connection_status = isinstance(status_mapped, DatabaseConnectionError)
+    if not is_connection_status:
+        has_oom_header = _OUT_OF_MEMORY_HEADER_PATTERN.search(error_msg) is not None
+        has_io_header = not has_oom_header and _IO_ERROR_HEADER_PATTERN.search(error_msg) is not None
+        if has_oom_header or has_io_header:
+            if message_class := _classify_timeout_or_cancellation(error_msg):
+                return _create_adbc_error(error, message_class, "query terminated")
+            if has_oom_header:
+                return _create_adbc_error(error, OperationalError, "out of memory error")
+            return _create_adbc_error(error, OperationalError, "I/O error")
+
     if "unique" in error_msg or "duplicate" in error_msg:
         return _create_adbc_error(error, UniqueViolationError, "unique constraint violation")
     if "foreign key" in error_msg:
@@ -1935,6 +1950,12 @@ def _create_mapped_exception(error: Any, *, assume_teradata: bool) -> SQLSpecErr
 
     if "connection" in error_msg or "connect" in error_msg:
         return _create_adbc_error(error, DatabaseConnectionError, "connection error")
+
+    if not is_connection_status:
+        if _IO_ERROR_PATTERN.search(error_msg) is not None:
+            return _create_adbc_error(error, OperationalError, "I/O error")
+        if _OUT_OF_MEMORY_PATTERN.search(error_msg) is not None:
+            return _create_adbc_error(error, OperationalError, "out of memory error")
 
     if status_mapped is not None:
         return status_mapped

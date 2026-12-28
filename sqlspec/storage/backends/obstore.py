@@ -9,7 +9,7 @@ import contextlib
 import inspect
 import os
 import shutil
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from datetime import timedelta
 from functools import partial
@@ -65,7 +65,12 @@ if TYPE_CHECKING:
     from sqlspec.protocols import AsyncWritableBytesSink, WritableBytesSink
     from sqlspec.typing import ArrowRecordBatch, ArrowTable
 
-from sqlspec.storage.errors import execute_async_storage_operation, execute_sync_storage_operation, raise_storage_error
+from sqlspec.storage.errors import (
+    execute_async_storage_operation,
+    execute_sync_storage_operation,
+    is_missing_error,
+    raise_storage_error,
+)
 from sqlspec.utils.module_loader import ensure_obstore
 from sqlspec.utils.sync_tools import async_, exit_async_context
 from sqlspec.utils.uuids import uuid4
@@ -349,27 +354,53 @@ class ObStoreBackend:
         )
         return True
 
-    def delete_sync(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
-        """Delete object using obstore synchronously.
+    def delete_sync(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
+        """Delete an object or prefix using obstore synchronously.
 
         Args:
             path: Path relative to ``base_path``.
-            recursive: Allow deleting directories of a local ``file://`` store.
+            recursive: Allow deleting directories on local ``file://`` stores or deleting all
+                objects matching a prefix on non-local stores.
+            missing_ok: Tolerate already-missing objects or empty prefixes.
             **kwargs: Unused backend options.
 
         Raises:
-            StorageOperationFailedError: On a local ``file://`` store, if ``path`` is the store root or a
-                directory and ``recursive`` is False.
+            FileNotFoundInStorageError: If ``missing_ok`` is False and the object or prefix does not exist.
+            StorageOperationFailedError: If ``path`` is the store root, or a local directory when
+                ``recursive`` is False.
         """
         _ = kwargs
         resolved_path = self._resolve_path(path)
-        directory = self._local_delete_directory(resolved_path, recursive=recursive)
-        execute_sync_storage_operation(
-            partial(shutil.rmtree, directory) if directory is not None else partial(self.store.delete, resolved_path),
-            backend=self.backend_type,
-            operation="delete",
-            path=resolved_path,
-        )
+        if self._is_local_store:
+            directory = self._local_delete_directory(resolved_path, recursive=recursive)
+            operation: Callable[[], Any] = (
+                partial(_rmtree_local_dir, directory, missing_ok)
+                if directory is not None
+                else partial(_delete_obstore_single_sync, self.store, resolved_path, missing_ok)
+            )
+            execute_sync_storage_operation(operation, backend=self.backend_type, operation="delete", path=resolved_path)
+        elif recursive:
+            _reject_remote_root_delete(path)
+            targets = self._list_delete_targets_sync(str(path), resolved_path)
+            if not targets:
+                if not missing_ok:
+                    raise_storage_error(
+                        FileNotFoundError(resolved_path),
+                        backend=self.backend_type,
+                        operation="delete",
+                        path=resolved_path,
+                    )
+            else:
+                self._delete_resolved_batch_sync(targets, missing_ok=missing_ok, operation="delete")
+        else:
+            execute_sync_storage_operation(
+                partial(_delete_obstore_single_sync, self.store, resolved_path, missing_ok),
+                backend=self.backend_type,
+                operation="delete",
+                path=resolved_path,
+            )
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -377,6 +408,37 @@ class ObStoreBackend:
             operation="delete",
             mode="sync",
             path=resolved_path,
+        )
+
+    def delete_many_sync(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects using obstore batch deletion synchronously.
+
+        Args:
+            paths: Backend-relative object paths to delete.
+            missing_ok: Tolerate already-missing keys and fall back to per-key deletion when a
+                batch delete raises a missing-object error.
+            **kwargs: Unused backend options.
+
+        Raises:
+            FileNotFoundInStorageError: If ``missing_ok`` is False and a key does not exist.
+            StorageOperationFailedError: If deleting a local root or directory, or on backend errors.
+        """
+        _ = kwargs
+        resolved_paths = [self._resolve_path(path) for path in paths]
+        if not resolved_paths:
+            return
+        if self._is_local_store:
+            for resolved_path in resolved_paths:
+                self._local_delete_directory(resolved_path, recursive=False)
+        self._delete_resolved_batch_sync(resolved_paths, missing_ok=missing_ok, operation="delete_many")
+        log_storage_event(
+            "storage.write",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="delete_many",
+            mode="sync",
+            path=resolved_paths[0],
+            count=len(resolved_paths),
         )
 
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
@@ -911,19 +973,42 @@ class ObStoreBackend:
         )
         return True
 
-    async def delete_async(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
-        """Delete object from storage asynchronously."""
+    async def delete_async(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
+        """Delete an object or prefix from storage asynchronously."""
         _ = kwargs
         resolved_path = self._resolve_path(path)
-        directory = self._local_delete_directory(resolved_path, recursive=recursive)
-        operation = (
-            async_(partial(shutil.rmtree, directory))
-            if directory is not None
-            else partial(self.store.delete_async, resolved_path)
-        )
-        await execute_async_storage_operation(
-            operation, backend=self.backend_type, operation="delete", path=resolved_path
-        )
+        if self._is_local_store:
+            directory = self._local_delete_directory(resolved_path, recursive=recursive)
+            operation: Callable[[], Awaitable[Any]] = (
+                async_(partial(_rmtree_local_dir, directory, missing_ok))
+                if directory is not None
+                else partial(_delete_obstore_single_async, self.store, resolved_path, missing_ok)
+            )
+            await execute_async_storage_operation(
+                operation, backend=self.backend_type, operation="delete", path=resolved_path
+            )
+        elif recursive:
+            _reject_remote_root_delete(path)
+            targets = await self._list_delete_targets_async(str(path), resolved_path)
+            if not targets:
+                if not missing_ok:
+                    raise_storage_error(
+                        FileNotFoundError(resolved_path),
+                        backend=self.backend_type,
+                        operation="delete",
+                        path=resolved_path,
+                    )
+            else:
+                await self._delete_resolved_batch_async(targets, missing_ok=missing_ok, operation="delete")
+        else:
+            await execute_async_storage_operation(
+                partial(_delete_obstore_single_async, self.store, resolved_path, missing_ok),
+                backend=self.backend_type,
+                operation="delete",
+                path=resolved_path,
+            )
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -931,6 +1016,26 @@ class ObStoreBackend:
             operation="delete",
             mode="async",
             path=resolved_path,
+        )
+
+    async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple objects from storage asynchronously."""
+        _ = kwargs
+        resolved_paths = [self._resolve_path(path) for path in paths]
+        if not resolved_paths:
+            return
+        if self._is_local_store:
+            for resolved_path in resolved_paths:
+                self._local_delete_directory(resolved_path, recursive=False)
+        await self._delete_resolved_batch_async(resolved_paths, missing_ok=missing_ok, operation="delete_many")
+        log_storage_event(
+            "storage.write",
+            backend_type=self.backend_type,
+            protocol=self.protocol,
+            operation="delete_many",
+            mode="async",
+            path=resolved_paths[0],
+            count=len(resolved_paths),
         )
 
     async def copy_async(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
@@ -1260,6 +1365,91 @@ class ObStoreBackend:
         check_local_delete_target(target, self._local_store_root, recursive=recursive)
         return target if target.is_dir() else None
 
+    def _list_delete_targets_sync(self, raw_path: str, resolved_path: str) -> "list[str]":
+        clean_resolved = resolved_path.rstrip("/")
+        prefix_only = raw_path.endswith("/")
+        list_prefix = f"{clean_resolved}/" if prefix_only else clean_resolved
+        batches = execute_sync_storage_operation(
+            partial(self.store.list, list_prefix), backend=self.backend_type, operation="delete", path=resolved_path
+        )
+        child_prefix = f"{clean_resolved}/"
+        targets: list[str] = []
+        for batch in batches:
+            for item in batch:
+                key = item["path"]
+                if key.startswith(child_prefix) or (not prefix_only and key == clean_resolved):
+                    targets.append(key)
+        return targets
+
+    async def _list_delete_targets_async(self, raw_path: str, resolved_path: str) -> "list[str]":
+        clean_resolved = resolved_path.rstrip("/")
+        prefix_only = raw_path.endswith("/")
+        list_prefix = f"{clean_resolved}/" if prefix_only else clean_resolved
+
+        async def _collect() -> "list[str]":
+            child_prefix = f"{clean_resolved}/"
+            targets: list[str] = []
+            async for batch in self.store.list_async(list_prefix):  # pyright: ignore[reportAttributeAccessIssue]
+                for item in batch:
+                    key = item["path"]
+                    if key.startswith(child_prefix) or (not prefix_only and key == clean_resolved):
+                        targets.append(key)
+            return targets
+
+        return await execute_async_storage_operation(
+            _collect, backend=self.backend_type, operation="delete", path=resolved_path
+        )
+
+    def _delete_resolved_batch_sync(self, resolved_paths: "list[str]", *, missing_ok: bool, operation: str) -> None:
+        if len(resolved_paths) == 1:
+            single_path = resolved_paths[0]
+            execute_sync_storage_operation(
+                partial(_delete_obstore_single_sync, self.store, single_path, missing_ok),
+                backend=self.backend_type,
+                operation=operation,
+                path=single_path,
+            )
+            return
+        try:
+            self.store.delete(resolved_paths)
+        except Exception as exc:
+            if missing_ok and is_missing_error(exc):
+                for key in resolved_paths:
+                    execute_sync_storage_operation(
+                        partial(_delete_obstore_single_sync, self.store, key, True),
+                        backend=self.backend_type,
+                        operation=operation,
+                        path=key,
+                    )
+            else:
+                raise_storage_error(exc, backend=self.backend_type, operation=operation, path=resolved_paths[0])
+
+    async def _delete_resolved_batch_async(
+        self, resolved_paths: "list[str]", *, missing_ok: bool, operation: str
+    ) -> None:
+        if len(resolved_paths) == 1:
+            single_path = resolved_paths[0]
+            await execute_async_storage_operation(
+                partial(_delete_obstore_single_async, self.store, single_path, missing_ok),
+                backend=self.backend_type,
+                operation=operation,
+                path=single_path,
+            )
+            return
+        try:
+            await self.store.delete_async(resolved_paths)
+        except Exception as exc:
+            if missing_ok and is_missing_error(exc):
+                for key in resolved_paths:
+                    await execute_async_storage_operation(
+                        partial(_delete_obstore_single_async, self.store, key, True),
+                        backend=self.backend_type,
+                        operation=operation,
+                        path=key,
+                    )
+            else:
+                raise_storage_error(exc, backend=self.backend_type, operation=operation, path=resolved_paths[0])
+
     def _local_store_path(self, path: "str | Path") -> str:
         """Resolve path for LocalStore, which expects relative paths from its root.
 
@@ -1354,6 +1544,39 @@ class ObStoreBackend:
 
         resolved_paths = [self._resolve_path(path) for path in path_list]
         return method, expires_delta, resolved_paths, is_single
+
+
+def _reject_remote_root_delete(path: "str | Path") -> None:
+    raw = str(path).strip("/")
+    if not raw or raw == ".":
+        msg = "Refusing to delete the storage root"
+        raise StorageOperationFailedError(msg)
+
+
+def _rmtree_local_dir(directory: Path, missing_ok: bool) -> None:
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+
+
+def _delete_obstore_single_sync(store: Any, resolved_path: str, missing_ok: bool) -> None:
+    try:
+        store.delete(resolved_path)
+    except Exception as exc:
+        if missing_ok and is_missing_error(exc):
+            return
+        raise
+
+
+async def _delete_obstore_single_async(store: Any, resolved_path: str, missing_ok: bool) -> None:
+    try:
+        await store.delete_async(resolved_path)
+    except Exception as exc:
+        if missing_ok and is_missing_error(exc):
+            return
+        raise
 
 
 def _resolve_obstore_put_options(overwrite: bool, kwargs: "dict[str, Any]") -> "dict[str, Any]":

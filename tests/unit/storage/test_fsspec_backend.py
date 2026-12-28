@@ -7,7 +7,12 @@ from typing import Any, Self
 
 import pytest
 
-from sqlspec.exceptions import FileExistsInStorageError, MissingDependencyError, StorageOperationFailedError
+from sqlspec.exceptions import (
+    FileExistsInStorageError,
+    FileNotFoundInStorageError,
+    MissingDependencyError,
+    StorageOperationFailedError,
+)
 from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.typing import FSSPEC_INSTALLED, PYARROW_INSTALLED
 from sqlspec.utils.module_loader import import_optional
@@ -1677,3 +1682,143 @@ def test_fsspec_close_and_publish_raises_when_stage_missing(strategy: Any) -> No
 
     with pytest.raises(RuntimeError, match="Missing"):
         _close_and_publish_fsspec_stream(strategy, object(), None, object(), "dest.bin", overwrite=True)
+
+
+_GCSFS_404_PAYLOAD = (
+    '{ "code": 404, "message": "The specified key does not exist.", "errors": [ { "reason": "notFound" } ] }'
+)
+_GCSFS_403_PAYLOAD = '{ "code": 403, "message": "Forbidden", "errors": [ { "reason": "forbidden" } ] }'
+
+
+class _FakeGcsBatchDeleteFS:
+    """Minimal fsspec double simulating gcsfs batch rm 404 OSError behavior."""
+
+    protocol = "gs"
+    root_marker = ""
+
+    def __init__(self, initial_keys: set[str], *, forbidden_keys: set[str] | None = None) -> None:
+        self.keys = set(initial_keys)
+        self.forbidden_keys = set(forbidden_keys or ())
+        self.rm_calls: list[tuple[Any, bool]] = []
+        self.rm_file_calls: list[str] = []
+
+    def rm(self, path: Any, *, recursive: bool = False, **_kwargs: Any) -> None:
+        self.rm_calls.append((path, recursive))
+        if isinstance(path, list):
+            missing = [item for item in path if item not in self.keys]
+            if missing:
+                if path[0] in self.keys and path[0] not in self.forbidden_keys:
+                    self.keys.discard(path[0])
+                raise OSError(_GCSFS_404_PAYLOAD)
+            for item in path:
+                if item in self.forbidden_keys:
+                    raise OSError(_GCSFS_403_PAYLOAD)
+                self.keys.discard(item)
+            return
+        if recursive:
+            prefix = f"{str(path).rstrip('/')}/"
+            matches = sorted(item for item in self.keys if item == path or item.startswith(prefix))
+            if not matches:
+                raise OSError(_GCSFS_404_PAYLOAD)
+            if matches[0] not in self.forbidden_keys:
+                self.keys.discard(matches[0])
+            raise OSError(_GCSFS_404_PAYLOAD)
+        self.rm_file(str(path))
+
+    def rm_file(self, path: str, **_kwargs: Any) -> None:
+        self.rm_file_calls.append(path)
+        if path in self.forbidden_keys:
+            raise OSError(_GCSFS_403_PAYLOAD)
+        if path not in self.keys:
+            raise FileNotFoundError(path)
+        self.keys.discard(path)
+
+    def find(self, path: str, withdirs: bool = False, detail: bool = False, **_kwargs: Any) -> Any:
+        _ = withdirs
+        prefix = f"{str(path).rstrip('/')}/"
+        matches = sorted(item for item in self.keys if item == path or item.startswith(prefix))
+        if detail:
+            return {item: {"name": item, "type": "file"} for item in matches}
+        return matches
+
+    def unstrip_protocol(self, path: str) -> str:
+        return f"gs://{path}"
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_fsspec_delete_missing_ok_and_gcsfs_404_normalization(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    """Single and recursive deletes normalize gcsfs 404 OSErrors and fall back per-key when missing_ok=True."""
+    stub = _FakeGcsBatchDeleteFS({"bucket/runs/job-1/a.parquet", "bucket/runs/job-1/b.parquet", "bucket/keep.parquet"})
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+    store = FSSpecBackend("gs://bucket")
+
+    with pytest.raises(FileNotFoundInStorageError):
+        await _call_store(store, "delete", use_async, "runs/missing.parquet")
+
+    await _call_store(store, "delete", use_async, "runs/missing.parquet", missing_ok=True)
+
+    with pytest.raises(FileNotFoundInStorageError):
+        await _call_store(store, "delete", use_async, "runs/empty-prefix", recursive=True)
+
+    await _call_store(store, "delete", use_async, "runs/job-1", recursive=True, missing_ok=True)
+    assert stub.keys == {"bucket/keep.parquet"}
+    assert "bucket/runs/job-1/b.parquet" in stub.rm_file_calls
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_fsspec_delete_many_falls_back_per_key_on_gcsfs_404_and_surfaces_non_404(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    """delete_many uses batch fs.rm, falls back per-key on gcsfs 404, and surfaces non-404 failures."""
+    stub = _FakeGcsBatchDeleteFS({"bucket/a.parquet", "bucket/c.parquet", "bucket/keep.parquet"})
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: stub)
+    store = FSSpecBackend("gs://bucket")
+
+    await _call_store(store, "delete_many", use_async, [])
+    assert stub.rm_calls == []
+
+    await _call_store(store, "delete_many", use_async, ["a.parquet", "b.parquet", "c.parquet"])
+    assert stub.keys == {"bucket/keep.parquet"}
+    assert stub.rm_calls == [(["bucket/a.parquet", "bucket/b.parquet", "bucket/c.parquet"], False)]
+    assert stub.rm_file_calls == ["bucket/a.parquet", "bucket/b.parquet", "bucket/c.parquet"]
+
+    strict_stub = _FakeGcsBatchDeleteFS({"bucket/a.parquet"})
+    store.fs = strict_stub
+    with pytest.raises(FileNotFoundInStorageError):
+        await _call_store(store, "delete_many", use_async, ["a.parquet", "missing.parquet"], missing_ok=False)
+
+    forbidden_stub = _FakeGcsBatchDeleteFS(
+        {"bucket/a.parquet", "bucket/secret.parquet"}, forbidden_keys={"bucket/secret.parquet"}
+    )
+    store.fs = forbidden_stub
+    with pytest.raises(StorageOperationFailedError) as excinfo:
+        await _call_store(store, "delete_many", use_async, ["a.parquet", "missing.parquet", "secret.parquet"])
+    assert not isinstance(excinfo.value, FileNotFoundInStorageError)
+    assert forbidden_stub.keys == {"bucket/secret.parquet"}
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_fsspec_delete_many_treats_glob_keys_literally_and_guards_local_targets(
+    tmp_path: Path, use_async: bool
+) -> None:
+    """delete_many never globs bracket/wildcard keys and refuses local roots and directories."""
+    mem_store = FSSpecBackend("memory", base_path=f"/delete_many_{tmp_path.name}")
+    mem_store.write_bytes_sync("t/a.bin", b"a")
+    mem_store.write_bytes_sync("t/b.bin", b"b")
+    mem_store.write_bytes_sync("t/[ab].bin", b"literal")
+    mem_store.write_bytes_sync("t/c.bin", b"c")
+
+    await _call_store(mem_store, "delete_many", use_async, ["t/[ab].bin", "t/missing.bin", "t/c.bin"])
+    assert mem_store.list_objects_sync("t") == ["t/a.bin", "t/b.bin"]
+
+    _delete_layout(tmp_path)
+    local_store = FSSpecBackend(f"file://{tmp_path}")
+    with pytest.raises(StorageOperationFailedError):
+        await _call_store(local_store, "delete_many", use_async, ["keep.txt", "a"])
+    assert (tmp_path / "keep.txt").exists()
+    assert (tmp_path / "a" / "f.txt").exists()

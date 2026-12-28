@@ -859,6 +859,29 @@ def test_adbc_status_code_mappings(status_code: AdbcStatusCode, expected_cls: ty
         (AdbcStatusCode.INVALID_ARGUMENT, "42601", "invalid SQL", SQLParsingError),
         (AdbcStatusCode.INVALID_ARGUMENT, None, "syntax error near SELEC", SQLParsingError),
         (AdbcStatusCode.INTERNAL, None, "ORA-00001: unique constraint violated", UniqueViolationError),
+        (
+            AdbcStatusCode.INVALID_ARGUMENT,
+            None,
+            'INVALID_ARGUMENT: IO Error: Cannot open file "/work/tmp/profile.txt": No such file or directory',
+            OperationalError,
+        ),
+        (
+            AdbcStatusCode.INVALID_ARGUMENT,
+            None,
+            'INVALID_ARGUMENT: IO Error: Cannot open file "/work/tmp/unique_connect.txt": No such file or directory',
+            OperationalError,
+        ),
+        (
+            AdbcStatusCode.INVALID_ARGUMENT,
+            None,
+            "INVALID_ARGUMENT: Out of Memory Error: failed to allocate data of size 512.0 KiB",
+            OperationalError,
+        ),
+        (AdbcStatusCode.INVALID_ARGUMENT, None, "INVALID_ARGUMENT: disk io error reading block", OperationalError),
+        (AdbcStatusCode.INVALID_ARGUMENT, None, "INVALID_ARGUMENT: out of memory allocating buffer", OperationalError),
+        (AdbcStatusCode.INVALID_ARGUMENT, None, "INVALID_ARGUMENT: IO Error: request timed out", QueryTimeoutError),
+        (AdbcStatusCode.INVALID_ARGUMENT, None, "INVALID_ARGUMENT: ratio error in column x", DataError),
+        (AdbcStatusCode.IO, None, "IO: IO Error: broken pipe", DatabaseConnectionError),
     ],
 )
 def test_adbc_specific_diagnostics_override_generic_status(

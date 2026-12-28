@@ -9,7 +9,7 @@ import contextlib
 import errno
 import os
 import shutil
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from functools import partial
 from pathlib import Path
@@ -323,23 +323,55 @@ class LocalStore:
         """Check if file exists synchronously."""
         return self._resolve_path(path).exists()
 
-    def delete_sync(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    def delete_sync(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete a file, or a directory when ``recursive`` is True, synchronously.
 
         Args:
             path: Path relative to ``base_path``.
             recursive: Allow deleting directories and their contents.
+            missing_ok: Suppress ``FileNotFoundError`` races if the target disappears concurrently.
             **kwargs: Unused backend options.
 
         Raises:
             StorageOperationFailedError: If ``path`` is the store root, or a directory and ``recursive`` is False.
         """
+        _ = kwargs
         resolved = self._resolve_path(path)
         check_local_delete_target(resolved, self._base_path, recursive=recursive, root_resolved=True)
         try:
-            self._delete_path(resolved)
+            self._delete_path(resolved, missing_ok=missing_ok)
         except Exception as error:
             raise_storage_error(error, backend=self.backend_type, operation="delete", path=str(resolved))
+
+    def delete_many_sync(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple files synchronously.
+
+        Validates every target before deleting so root or directory paths fail
+        without partially removing sibling files.
+
+        Args:
+            paths: Backend-relative file paths to delete.
+            missing_ok: Ignore already-missing files when True, or raise
+                ``FileNotFoundInStorageError`` when False.
+            **kwargs: Unused backend options.
+
+        Raises:
+            FileNotFoundInStorageError: If ``missing_ok`` is False and a file does not exist.
+            StorageOperationFailedError: If any target is the store root or a directory.
+        """
+        _ = kwargs
+        resolved_paths = [self._resolve_path(path) for path in paths]
+        if not resolved_paths:
+            return
+        for resolved in resolved_paths:
+            check_local_delete_target(resolved, self._base_path, recursive=False, root_resolved=True)
+        for resolved in resolved_paths:
+            try:
+                resolved.unlink(missing_ok=missing_ok)
+            except Exception as error:
+                raise_storage_error(error, backend=self.backend_type, operation="delete_many", path=str(resolved))
 
     def copy_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Copy file or directory synchronously."""
@@ -549,9 +581,15 @@ class LocalStore:
         """Check if file exists asynchronously."""
         return await async_(self.exists_sync)(path, **kwargs)
 
-    async def delete_async(self, path: "str | Path", *, recursive: bool = False, **kwargs: Any) -> None:
+    async def delete_async(
+        self, path: "str | Path", *, recursive: bool = False, missing_ok: bool = False, **kwargs: Any
+    ) -> None:
         """Delete a file, or a directory when ``recursive`` is True, asynchronously."""
-        await async_(self.delete_sync)(path, recursive=recursive, **kwargs)
+        await async_(self.delete_sync)(path, recursive=recursive, missing_ok=missing_ok, **kwargs)
+
+    async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
+        """Delete multiple files asynchronously."""
+        await async_(self.delete_many_sync)(list(paths), missing_ok=missing_ok, **kwargs)
 
     async def copy_async(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Copy file asynchronously."""
@@ -752,11 +790,15 @@ class LocalStore:
             raise TypeError(msg)
 
     @staticmethod
-    def _delete_path(resolved: "Path") -> None:
-        if resolved.is_dir():
-            shutil.rmtree(resolved)
-        elif resolved.exists():
-            resolved.unlink()
+    def _delete_path(resolved: "Path", *, missing_ok: bool = False) -> None:
+        try:
+            if resolved.is_dir():
+                shutil.rmtree(resolved)
+            elif resolved.exists():
+                resolved.unlink(missing_ok=missing_ok)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
 
     @staticmethod
     def _copy_path(src: "Path", dst: "Path") -> None:

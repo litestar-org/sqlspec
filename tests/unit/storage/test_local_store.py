@@ -10,7 +10,12 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from sqlspec.exceptions import FileExistsInStorageError, MissingDependencyError, StorageOperationFailedError
+from sqlspec.exceptions import (
+    FileExistsInStorageError,
+    FileNotFoundInStorageError,
+    MissingDependencyError,
+    StorageOperationFailedError,
+)
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import PYARROW_INSTALLED
 
@@ -1185,3 +1190,34 @@ def test_local_store_collect_metadata_missing_uses_stat_and_resolve_uri(tmp_path
 
     assert store.get_metadata_sync(rel_path) == {}
     assert store.resolve_uri(rel_path) == str((tmp_path / rel_path).resolve())
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_local_store_delete_missing_ok_and_delete_many(tmp_path: Path, use_async: bool) -> None:
+    """LocalStore supports missing_ok on delete and validates targets upfront in delete_many."""
+    _delete_layout(tmp_path)
+    store = LocalStore(f"file://{tmp_path}")
+    store.write_text_sync("one.txt", "1")
+    store.write_text_sync("two.txt", "2")
+
+    if use_async:
+        await store.delete_async("missing.txt", missing_ok=True)
+        await store.delete_many_async([])
+        await store.delete_many_async(["one.txt", "missing.txt", "two.txt"])
+        with pytest.raises(FileNotFoundInStorageError):
+            await store.delete_many_async(["missing.txt"], missing_ok=False)
+        with pytest.raises(StorageOperationFailedError):
+            await store.delete_many_async(["keep.txt", "a"])
+    else:
+        store.delete_sync("missing.txt", missing_ok=True)
+        store.delete_many_sync([])
+        store.delete_many_sync(["one.txt", "missing.txt", "two.txt"])
+        with pytest.raises(FileNotFoundInStorageError):
+            store.delete_many_sync(["missing.txt"], missing_ok=False)
+        with pytest.raises(StorageOperationFailedError):
+            store.delete_many_sync(["keep.txt", "a"])
+
+    assert not (tmp_path / "one.txt").exists()
+    assert not (tmp_path / "two.txt").exists()
+    assert (tmp_path / "keep.txt").exists()
+    assert (tmp_path / "a" / "f.txt").exists()
