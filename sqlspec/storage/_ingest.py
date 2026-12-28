@@ -54,6 +54,14 @@ __all__ = (
 )
 
 
+def _require_storage_job(job: StorageBridgeJob | None, label: str) -> StorageBridgeJob:
+    """Return ``job`` or raise ``RuntimeError`` when an ingest path returned ``None``."""
+    if job is None:
+        msg = f"{label} completed without returning a StorageBridgeJob"
+        raise RuntimeError(msg)
+    return job
+
+
 def execute_staged_load_sync(
     driver: Any,
     table: str,
@@ -184,8 +192,7 @@ async def execute_staged_load_async(
         except BaseException as caught:
             index_error = caught
         await exit_async_context(index_context, index_error)
-        assert staged_job is not None
-        return staged_job
+        return _require_storage_job(staged_job, "Staged load")
 
     dialect = normalize_storage_dialect(str(getattr(driver, "dialect", "") or ""))
     resolved_stage = resolve_stage_table_name(table, stage_table, conflict_keys=conflict_keys, dialect=dialect)
@@ -235,8 +242,7 @@ async def execute_staged_load_async(
             await driver.execute(build_drop_stage_table_sql(dialect, resolved_stage))
     if load_error is not None:
         raise load_error
-    assert job is not None
-    return job
+    return _require_storage_job(job, "Staged load")
 
 
 def execute_load_from_storage_sync(
@@ -533,8 +539,7 @@ async def execute_load_from_storage_async(
         except BaseException as caught:
             index_error = caught
         await exit_async_context(index_context, index_error)
-        assert storage_job is not None
-        return storage_job
+        return _require_storage_job(storage_job, "Storage load")
 
     pipeline = driver._storage_pipeline()
     if is_source_sequence:

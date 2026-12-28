@@ -42,6 +42,11 @@ if TYPE_CHECKING:
     from sqlglot.optimizer.scope import Scope
     from sqlglot.schema import MappingSchema
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "SUBQUERY_PARAMETERS_META_KEY",
     "BuiltQuery",
@@ -63,6 +68,7 @@ _DEFAULT_QMARK_PARAM_CONFIG: Final[ParameterStyleConfig] = ParameterStyleConfig(
     default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
 )
 _DEFAULT_STATEMENT_CONFIG_CACHE: dict[str | None, StatementConfig] = {}
+_DEFAULT_STATEMENT_CONFIG_CACHE_LOCK: Final = _Lock()
 _BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
 
 logger = get_logger(__name__)
@@ -745,7 +751,7 @@ class QueryBuilder:
                     else final_expression
                 )
                 identify = self._should_identify(target_dialect)
-                if normalized_expression.find(exp.Lock) and target_dialect != "db2":
+                if target_dialect != "db2" and normalized_expression.find(exp.Lock):
                     register_lock_generator(target_dialect)
                 register_vector_distance_generator(target_dialect)
                 sql_string = normalized_expression.sql(
@@ -771,7 +777,7 @@ class QueryBuilder:
         validate_placeholder_names(expr_copy)
         try:
             identify = self._should_identify(target_dialect)
-            if expr_copy.find(exp.Lock) and target_dialect != "db2":
+            if target_dialect != "db2" and expr_copy.find(exp.Lock):
                 register_lock_generator(target_dialect)
             register_vector_distance_generator(target_dialect)
             sql_string = expr_copy.sql(dialect=target_dialect, pretty=True, identify=identify, copy=False)
@@ -1415,7 +1421,7 @@ class QueryBuilder:
             statement_expression, resolved_dialect, dialect_override
         )
 
-        if statement_expression.find(exp.Lock) and resolved_dialect != "db2":
+        if resolved_dialect != "db2" and statement_expression.find(exp.Lock):
             register_lock_generator(resolved_dialect)
         register_vector_distance_generator(resolved_dialect)
         if self._folds_unquoted_to_upper(resolved_dialect):
@@ -1542,13 +1548,21 @@ class QueryBuilder:
     @staticmethod
     def _get_default_statement_config(dialect: "DialectType | None") -> StatementConfig:
         """Return a cached default QMARK StatementConfig for ``dialect``."""
+        global _DEFAULT_STATEMENT_CONFIG_CACHE
+
         if dialect is None or isinstance(dialect, str):
             cached = _DEFAULT_STATEMENT_CONFIG_CACHE.get(dialect)
             if cached is not None:
                 return cached
-            config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
-            _DEFAULT_STATEMENT_CONFIG_CACHE[dialect] = config
-            return config
+            with _DEFAULT_STATEMENT_CONFIG_CACHE_LOCK:
+                cached = _DEFAULT_STATEMENT_CONFIG_CACHE.get(dialect)
+                if cached is not None:
+                    return cached
+                config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
+                updated = dict(_DEFAULT_STATEMENT_CONFIG_CACHE)
+                updated[dialect] = config
+                _DEFAULT_STATEMENT_CONFIG_CACHE = updated
+                return config
         return StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
 
     @staticmethod

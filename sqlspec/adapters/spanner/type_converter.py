@@ -179,7 +179,7 @@ def coerce_params_for_spanner(
         - datetime timezone awareness
         - dict → JsonObject for JSON columns
         - nested sequences → JsonObject for JSON arrays
-        - TypedParameter ``semantic_name`` FLOAT32 and ARRAY<FLOAT32>/VECTOR coercion
+        - TypedParameter ``semantic_name`` FLOAT32, ARRAY<FLOAT32>/VECTOR, and JSON/JSONB coercion
 
     Args:
         params: Parameter dictionary or None.
@@ -213,6 +213,13 @@ def coerce_params_for_spanner(
                     continue
                 if normalized_declared == "FLOAT32" and value is not None:
                     new_val = float(value)
+                    if coerced is None:
+                        coerced = dict(params)
+                    coerced[key] = new_val
+                    continue
+                if normalized_declared in {"JSON", "JSONB"}:
+                    if value is not None and not isinstance(value, (str, json_object_type)):
+                        new_val = spanner_json(value, json_serializer=json_serializer)
                     if coerced is None:
                         coerced = dict(params)
                     coerced[key] = new_val

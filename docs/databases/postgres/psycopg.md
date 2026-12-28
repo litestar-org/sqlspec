@@ -149,6 +149,7 @@ Pass `PsycopgDriverFeatures` keys inside `driver_features={...}` on `PsycopgSync
 | `pooler_mode` | `Literal['session', 'transaction', 'statement', 'auto']` | - | External pooler compatibility mode; sets `prepare_threshold=None` in `transaction` or `statement` mode. |
 | `direct_dsn` | `str or Mapping[str, Any] or None` | - | Direct PostgreSQL DSN or connection mapping bypassing the pooler for migrations and `LISTEN/NOTIFY`. |
 | `enable_pooling` | `bool` | `True` | Enable connection pooling (defaults to `True`; `False` uses `NullConnectionPool` / `AsyncNullConnectionPool`). |
+| `enable_free_threaded_pool_tuning` | `bool` | `True` | Scale unset sync pool `max_size` and `num_workers` for the host CPU count when running without the GIL (defaults to `True`). |
 <!-- GENERATED:END config-table:sqlspec.adapters.psycopg.config.PsycopgDriverFeatures -->
 
 ## Type Mappings & Dialect Notes

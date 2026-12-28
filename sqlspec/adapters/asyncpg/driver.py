@@ -814,7 +814,9 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
                 stack_error.__cause__ = operation_error
                 raise stack_error from operation_error
 
-            assert stack_result is not None
+            if stack_result is None:
+                msg = "Asyncpg stack execution completed without returning a result"
+                raise RuntimeError(msg)
             results.append(stack_result)
             if continue_on_error and not caller_in_tx:
                 await self._commit_stack_success()

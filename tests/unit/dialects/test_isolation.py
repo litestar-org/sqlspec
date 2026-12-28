@@ -160,3 +160,27 @@ assert parse_one("SELECT COSINE_DISTANCE(a, b) FROM t", dialect="spangres").sql(
 """
     completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("dialect_name", "sql"),
+    [
+        ("pgvector", "SELECT embedding <#> '[1,2,3]' FROM items"),
+        ("paradedb", "SELECT * FROM items WHERE body @@@ 'shoes'"),
+        ("pg_textsearch", "SELECT content <@> 'search query' FROM docs"),
+    ],
+)
+def test_postgres_extension_dialects_do_not_mutate_base_generator_transforms(dialect_name: str, sql: str) -> None:
+    """Verify Postgres extension dialects use per-instance dispatch overlays without mutating PostgresGenerator."""
+    import sqlspec.dialects.postgres  # noqa: F401
+
+    assert not hasattr(PostgresGenerator, "_sqlspec_postgres_generator_transforms")
+    assert not getattr(PostgresGenerator.TRANSFORMS[exp.Operator], "__module__", "").startswith(
+        "sqlspec.dialects.postgres"
+    )
+
+    base_dispatch = getattr(Dialect.get_or_raise("postgres").generator(), "_dispatch")
+    overlay_dispatch = getattr(Dialect.get_or_raise(dialect_name).generator(), "_dispatch")
+    assert overlay_dispatch is not base_dispatch
+    rendered = parse_one(sql, dialect=dialect_name).sql(dialect=dialect_name)
+    assert rendered == sql

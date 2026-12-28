@@ -1372,7 +1372,7 @@ def test_fast_alias_cache_invalidated_on_removal_and_clear(tmp_path: Path, inval
 
 
 def test_fast_alias_cache_eviction_on_backend_override_invalidation(tmp_path: Path) -> None:
-    """_evict_backend_instances evicts matching config-alias fast-cache entries without touching _alias_instances."""
+    """_evict_backend_instances_locked evicts matching config-alias fast-cache entries without touching _alias_instances."""
     registry = StorageRegistry()
     inst = cast("ObjectStoreProtocol", _CustomStoreStub("custom://inst"))
     registry.register_backend("oci", cast("Any", _CustomStoreStub))
@@ -1454,3 +1454,37 @@ def test_relative_path_resolution_updates_across_chdir(
     file_uri = f"file://{abs_target}"
     _ = registry.get(file_uri)
     assert file_uri in registry._resolved_uri_cache
+
+
+@pytest.mark.parametrize(
+    ("pattern_suffix", "use_file_uri", "expected_matches"),
+    [
+        ("*", False, ["acorn", "beta.txt"]),
+        ("*", True, ["acorn", "beta.txt"]),
+        ("sub*/file", False, ["sub1/file"]),
+        ("sub*/file", True, ["sub1/file"]),
+        ("acor?", False, ["acorn"]),
+        ("sub[12]/file", False, ["sub1/file"]),
+    ],
+)
+def test_registry_local_extensionless_glob_roots_at_static_parent(
+    tmp_path: Path, pattern_suffix: str, use_file_uri: bool, expected_matches: list[str]
+) -> None:
+    """Extensionless local globs root LocalStore at the deepest non-glob parent without creating literal wildcard dirs."""
+    data_dir = tmp_path / "data"
+    (data_dir / "sub1").mkdir(parents=True)
+    (data_dir / "acorn").write_bytes(b"a")
+    (data_dir / "beta.txt").write_bytes(b"b")
+    (data_dir / "sub1" / "file").write_bytes(b"s")
+
+    target = f"{(data_dir / pattern_suffix).as_uri()}" if use_file_uri else str(data_dir / pattern_suffix)
+    registry = StorageRegistry()
+    store = registry.get(target)
+
+    assert isinstance(store, LocalStore)
+    assert store.base_path == data_dir.resolve()
+    assert not (data_dir / "*").exists()
+    assert not (data_dir / "sub*").exists()
+    assert not (data_dir / "acor?").exists()
+    assert not (data_dir / "sub[12]").exists()
+    assert store.glob_sync(pattern_suffix) == expected_matches

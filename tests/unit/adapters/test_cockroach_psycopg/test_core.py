@@ -380,3 +380,25 @@ async def test_cockroach_psycopg_select_to_storage_sanitizes_telemetry_but_binds
 
     assert execute_native.call_args.args[1] == [raw_uri]
     assert job.telemetry["destination"] == "gs://bucket/prefix"
+
+
+@pytest.mark.parametrize(
+    ("declared_type", "value", "expected_wrapper"),
+    [
+        ("jsonb", [], "Jsonb"),
+        ("jsonb", (), "Jsonb"),
+        ("jsonb", {"a": 1}, "Jsonb"),
+        ("json", [], "Json"),
+        ("json", (), "Json"),
+        ("json", [1, 2], "Json"),
+    ],
+)
+def test_cockroach_psycopg_declared_json_coercer_wraps_values(
+    declared_type: str, value: Any, expected_wrapper: str
+) -> None:
+    """CockroachDB psycopg statement config wraps declared json/jsonb values via its local coercer."""
+    coercer = build_statement_config().parameter_config.declared_json_coercer
+    assert coercer is not None
+    wrapped = coercer(value, declared_type)
+    assert type(wrapped).__name__ == expected_wrapper
+    assert wrapped.obj == value

@@ -6,7 +6,7 @@ import math
 import secrets
 import sys
 from collections.abc import Mapping, Sized
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, final
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from mypy_extensions import mypyc_attr
@@ -25,7 +25,12 @@ from sqlspec.adapters.pg8000.type_converter import resolve_column_types
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
-from sqlspec.core.type_converter import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
+from sqlspec.core.type_converter import (
+    build_json_list_converter,
+    build_json_tuple_converter,
+    build_uuid_coercions,
+    hash_callable,
+)
 from sqlspec.driver._stream import rows_to_dicts
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -225,6 +230,7 @@ _ALLOYDB_EXCEPTION_MODULES: Final[tuple[str, ...]] = (
 )
 _PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = ("ClosedConnectorError", "IPTypeNotFoundError")
 _VALID_POOLER_MODES: Final[frozenset[str]] = frozenset({"session", "transaction", "statement", "auto"})
+_JSON_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"})
 _SQL_OUTSIDE: Final[int] = 0
 _SQL_INSIDE_SQ: Final[int] = 1
 _SQL_INSIDE_QI: Final[int] = 2
@@ -680,6 +686,13 @@ def execute_cache_hit(
         return None
     cursor: Any = None
     try:
+        if cached.has_json_cast and params:
+            params = _coerce_parameters_with_casts(
+                params,
+                cached.parameter_casts,
+                statement_config.parameter_config.json_serializer or to_json,
+                named_parameters=cached.parameter_profile.named_parameters,
+            )
         cursor = connection.cursor()
         execute_with_optional_parameters(cursor, compiled_sql, params)
         if not cached.operation_profile.returns_rows:
@@ -1324,6 +1337,123 @@ def _identity(value: Any) -> Any:
     return value
 
 
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _Pg8000DeclaredJsonCoercer:
+    """Serialize non-string values declared as JSON or JSONB for pg8000."""
+
+    __slots__ = ("_serializer",)
+
+    def __init__(self, serializer: "Callable[[Any], str]") -> None:
+        self._serializer = serializer
+
+    def __call__(self, value: Any, declared_type: str) -> Any:
+        _ = declared_type
+        return self._serializer(value)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _Pg8000DeclaredJsonCoercer:
+            return NotImplemented
+        return self._serializer == other._serializer
+
+    def __hash__(self) -> int:
+        return hash((_Pg8000DeclaredJsonCoercer, hash_callable(self._serializer)))
+
+    def __reduce__(self) -> "tuple[Any, ...]":
+        return (_Pg8000DeclaredJsonCoercer, (self._serializer,))
+
+
+def _coerce_parameters_with_casts(
+    parameters: Any,
+    parameter_casts: "Mapping[int, str]",
+    serializer: "Callable[[Any], str]",
+    *,
+    named_parameters: "tuple[str, ...] | None" = None,
+) -> Any:
+    """Serialize container values bound to explicit JSON or JSONB cast targets."""
+    if not parameter_casts or not parameters:
+        return parameters
+    params_type = type(parameters)
+    if params_type is list or params_type is tuple or isinstance(parameters, (list, tuple)):
+        coerced: list[Any] | None = None
+        param_len = len(parameters)
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1 or idx > param_len:
+                continue
+            value = parameters[idx - 1]
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
+                if coerced is None:
+                    coerced = list(parameters)
+                coerced[idx - 1] = serializer(value)
+        if coerced is None:
+            return parameters
+        return tuple(coerced) if params_type is tuple or isinstance(parameters, tuple) else coerced
+    if (params_type is dict or isinstance(parameters, dict)) and named_parameters:
+        coerced_dict: dict[str, Any] | None = None
+        unique_names: tuple[str, ...] | None = None
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1:
+                continue
+            if unique_names is None:
+                unique_names = (
+                    named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters))
+                )
+            if idx > len(unique_names):
+                continue
+            name = unique_names[idx - 1]
+            if name not in parameters:
+                continue
+            value = parameters[name]
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
+                if coerced_dict is None:
+                    coerced_dict = dict(parameters)
+                coerced_dict[name] = serializer(value)
+        return coerced_dict if coerced_dict is not None else parameters
+    return parameters
+
+
+def _coerce_many_parameters_with_casts(
+    parameter_sets: Any,
+    parameter_casts: "Mapping[int, str]",
+    serializer: "Callable[[Any], str]",
+    *,
+    named_parameters: "tuple[str, ...] | None" = None,
+) -> Any:
+    """Apply cast-aware JSON serialization across a batch of parameter sets."""
+    if not parameter_casts or not parameter_sets:
+        return parameter_sets
+    json_casts = {idx: cast_type for idx, cast_type in parameter_casts.items() if cast_type in _JSON_CAST_TYPES}
+    if not json_casts:
+        return parameter_sets
+    unique_names: tuple[str, ...] | None = (
+        (named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters)))
+        if named_parameters
+        else None
+    )
+    copied_rows: list[Any] | None = None
+    for idx, row in enumerate(parameter_sets):
+        coerced_row = _coerce_parameters_with_casts(row, json_casts, serializer, named_parameters=unique_names)
+        if coerced_row is not row:
+            if copied_rows is None:
+                copied_rows = list(parameter_sets[:idx])
+            copied_rows.append(coerced_row)
+        elif copied_rows is not None:
+            copied_rows.append(row)
+    return copied_rows if copied_rows is not None else parameter_sets
+
+
 def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     return {dt.datetime: _identity, dt.date: _identity, dt.time: _identity, **build_uuid_coercions(native=True)}
 
@@ -1335,7 +1465,9 @@ def _parameter_config(
     updated_type_map[list] = build_json_list_converter(serializer)
     updated_type_map[tuple] = build_json_tuple_converter(serializer)
 
-    return base_config.replace(type_coercion_map=updated_type_map)
+    return base_config.replace(
+        type_coercion_map=updated_type_map, declared_json_coercer=_Pg8000DeclaredJsonCoercer(serializer)
+    )
 
 
 def _materialize_tuple_rows(fetched_data: Any) -> "list[Any]":

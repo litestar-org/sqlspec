@@ -91,7 +91,6 @@ class DeleteFromClauseMixin:
             msg = f"Base expression for Delete is {type(current_expr).__name__}, expected Delete."
             raise SQLBuilderError(msg)
 
-        assert current_expr is not None
         current_expr.set("this", _parse_table_reference(table, dialect=cast("QueryBuilder", self).dialect))
         return self
 
@@ -116,7 +115,6 @@ class InsertIntoClauseMixin:
             msg = "Cannot set target table on a non-INSERT expression."
             raise SQLBuilderError(msg)
 
-        assert current_expr is not None
         current_expr.set("this", _parse_table_reference(table, dialect=cast("QueryBuilder", self).dialect))
         return self
 
@@ -141,7 +139,6 @@ class InsertValuesMixin:
             msg = "Cannot set columns on a non-INSERT expression."
             raise SQLBuilderError(msg)
 
-        assert current_expr is not None
         current_this = current_expr.args.get("this")
         if current_this is None:
             msg = "Table must be set using .into() before setting columns."
@@ -175,7 +172,6 @@ class InsertValuesMixin:
             msg = "Cannot add values to a non-INSERT expression."
             raise SQLBuilderError(msg)
 
-        assert current_expr is not None
         if current_expr.args.get("this") is None:
             msg = "The target table must be set using .into() before adding values."
             raise SQLBuilderError(msg)
@@ -287,7 +283,6 @@ class InsertFromSelectMixin:
             msg = "Cannot set INSERT source on a non-INSERT expression."
             raise SQLBuilderError(msg)
 
-        assert current_expr is not None
         if current_expr.args.get("this") is None:
             msg = "The target table must be set using .into() before adding values."
             raise SQLBuilderError(msg)
@@ -342,7 +337,9 @@ class UpdateTableClauseMixin:
             self.set_expression(exp.Update(this=None, expressions=[]))
             current_expr = self.get_expression()
 
-        assert current_expr is not None
+        if not isinstance(current_expr, exp.Update):
+            msg = "Cannot set target table on a non-UPDATE expression."
+            raise SQLBuilderError(msg)
 
         current_expr.set("this", _parse_table_reference(table_name, alias, cast("QueryBuilder", self).dialect))
         return self
@@ -397,8 +394,6 @@ class UpdateSetClauseMixin:
         if not isinstance(current_expr, exp.Update):
             msg = "Cannot add SET clause to non-UPDATE expression."
             raise SQLBuilderError(msg)
-
-        assert current_expr is not None
 
         assignments: list[exp.Expr] = []
         if len(args) == ARG_PAIR_COUNT and not kwargs:

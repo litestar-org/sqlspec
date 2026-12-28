@@ -17,7 +17,7 @@ pytest.importorskip("litestar")
 
 from collections.abc import AsyncGenerator, Generator
 
-from litestar import Controller, Litestar, WebSocket, get, websocket
+from litestar import Controller, Litestar, Request, WebSocket, get, websocket
 from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency
 from litestar.enums import ScopeType
@@ -603,16 +603,22 @@ def test_litestar_unguarded_routes_controller_bypass_and_websockets_translate_te
         assert last_seen() == ("acme", False)
         assert client.get("/orgs/evil/items", headers={"x-user": "multi"}).status_code == 403
 
-        with pytest.raises(WebSocketDisconnect) as ws_unauth, client.websocket_connect("/ws"):
+        with pytest.raises((WebSocketDisconnect, ExceptionGroup)) as ws_unauth, client.websocket_connect("/ws"):
             pass
-        assert ws_unauth.value.code == 4001
+        unauth_exc = ws_unauth.value.exceptions[0] if isinstance(ws_unauth.value, ExceptionGroup) else ws_unauth.value
+        assert isinstance(unauth_exc, WebSocketDisconnect)
+        assert unauth_exc.code == 4001
 
         with (
-            pytest.raises(WebSocketDisconnect) as ws_forbidden,
+            pytest.raises((WebSocketDisconnect, ExceptionGroup)) as ws_forbidden,
             client.websocket_connect("/ws", headers={"x-user": "multi", "x-org-id": "evil"}),
         ):
             pass
-        assert ws_forbidden.value.code == 4003
+        forbidden_exc = (
+            ws_forbidden.value.exceptions[0] if isinstance(ws_forbidden.value, ExceptionGroup) else ws_forbidden.value
+        )
+        assert isinstance(forbidden_exc, WebSocketDisconnect)
+        assert forbidden_exc.code == 4003
 
         with client.websocket_connect("/ws", headers={"x-user": "acme"}) as ws:
             assert ws.receive_json() == {"ok": 1}
@@ -679,14 +685,14 @@ def test_set_connection_tenant_key_scopes_receipts_to_one_configuration() -> Non
                 await session.select_value("SELECT 1")
 
     @get("/keyed")
-    async def keyed(request: Any) -> dict[str, bool]:
+    async def keyed(request: Request[Any, Any, Any]) -> dict[str, bool]:
         set_request_tenant(request, "shared")
         set_request_tenant(request, "alpha-tenant", key="alpha_db")
         await open_both()
         return {"ok": True}
 
     @get("/shared")
-    async def shared(request: Any) -> dict[str, bool]:
+    async def shared(request: Request[Any, Any, Any]) -> dict[str, bool]:
         set_request_tenant(request, "shared")
         await open_both()
         return {"ok": True}
@@ -729,6 +735,17 @@ def test_route_tenant_plan_is_computed_once_per_handler() -> None:
         calls.append(1)
         return original(self)
 
+    class _SlottedHandler:
+        __slots__ = ("fn", "guards", "opt")
+
+        def __init__(self) -> None:
+            self.fn = lambda: None
+            self.guards = (guard,)
+            self.opt: dict[str, Any] = {}
+
+        def resolve_guards(self) -> tuple[Any, ...]:
+            return self.guards
+
     plan = route_tenant_plan(guarded)
     assert plan.guard_parameters == ("org_id",)
     assert not plan.bypass
@@ -736,6 +753,10 @@ def test_route_tenant_plan_is_computed_once_per_handler() -> None:
         patch.setattr(type(guarded), "resolve_guards", counted)
         assert route_tenant_plan(guarded) is plan
     assert calls == []
+    slotted = _SlottedHandler()
+    slotted_plan = route_tenant_plan(slotted)
+    assert slotted_plan.guard_parameters == ("org_id",)
+    assert route_tenant_plan(slotted) is slotted_plan
     assert route_tenant_plan(public_opt).bypass
     assert route_tenant_plan(public_marker).bypass
     assert not route_tenant_plan(None).bypass

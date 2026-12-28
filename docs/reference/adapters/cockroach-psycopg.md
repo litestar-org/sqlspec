@@ -117,6 +117,7 @@ Synchronous and asynchronous CockroachDB adapters built on `psycopg` v3 with `SQ
 | `reset_session_on_release` | `bool` | `False` | Run `DISCARD ALL` on each connection before it returns to the pool (defaults to `False`). |
 | `enable_events` | `bool` | - | Enable durable queue-backed SQLSpec event channel support. |
 | `events_backend` | `Literal['poll_queue']` | - | Event channel backend (`poll_queue` for CockroachDB table-backed polling). |
+| `enable_free_threaded_pool_tuning` | `bool` | `True` | Scale unset sync pool `max_size` and `num_workers` for the host CPU count when running without the GIL (defaults to `True`). |
 <!-- GENERATED:END config-table:sqlspec.adapters.cockroach_psycopg.config.CockroachPsycopgDriverFeatures -->
 
 ::: sqlspec.adapters.cockroach_psycopg.CockroachPsycopgRetryConfig

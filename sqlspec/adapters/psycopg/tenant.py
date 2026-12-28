@@ -90,7 +90,9 @@ class PsycopgAsyncRLSStrategy(PostgresTenantSettings):
         await exit_async_context(cursor_context, checkout_error)
         if not connection.autocommit:
             await connection.commit()
-        assert state is not None
+        if state is None:
+            msg = "Tenant checkout completed without capturing lease state"
+            raise RuntimeError(msg)
         return state
 
     async def checkin(self, connection: "PsycopgAsyncConnection", state: TenantLeaseState) -> None:

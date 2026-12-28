@@ -40,7 +40,9 @@ class TeradataCursor:
 
     def __enter__(self) -> "TeradataRawCursor":
         self.cursor = self.connection.cursor()
-        assert self.cursor is not None
+        if self.cursor is None:
+            msg = "Failed to create Teradata cursor"
+            raise RuntimeError(msg)
         return self.cursor
 
     def __exit__(self, *_: object) -> None:
@@ -87,7 +89,9 @@ class TeradataSessionContext:
         if _DRIVER_CLS is None:
             module = importlib.import_module("sqlspec.adapters.teradata.driver")
             _DRIVER_CLS = module.TeradataDriver
-        assert _DRIVER_CLS is not None
+        if _DRIVER_CLS is None:
+            msg = "Failed to resolve TeradataDriver"
+            raise RuntimeError(msg)
         self._connection = self._acquire_connection()
         try:
             self._driver = _DRIVER_CLS(

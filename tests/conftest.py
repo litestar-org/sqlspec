@@ -345,16 +345,12 @@ def pytest_configure(config: pytest.Config) -> None:
         config.pluginmanager.register(_AsyncRunnerPlugin(), name=_ASYNC_RUNNER_PLUGIN_NAME)
 
 
-_GLOBAL_PARAMETER_CACHES: tuple[dict[object, object], ...] = tuple(
-    cache
-    for attr in (
-        "_REBIND_PROCESSORS",
-        "_TYPE_COERCION_DISPATCHERS",
-        "_TYPE_COERCION_DISPATCHERS_BY_ID",
-        "_TYPE_COERCION_PASSTHROUGH",
-        "_TYPE_COERCION_FALLBACKS_CACHE",
-    )
-    if isinstance(cache := getattr(_processor_module, attr, None), dict)
+_GLOBAL_PARAMETER_CACHE_ATTRS: tuple[str, ...] = (
+    "_REBIND_PROCESSORS",
+    "_TYPE_COERCION_DISPATCHERS",
+    "_TYPE_COERCION_DISPATCHERS_BY_ID",
+    "_TYPE_COERCION_PASSTHROUGH",
+    "_TYPE_COERCION_FALLBACKS_CACHE",
 )
 
 
@@ -375,7 +371,11 @@ def _has_populated_sql_caches() -> bool:
             sub_stats = sub_cache.get_stats()
             if len(sub_cache) or sub_stats.total_operations or sub_stats.evictions or sub_stats.memory_usage:
                 return True
-    if _PIPELINE_REGISTRY._pipelines or _NULL_PRUNING_TRANSFORMS or any(_GLOBAL_PARAMETER_CACHES):
+    if (
+        _PIPELINE_REGISTRY._pipelines
+        or _NULL_PRUNING_TRANSFORMS
+        or any(getattr(_processor_module, attr, None) for attr in _GLOBAL_PARAMETER_CACHE_ATTRS)
+    ):
         return True
     if _statement_cache_holders:
         with _holders_lock:

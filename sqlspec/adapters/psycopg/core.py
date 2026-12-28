@@ -5,9 +5,10 @@ import datetime as dt
 from collections.abc import Sized
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, cast
 
-from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgSQL
+from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgJson, PsycopgJsonb, PsycopgSQL
 from sqlspec.adapters.psycopg._typing import psycopg_errors as pg_errors
 from sqlspec.adapters.psycopg._typing import psycopg_module as psycopg
+from sqlspec.core.parameters._declared import register_param_wrapper
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
@@ -89,6 +90,10 @@ __all__ = (
     "resolve_rowcount",
     "source_uses_pyformat",
 )
+
+_JSON_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"})
+_JSONB_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSONB", "TYPE.JSONB"})
+
 
 TRANSACTION_STATUS_IDLE = 0
 TRANSACTION_STATUS_ACTIVE = 1
@@ -522,6 +527,10 @@ def execute_cache_hit(
         return None
     cursor: Any = None
     try:
+        if cached.has_json_cast and params:
+            params = _coerce_parameters_with_casts(
+                params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+            )
         cursor = connection.cursor()
         if params:
             cursor.execute(compiled_sql, params)
@@ -585,6 +594,10 @@ async def execute_cache_hit_async(
     error: BaseException | None = None
     result: SQLResult | None = None
     try:
+        if cached.has_json_cast and params:
+            params = _coerce_parameters_with_casts(
+                params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+            )
         cursor = connection.cursor()
         if params:
             await cursor.execute(compiled_sql, params)
@@ -653,6 +666,10 @@ def execute_raw_select_hit(
         return None
     cursor: Any = None
     try:
+        if cached.has_json_cast and params:
+            params = _coerce_parameters_with_casts(
+                params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+            )
         cursor = connection.cursor()
         if params:
             cursor.execute(compiled_sql, params)
@@ -705,6 +722,10 @@ async def execute_raw_select_hit_async(
     error: BaseException | None = None
     outcome: tuple[list[Any], list[str], RowFormat] | None = None
     try:
+        if cached.has_json_cast and params:
+            params = _coerce_parameters_with_casts(
+                params, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+            )
         cursor = connection.cursor()
         if params:
             await cursor.execute(compiled_sql, params)
@@ -762,6 +783,10 @@ def execute_many_cache_hit(
     param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
     if not param_list:
         return None
+    if cached.has_json_cast:
+        param_list = _coerce_many_parameters_with_casts(
+            param_list, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+        )
     cursor: Any = None
     try:
         cursor = connection.cursor()
@@ -811,6 +836,10 @@ async def execute_many_cache_hit_async(
     param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
     if not param_list:
         return None
+    if cached.has_json_cast:
+        param_list = _coerce_many_parameters_with_casts(
+            param_list, cached.parameter_casts, named_parameters=cached.parameter_profile.named_parameters
+        )
     cursor: Any = None
     error: BaseException | None = None
     result: SQLResult | None = None
@@ -1145,6 +1174,100 @@ def _identity(value: Any) -> Any:
     return value
 
 
+def _unwrap_psycopg_json(value: Any) -> Any:
+    return value.obj
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Wrap declared JSON and JSONB values using psycopg's native adapters."""
+    if isinstance(value, (PsycopgJson, PsycopgJsonb)):
+        return value
+    return PsycopgJsonb(value) if declared_type == "jsonb" else PsycopgJson(value)
+
+
+def _coerce_parameters_with_casts(
+    parameters: Any, parameter_casts: "Mapping[int, str]", *, named_parameters: "tuple[str, ...] | None" = None
+) -> Any:
+    """Wrap JSON and JSONB cast-target container values in psycopg JSON adapters."""
+    if not parameter_casts or not parameters:
+        return parameters
+    params_type = type(parameters)
+    if params_type is list or params_type is tuple or isinstance(parameters, (list, tuple)):
+        coerced: list[Any] | None = None
+        param_len = len(parameters)
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1 or idx > param_len:
+                continue
+            value = parameters[idx - 1]
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
+                if coerced is None:
+                    coerced = list(parameters)
+                coerced[idx - 1] = PsycopgJsonb(value) if cast_type in _JSONB_CAST_TYPES else PsycopgJson(value)
+        if coerced is None:
+            return parameters
+        return tuple(coerced) if params_type is tuple or isinstance(parameters, tuple) else coerced
+    if (params_type is dict or isinstance(parameters, dict)) and named_parameters:
+        coerced_dict: dict[str, Any] | None = None
+        unique_names: tuple[str, ...] | None = None
+        for idx, cast_type in parameter_casts.items():
+            if cast_type not in _JSON_CAST_TYPES or idx < 1:
+                continue
+            if unique_names is None:
+                unique_names = (
+                    named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters))
+                )
+            if idx > len(unique_names):
+                continue
+            name = unique_names[idx - 1]
+            if name not in parameters:
+                continue
+            value = parameters[name]
+            value_type = type(value)
+            if (
+                value_type is dict
+                or value_type is list
+                or value_type is tuple
+                or isinstance(value, (dict, list, tuple))
+            ):
+                if coerced_dict is None:
+                    coerced_dict = dict(parameters)
+                coerced_dict[name] = PsycopgJsonb(value) if cast_type in _JSONB_CAST_TYPES else PsycopgJson(value)
+        return coerced_dict if coerced_dict is not None else parameters
+    return parameters
+
+
+def _coerce_many_parameters_with_casts(
+    parameter_sets: Any, parameter_casts: "Mapping[int, str]", *, named_parameters: "tuple[str, ...] | None" = None
+) -> Any:
+    """Apply cast-aware JSON wrapping across a batch of parameter sets."""
+    if not parameter_casts or not parameter_sets:
+        return parameter_sets
+    json_casts = {idx: cast_type for idx, cast_type in parameter_casts.items() if cast_type in _JSON_CAST_TYPES}
+    if not json_casts:
+        return parameter_sets
+    unique_names: tuple[str, ...] | None = (
+        (named_parameters if len(named_parameters) <= 1 else tuple(dict.fromkeys(named_parameters)))
+        if named_parameters
+        else None
+    )
+    copied_rows: list[Any] | None = None
+    for idx, row in enumerate(parameter_sets):
+        coerced_row = _coerce_parameters_with_casts(row, json_casts, named_parameters=unique_names)
+        if coerced_row is not row:
+            if copied_rows is None:
+                copied_rows = list(parameter_sets[:idx])
+            copied_rows.append(coerced_row)
+        elif copied_rows is not None:
+            copied_rows.append(row)
+    return copied_rows if copied_rows is not None else parameter_sets
+
+
 def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     """Return custom type coercions for psycopg."""
 
@@ -1173,7 +1296,7 @@ def _parameter_config(
     updated_type_map[list] = build_json_list_converter(serializer)
     updated_type_map[tuple] = build_json_tuple_converter(serializer)
 
-    return base_config.replace(type_coercion_map=updated_type_map)
+    return base_config.replace(type_coercion_map=updated_type_map, declared_json_coercer=_coerce_declared_json)
 
 
 def _create_postgres_error(
@@ -1212,5 +1335,8 @@ def _resolve_exception_mapping(error_type: type[Any]) -> "tuple[str, type[SQLSpe
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
+
+register_param_wrapper(("json", "jsonb"), PsycopgJson, unwrap=_unwrap_psycopg_json)
+register_param_wrapper(("json", "jsonb"), PsycopgJsonb, unwrap=_unwrap_psycopg_json)
 
 _register_exception_mappings()

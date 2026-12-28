@@ -1588,8 +1588,10 @@ class Select(
             msg = "Cannot use both skip_locked and nowait"
             raise SQLBuilderError(msg)
 
-        assert self._expression is not None
-        select_expr = cast("exp.Select", self._expression)
+        if not isinstance(self._expression, exp.Select):
+            msg = "Locking clauses can only be applied to SELECT statements"
+            raise SQLBuilderError(msg)
+        select_expr = self._expression
 
         lock_args: dict[str, Any] = {"update": update}
         if key:

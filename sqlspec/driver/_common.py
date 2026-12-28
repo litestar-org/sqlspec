@@ -55,7 +55,7 @@ from sqlspec.core.compiler import (
 )
 from sqlspec.core.metrics import StackExecutionMetrics
 from sqlspec.core.parameters._converter import ambiguous_index_message
-from sqlspec.core.parameters._declared import ParameterDeclaration, matches_param_type
+from sqlspec.core.parameters._declared import ParameterDeclaration, is_registered_json_wrapper, matches_param_type
 from sqlspec.core.parameters._processor import (
     ParameterProcessor,
     apply_type_coercion,
@@ -2483,7 +2483,8 @@ class CommonDriverAttributesMixin:
             else:
                 sql_statement = self._prepare_from_string(statement, data_parameters, statement_config, kwargs)
 
-        _check_declared_parameters(sql_statement)
+        if sql_statement._declared_parameters:
+            _check_declared_parameters(sql_statement, statement_config.parameter_config.declared_json_coercer)
         return self._apply_filters(sql_statement, filters)
 
     def split_script_statements(
@@ -2714,9 +2715,6 @@ class CommonDriverAttributesMixin:
         msg = f"{capability} is not implemented for this driver"
         remediation = "Override storage methods on the adapter to enable this capability."
         raise StorageCapabilityError(msg, capability=capability, remediation=remediation)
-
-    def _get_statement_pool(self) -> "ObjectPool[SQL]":
-        return get_sql_pool()
 
     def _get_processed_state_pool(self) -> "ObjectPool[ProcessedState]":
         return get_processed_state_pool()
@@ -3472,13 +3470,8 @@ class CommonDriverAttributesMixin:
             cache_key = self._compile_cache_key(statement, statement_config, flatten_single_parameters)
             cache = get_cache()
             cached_result = cache.get_statement(cache_key, dialect_key)
-            if cached_result is not None:
-                if __debug__:
-                    assert isinstance(cached_result, CachedStatement), (
-                        f"Statement cache corruption: expected CachedStatement, got {type(cached_result)!r}"
-                    )
-                if not isinstance(cached_result, CachedStatement):
-                    cached_result = None
+            if cached_result is not None and not isinstance(cached_result, CachedStatement):
+                cached_result = None
             if cached_result is not None:
                 expected_guard = (
                     statement.raw_sql,
@@ -4980,19 +4973,26 @@ def _callable_cache_key(func: Any) -> Any:
     return (module, qualname, hash(func))
 
 
+_PLAIN_JSON_COERCE_TYPES: Final[frozenset[type]] = frozenset((dict, list, tuple, int, float, bool))
+
+
 def _validate_declared_row(
-    declared: "tuple[ParameterDeclaration, ...]", row: "dict[str, Any]"
+    declared: "tuple[ParameterDeclaration, ...]",
+    row: "Mapping[str, Any]",
+    declared_json_coercer: "Callable[[Any, str], Any] | None" = None,
 ) -> "dict[str, Any] | None":
-    """Validate one named-parameter row and lazily copy only when binding optional defaults.
+    """Validate one named-parameter row and lazily copy when binding defaults or JSON coercions.
 
     Required parameters must be present. Missing optional parameters trigger a single
-    shallow copy of ``row`` and are bound as ``None`` without mutating the caller dict.
+    shallow copy of ``row`` and are bound as ``None`` without mutating the caller mapping.
     Non-``None`` values whose declared type resolves via the registry must satisfy that
     matcher; unresolved types are documentation-only and extra keys are ignored.
+    When ``declared_json_coercer`` is supplied, non-string, non-wrapped values declared
+    as ``json`` or ``jsonb`` are passed through the coercer on the shallow copy.
 
     Returns:
-        A shallow copy with missing optional parameters bound to ``None``, or ``None``
-        when no defaults were missing and the original mapping can be kept directly.
+        A shallow copy with missing optional defaults or coerced JSON values, or ``None``
+        when the original mapping can be kept directly.
     """
     copied: dict[str, Any] | None = None
     for declaration in declared:
@@ -5008,30 +5008,45 @@ def _validate_declared_row(
         value = row[name]
         if value is None:
             continue
-        if not matches_param_type(declaration.type_str, value):
+        if not matches_param_type(declaration._normalized_type, value):
             msg = f"Parameter '{name}' expected type '{declaration.type_str}' but got {type(value).__name__}."
             raise SQLSpecError(msg)
+        if declared_json_coercer is not None:
+            norm = declaration._json_type
+            if norm is not None:
+                value_type = type(value)
+                if value_type is not str and (
+                    value_type in _PLAIN_JSON_COERCE_TYPES
+                    or (not isinstance(value, (str, TypedParameter)) and not is_registered_json_wrapper(value))
+                ):
+                    coerced = declared_json_coercer(value, norm)
+                    if coerced is not value:
+                        if copied is None:
+                            copied = dict(row)
+                        copied[name] = coerced
     return copied
 
 
-def _check_declared_parameters(sql_statement: "SQL") -> None:
+def _check_declared_parameters(
+    sql_statement: "SQL", declared_json_coercer: "Callable[[Any, str], Any] | None" = None
+) -> None:
     """Enforce declared-parameter contracts on a copy of the user params.
 
     No-op unless the statement carries declarations and is not a script. Runs before
     driver style conversion, so declared names and raw values are intact. Named binding
-    is validated for presence and type across all rows without mutating caller dicts;
-    positional binding is skipped (arity is validated at load time).
+    is validated for presence and type across all mapping rows without mutating caller
+    mappings; positional binding is skipped (arity is validated at load time).
     """
     declared = sql_statement._declared_parameters
     if not declared or sql_statement._is_script:
         return
     if sql_statement._is_many:
         rows = sql_statement._positional_parameters
-        if rows and isinstance(rows[0], dict):
+        if rows:
             copied_rows: list[Any] | None = None
             for idx, row in enumerate(rows):
-                if isinstance(row, dict):
-                    row_copy = _validate_declared_row(declared, row)
+                if type(row) is dict or isinstance(row, Mapping):
+                    row_copy = _validate_declared_row(declared, row, declared_json_coercer)
                     if row_copy is not None:
                         if copied_rows is None:
                             copied_rows = list(rows[:idx])
@@ -5044,7 +5059,7 @@ def _check_declared_parameters(sql_statement: "SQL") -> None:
         return
     if sql_statement._positional_parameters:
         return
-    named_copy = _validate_declared_row(declared, sql_statement._named_parameters)
+    named_copy = _validate_declared_row(declared, sql_statement._named_parameters, declared_json_coercer)
     if named_copy is not None:
         sql_statement._named_parameters = named_copy
 

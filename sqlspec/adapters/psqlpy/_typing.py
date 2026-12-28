@@ -176,5 +176,7 @@ def _resolve_psqlpy_driver() -> "type[PsqlpyDriver]":
     if _CACHED_PSQLPY_DRIVER_CLS is None:
         module = importlib.import_module("sqlspec.adapters.psqlpy.driver")
         _CACHED_PSQLPY_DRIVER_CLS = module.PsqlpyDriver
-    assert _CACHED_PSQLPY_DRIVER_CLS is not None
+    if _CACHED_PSQLPY_DRIVER_CLS is None:
+        msg = "Failed to resolve PsqlpyDriver"
+        raise RuntimeError(msg)
     return _CACHED_PSQLPY_DRIVER_CLS

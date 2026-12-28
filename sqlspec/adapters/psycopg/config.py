@@ -2,9 +2,11 @@
 
 import asyncio
 import inspect
+import os
+import sysconfig
 import threading
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
 
 from mypy_extensions import mypyc_attr
@@ -57,7 +59,9 @@ from sqlspec.driver import (
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import ALLOYDB_CONNECTOR_INSTALLED
+from sqlspec.utils.concurrency import is_free_threaded
 from sqlspec.utils.config_tools import normalize_connection_config
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.tenant import TenantContextPayload
 
@@ -94,6 +98,10 @@ __all__ = (
 
 
 PsycopgSSLMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+logger = get_logger("sqlspec.adapters.psycopg")
+_ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
+_FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
+_free_threaded_runtime_logged = False
 _ALLOYDB_DIRECT_CONNECTION_KEYS = ("conninfo", "host", "hostaddr", "port", "user", "password", "dbname", "db")
 _PSYCOPG_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "conninfo",
@@ -266,6 +274,8 @@ class PsycopgDriverFeatures(TypedDict):
     """Direct PostgreSQL DSN or connection mapping bypassing the pooler for migrations and ``LISTEN/NOTIFY``."""
     enable_pooling: NotRequired[bool]
     """Enable connection pooling (defaults to ``True``; ``False`` uses ``NullConnectionPool`` / ``AsyncNullConnectionPool``)."""
+    enable_free_threaded_pool_tuning: NotRequired[bool]
+    """Scale unset sync pool ``max_size`` and ``num_workers`` for the host CPU count when running without the GIL (defaults to ``True``)."""
 
 
 def build_connection_config(connection_config: "PsycopgPoolParams | Mapping[str, Any] | None") -> dict[str, Any]:
@@ -772,9 +782,12 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             conninfo = None
 
         pooling_disabled = not bool(self.driver_features.get("enable_pooling", True))
+        _log_free_threaded_runtime_once()
         pool_cls = NullConnectionPool if pooling_disabled else ConnectionPool
         if pooling_disabled:
             pool_parameters.pop("min_size", None)
+        else:
+            _apply_free_threaded_pool_defaults(pool_parameters, self.connection_config, self.driver_features)
 
         try:
             pool = pool_cls(conninfo or "", kwargs=all_config, **pool_parameters)
@@ -790,9 +803,7 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
 
         serializer = self.driver_features.get("json_serializer", to_json)
         deserializer = self.driver_features.get("json_deserializer", from_json)
-        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-            set_json_dumps(serializer, conn)
-            set_json_loads(deserializer, conn)
+        _configure_json_adapters(conn, serializer, deserializer)
 
         if self._pgvector_available is None:
             with self._probe_lock:
@@ -816,14 +827,15 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
                                 with suppress(Exception):
                                     conn.rollback()
                     if probe_succeeded:
-                        self.statement_config, self._pgvector_available, self._paradedb_available = (
-                            resolve_postgres_extension_state(
-                                self.statement_config, self.driver_features, detected_extensions
-                            )
+                        statement_config, pgvector_available, paradedb_available = resolve_postgres_extension_state(
+                            self.statement_config, self.driver_features, detected_extensions
                         )
+                        self.statement_config = statement_config
+                        self._paradedb_available = paradedb_available
                         self._pg_textsearch_available = is_postgres_extension_active(
                             self.driver_features, "pg_textsearch"
                         )
+                        self._pgvector_available = pgvector_available
                     if not conn.autocommit:
                         conn.rollback()
 
@@ -1272,6 +1284,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         all_config.update(kwargs)
 
         pooling_disabled = not bool(self.driver_features.get("enable_pooling", True))
+        _log_free_threaded_runtime_once()
         pool_cls = AsyncNullConnectionPool if pooling_disabled else AsyncConnectionPool
         if pooling_disabled:
             pool_parameters.pop("min_size", None)
@@ -1293,9 +1306,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
 
         serializer = self.driver_features.get("json_serializer", to_json)
         deserializer = self.driver_features.get("json_deserializer", from_json)
-        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
-            set_json_dumps(serializer, conn)
-            set_json_loads(deserializer, conn)
+        _configure_json_adapters(conn, serializer, deserializer)
 
         if self._pgvector_available is None:
             if self._probe_lock is None:
@@ -1321,14 +1332,15 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
                                 with suppress(Exception):
                                     await conn.rollback()
                     if probe_succeeded:
-                        self.statement_config, self._pgvector_available, self._paradedb_available = (
-                            resolve_postgres_extension_state(
-                                self.statement_config, self.driver_features, detected_extensions
-                            )
+                        statement_config, pgvector_available, paradedb_available = resolve_postgres_extension_state(
+                            self.statement_config, self.driver_features, detected_extensions
                         )
+                        self.statement_config = statement_config
+                        self._paradedb_available = paradedb_available
                         self._pg_textsearch_available = is_postgres_extension_active(
                             self.driver_features, "pg_textsearch"
                         )
+                        self._pgvector_available = pgvector_available
                     if not conn.autocommit:
                         await conn.rollback()
 
@@ -1514,3 +1526,53 @@ def _parse_replica_shorthand(spec_input: str) -> dict[str, Any]:
         raise ImproperConfigurationError(msg)
     key = "conninfo" if ("://" in endpoint or "=" in endpoint) else "host"
     return {"connection_config_overrides": {key: endpoint}}
+
+
+def _configure_json_adapters(
+    conn: Any, serializer: "Callable[[Any], str]", deserializer: "Callable[[str | bytes], Any]"
+) -> None:
+    """Register JSON codecs on a connection, serializing first-time global map cloning without the GIL."""
+    with _ADAPTERS_INIT_LOCK if is_free_threaded() else nullcontext():
+        if isinstance(getattr(conn, "adapters", None), AdaptersMap):
+            set_json_dumps(serializer, conn)
+            set_json_loads(deserializer, conn)
+
+
+def _apply_free_threaded_pool_defaults(
+    pool_parameters: "dict[str, Any]", connection_config: Mapping[str, Any], driver_features: Mapping[str, Any]
+) -> None:
+    """Scale unset sync pool size and maintenance workers on free-threaded Python runtimes."""
+    if not is_free_threaded() or not driver_features.get("enable_free_threaded_pool_tuning", True):
+        return
+    cpu_count = os.cpu_count() or 4
+    if pool_parameters.get("max_size") is None:
+        raw_min_size = pool_parameters.get("min_size")
+        min_size = 4 if raw_min_size is None else int(raw_min_size)
+        pool_parameters["max_size"] = max(min_size, min(32, cpu_count * 2))
+    if "num_workers" not in connection_config or connection_config.get("num_workers") is None:
+        pool_parameters["num_workers"] = max(3, min(8, (cpu_count + 1) // 2))
+
+
+def _log_free_threaded_runtime_once() -> None:
+    """Emit a single diagnostic note per process on free-threaded Python builds."""
+    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return
+    global _free_threaded_runtime_logged
+    if _free_threaded_runtime_logged:
+        return
+    with _FREE_THREADED_LOG_LOCK:
+        if _free_threaded_runtime_logged:
+            return
+        _free_threaded_runtime_logged = True
+    psycopg_mod = _psycopg_typing.psycopg_module
+    version = getattr(psycopg_mod, "__version__", "unknown")
+    pq_impl = getattr(getattr(psycopg_mod, "pq", None), "__impl__", "unknown")
+    if is_free_threaded():
+        if pq_impl == "python":
+            logger.debug(
+                "Psycopg %s is using the pure-Python pq backend on free-threaded Python; "
+                "install psycopg[binary]>=3.4.0 or psycopg[c]>=3.4.0 for the native free-threaded backend.",
+                version,
+            )
+    else:
+        logger.warning("Free-threaded Python build has the GIL enabled (psycopg %s, pq=%s).", version, pq_impl)

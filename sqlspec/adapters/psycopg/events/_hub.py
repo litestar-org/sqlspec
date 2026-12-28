@@ -90,7 +90,9 @@ class PsycopgAsyncListenerHub:
                     self._get_consumer_queue(channel)
                 return
             connection = self._connection
-            assert connection is not None
+            if connection is None:
+                msg = "PsycopgAsyncListenerHub connection is unavailable"
+                raise RuntimeError(msg)
             queues: WeakKeyDictionary[asyncio.Task[Any], asyncio.Queue[str]] = WeakKeyDictionary()
             if task is not None:
                 queues[task] = asyncio.Queue(maxsize=self._listener_queue_capacity or 0)

@@ -13,10 +13,13 @@ from sqlglot.tokenizer_core import TokenType
 from sqlspec.adapters.cockroach_psycopg._typing import (
     CockroachPsycopgComposed,
     CockroachPsycopgIdentifier,
+    CockroachPsycopgJson,
+    CockroachPsycopgJsonb,
     CockroachPsycopgSQL,
 )
 from sqlspec.adapters.cockroach_psycopg._typing import cockroach_psycopg_errors as pg_errors
 from sqlspec.adapters.cockroach_psycopg._typing import cockroach_psycopg_module as psycopg
+from sqlspec.core.parameters._declared import register_param_wrapper
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.type_converter import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
@@ -589,6 +592,17 @@ def _identity(value: Any) -> Any:
     return value
 
 
+def _unwrap_psycopg_json(value: Any) -> Any:
+    return value.obj
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Wrap declared JSON and JSONB values using psycopg's native adapters."""
+    if isinstance(value, (CockroachPsycopgJson, CockroachPsycopgJsonb)):
+        return value
+    return CockroachPsycopgJsonb(value) if declared_type == "jsonb" else CockroachPsycopgJson(value)
+
+
 def _custom_type_coercions() -> "dict[type, Callable[[Any], Any]]":
     """Return custom type coercions for CockroachDB psycopg."""
     return {dt.datetime: _identity, dt.date: _identity, dt.time: _identity, **build_uuid_coercions(native=True)}
@@ -606,7 +620,7 @@ def _parameter_config(
     updated_type_map[list] = build_json_list_converter(serializer)
     updated_type_map[tuple] = build_json_tuple_converter(serializer)
 
-    return base_config.replace(type_coercion_map=updated_type_map)
+    return base_config.replace(type_coercion_map=updated_type_map, declared_json_coercer=_coerce_declared_json)
 
 
 def _create_postgres_error(
@@ -663,5 +677,8 @@ def _register_exception_mappings() -> None:
 driver_profile = build_profile()
 
 default_statement_config = build_statement_config()
+
+register_param_wrapper(("json", "jsonb"), CockroachPsycopgJson, unwrap=_unwrap_psycopg_json)
+register_param_wrapper(("json", "jsonb"), CockroachPsycopgJsonb, unwrap=_unwrap_psycopg_json)
 
 _register_exception_mappings()

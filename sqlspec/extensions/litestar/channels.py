@@ -264,9 +264,9 @@ class SQLSpecChannelsBackend(ChannelsBackend):
                     logger.warning("litestar channel %s dropped malformed payload: %r", channel, payload)
                     await self._event_channel.ack(message.event_id)
                     continue
-                assert self._output_queue is not None
+                output_queue = self._require_output_queue()
                 if enqueue_with_capacity(
-                    self._output_queue, (channel, decoded), self._output_queue_capacity, empty_error=asyncio.QueueEmpty
+                    output_queue, (channel, decoded), self._output_queue_capacity, empty_error=asyncio.QueueEmpty
                 ):
                     self._dropped_message_count += 1
                 await self._event_channel.ack(message.event_id)
@@ -281,6 +281,14 @@ class SQLSpecChannelsBackend(ChannelsBackend):
             if self._tasks.get(channel) is current_task:
                 self._tasks.pop(channel, None)
                 self._ready_states.pop(channel, None)
+
+    def _require_output_queue(self) -> asyncio.Queue[tuple[str, bytes]]:
+        """Return the initialized output queue or raise if the stream is not started."""
+        output_queue = self._output_queue
+        if output_queue is None:
+            msg = "SQLSpecChannelsBackend output queue is not initialized"
+            raise RuntimeError(msg)
+        return output_queue
 
     @staticmethod
     def _wrap_payload(data: bytes) -> "dict[str, Any]":

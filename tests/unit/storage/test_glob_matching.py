@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from sqlspec.storage._paths import glob_to_regex
+from sqlspec.storage._paths import glob_to_regex, has_glob_magic, strip_glob_root
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
 
@@ -180,3 +180,54 @@ def test_glob_to_regex_never_raises_on_malformed_input(pattern: str) -> None:
 def test_glob_to_regex_character_classes(pattern: str, candidate: str, matches: bool) -> None:
     """Ranges, negation, and a literal bracket inside a class all behave."""
     assert bool(glob_to_regex(pattern).match(candidate)) is matches
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("a/**/b.parquet", ["a/b.parquet", "a/x/b.parquet"]),
+        ("**/b.parquet", ["a/b.parquet", "a/x/b.parquet", "b.parquet", "other/a/b.parquet"]),
+        ("**", ["a/b.parquet", "a/x/b.parquet", "b.parquet", "other/a/b.parquet"]),
+        ("a/**", ["a/b.parquet", "a/x/b.parquet"]),
+    ],
+)
+def test_local_store_glob_does_not_expand_nested_double_star_to_siblings(
+    tmp_path: Path, pattern: str, expected: list[str]
+) -> None:
+    """LocalStore.glob_sync uses Path.glob so a/**/b.parquet excludes other/a/b.parquet."""
+    for rel in ("a/b.parquet", "a/x/b.parquet", "other/a/b.parquet", "b.parquet"):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+    store = LocalStore(str(tmp_path))
+
+    assert store.glob_sync(pattern) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "expected_magic", "expected_root"),
+    [
+        ("/tmp/dir/*", True, "/tmp/dir"),
+        ("/tmp/dir/sub*/file", True, "/tmp/dir"),
+        ("/tmp/dir/file?", True, "/tmp/dir"),
+        ("/tmp/dir/a[0-9]/x", True, "/tmp/dir"),
+        ("*", True, "."),
+        ("sub*/file", True, "."),
+        ("a*/b/c", True, "."),
+        ("/tmp/dir/file.parquet", False, "/tmp/dir/file.parquet"),
+        ("/tmp/dir", False, "/tmp/dir"),
+    ],
+)
+def test_glob_path_helpers(raw_path: str, expected_magic: bool, expected_root: str) -> None:
+    """has_glob_magic detects metacharacters and strip_glob_root returns the deepest static ancestor."""
+    assert has_glob_magic(raw_path) is expected_magic
+    assert strip_glob_root(Path(raw_path)) == Path(expected_root)
+
+
+def test_glob_to_regex_uses_lru_cache() -> None:
+    """glob_to_regex caches compiled regex patterns."""
+    glob_to_regex.cache_clear()
+    first = glob_to_regex("cache_test/*.parquet")
+    second = glob_to_regex("cache_test/*.parquet")
+    assert first is second
+    assert glob_to_regex.cache_info().hits == 1

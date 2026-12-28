@@ -51,7 +51,9 @@ class SqlanywhereCursor:
 
     def __enter__(self) -> "SqlanywhereRawCursor":
         self.cursor = self.connection.cursor()
-        assert self.cursor is not None
+        if self.cursor is None:
+            msg = "Failed to create SQL Anywhere cursor"
+            raise RuntimeError(msg)
         return self.cursor
 
     def __exit__(self, *_: Any) -> None:
@@ -98,16 +100,18 @@ class SqlanywhereSessionContext:
         if _DRIVER_CLS is None:
             module = importlib.import_module("sqlspec.adapters.sqlanywhere.driver")
             _DRIVER_CLS = module.SqlanywhereDriver
-        assert _DRIVER_CLS is not None
+        if _DRIVER_CLS is None:
+            msg = "Failed to resolve SqlanywhereDriver"
+            raise RuntimeError(msg)
         self._connection = self._acquire_connection()
         try:
-            self._driver = _DRIVER_CLS(
+            driver = _DRIVER_CLS(
                 connection=self._connection,
                 statement_config=self._statement_config,
                 driver_features=self._driver_features,
             )
-            assert self._driver is not None
-            return self._prepare_driver(self._driver)
+            self._driver = driver
+            return self._prepare_driver(driver)
         except BaseException as exc:
             with contextlib.suppress(Exception):
                 self.__exit__(type(exc), exc, exc.__traceback__)

@@ -31,6 +31,7 @@ from sqlspec.driver._common import (
     ExecutionResult,
     StackExecutionObserver,
     _build_sql_from_statement_seed,
+    _check_declared_parameters,
     _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
@@ -315,7 +316,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                     has_execution_parameters=bool(execution_parameters),
                 )
                 self._check_pending_exception(exc_handler)
-                assert result is not None
+                if result is None:
+                    msg = "Statement execution completed without producing a result"
+                    raise RuntimeError(msg)
                 return result
 
             return await self._execute_with_observability_async(
@@ -614,13 +617,27 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
         elif isinstance(statement, SQL):
             sql_statement = _build_sql_from_statement_seed(
-                statement, (parameters,), config, is_many=True, kwargs=kwargs
+                statement,
+                (parameters,),
+                config,
+                is_many=True,
+                declared_parameters=statement.declared_parameters,
+                kwargs=kwargs,
             )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
             sql_statement = _build_sql_from_statement_seed(
-                base_statement, (parameters,), config, is_many=True, kwargs=kwargs
+                base_statement,
+                (parameters,),
+                config,
+                is_many=True,
+                declared_parameters=base_statement.declared_parameters,
+                kwargs=kwargs,
             )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         return await self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
     async def execute_script(
@@ -2217,7 +2234,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                 db_system=db_system,
             )
             raise run_error
-        assert result is not None
+        if result is None:
+            msg = "Observed statement execution completed without producing a result"
+            raise RuntimeError(msg)
         profile = self._consume_statement_profile()
         runtime.span_manager.end_span(span)
         duration = perf_counter() - started
@@ -2269,7 +2288,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             _raise_database_exception(exc_handler, exc)
         if exc_handler.pending_exception is not None:
             _raise_database_exception(exc_handler, None)
-        assert result is not None
+        if result is None:
+            msg = "Observed statement execution completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _try_raw_select_hit(
@@ -2387,7 +2408,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             exc_handler, self._execute_cached_many_with_cursor, direct_statement, cached
         )
         self._check_pending_exception(exc_handler)
-        assert result is not None
+        if result is None:
+            msg = "Cached execute_many completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_cached_many_with_cursor(self, direct_statement: "SQL", cached: CachedQuery) -> "SQLResult":
@@ -2410,7 +2433,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         except BaseException as caught:
             cursor_error = caught
         await _exit_async_context(cursor_context, cursor_error)
-        assert result is not None
+        if result is None:
+            msg = "Cached execute_many cursor dispatch completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_cache_hit(
@@ -2445,7 +2470,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             exc_handler, self._execute_cache_hit_with_cursor, sql, params, cached
         )
         self._check_pending_exception(exc_handler)
-        assert result is not None
+        if result is None:
+            msg = "Cached statement execution completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_cache_hit_observed(
@@ -2500,7 +2527,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             )
 
             self._check_pending_exception(exc_handler)
-            assert result is not None
+            if result is None:
+                msg = "Cached prepared statement execution completed without producing a result"
+                raise RuntimeError(msg)
             return result
         finally:
             self._release_pooled_statement(statement)
@@ -2599,8 +2628,7 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
                     execution_result = self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
             else:
                 execution_result = await self.dispatch_execute(cursor, statement)
-            if special_result is None:
-                assert execution_result is not None
+            if special_result is None and execution_result is not None:
                 result = self.build_statement_result(statement, execution_result)
         except Exception as exc:
             error = exc
@@ -2615,7 +2643,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             raise interruption
         if error is not None and not exit_suppressed:
             raise error
-        assert result is not None
+        if result is None:
+            msg = "Cursor statement dispatch completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_cache_hit_with_cursor(
@@ -2690,7 +2720,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
             except BaseException as caught:
                 cursor_error = caught
             await _exit_async_context(cursor_context, cursor_error)
-            assert result is not None
+            if result is None:
+                msg = "Cached cursor execution completed without producing a result"
+                raise RuntimeError(msg)
             return result
         finally:
             if direct_statement is not None:
@@ -2708,7 +2740,9 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         except BaseException as caught:
             cursor_error = caught
         await _exit_async_context(cursor_context, cursor_error)
-        assert result is not None
+        if result is None:
+            msg = "Cached prepared cursor execution completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     async def _execute_stack_operation(self, operation: "StackOperation") -> "SQLResult | ArrowResult | None":

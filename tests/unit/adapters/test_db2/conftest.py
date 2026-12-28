@@ -3,7 +3,6 @@
 import pytest
 
 import sqlspec.adapters.db2._typing as typing_module
-import sqlspec.adapters.db2.pool as pool_module
 from tests.unit.adapters.test_db2._fakes import DriverMode, FakeDb2Connection, FakeIbmDbDbiModule, FakeIbmDbModule
 
 
@@ -18,7 +17,6 @@ def fake_ibm_db(monkeypatch: pytest.MonkeyPatch) -> "tuple[FakeIbmDbModule, Fake
     ibm_db_dbi = FakeIbmDbDbiModule(ibm_db)
     monkeypatch.setattr(typing_module, "ibm_db", ibm_db)
     monkeypatch.setattr(typing_module, "ibm_db_dbi", ibm_db_dbi)
-    monkeypatch.setattr(pool_module, "_IBM_DB_DBI", ibm_db_dbi)
     return ibm_db, ibm_db_dbi
 
 

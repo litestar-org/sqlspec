@@ -3,10 +3,27 @@
 import asyncio
 import datetime as dt
 import logging
+import types
+from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias, cast, overload
+from threading import Lock as _Lock
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    ForwardRef,
+    Literal,
+    NoReturn,
+    TypeAlias,
+    TypeGuard,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+)
 
 from litestar.constants import HTTP_RESPONSE_START
 from litestar.di import Provide
@@ -14,7 +31,7 @@ from litestar.enums import ScopeType
 from litestar.exceptions import ClientException, HTTPException, NotFoundException
 from litestar.exceptions.responses import create_exception_response
 from litestar.middleware import DefineMiddleware
-from litestar.plugins import CLIPlugin, InitPluginProtocol, OpenAPISchemaPlugin
+from litestar.plugins import CLIPlugin, InitPlugin, OpenAPISchemaPlugin
 from litestar.status_codes import HTTP_409_CONFLICT, HTTP_500_INTERNAL_SERVER_ERROR
 from litestar.utils.scope.state import ScopeState
 
@@ -54,13 +71,20 @@ from sqlspec.extensions.litestar._utils import (
 )
 from sqlspec.extensions.litestar.cli import database_group
 from sqlspec.extensions.litestar.handlers import (
+    _HAS_V3_DI,
     _REQUEST_EXCEPTION_KEY,
+    _build_di_provider,
+    _build_sync_pool_provider,
+    _build_sync_replica_pool_provider,
+    _build_type_alias_provider,
     _finalize_request_transaction,
     _open_request_resource_async,
     _open_request_resource_sync,
     _release_request_connection,
     _resolve_connection_tenant_async,
     _resolve_connection_tenant_sync,
+    _wrap_scope_agen_for_v3,
+    _wrap_session_provider_for_v3,
     autocommit_handler_maker,
     build_db_session,
     db_connection_provider_maker,
@@ -167,6 +191,9 @@ TRACE_CONTEXT_FALLBACK_HEADERS: tuple[str, ...] = (
 )
 CORRELATION_STATE_KEY = "sqlspec_correlation_id"
 _ASGI_SCOPE_TYPES: Final[frozenset[Any]] = frozenset({ScopeType.HTTP, ScopeType.WEBSOCKET})
+_NONE_TYPE: Final[type[None]] = type(None)
+_POOL_TYPE_ARG_INDEX: Final[int] = 1
+_LITESTAR_NUMPY_ARRAY_LOCK: Final[_Lock] = _Lock()
 _LITESTAR_NUMPY_ARRAY_TYPE: type[Any] | None = None
 
 
@@ -404,10 +431,6 @@ class ConnectionCleanupMiddleware:
             await self._run_request(scope, receive, send)
 
     async def _run_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if not self._targets:
-            await self._app(scope, receive, send)
-            return
-
         response_started = False
         response_complete = False
         response_status: int | None = None
@@ -531,13 +554,6 @@ class ConnectionCleanupMiddleware:
             raise primary_exc
 
     @staticmethod
-    def _pop_and_close_session(scope: "Scope", key: str) -> None:
-        """Pop one deferred session from scope state and mark it closed when present."""
-        deferred: DeferredAsyncSession | None = get_sqlspec_scope_state(scope, key, pop=True)
-        if deferred is not None:
-            deferred._mark_closed()
-
-    @staticmethod
     def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
         """Select the primary teardown exception to re-raise after completing all targets."""
         if current is None:
@@ -657,7 +673,7 @@ class PluginConfigState:
         )
 
 
-class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
+class SQLSpecPlugin(InitPlugin, CLIPlugin):
     """Litestar plugin for SQLSpec database integration.
 
     Automatically configures NumPy array serialization when NumPy is installed,
@@ -797,6 +813,7 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         app_config.signature_types.extend([SQLSpec, DatabaseConfigProtocol, SyncConfigT, AsyncConfigT])
 
         signature_namespace = {"ConnectionT": ConnectionT, "PoolT": PoolT, "DriverT": DriverT, "SchemaT": SchemaT}
+        app_scope = _resolve_v3_app_scope(app_config)
 
         for state in self._plugin_configs:
             state.annotation = type(state.config)
@@ -820,24 +837,9 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
                 ):
                     self._raise_di_handlers_not_initialized(state.session_key)
                 app_config.before_send.append(state.before_send_handler)
-                app_config.dependencies.update({
-                    state.connection_key: Provide(state.connection_provider),
-                    state.pool_key: Provide(state.pool_provider),
-                    state.session_key: Provide(state.session_provider),
-                    state.replica_connection_key: Provide(
-                        db_replica_connection_provider_maker(state.config, state.replica_connection_key)
-                    ),
-                    state.replica_pool_key: Provide(
-                        db_replica_pool_provider_maker(state.pool_key, state.replica_pool_key)
-                    ),
-                    state.replica_session_key: Provide(
-                        db_replica_session_provider_maker(state.config, state.replica_session_key)
-                    ),
-                })
-                if state.routing_session_key is not None:
-                    app_config.dependencies[state.routing_session_key] = Provide(
-                        db_routing_session_provider_maker(state.config, state.routing_session_key)
-                    )
+                self._register_state_dependencies(app_config, state, app_scope)
+
+        self._register_v3_type_dependencies(app_config, app_scope)
 
         if self._plugin_configs:
             if app_config.after_exception is None:
@@ -1630,7 +1632,9 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         """Return the first entry in the middleware stack that installs ``middleware_type``."""
         for entry in middleware or ():
             candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
-            if isinstance(candidate, type) and issubclass(candidate, middleware_type):
+            if isinstance(candidate, middleware_type) or (
+                isinstance(candidate, type) and issubclass(candidate, middleware_type)
+            ):
                 return entry
         return None
 
@@ -1691,7 +1695,9 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if selected.is_async:
             if kind == "connection":
                 raise_async_connection_required("await plugin.provide_db_replica_connection_async(key, state, scope)")
-            assert deferred_key is not None
+            if deferred_key is None:
+                msg = f"Deferred session key is missing for request resource {resource_key!r}"
+                raise ImproperConfigurationError(msg)
             deferred = get_sqlspec_scope_state(scope, deferred_key)
             if deferred is None:
                 accessor = (
@@ -1825,6 +1831,109 @@ class SQLSpecPlugin(InitPluginProtocol, CLIPlugin):
         if not state.disable_di:
             self._setup_di_handlers(state)
         return state
+
+    @staticmethod
+    def _register_state_dependencies(app_config: "AppConfig", state: PluginConfigState, app_scope: str) -> None:
+        """Register named Litestar dependency providers for one configuration state."""
+        connection_provider = state.connection_provider
+        pool_provider = state.pool_provider
+        session_provider = state.session_provider
+        if connection_provider is None or pool_provider is None or session_provider is None:
+            return
+        replica_conn_provider = db_replica_connection_provider_maker(state.config, state.replica_connection_key)
+        replica_session_provider = db_replica_session_provider_maker(state.config, state.replica_session_key)
+        if _HAS_V3_DI:
+            pool_type = _resolve_config_pool_type(state.config)
+            pool_return_type: Any = pool_type if pool_type is not None else Any
+            dependencies = cast("MutableMapping[Any, Any]", app_config.dependencies)
+            dependencies.update({
+                state.connection_key: _build_di_provider(
+                    _wrap_scope_agen_for_v3(connection_provider, state.config.connection_type),
+                    key=state.connection_key,
+                    kind="named",
+                    scope="handler",
+                ),
+                state.pool_key: _build_di_provider(
+                    _build_sync_pool_provider(state.pool_key, pool_return_type),
+                    key=state.pool_key,
+                    kind="named",
+                    scope=app_scope,
+                    sync_to_thread=False,
+                ),
+                state.session_key: _build_di_provider(
+                    _wrap_session_provider_for_v3(
+                        session_provider, state.connection_key, state.config.connection_type, state.config.driver_type
+                    ),
+                    key=state.session_key,
+                    kind="named",
+                    scope="handler",
+                ),
+                state.replica_connection_key: _build_di_provider(
+                    _wrap_scope_agen_for_v3(replica_conn_provider, state.config.connection_type),
+                    key=state.replica_connection_key,
+                    kind="named",
+                    scope="handler",
+                ),
+                state.replica_pool_key: _build_di_provider(
+                    _build_sync_replica_pool_provider(state.pool_key, state.replica_pool_key),
+                    key=state.replica_pool_key,
+                    kind="named",
+                    scope=app_scope,
+                    sync_to_thread=False,
+                ),
+                state.replica_session_key: _build_di_provider(
+                    _wrap_scope_agen_for_v3(replica_session_provider, state.config.driver_type),
+                    key=state.replica_session_key,
+                    kind="named",
+                    scope="handler",
+                ),
+            })
+            if state.routing_session_key is not None:
+                routing_provider = db_routing_session_provider_maker(state.config, state.routing_session_key)
+                routing_return_type: Any = AsyncRoutingSession if state.is_async else Any
+                dependencies[state.routing_session_key] = _build_di_provider(
+                    _wrap_scope_agen_for_v3(routing_provider, routing_return_type),
+                    key=state.routing_session_key,
+                    kind="named",
+                    scope="handler",
+                )
+            return
+
+        app_config.dependencies.update({
+            state.connection_key: Provide(connection_provider),
+            state.pool_key: Provide(pool_provider),
+            state.session_key: Provide(session_provider),
+            state.replica_connection_key: Provide(replica_conn_provider),
+            state.replica_pool_key: Provide(db_replica_pool_provider_maker(state.pool_key, state.replica_pool_key)),
+            state.replica_session_key: Provide(replica_session_provider),
+        })
+        if state.routing_session_key is not None:
+            app_config.dependencies[state.routing_session_key] = Provide(
+                db_routing_session_provider_maker(state.config, state.routing_session_key)
+            )
+
+    def _register_v3_type_dependencies(self, app_config: "AppConfig", app_scope: str) -> None:
+        """Auto-register typed Litestar 3 providers for unique concrete pool, connection, and driver types."""
+        if not _HAS_V3_DI:
+            return
+        candidates: list[tuple[type[Any], str, str]] = []
+        for state in self._plugin_configs:
+            if state.disable_di:
+                continue
+            pool_type = _resolve_config_pool_type(state.config)
+            if pool_type is not None:
+                candidates.append((pool_type, state.pool_key, app_scope))
+            connection_type = getattr(state.config, "connection_type", None)
+            if _is_injectable_concrete_type(connection_type):
+                candidates.append((connection_type, state.connection_key, "handler"))
+            driver_type = getattr(state.config, "driver_type", None)
+            if _is_injectable_concrete_type(driver_type):
+                candidates.append((driver_type, state.session_key, "handler"))
+        counts = Counter(target_type for target_type, _, _ in candidates)
+        dependencies = cast("MutableMapping[Any, Any]", app_config.dependencies)
+        for target_type, named_key, scope in candidates:
+            if counts[target_type] == 1:
+                dependencies.setdefault(target_type, _build_type_alias_provider(named_key, target_type, scope=scope))
 
     def _setup_di_handlers(self, state: PluginConfigState) -> None:
         """Build the dependency providers and before-send handler for the plugin state."""
@@ -2256,10 +2365,56 @@ class _NumpySignatureNamespace:
         return getattr(self._numpy, name)
 
 
+def _is_injectable_concrete_type(value: Any) -> TypeGuard[type[Any]]:
+    """Return whether ``value`` is a concrete class suitable for typed dependency registration."""
+    return isinstance(value, type) and value not in (object, Any, _NONE_TYPE, types.UnionType)
+
+
+def _resolve_v3_app_scope(app_config: "AppConfig") -> str:
+    """Return ``"app"`` on Litestar 3 when app scope is enabled, otherwise ``"handler"``."""
+    if not _HAS_V3_DI:
+        return "handler"
+    configured_scopes = getattr(app_config, "dependency_scopes", None)
+    return "app" if configured_scopes is None or "app" in configured_scopes else "handler"
+
+
+def _resolve_config_pool_type(config: "DatabaseConfigProtocol[Any, Any, Any]") -> type[Any] | None:
+    """Resolve the concrete pool class for a pooled configuration without evaluating expressions."""
+    if not config.supports_connection_pooling or config.driver_features.get("enable_pooling", True) is False:
+        return None
+    explicit = getattr(config, "pool_type", None)
+    if _is_injectable_concrete_type(explicit):
+        return explicit
+    namespace: Mapping[str, Any] | None = None
+    for cls in type(config).__mro__:
+        for base in getattr(cls, "__orig_bases__", ()):
+            if get_origin(base) not in (SyncDatabaseConfig, AsyncDatabaseConfig):
+                continue
+            args = get_args(base)
+            if len(args) <= _POOL_TYPE_ARG_INDEX:
+                continue
+            candidate: Any = args[_POOL_TYPE_ARG_INDEX]
+            if isinstance(candidate, ForwardRef):
+                if namespace is None:
+                    namespace = config.get_signature_namespace()
+                candidate = namespace.get(candidate.__forward_arg__.split("[", 1)[0].strip())
+            origin = get_origin(candidate)
+            if origin is Union or origin is types.UnionType:
+                continue
+            resolved = origin if origin is not None else candidate
+            if _is_injectable_concrete_type(resolved):
+                return resolved
+    return None
+
+
 def _resolve_exception_handlers(request: "Request[Any, Any, Any]") -> "ExceptionHandlersMap":
     """Return the exception handlers resolved for the request's route, or the application's handlers."""
     route_handler = request.scope.get("route_handler")
     if route_handler is not None:
+        if _HAS_V3_DI:
+            handlers = getattr(route_handler, "exception_handlers", None)
+            if handlers is not None:
+                return cast("ExceptionHandlersMap", handlers)
         return route_handler.resolve_exception_handlers()
     return request.app.exception_handlers
 
@@ -2287,12 +2442,14 @@ def _get_litestar_numpy_array_type() -> type[Any] | None:
 
     global _LITESTAR_NUMPY_ARRAY_TYPE
     if _LITESTAR_NUMPY_ARRAY_TYPE is None:
-        import numpy as np
+        with _LITESTAR_NUMPY_ARRAY_LOCK:
+            if _LITESTAR_NUMPY_ARRAY_TYPE is None:
+                import numpy as np
 
-        class SQLSpecNumpyArray(np.ndarray):
-            pass
+                class SQLSpecNumpyArray(np.ndarray):
+                    pass
 
-        _LITESTAR_NUMPY_ARRAY_TYPE = SQLSpecNumpyArray
+                _LITESTAR_NUMPY_ARRAY_TYPE = SQLSpecNumpyArray
     return _LITESTAR_NUMPY_ARRAY_TYPE
 
 

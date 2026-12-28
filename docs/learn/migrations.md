@@ -109,7 +109,7 @@ On PostgreSQL (not CockroachDB), SQLSpec isolates tracking writes from `search_p
 `upgrade` and `downgrade` (including `--dry-run`) compare applied migration files against their recorded checksums before running DDL. Modified files raise `MigrationError` naming the drifted versions unless `migration_config["verify_checksums"] = False` is set after manual review (`verify --strict` always fails on drift).
 
 - **Version-free digest normalization**: Single-line `-- name: migrate-<version>-up|down` headers normalize to `-- name:up` or `-- name:down`, and single-line `Version:` metadata is ignored so `sqlspec fix` renames preserve digests. Moving a header or changing Python code (such as `version: str = "x"`) changes the digest.
-- **Legacy checksum auto-upgrade**: Older rows recorded without header lines still verify cleanly and upgrade in-place to the current digest inside the same transaction during `verify`, `upgrade`, and `downgrade` (`--dry-run` prints `Would re-record legacy checksums for [...]`). Multi-token headers such as `-- Version: 1.0 beta` do not match legacy rows.
+- **Legacy checksum auto-upgrade**: Older rows recorded without header lines still pass verification. `upgrade`, `downgrade`, and `fix` re-record verified rows to the current digest (`--dry-run` prints `Would re-record legacy checksums for [...]`), while `verify` stays read-only and never locks or modifies the tracking table. Multi-token headers such as `-- Version: 1.0 beta` do not match legacy rows.
 
 ## Squashing Strategies and Reconciliation
 

@@ -9,7 +9,7 @@ import inspect
 from collections.abc import Callable
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from litestar import Request
 from litestar.datastructures import State
@@ -75,7 +75,13 @@ from sqlspec.extensions._filter_providers import (
     validate_pagination_bounds,
 )
 from sqlspec.extensions._filter_providers import DependencyDefaults as _BaseDependencyDefaults
+from sqlspec.extensions.litestar.handlers import _HAS_V3_DI, _build_di_provider
 from sqlspec.utils.text import camelize
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
@@ -115,13 +121,17 @@ DEPENDENCY_DEFAULTS = DependencyDefaults()
 
 
 class DependencyCache:
-    """Dependency cache for memoizing dynamically generated dependencies."""
+    """Thread-safe dependency cache for memoizing dynamically generated dependencies."""
 
     def __init__(self) -> None:
+        self._lock: Final = _Lock()
         self.dependencies: dict[int | str, dict[str, Provide]] = {}
 
     def add_dependencies(self, key: int | str, dependencies: dict[str, Provide]) -> None:
-        self.dependencies[key] = dependencies
+        with self._lock:
+            updated = dict(self.dependencies)
+            updated[key] = dependencies
+            self.dependencies = updated
 
     def get_dependencies(self, key: int | str) -> dict[str, Provide] | None:
         return self.dependencies.get(key)
@@ -544,89 +554,107 @@ def _create_statement_filters(
     filters: dict[str, Provide] = {}
 
     if id_type := config.get("id_filter", False):
-        filters[dep_defaults.ID_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.ID_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _IdFilterProvider(config.get("id_field", "id"), id_type if isinstance(id_type, type) else object),
                 _provide_id_filter,
-            )
+            ),
+            key=key,
         )
 
     if config.get("created_at", False):
-        filters[dep_defaults.CREATED_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.CREATED_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _BeforeAfterFilterProvider("created_at", "createdBefore", "createdAfter"), _provide_before_after_filter
-            )
+            ),
+            key=key,
         )
 
     if config.get("updated_at", False):
-        filters[dep_defaults.UPDATED_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.UPDATED_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _BeforeAfterFilterProvider("updated_at", "updatedBefore", "updatedAfter"), _provide_before_after_filter
-            )
+            ),
+            key=key,
         )
 
     if config.get("pagination_type") == "limit_offset":
-        filters[dep_defaults.LIMIT_OFFSET_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.LIMIT_OFFSET_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _LimitOffsetFilterProvider(
                     config.get("pagination_size", dep_defaults.DEFAULT_PAGINATION_SIZE),
                     config.get("pagination_max_size", dep_defaults.DEFAULT_PAGINATION_MAX_SIZE),
                 ),
                 _provide_limit_offset_filter,
-            )
+            ),
+            key=key,
         )
 
     if search_fields := config.get("search"):
-        filters[dep_defaults.SEARCH_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.SEARCH_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _SearchFilterProvider(
                     search_fields, config.get("search_ignore_case", False), config.get("search_escape_wildcards", True)
                 ),
                 _provide_search_filter,
-            )
+            ),
+            key=key,
         )
 
     if (sort_field := config.get("sort_field")) and config.get("pagination_type") != "cursor":
-        filters[dep_defaults.ORDER_BY_FILTER_DEPENDENCY_KEY] = _create_provide(
-            _bind_provider(_OrderByProvider(sort_field, config), _provide_order_by_filter)
+        key = dep_defaults.ORDER_BY_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
+            _bind_provider(_OrderByProvider(sort_field, config), _provide_order_by_filter), key=key
         )
 
     if not_in_fields := config.get("not_in_fields"):
         for resolved in normalize_collection_fields(not_in_fields):
-            filters[f"{resolved.name}_not_in_filter"] = _create_provide(
-                _bind_provider(_CollectionFilterProvider(resolved, negated=True), _provide_collection_filter)
+            key = f"{resolved.name}_not_in_filter"
+            filters[key] = _create_provide(
+                _bind_provider(_CollectionFilterProvider(resolved, negated=True), _provide_collection_filter), key=key
             )
 
     if in_fields := config.get("in_fields"):
         for resolved in normalize_collection_fields(in_fields):
-            filters[f"{resolved.name}_in_filter"] = _create_provide(
-                _bind_provider(_CollectionFilterProvider(resolved, negated=False), _provide_collection_filter)
+            key = f"{resolved.name}_in_filter"
+            filters[key] = _create_provide(
+                _bind_provider(_CollectionFilterProvider(resolved, negated=False), _provide_collection_filter), key=key
             )
 
     if null_fields := config.get("null_fields"):
         for field_name in normalize_field_names(null_fields):
-            filters[f"{field_name}_null_filter"] = _create_provide(
-                _bind_provider(_NullFilterProvider(field_name, negated=False), _provide_null_filter)
+            key = f"{field_name}_null_filter"
+            filters[key] = _create_provide(
+                _bind_provider(_NullFilterProvider(field_name, negated=False), _provide_null_filter), key=key
             )
 
     if not_null_fields := config.get("not_null_fields"):
         for field_name in normalize_field_names(not_null_fields):
-            filters[f"{field_name}_not_null_filter"] = _create_provide(
-                _bind_provider(_NullFilterProvider(field_name, negated=True), _provide_null_filter)
+            key = f"{field_name}_not_null_filter"
+            filters[key] = _create_provide(
+                _bind_provider(_NullFilterProvider(field_name, negated=True), _provide_null_filter), key=key
             )
 
     if boolean_fields := config.get("boolean_fields"):
         for field_name in normalize_field_names(boolean_fields):
-            filters[f"{field_name}_boolean_filter"] = _create_provide(
-                _bind_provider(_BooleanFilterProvider(field_name), _provide_boolean_filter)
+            key = f"{field_name}_boolean_filter"
+            filters[key] = _create_provide(
+                _bind_provider(_BooleanFilterProvider(field_name), _provide_boolean_filter), key=key
             )
 
     if choice_fields := config.get("choice_fields"):
         for resolved_choice in normalize_choice_fields(choice_fields):
-            filters[f"{resolved_choice.name}_choices_filter"] = _create_provide(
+            key = f"{resolved_choice.name}_choices_filter"
+            filters[key] = _create_provide(
                 _bind_provider(
                     _ChoicesFilterProvider(resolved_choice.name, resolved_choice.choices), _provide_choices_filter
-                )
+                ),
+                key=key,
             )
 
     if config.get("pagination_type") == "cursor":
@@ -634,7 +662,8 @@ def _create_statement_filters(
         if not pagination_cursor_keys:
             msg = "pagination_type='cursor' requires a non-empty 'pagination_cursor_keys' value"
             raise ImproperConfigurationError(msg)
-        filters[dep_defaults.CURSOR_FILTER_DEPENDENCY_KEY] = _create_provide(
+        key = dep_defaults.CURSOR_FILTER_DEPENDENCY_KEY
+        filters[key] = _create_provide(
             _bind_provider(
                 _CursorFilterProvider(
                     pagination_cursor_keys,
@@ -648,11 +677,13 @@ def _create_statement_filters(
                     env_secret=env_secret,
                 ),
                 _provide_cursor_filter,
-            )
+            ),
+            key=key,
         )
 
     if filters:
-        filters[dep_defaults.FILTERS_DEPENDENCY_KEY] = _create_provide(_configured_filter_aggregator(config))
+        key = dep_defaults.FILTERS_DEPENDENCY_KEY
+        filters[key] = _create_provide(_configured_filter_aggregator(config), key=key)
 
     return filters
 
@@ -724,12 +755,26 @@ def _bind_provider(context: Any, provider: Callable[..., Any]) -> Callable[..., 
     return set_provider_metadata(partial(provider, context), context.signature, context.annotations)
 
 
-def _create_provide(provider: Callable[..., Any]) -> Provide:
+def _create_provide(provider: Callable[..., Any], *, key: str | None = None) -> Provide:
     is_async = inspect.iscoroutinefunction(getattr(provider, "func", provider))
-    dependency = Provide(provider) if is_async else Provide(provider, sync_to_thread=False)
-    dependency.parsed_fn_signature = ParsedSignature.from_signature(
+    parsed_signature = ParsedSignature.from_signature(
         inspect.signature(provider), getattr(provider, "__annotations__", {})
     )
+    if _HAS_V3_DI:
+        return cast(
+            "Provide",
+            _build_di_provider(
+                provider,
+                key=key,
+                kind="named",
+                scope="handler",
+                sync_to_thread=None if is_async else False,
+                signature=parsed_signature,
+                copyable=True,
+            ),
+        )
+    dependency = Provide(provider) if is_async else Provide(provider, sync_to_thread=False)
+    dependency.parsed_fn_signature = parsed_signature
     return dependency
 
 

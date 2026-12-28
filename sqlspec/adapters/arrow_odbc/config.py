@@ -403,7 +403,9 @@ def _release_arrow_odbc_connection(
     if config.connection_instance is None or connection is not config.connection_instance:
         _close_arrow_odbc_connection(connection)
         return
-    assert connection is not None
+    if connection is None:
+        msg = "Expected active arrow_odbc connection_instance"
+        raise RuntimeError(msg)
     if already_rolled_back or config.driver_features.get("connection_autocommit", True):
         return
     try:

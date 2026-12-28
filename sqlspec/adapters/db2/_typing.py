@@ -342,7 +342,9 @@ def _resolve_sync_driver_type() -> "Callable[..., Any]":
         _SYNC_DRIVER_CLS = cast(
             "Callable[..., Any]", importlib.import_module("sqlspec.adapters.db2.driver").Db2SyncDriver
         )
-    assert _SYNC_DRIVER_CLS is not None
+    if _SYNC_DRIVER_CLS is None:
+        msg = "Failed to resolve Db2SyncDriver"
+        raise RuntimeError(msg)
     return _SYNC_DRIVER_CLS
 
 
@@ -353,5 +355,7 @@ def _resolve_async_driver_type() -> "Callable[..., Any]":
         _ASYNC_DRIVER_CLS = cast(
             "Callable[..., Any]", importlib.import_module("sqlspec.adapters.db2.driver").Db2AsyncDriver
         )
-    assert _ASYNC_DRIVER_CLS is not None
+    if _ASYNC_DRIVER_CLS is None:
+        msg = "Failed to resolve Db2AsyncDriver"
+        raise RuntimeError(msg)
     return _ASYNC_DRIVER_CLS

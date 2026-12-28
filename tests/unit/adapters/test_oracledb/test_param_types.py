@@ -127,3 +127,16 @@ def test_oracle_output_converter_dead_methods_oracle_output_converter_reexported
 
     assert oracledb_adapter.OracleOutputConverter is OracleOutputConverter
     assert "OracleOutputConverter" in oracledb_adapter.__all__
+
+
+@pytest.mark.parametrize("value", [[], (), [1, 2], (1.0, 2.0), {"a": 1}, True])
+def test_oracledb_declared_json_coercer_wraps_in_oracle_json(value: object) -> None:
+    """OracleDB declared JSON coercer wraps non-string values in OracleJson."""
+    from sqlspec.adapters.oracledb.core import OracleJson, build_statement_config
+
+    coercer = build_statement_config().parameter_config.declared_json_coercer
+    assert coercer is not None
+    wrapped = coercer(value, "jsonb")
+    assert isinstance(wrapped, OracleJson)
+    assert wrapped.value is value
+    assert coercer(wrapped, "jsonb") is wrapped

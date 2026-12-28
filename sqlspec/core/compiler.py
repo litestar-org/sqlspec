@@ -8,6 +8,7 @@ Components:
 
 import logging
 import re
+import sys
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, final
@@ -29,6 +30,11 @@ from sqlspec.utils.type_guards import get_value_attribute
 
 if TYPE_CHECKING:
     from sqlspec.core.statement import StatementConfig
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 
 __all__ = (
@@ -244,9 +250,12 @@ _SAFE_INTERIOR_AST_TYPES: Final[frozenset[type]] = frozenset({
 })
 _LEAF_AST_TYPES: Final[frozenset[type]] = frozenset({exp.Identifier, exp.Literal, exp.Var, exp.Boolean, exp.Null})
 _DIALECT_INSTANCE_CACHE: dict[str, Dialect] = {}
+_DIALECT_CACHE_LOCK: Final = _Lock()
 _DIALECT_CACHE_LIMIT: Final[int] = 128
 _POSITIONAL_NON_INDEXED_STYLES: Final[frozenset[str]] = frozenset({"qmark", "pyformat_positional"})
 _BASE_CACHE_KEY_LEN: Final[int] = 3
+_GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
+_IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 
 logger: "logging.Logger" = get_logger("sqlspec.core.compiler")
 suppress_erroneous_sqlglot_log_messages()
@@ -619,6 +628,7 @@ class SQLProcessor:
         "_cache",
         "_cache_enabled",
         "_cache_hits",
+        "_cache_lock",
         "_cache_misses",
         "_cacheable_transformers",
         "_config",
@@ -680,6 +690,7 @@ class SQLProcessor:
         )
         self._cache_hits = 0
         self._cache_misses = 0
+        self._cache_lock: Final = _Lock()
         self._parse_cache: OrderedDict[Any, tuple[exp.Expr | None, OperationType, OperationProfile]] = OrderedDict()
         self._parse_cache_hits = 0
         self._parse_cache_misses = 0
@@ -707,21 +718,29 @@ class SQLProcessor:
         Returns:
             Dictionary with cache statistics
         """
-        total_requests = self._cache_hits + self._cache_misses
-        hit_rate_pct = int((self._cache_hits / total_requests) * 100) if total_requests > 0 else 0
-        parse_total = self._parse_cache_hits + self._parse_cache_misses
-        parse_hit_rate_pct = int((self._parse_cache_hits / parse_total) * 100) if parse_total > 0 else 0
         parameter_stats = self._parameter_processor.cache_stats()
+        with self._cache_lock:
+            cache_hits = self._cache_hits
+            cache_misses = self._cache_misses
+            cache_size = len(self._cache)
+            parse_hits = self._parse_cache_hits
+            parse_misses = self._parse_cache_misses
+            parse_size = len(self._parse_cache)
+
+        total_requests = cache_hits + cache_misses
+        hit_rate_pct = int((cache_hits / total_requests) * 100) if total_requests > 0 else 0
+        parse_total = parse_hits + parse_misses
+        parse_hit_rate_pct = int((parse_hits / parse_total) * 100) if parse_total > 0 else 0
 
         return {
-            "hits": self._cache_hits,
-            "misses": self._cache_misses,
-            "size": len(self._cache),
+            "hits": cache_hits,
+            "misses": cache_misses,
+            "size": cache_size,
             "max_size": self._max_cache_size,
             "hit_rate_percent": hit_rate_pct,
-            "parse_hits": self._parse_cache_hits,
-            "parse_misses": self._parse_cache_misses,
-            "parse_size": len(self._parse_cache),
+            "parse_hits": parse_hits,
+            "parse_misses": parse_misses,
+            "parse_size": parse_size,
             "parse_max_size": self._parse_cache_max_size,
             "parse_hit_rate_percent": parse_hit_rate_pct,
             "parameter_hits": parameter_stats["hits"],
@@ -764,37 +783,43 @@ class SQLProcessor:
         if param_fingerprint is None:
             param_fingerprint = self._parameter_fingerprint(parameters, is_many)
 
-        last = self._last_mru
-        if expression is None:
-            if last is not None:
-                last_key = last[0]
-                if (
-                    len(last_key) == _BASE_CACHE_KEY_LEN
-                    and last_key[0] == sql
-                    and last_key[1] == param_fingerprint
-                    and last_key[2] == is_many
-                ):
-                    self._cache_hits += 1
-                    return last[1], True, param_fingerprint
-            cache_key: tuple[Any, ...] = (sql, param_fingerprint, is_many)
+        cache_key: tuple[Any, ...] | None = (
+            None if expression is None else (sql, param_fingerprint, is_many, hash(expression))
+        )
+
+        if _IS_FREE_THREADED:
+            hit_result, cache_key = self._lookup_compiled_locked(sql, param_fingerprint, is_many, cache_key)
+            if hit_result is not None:
+                return hit_result, True, param_fingerprint
         else:
-            cache_key = (sql, param_fingerprint, is_many, hash(expression))
-            if last is not None and last[0] == cache_key:
+            last = self._last_mru
+            if cache_key is None:
+                if last is not None:
+                    last_key = last[0]
+                    if (
+                        len(last_key) == _BASE_CACHE_KEY_LEN
+                        and last_key[0] == sql
+                        and last_key[1] == param_fingerprint
+                        and last_key[2] == is_many
+                    ):
+                        self._cache_hits += 1
+                        return last[1], True, param_fingerprint
+                cache_key = (sql, param_fingerprint, is_many)
+            elif last is not None and last[0] == cache_key:
                 self._cache_hits += 1
                 return last[1], True, param_fingerprint
+            cached_result = self._cache.get(cache_key)
+            if cached_result is not None:
+                self._cache_hits += 1
+                if len(self._cache) >= self._max_cache_size:
+                    try:
+                        self._cache.move_to_end(cache_key)
+                    except KeyError:
+                        return cached_result, True, param_fingerprint
+                self._last_mru = (cache_key, cached_result)
+                return cached_result, True, param_fingerprint
+            self._cache_misses += 1
 
-        cached_result = self._cache.get(cache_key)
-        if cached_result is not None:
-            self._cache_hits += 1
-            if len(self._cache) >= self._max_cache_size:
-                try:
-                    self._cache.move_to_end(cache_key)
-                except KeyError:
-                    return cached_result, True, param_fingerprint
-            self._last_mru = (cache_key, cached_result)
-            return cached_result, True, param_fingerprint
-
-        self._cache_misses += 1
         result, cached_expression = self._compile_statement(
             sql, parameters, is_many, expression, param_fingerprint=param_fingerprint
         )
@@ -898,18 +923,10 @@ class SQLProcessor:
         dialect_str = dialect if dialect is not None else self._dialect_str
         if self._parse_cache_max_size > 0:
             parse_cache_key = SQLProcessor._make_parse_cache_key(sql, dialect_str)
-            parse_cache_entry = self._parse_cache.get(parse_cache_key)
+            parse_cache_entry = self._lookup_parse_cache(parse_cache_key)
             if parse_cache_entry is not None:
-                self._parse_cache_hits += 1
-                if len(self._parse_cache) >= self._parse_cache_max_size:
-                    try:
-                        self._parse_cache.move_to_end(parse_cache_key)
-                    except KeyError:
-                        cached_expr = parse_cache_entry[0]
-                        return cached_expr.copy() if cached_expr is not None else None
                 cached_expr = parse_cache_entry[0]
                 return cached_expr.copy() if cached_expr is not None else None
-            self._parse_cache_misses += 1
             expression, operation_type, operation_profile, _ = self._parse_expression_uncached(
                 sql, dialect_str, None, collect_casts=False
             )
@@ -920,21 +937,77 @@ class SQLProcessor:
 
     def clear_cache(self) -> None:
         """Clear compilation cache and reset statistics."""
-        self._cache.clear()
-        self._cache_hits = 0
-        self._cache_misses = 0
-        self._last_mru = None
-        self._parse_cache.clear()
-        self._parse_cache_hits = 0
-        self._parse_cache_misses = 0
+        with self._cache_lock:
+            self._cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+            self._last_mru = None
+            self._parse_cache.clear()
+            self._parse_cache_hits = 0
+            self._parse_cache_misses = 0
         self._parameter_processor.clear_cache()
+
+    def _lookup_compiled_locked(
+        self, sql: str, param_fingerprint: Any, is_many: bool, cache_key: tuple[Any, ...] | None
+    ) -> "tuple[CompiledSQL | None, tuple[Any, ...]]":
+        with self._cache_lock:
+            last = self._last_mru
+            if cache_key is None:
+                if last is not None:
+                    last_key = last[0]
+                    if (
+                        len(last_key) == _BASE_CACHE_KEY_LEN
+                        and last_key[0] == sql
+                        and last_key[1] == param_fingerprint
+                        and last_key[2] == is_many
+                    ):
+                        self._cache_hits += 1
+                        return last[1], last_key
+                cache_key = (sql, param_fingerprint, is_many)
+            elif last is not None and last[0] == cache_key:
+                self._cache_hits += 1
+                return last[1], cache_key
+            cached_result = self._cache.get(cache_key)
+            if cached_result is not None:
+                self._cache_hits += 1
+                if len(self._cache) >= self._max_cache_size:
+                    self._cache.move_to_end(cache_key)
+                self._last_mru = (cache_key, cached_result)
+                return cached_result, cache_key
+            self._cache_misses += 1
+        return None, cache_key
+
+    def _lookup_parse_cache(
+        self, parse_cache_key: Any
+    ) -> "tuple[exp.Expr | None, OperationType, OperationProfile] | None":
+        if _IS_FREE_THREADED:
+            with self._cache_lock:
+                entry = self._parse_cache.get(parse_cache_key)
+                if entry is not None:
+                    self._parse_cache_hits += 1
+                    if len(self._parse_cache) >= self._parse_cache_max_size:
+                        self._parse_cache.move_to_end(parse_cache_key)
+                    return entry
+                self._parse_cache_misses += 1
+            return None
+        entry = self._parse_cache.get(parse_cache_key)
+        if entry is not None:
+            self._parse_cache_hits += 1
+            if len(self._parse_cache) >= self._parse_cache_max_size:
+                try:
+                    self._parse_cache.move_to_end(parse_cache_key)
+                except KeyError:
+                    return entry
+            return entry
+        self._parse_cache_misses += 1
+        return None
 
     def _store_compiled_cache(
         self, cache_key: tuple[Any, ...], result: CompiledSQL, cached_expression: "exp.Expr | None"
     ) -> None:
         """Insert a compiled entry into the LRU cache and atomic MRU slot."""
-        if len(self._cache) >= self._max_cache_size:
-            self._cache.popitem(last=False)
+        if self._max_cache_size <= 0:
+            return
 
         if result.expression is not None:
             cached_expr = cached_expression if cached_expression is not None else result.expression.copy()
@@ -956,8 +1029,11 @@ class SQLProcessor:
                 )
         else:
             cached_entry = result
-        self._cache[cache_key] = cached_entry
-        self._last_mru = (cache_key, cached_entry)
+        with self._cache_lock:
+            if cache_key not in self._cache and len(self._cache) >= self._max_cache_size:
+                self._cache.popitem(last=False)
+            self._cache[cache_key] = cached_entry
+            self._last_mru = (cache_key, cached_entry)
 
     def _build_state_from_cached(
         self, cached_result: CompiledSQL, parameters: Any, is_many: bool, filter_hash: int, parameter_fingerprint: Any
@@ -1148,10 +1224,13 @@ class SQLProcessor:
         Returns:
             Cached copy of the parsed expression when present.
         """
-        if len(self._parse_cache) >= self._parse_cache_max_size:
-            self._parse_cache.popitem(last=False)
+        if self._parse_cache_max_size <= 0:
+            return None
         cached_expression = expression.copy() if expression is not None else None
-        self._parse_cache[parse_cache_key] = (cached_expression, operation_type, operation_profile)
+        with self._cache_lock:
+            if parse_cache_key not in self._parse_cache and len(self._parse_cache) >= self._parse_cache_max_size:
+                self._parse_cache.popitem(last=False)
+            self._parse_cache[parse_cache_key] = (cached_expression, operation_type, operation_profile)
         return cached_expression
 
     def _resolve_expression(
@@ -1179,17 +1258,14 @@ class SQLProcessor:
         parse_cache_entry = None
         if cache_parse and self._parse_cache_max_size > 0 and expression_override is None:
             parse_cache_key = SQLProcessor._make_parse_cache_key(sqlglot_sql, dialect_str)
-            parse_cache_entry = self._parse_cache.get(parse_cache_key)
-            if parse_cache_entry is not None:
-                self._parse_cache_hits += 1
-                if len(self._parse_cache) >= self._parse_cache_max_size:
-                    try:
-                        self._parse_cache.move_to_end(parse_cache_key)
-                    except KeyError:
-                        expression, operation_type, operation_profile = parse_cache_entry
-                        return (expression, expression, operation_profile, operation_type, None, parse_cache_key)
+            parse_cache_entry = self._lookup_parse_cache(parse_cache_key)
         if parse_cache_entry is None:
-            self._parse_cache_misses += 1
+            if parse_cache_key is None:
+                if _IS_FREE_THREADED:
+                    with self._cache_lock:
+                        self._parse_cache_misses += 1
+                else:
+                    self._parse_cache_misses += 1
             expression, operation_type, operation_profile, parameter_casts = self._parse_expression_uncached(
                 sqlglot_sql, dialect_str, expression_override, collect_casts=collect_casts
             )
@@ -1582,7 +1658,7 @@ class SQLProcessor:
         placeholder_positions: dict[str, int] = {}
         placeholder_counter = [0]
 
-        for node in expression.walk():
+        for node in expression.walk(bfs=False):
             if isinstance(node, exp.Placeholder):
                 _placeholder_position(node, placeholder_positions, placeholder_counter)
             if isinstance(node, exp.Cast):
@@ -1687,14 +1763,21 @@ def validate_placeholder_names(expression: "exp.Expr") -> None:
 
 def _get_cached_dialect(dialect_str: "str | None") -> "Dialect | None":
     """Return a cached SQLGlot Dialect instance for ``dialect_str``."""
+    global _DIALECT_INSTANCE_CACHE
     if not dialect_str:
         return None
     cached = _DIALECT_INSTANCE_CACHE.get(dialect_str)
     if cached is not None:
         return cached
     resolved = Dialect.get_or_raise(dialect_str)
-    if len(_DIALECT_INSTANCE_CACHE) < _DIALECT_CACHE_LIMIT:
-        _DIALECT_INSTANCE_CACHE[dialect_str] = resolved
+    with _DIALECT_CACHE_LOCK:
+        cached = _DIALECT_INSTANCE_CACHE.get(dialect_str)
+        if cached is not None:
+            return cached
+        if len(_DIALECT_INSTANCE_CACHE) < _DIALECT_CACHE_LIMIT:
+            updated = dict(_DIALECT_INSTANCE_CACHE)
+            updated[dialect_str] = resolved
+            _DIALECT_INSTANCE_CACHE = updated
     return resolved
 
 
@@ -1977,10 +2060,7 @@ def _placeholder_position(
 ) -> "int | None":
     value = placeholder.args.get("this")
     if value is None:
-        if not placeholder.args:
-            placeholder_counter[0] += 1
-            return placeholder_counter[0]
-        placeholder_key = placeholder.sql(copy=False)
+        placeholder_key = f"\x00{id(placeholder)}"
     else:
         name_expr = placeholder.name
         placeholder_key = str(name_expr) if name_expr else str(value)

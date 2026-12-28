@@ -67,6 +67,7 @@ _BUILTIN_NORMALIZE_TYPES: Final[tuple[type[Any], ...]] = (Decimal,)
 _OPTIONAL_ENCODER_ORDER: Final[tuple[str, ...]] = ("asyncpg", "numpy", "pydantic", "uuid_utils")
 _OPTIONAL_ENCODER_MODULES: Final[frozenset[str]] = frozenset(_OPTIONAL_ENCODER_ORDER)
 _default_serializer: "JSONSerializer | None" = None
+_serializer_lock: Final = _Lock()
 _attrs_asdict_cache: "tuple[int, Callable[..., Any] | None] | None" = None
 _uuid_utils_type_cache: "tuple[int, type[Any] | None] | None" = None
 
@@ -269,8 +270,11 @@ class BaseJSONSerializer:
     def _stdlib_fallback(cls) -> "StandardLibSerializer":
         serializer = BaseJSONSerializer._stdlib_fallback_serializer
         if serializer is None:
-            serializer = StandardLibSerializer()
-            BaseJSONSerializer._stdlib_fallback_serializer = serializer
+            with _serializer_lock:
+                serializer = BaseJSONSerializer._stdlib_fallback_serializer
+                if serializer is None:
+                    serializer = StandardLibSerializer()
+                    BaseJSONSerializer._stdlib_fallback_serializer = serializer
         return serializer
 
     @staticmethod
@@ -366,8 +370,13 @@ class MsgspecSerializer(BaseJSONSerializer):
             if encode_lines_exc is not None:
                 logged_encode_lines_fallback = True
                 if not self._encode_lines_fallback_logged:
-                    self._encode_lines_fallback_logged = True
-                    self._log_encode_fallback(encode_lines_exc)
+                    should_log = False
+                    with _serializer_lock:
+                        if not self._encode_lines_fallback_logged:
+                            self._encode_lines_fallback_logged = True
+                            should_log = True
+                    if should_log:
+                        self._log_encode_fallback(encode_lines_exc)
         buffer = bytearray()
         encode_into = encoder.encode_into
         for row in rows:
@@ -384,8 +393,13 @@ class MsgspecSerializer(BaseJSONSerializer):
                 if not logged_encode_lines_fallback:
                     logged_encode_lines_fallback = True
                     if not self._encode_lines_fallback_logged:
-                        self._encode_lines_fallback_logged = True
-                        self._log_encode_fallback(row_exc)
+                        should_log = False
+                        with _serializer_lock:
+                            if not self._encode_lines_fallback_logged:
+                                self._encode_lines_fallback_logged = True
+                                should_log = True
+                        if should_log:
+                            self._log_encode_fallback(row_exc)
                 encoded = self._stdlib_fallback().encode(row, as_bytes=True)
                 buffer.extend(encoded if isinstance(encoded, bytes) else encoded.encode("utf-8"))
             buffer.append(_NEWLINE_BYTE)
@@ -560,17 +574,22 @@ def get_default_serializer() -> JSONSerializer:
     """Return the default JSON serializer (``MsgspecSerializer`` or ``StandardLibSerializer``)."""
     global _default_serializer
 
-    if _default_serializer is None:
-        if MSGSPEC_INSTALLED:
-            with contextlib.suppress(ImportError):
-                _default_serializer = MsgspecSerializer()
-        if _default_serializer is None:
-            _default_serializer = StandardLibSerializer()
+    serializer = _default_serializer
+    if serializer is None:
+        with _serializer_lock:
+            serializer = _default_serializer
+            if serializer is None:
+                if MSGSPEC_INSTALLED:
+                    with contextlib.suppress(ImportError):
+                        serializer = MsgspecSerializer()
+                if serializer is None:
+                    serializer = StandardLibSerializer()
+                _default_serializer = serializer
 
-    if _default_serializer is None:
+    if serializer is None:
         msg = "No JSON serializer available; this should be unreachable"
         raise RuntimeError(msg)
-    return _default_serializer
+    return serializer
 
 
 def normalize_json_builtins(obj: Any) -> Any:
@@ -901,7 +920,12 @@ def _resolve_uuid_utils_type() -> "type[Any] | None":
         return cached[1]
     uuid_utils_mod = module_loader.import_optional("uuid_utils")
     uuid_type = cast("type[Any] | None", getattr(uuid_utils_mod, "UUID", None)) if uuid_utils_mod is not None else None
-    _uuid_utils_type_cache = (generation, uuid_type)
+    with _serializer_lock:
+        current = _uuid_utils_type_cache
+        if current is not None and current[0] == generation:
+            return current[1]
+        if module_loader._dependency_cache_generation == generation:
+            _uuid_utils_type_cache = (generation, uuid_type)
     return uuid_type
 
 
@@ -935,7 +959,12 @@ def _dump_attrs_instance(value: Any) -> Any:
         attrs_asdict = cached[1]
     else:
         attrs_asdict = cast("Callable[..., Any] | None", import_optional_attr("attrs", "asdict"))
-        _attrs_asdict_cache = (generation, attrs_asdict)
+        with _serializer_lock:
+            current = _attrs_asdict_cache
+            if current is not None and current[0] == generation:
+                attrs_asdict = current[1]
+            elif module_loader._dependency_cache_generation == generation:
+                _attrs_asdict_cache = (generation, attrs_asdict)
     if attrs_asdict is None:
         msg = "attrs is required to serialize attrs instances"
         raise TypeError(msg)

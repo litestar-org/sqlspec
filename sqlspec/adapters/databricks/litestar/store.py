@@ -1,6 +1,6 @@
 """Databricks server-side session persistence for Litestar."""
 
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from sqlspec.adapters.databricks.config import DatabricksConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex, SyncSessionSQLSpecStore
@@ -34,12 +34,6 @@ class DatabricksStore(SyncSessionSQLSpecStore[DatabricksConfig]):
 
     def _drop_table_sql(self) -> list[str]:
         return [f"DROP TABLE IF EXISTS {self._table_name}"]
-
-    @staticmethod
-    def _decode_binary(raw: Any) -> bytes | None:
-        if raw is None:
-            return None
-        return BaseSQLSpecStore._coerce_bytes(raw, decode_hex_str=True)
 
     @staticmethod
     def _timestamp_to_datetime(value: "str | dt.datetime | None") -> "dt.datetime | None":

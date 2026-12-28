@@ -232,21 +232,31 @@ def register_spanner_property_parsers() -> None:
                     continue
                 property_parsers[key] = _build_property_entry(handler, existing)
             setattr(parser_class, "PROPERTY_PARSERS", property_parsers)
-            parser_class.FUNCTIONS["COSINE_DISTANCE"] = _build_cosine_distance
-            parser_class.FUNCTIONS["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
-            parser_class.FUNCTIONS["DOT_PRODUCT"] = _build_dot_product
-            parser_class.FUNCTIONS["SEARCH"] = _build_search
-            parser_class.FUNCTION_PARSERS["GET_NEXT_SEQUENCE_VALUE"] = cast("Any", _parse_get_next_sequence_value)
-            parser_class.FUNCTION_PARSERS["GRAPH_TABLE"] = cast("Any", _parse_graph_table)
+            functions: dict[str, Any] = dict(parser_class.FUNCTIONS)
+            functions["COSINE_DISTANCE"] = _build_cosine_distance
+            functions["EUCLIDEAN_DISTANCE"] = _build_euclidean_distance
+            functions["DOT_PRODUCT"] = _build_dot_product
+            functions["SEARCH"] = _build_search
+            setattr(parser_class, "FUNCTIONS", functions)
+            function_parsers: dict[str, Any] = dict(parser_class.FUNCTION_PARSERS)
+            function_parsers["GET_NEXT_SEQUENCE_VALUE"] = cast("Any", _parse_get_next_sequence_value)
+            function_parsers["GRAPH_TABLE"] = cast("Any", _parse_graph_table)
+            setattr(parser_class, "FUNCTION_PARSERS", function_parsers)
             if parser_class is BigQueryParser:
-                BigQueryParser.CONSTRAINT_PARSERS["HIDDEN"] = _parse_hidden_column_constraint
-                BigQueryParser.STATEMENT_PARSERS[TokenType.CREATE] = _bq_parse_create
-                BigQueryParser.STATEMENT_PARSERS[TokenType.ALTER] = _bq_parse_alter
-                BigQueryParser.STATEMENT_PARSERS[TokenType.DROP] = _bq_parse_drop
+                constraint_parsers: dict[str, Any] = dict(BigQueryParser.CONSTRAINT_PARSERS)
+                constraint_parsers["HIDDEN"] = _parse_hidden_column_constraint
+                setattr(BigQueryParser, "CONSTRAINT_PARSERS", constraint_parsers)
+                bq_statement_parsers: dict[TokenType, Any] = dict(BigQueryParser.STATEMENT_PARSERS)
+                bq_statement_parsers[TokenType.CREATE] = _bq_parse_create
+                bq_statement_parsers[TokenType.ALTER] = _bq_parse_alter
+                bq_statement_parsers[TokenType.DROP] = _bq_parse_drop
+                setattr(BigQueryParser, "STATEMENT_PARSERS", bq_statement_parsers)
             elif parser_class is PostgresParser:
-                PostgresParser.STATEMENT_PARSERS[TokenType.CREATE] = _pg_parse_create
-                PostgresParser.STATEMENT_PARSERS[TokenType.ALTER] = _pg_parse_alter
-                PostgresParser.STATEMENT_PARSERS[TokenType.DROP] = _pg_parse_drop
+                pg_statement_parsers: dict[TokenType, Any] = dict(PostgresParser.STATEMENT_PARSERS)
+                pg_statement_parsers[TokenType.CREATE] = _pg_parse_create
+                pg_statement_parsers[TokenType.ALTER] = _pg_parse_alter
+                pg_statement_parsers[TokenType.DROP] = _pg_parse_drop
+                setattr(PostgresParser, "STATEMENT_PARSERS", pg_statement_parsers)
             setattr(parser_class, _PROPERTY_PARSERS_REGISTERED_ATTR, True)
         _SPANNER_PARSERS_REGISTERED = True
 

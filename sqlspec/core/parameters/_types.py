@@ -93,6 +93,7 @@ PARAMETER_STYLE_CONFIG_SLOTS: Final[tuple[str, ...]] = (
     "_supports_named_execution",
     "allow_mixed_parameter_styles",
     "ast_transformer",
+    "declared_json_coercer",
     "default_execution_parameter_style",
     "default_parameter_style",
     "has_native_list_expansion",
@@ -423,6 +424,7 @@ class ParameterStyleConfig:
         json_serializer: "Callable[[Any], str] | None" = None,
         json_deserializer: "Callable[[str], Any] | None" = None,
         strict_named_parameters: bool = True,
+        declared_json_coercer: "Callable[[Any, str], Any] | None" = None,
     ) -> None:
         self.default_parameter_style: Final[ParameterStyle] = default_parameter_style
         self.supported_parameter_styles: Final[frozenset[ParameterStyle]] = frozenset(
@@ -447,6 +449,7 @@ class ParameterStyleConfig:
         self.strict_named_parameters: Final[bool] = strict_named_parameters
         self.json_serializer: Final[Callable[[Any], str] | None] = json_serializer
         self.json_deserializer: Final[Callable[[str], Any] | None] = json_deserializer
+        self.declared_json_coercer: Final[Callable[[Any, str], Any] | None] = declared_json_coercer
         self._hash_cache: int | None = None
         self._coercion_dispatcher: TypeDispatcher[Callable[[Any], Any]] | None = None
         self._coercion_fallbacks: tuple[tuple[type, Callable[[Any], Any]], ...] | None = None
@@ -490,6 +493,7 @@ class ParameterStyleConfig:
                 hash_callable(self.ast_transformer) if self.ast_transformer is not None else None,
                 hash_callable(self.json_serializer) if self.json_serializer is not None else None,
                 hash_callable(self.json_deserializer) if self.json_deserializer is not None else None,
+                hash_callable(self.declared_json_coercer) if self.declared_json_coercer is not None else None,
             )
             self._hash_cache = hash(hash_components)
         return self._hash_cache
@@ -515,6 +519,7 @@ class ParameterStyleConfig:
             and self.json_serializer == other.json_serializer
             and self.json_deserializer == other.json_deserializer
             and self.strict_named_parameters == other.strict_named_parameters
+            and self.declared_json_coercer == other.declared_json_coercer
         )
 
     def __reduce__(self) -> "tuple[Any, ...]":
@@ -541,6 +546,7 @@ class ParameterStyleConfig:
                 self.json_serializer,
                 self.json_deserializer,
                 self.strict_named_parameters,
+                self.declared_json_coercer,
             ),
         )
 
@@ -574,6 +580,7 @@ class ParameterStyleConfig:
             "ast_transformer": self.ast_transformer,
             "json_serializer": self.json_serializer,
             "json_deserializer": self.json_deserializer,
+            "declared_json_coercer": self.declared_json_coercer,
         }
         data.update(overrides)
         result = ParameterStyleConfig(**data)

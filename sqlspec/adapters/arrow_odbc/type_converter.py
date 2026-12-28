@@ -89,7 +89,9 @@ def _arrow_type(name: str, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | 
 
     ensure_pyarrow()
     pa = import_optional("pyarrow")
-    assert pa is not None
+    if pa is None:
+        msg = "pyarrow is required for Arrow type conversion"
+        raise RuntimeError(msg)
     resolved = getattr(pa, name)(*args, **(kwargs or {}))
     _ARROW_TYPE_CACHE[cache_key] = resolved
     return cast("DataType", resolved)

@@ -10,6 +10,7 @@ Components:
 """
 
 import logging
+import sys
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 from weakref import WeakSet
@@ -92,6 +93,9 @@ _POSITIONAL_NUMBERED_STYLES: Final[frozenset[str]] = frozenset((
     ParameterStyle.POSITIONAL_COLON.value,
 ))
 _DEFAULT_PASSTHROUGH_TYPES: Final[tuple[type, ...]] = (str, int, float, bool, bytes, type(None))
+_JSON_CAST_NAMES: Final[frozenset[str]] = frozenset(("JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"))
+_GIL_ENABLED_PROBE: Final[Any] = getattr(sys, "_is_gil_enabled", None)
+_IS_FREE_THREADED: Final[bool] = callable(_GIL_ENABLED_PROBE) and not bool(_GIL_ENABLED_PROBE())
 _V = TypeVar("_V")
 
 
@@ -282,7 +286,7 @@ class LRUCache:
         ttl = self._ttl
         expired_entry: tuple[Any, float] | None = None
 
-        if not self._at_capacity:
+        if not _IS_FREE_THREADED and not self._at_capacity:
             entry = cache.get(key)
             if entry is None:
                 stats.misses += 1
@@ -449,6 +453,7 @@ class LRUCache:
 
 _default_cache: LRUCache | None = None
 _cache_lock = _Lock()
+_cache_config_lock = _Lock()
 _statement_cache_holders: "WeakSet[StatementCacheHolder]" = WeakSet()
 _holders_lock = _Lock()
 
@@ -460,12 +465,15 @@ def get_default_cache() -> LRUCache:
         Singleton default cache instance
     """
     global _default_cache
-    if _default_cache is None:
+    cache = _default_cache
+    if cache is None:
         with _cache_lock:
-            if _default_cache is None:
+            cache = _default_cache
+            if cache is None:
                 config = get_cache_config()
-                _default_cache = LRUCache(config.sql_cache_size)
-    return _default_cache
+                cache = LRUCache(config.sql_cache_size)
+                _default_cache = cache
+    return cache
 
 
 def get_cache_instances() -> "tuple[LRUCache | None, NamespacedCache | None]":
@@ -485,16 +493,19 @@ def set_cache_instances(default_cache: "LRUCache | None", namespaced_cache: "Nam
         namespaced_cache: Namespaced cache instance or None.
     """
     global _default_cache, _namespaced_cache
-    _default_cache = default_cache
-    _namespaced_cache = namespaced_cache
+    with _cache_lock:
+        _default_cache = default_cache
+        _namespaced_cache = namespaced_cache
 
 
 def clear_all_caches() -> None:
     """Clear all L1 driver statement caches and L2 global caches."""
-    if _default_cache is not None:
-        _default_cache.clear()
-    if _namespaced_cache is not None:
-        _namespaced_cache.clear()
+    default_cache = _default_cache
+    if default_cache is not None:
+        default_cache.clear()
+    namespaced_cache = _namespaced_cache
+    if namespaced_cache is not None:
+        namespaced_cache.clear()
     reset_statement_pipeline_cache()
     clear_rebind_processor_cache()
     clear_type_coercion_caches()
@@ -507,10 +518,12 @@ def clear_all_caches() -> None:
 
 def reset_stats_only() -> None:
     """Reset cache statistics without evicting cached entries."""
-    if _default_cache is not None:
-        _default_cache.get_stats().reset()
-    if _namespaced_cache is not None:
-        for cache in _namespaced_cache._caches.values():
+    default_cache = _default_cache
+    if default_cache is not None:
+        default_cache.get_stats().reset()
+    namespaced_cache = _namespaced_cache
+    if namespaced_cache is not None:
+        for cache in namespaced_cache._caches.values():
             cache.get_stats().reset()
     with _holders_lock:
         holders = list(_statement_cache_holders)
@@ -525,9 +538,11 @@ def get_cache_statistics() -> "dict[str, CacheStats]":
     Returns:
         Dictionary mapping cache type to statistics
     """
+    default_cache = _default_cache
+    namespaced_cache = _namespaced_cache
     stats: dict[str, CacheStats] = {
-        "default": _default_cache.get_stats() if _default_cache is not None else CacheStats(),
-        "namespaced": _namespaced_cache.get_stats() if _namespaced_cache is not None else CacheStats(),
+        "default": default_cache.get_stats() if default_cache is not None else CacheStats(),
+        "namespaced": namespaced_cache.get_stats() if namespaced_cache is not None else CacheStats(),
     }
     query_stats = CacheStats()
     with _holders_lock:
@@ -600,10 +615,15 @@ def get_cache_config() -> CacheConfig:
         Current global cache configuration instance
     """
     global _global_cache_config
-    if _global_cache_config is None:
-        _global_cache_config = CacheConfig()
-        _configure_pipeline_cache(_global_cache_config)
-    return _global_cache_config
+    config = _global_cache_config
+    if config is None:
+        with _cache_config_lock:
+            config = _global_cache_config
+            if config is None:
+                config = CacheConfig()
+                _configure_pipeline_cache(config)
+                _global_cache_config = config
+    return config
 
 
 def update_cache_config(config: CacheConfig) -> None:
@@ -629,16 +649,19 @@ def update_cache_config(config: CacheConfig) -> None:
     )
 
     global _default_cache, _global_cache_config, _namespaced_cache
-    _global_cache_config = config
+    with _cache_lock:
+        with _cache_config_lock:
+            _configure_pipeline_cache(config)
+            _global_cache_config = config
+        default_cache = _default_cache
+        namespaced_cache = _namespaced_cache
+        _default_cache = None
+        _namespaced_cache = None
 
-    _configure_pipeline_cache(config)
-
-    if _default_cache is not None:
-        _default_cache.clear()
-    if _namespaced_cache is not None:
-        _namespaced_cache.clear()
-    _default_cache = None
-    _namespaced_cache = None
+    if default_cache is not None:
+        default_cache.clear()
+    if namespaced_cache is not None:
+        namespaced_cache.clear()
     with _holders_lock:
         holders = list(_statement_cache_holders)
     for holder in holders:
@@ -1076,11 +1099,14 @@ def get_cache() -> NamespacedCache:
         Singleton namespaced cache instance
     """
     global _namespaced_cache
-    if _namespaced_cache is None:
+    cache = _namespaced_cache
+    if cache is None:
         with _cache_lock:
-            if _namespaced_cache is None:
-                _namespaced_cache = NamespacedCache(get_cache_config())
-    return _namespaced_cache
+            cache = _namespaced_cache
+            if cache is None:
+                cache = NamespacedCache(get_cache_config())
+                _namespaced_cache = cache
+    return cache
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -1215,6 +1241,7 @@ class CachedQuery:
     input_named_parameters: "Final[tuple[str, ...]]"
     applied_wrap_types: Final[bool]
     parameter_casts: "Final[dict[int, str]]"
+    has_json_cast: Final[bool]
     operation_type: "Final[OperationType]"
     operation_profile: "Final[OperationProfile]"
     param_count: Final[int]
@@ -1228,6 +1255,7 @@ class CachedQuery:
         "_sql_hash",
         "applied_wrap_types",
         "compiled_sql",
+        "has_json_cast",
         "input_named_parameters",
         "needs_style_remap",
         "operation_profile",
@@ -1260,6 +1288,13 @@ class CachedQuery:
         self.input_named_parameters = input_named_parameters
         self.applied_wrap_types = applied_wrap_types
         self.parameter_casts = parameter_casts
+        found_json_cast = False
+        if parameter_casts:
+            for cast_name in parameter_casts.values():
+                if cast_name in _JSON_CAST_NAMES:
+                    found_json_cast = True
+                    break
+        self.has_json_cast = found_json_cast
         self.operation_type = operation_type
         self.operation_profile = operation_profile
         self.param_count = param_count
@@ -1333,6 +1368,32 @@ class QueryCache:
         or ``clear()``. At capacity, a hit verifies entry identity under the
         writer lock before promoting in LRU order and updating ``_last_item``.
         """
+        if _IS_FREE_THREADED:
+            with self._lock:
+                last = self._last_item
+                if last is not None and last[0] == sql:
+                    self._hits += 1
+                    return last[1]
+                cache = self._cache
+                entry = cache.get(sql)
+                if entry is None:
+                    self._misses += 1
+                    return None
+                prev_hits = self._hits
+                hits = prev_hits + 1
+                self._hits = hits
+                if not self._at_capacity:
+                    if self._prev_sql != sql or self._prev_hit != prev_hits:
+                        self._prev_sql = sql
+                        self._prev_hit = hits
+                        return entry
+                    self._prev_sql = None
+                    self._prev_hit = -1
+                if cache.get(sql) is entry:
+                    if self._at_capacity:
+                        cache.move_to_end(sql)
+                    self._last_item = (sql, entry)
+                return entry
         last = self._last_item
         if last is not None and last[0] == sql:
             self._hits += 1

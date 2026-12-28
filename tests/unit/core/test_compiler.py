@@ -1295,10 +1295,27 @@ def test_dynamic_sqlcommenter_skips_expression_copy_on_hits() -> None:
     assert copy_calls == 0
 
 
-def test_parameter_casts_assigns_distinct_positions_for_multiple_qmark() -> None:
-    """Multiple anonymous '?' placeholders advance positions instead of collapsing onto index 1."""
-    expression = sqlglot.parse_one("SELECT ?, CAST(? AS INT)")
-    assert SQLProcessor._parameter_casts(expression) == {2: "INT"}
+@pytest.mark.parametrize(
+    ("sql_text", "dialect", "expected"),
+    [
+        ("SELECT ?, CAST(? AS INT)", None, {2: "INT"}),
+        ("SELECT ?::jsonb, ?::jsonb", None, {1: "JSONB", 2: "JSONB"}),
+        ("SELECT %s, %s::jsonb", "postgres", {2: "JSONB"}),
+        ("SELECT %s, %s, %s::jsonb", "postgres", {3: "JSONB"}),
+        ("SELECT %s::jsonb, %s::jsonb", "postgres", {1: "JSONB", 2: "JSONB"}),
+        ("SELECT ?, ?::jsonb", "postgres", {2: "JSONB"}),
+        ("SELECT COALESCE(?, 1), CAST(? AS INT)", None, {2: "INT"}),
+        ("SELECT %(a)s, %(a)s, %(b)s::jsonb", "postgres", {2: "JSONB"}),
+    ],
+)
+def test_parameter_casts_assigns_distinct_positions_for_multiple_qmark(
+    sql_text: str, dialect: str | None, expected: dict[int, str]
+) -> None:
+    """Anonymous placeholders advance once per AST node without colliding or double-counting."""
+    expression = sqlglot.parse_one(sql_text, read=dialect)
+    assert SQLProcessor._parameter_casts(expression) == expected
+    _, inspected = compiler_module._inspect_operation_profile(expression, "SELECT", dialect, collect_casts=True)
+    assert inspected == expected
 
 
 def test_expression_override_skips_reparse_on_placeholder_conversion(
@@ -1904,3 +1921,33 @@ def test_processed_state_reset_preserves_shared_cached_parameter_casts_and_valid
     assert shared_errors == ["parse warning"]
     assert error_state.parameter_casts is compiler_module._EMPTY_PARAMETER_CASTS
     assert error_state.validation_errors is compiler_module._EMPTY_VALIDATION_ERRORS
+
+
+def test_sql_processor_locked_and_unlocked_cache_paths(
+    basic_statement_config: "StatementConfig", monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Locked and unlocked SQLProcessor lookup helpers preserve MRU/LRU hit and miss semantics."""
+    processor = SQLProcessor(basic_statement_config, max_cache_size=2, parse_cache_size=2)
+    compiled_a = processor.compile("SELECT 1", ())
+    compiled_b = processor.compile("SELECT 2", ())
+    fp = processor._parameter_fingerprint((), False)
+
+    hit_b, key_b = processor._lookup_compiled_locked("SELECT 2", fp, False, None)
+    assert hit_b is not None
+    assert hit_b.compiled_sql == compiled_b.compiled_sql
+    assert key_b == ("SELECT 2", fp, False)
+
+    hit_a, key_a = processor._lookup_compiled_locked("SELECT 1", fp, False, None)
+    assert hit_a is not None
+    assert hit_a.compiled_sql == compiled_a.compiled_sql
+    assert key_a == ("SELECT 1", fp, False)
+
+    miss, _ = processor._lookup_compiled_locked("SELECT 3", fp, False, None)
+    assert miss is None
+
+    parse_key = SQLProcessor._make_parse_cache_key("SELECT 1", processor._dialect_str)
+    if (compiler_module.__file__ or "").endswith(".py"):
+        monkeypatch.setattr(compiler_module, "_IS_FREE_THREADED", True)
+        assert processor.compile("SELECT 1", ()).compiled_sql == compiled_a.compiled_sql
+        assert processor._lookup_parse_cache(parse_key) is not None
+        assert processor.get_parsed_expression("SELECT 1") is not None

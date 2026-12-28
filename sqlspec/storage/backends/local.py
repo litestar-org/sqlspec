@@ -198,7 +198,7 @@ class LocalStore:
         Returns:
             The absolute filesystem path. The target does not need to exist.
         """
-        return str(self._resolve_path(path).resolve())
+        return str(self._resolve_path(path))
 
     def read_bytes_sync(self, path: "str | Path", **kwargs: Any) -> bytes:
         """Read bytes from file synchronously."""
@@ -382,11 +382,12 @@ class LocalStore:
         else:
             rel_pattern = normalized_pattern
 
-        matches = (
-            base_path.rglob(rel_pattern)
-            if "**" in rel_pattern and not rel_pattern.startswith("**/")
-            else base_path.glob(rel_pattern)
-        )
+        if rel_pattern == "**":
+            rel_pattern = "**/*"
+        elif rel_pattern.endswith("/**"):
+            rel_pattern = f"{rel_pattern}/*"
+
+        matches = base_path.glob(rel_pattern)
 
         results = []
         for match in matches:
@@ -729,10 +730,11 @@ class LocalStore:
         return self._base_path if not relative else self._base_path / relative
 
     def _collect_metadata(self, resolved: "Path") -> "dict[str, object]":
-        if not resolved.exists():
+        try:
+            stat = resolved.stat()
+        except (FileNotFoundError, NotADirectoryError):
             return {}
 
-        stat = resolved.stat()
         return {
             "size": stat.st_size,
             "modified": stat.st_mtime,

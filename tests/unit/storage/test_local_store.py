@@ -1176,3 +1176,12 @@ def test_local_store_in_root_symlink_read_and_write_semantics(tmp_path: Path) ->
     store.write_bytes_sync("alias.txt", b"updated", overwrite=True)
     assert target.read_bytes() == b"updated"
     assert store.read_bytes_sync("alias.txt") == b"updated"
+
+
+@pytest.mark.parametrize("rel_path", ["missing.txt", "nested/missing.txt"])
+def test_local_store_collect_metadata_missing_uses_stat_and_resolve_uri(tmp_path: Path, rel_path: str) -> None:
+    """get_metadata_sync returns {} for missing files via stat() and resolve_uri resolves non-existent paths."""
+    store = LocalStore(str(tmp_path))
+
+    assert store.get_metadata_sync(rel_path) == {}
+    assert store.resolve_uri(rel_path) == str((tmp_path / rel_path).resolve())

@@ -126,11 +126,12 @@ Use `create_filter_dependencies` with `FilterConfig` to generate OpenAPI-documen
 
 ```python
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Any
 from uuid import UUID
 
 from litestar import Litestar, get
-from litestar.params import Dependency
+from litestar.di import NamedDependency
+from litestar.params import SkipValidation
 
 from sqlspec.adapters.asyncpg import AsyncpgDriver
 from sqlspec.core import FilterTypes
@@ -159,7 +160,7 @@ user_filters = create_filter_dependencies(
 @get("/users", dependencies=user_filters)
 async def list_users(
     db_session: AsyncpgDriver,
-    filters: Annotated[list[FilterTypes], Dependency(skip_validation=True)],
+    filters: SkipValidation[NamedDependency[list[FilterTypes]]],
 ) -> list[dict[str, Any]]:
     return await db_session.select(
         "SELECT id, name, email, created_at FROM users", *filters

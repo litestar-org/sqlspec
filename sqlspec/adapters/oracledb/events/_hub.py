@@ -43,7 +43,11 @@ class OracleSyncAQHub:
         "_queues",
         "_session_cm",
         "_session_driver",
+        "_shutdown_active",
+        "_shutdown_generation",
+        "_shutdown_waiters",
         "_shutting_down",
+        "_state_lock",
         "_visibility",
         "_wait_ceiling",
     )
@@ -65,9 +69,13 @@ class OracleSyncAQHub:
         self._wait_ceiling = wait_ceiling
         self._backend_name = backend_name
         self._lock = _Lock()
+        self._state_lock = _Lock()
         self._queues: dict[str, Any] = {}
         self._session_cm: Any | None = None
         self._session_driver: Any | None = None
+        self._shutdown_active = False
+        self._shutdown_generation = 0
+        self._shutdown_waiters = 0
         self._shutting_down = False
         self._pool_destroying_registered = False
 
@@ -76,8 +84,11 @@ class OracleSyncAQHub:
             self._ensure_handle_locked(channel)
 
     def dequeue(self, channel: str, poll_interval: float) -> "Any | None":
+        if self._shutting_down:
+            return None
+        generation = self._shutdown_generation
         with self._lock:
-            if self._shutting_down:
+            if self._shutting_down or self._shutdown_generation != generation:
                 return None
             queue = self._ensure_handle_locked(channel)
             driver = self._session_driver
@@ -127,18 +138,34 @@ class OracleSyncAQHub:
         return payload
 
     def shutdown(self) -> None:
-        with self._lock:
-            if self._shutting_down:
-                return
+        with self._state_lock:
+            self._shutdown_waiters += 1
             self._shutting_down = True
-            session_cm = self._session_cm
-            self._queues.clear()
-            self._session_cm = None
-            self._session_driver = None
-        if session_cm is not None:
-            with contextlib.suppress(Exception):
-                session_cm.__exit__(None, None, None)
-        self._shutting_down = False
+        is_owner = False
+        session_cm: Any | None = None
+        try:
+            with self._lock:
+                with self._state_lock:
+                    if not self._shutdown_active:
+                        self._shutdown_active = True
+                        self._shutdown_generation += 1
+                        self._shutting_down = True
+                        is_owner = True
+                if is_owner:
+                    session_cm = self._session_cm
+                    self._queues.clear()
+                    self._session_cm = None
+                    self._session_driver = None
+            if is_owner and session_cm is not None:
+                with contextlib.suppress(Exception):
+                    session_cm.__exit__(None, None, None)
+        finally:
+            with self._state_lock:
+                self._shutdown_waiters -= 1
+                if is_owner:
+                    self._shutdown_active = False
+                if not self._shutdown_active and self._shutdown_waiters == 0:
+                    self._shutting_down = False
 
     def _ensure_handle_locked(self, channel: str) -> Any:
         cached = self._queues.get(channel)
@@ -184,6 +211,9 @@ class OracleAsyncAQHub:
         "_queues",
         "_session_cm",
         "_session_driver",
+        "_shutdown_active",
+        "_shutdown_generation",
+        "_shutdown_waiters",
         "_shutting_down",
         "_visibility",
         "_wait_ceiling",
@@ -209,6 +239,9 @@ class OracleAsyncAQHub:
         self._queues: dict[str, Any] = {}
         self._session_cm: Any | None = None
         self._session_driver: Any | None = None
+        self._shutdown_active = False
+        self._shutdown_generation = 0
+        self._shutdown_waiters = 0
         self._shutting_down = False
         self._pool_destroying_registered = False
 
@@ -217,8 +250,11 @@ class OracleAsyncAQHub:
             await self._ensure_handle_locked(channel)
 
     async def dequeue(self, channel: str, poll_interval: float) -> "Any | None":
+        if self._shutting_down:
+            return None
+        generation = self._shutdown_generation
         async with self._lock:
-            if self._shutting_down:
+            if self._shutting_down or self._shutdown_generation != generation:
                 return None
             queue = await self._ensure_handle_locked(channel)
             driver = self._session_driver
@@ -272,18 +308,30 @@ class OracleAsyncAQHub:
         return payload
 
     async def shutdown(self) -> None:
-        async with self._lock:
-            if self._shutting_down:
-                return
-            self._shutting_down = True
-            session_cm = self._session_cm
-            self._queues.clear()
-            self._session_cm = None
-            self._session_driver = None
-        if session_cm is not None:
-            with contextlib.suppress(Exception):
-                await session_cm.__aexit__(None, None, None)
-        self._shutting_down = False
+        self._shutting_down = True
+        self._shutdown_waiters += 1
+        is_owner = False
+        session_cm: Any | None = None
+        try:
+            async with self._lock:
+                if not self._shutdown_active:
+                    self._shutdown_active = True
+                    self._shutdown_generation += 1
+                    self._shutting_down = True
+                    is_owner = True
+                    session_cm = self._session_cm
+                    self._queues.clear()
+                    self._session_cm = None
+                    self._session_driver = None
+            if is_owner and session_cm is not None:
+                with contextlib.suppress(Exception):
+                    await session_cm.__aexit__(None, None, None)
+        finally:
+            self._shutdown_waiters -= 1
+            if is_owner:
+                self._shutdown_active = False
+            if not self._shutdown_active and self._shutdown_waiters == 0:
+                self._shutting_down = False
 
     async def _ensure_handle_locked(self, channel: str) -> Any:
         cached = self._queues.get(channel)
@@ -313,22 +361,7 @@ class OracleAsyncAQHub:
         self._pool_destroying_registered = True
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> "Any":
-        session_cm = self._session_cm
-        self._queues.clear()
-        self._session_cm = None
-        self._session_driver = None
-        if session_cm is not None:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return None
-            return loop.create_task(self._close_session_cm(session_cm))
-        return None
-
-    @staticmethod
-    async def _close_session_cm(session_cm: Any) -> None:
-        with contextlib.suppress(Exception):
-            await session_cm.__aexit__(None, None, None)
+        return self.shutdown()
 
 
 def format_aq_correlation(channel: str, backend_name: str = "aq") -> str:

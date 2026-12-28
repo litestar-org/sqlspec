@@ -5,6 +5,7 @@
 import asyncio
 import queue as stdlib_queue
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
@@ -1358,3 +1359,483 @@ async def test_asyncpg_hub_reconnect_registers_listener_before_listen() -> None:
 
     assert second_conn.events == ["add_listener:alerts", 'execute:LISTEN "alerts"']
     await hub.shutdown()
+
+
+async def test_oracle_async_aq_hub_pool_destroying_hook_returns_shutdown_coroutine() -> None:
+    """OracleAsyncAQHub._pool_destroying_hook returns self.shutdown() coroutine and cleans up session."""
+    exits = 0
+
+    @asynccontextmanager
+    async def _provide_async_session():
+        nonlocal exits
+        try:
+            conn = SimpleNamespace(queue=lambda _name, payload_type="JSON": _Queue())
+            yield SimpleNamespace(connection=conn)
+        finally:
+            exits += 1
+
+    cfg = SimpleNamespace(provide_session=_provide_async_session, get_observability_runtime=lambda: _StubRuntime())
+    hub = oracle_hub.OracleAsyncAQHub(
+        cfg,  # type: ignore[arg-type]
+        queue_name_template="SHARED_AQ_QUEUE",
+        visibility=None,
+        default_visibility=None,
+        wait_ceiling=5,
+    )
+    await hub.subscribe("alerts")
+    hook_coro = hub._pool_destroying_hook({})
+    assert asyncio.iscoroutine(hook_coro)
+    await hook_coro
+
+    assert exits == 1
+    assert hub._queues == {}
+    assert hub._session_cm is None
+    assert hub._shutting_down is False
+
+
+async def test_oracle_async_aq_hub_shutdown_sets_flag_before_lock_and_handles_concurrent_shutdowns() -> None:
+    """shutdown() sets _shutting_down immediately before acquiring _lock and preserves cleanup across concurrent callers."""
+    deq_entered = asyncio.Event()
+    release_deq = asyncio.Event()
+    exit_entered = asyncio.Event()
+    release_exit = asyncio.Event()
+    deq_calls = 0
+    exit_calls = 0
+    queue_handle = _Queue()
+
+    async def _blocking_deqone() -> Any:
+        nonlocal deq_calls
+        deq_calls += 1
+        deq_entered.set()
+        await release_deq.wait()
+        return None
+
+    queue_handle.deqone = _blocking_deqone  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def _provide_async_session():
+        nonlocal exit_calls
+
+        async def _rollback() -> None:
+            return None
+
+        try:
+            conn = SimpleNamespace(queue=lambda _name, payload_type="JSON": queue_handle)
+            yield SimpleNamespace(connection=conn, rollback=_rollback)
+        finally:
+            exit_calls += 1
+            exit_entered.set()
+            await release_exit.wait()
+
+    cfg = SimpleNamespace(provide_session=_provide_async_session, get_observability_runtime=lambda: _StubRuntime())
+    hub = oracle_hub.OracleAsyncAQHub(
+        cfg,  # type: ignore[arg-type]
+        queue_name_template="SHARED_AQ_QUEUE",
+        visibility=None,
+        default_visibility=None,
+        wait_ceiling=5,
+    )
+    await hub.subscribe("alerts")
+
+    deq_task_1 = asyncio.create_task(hub.dequeue("alerts", 0.5))
+    await deq_entered.wait()
+
+    shutdown_1 = asyncio.create_task(hub.shutdown())
+    await asyncio.sleep(0)
+    assert hub._shutting_down is True
+
+    deq_task_2 = asyncio.create_task(hub.dequeue("alerts", 0.5))
+    shutdown_2 = asyncio.create_task(hub.shutdown())
+    await asyncio.sleep(0)
+
+    release_deq.set()
+    assert await deq_task_1 is None
+    assert await deq_task_2 is None
+    assert deq_calls == 1
+
+    await exit_entered.wait()
+    assert hub._shutting_down is True
+    await shutdown_2
+    assert hub._shutting_down is True
+
+    release_exit.set()
+    await shutdown_1
+    assert exit_calls == 1
+    assert hub._shutting_down is False
+    assert hub._shutdown_active is False
+
+
+def test_oracle_sync_aq_hub_shutdown_sets_flag_before_lock_and_blocks_queued_dequeue() -> None:
+    """OracleSyncAQHub.shutdown() sets _shutting_down before waiting on _lock so queued dequeue() exits immediately."""
+    deq_entered = threading.Event()
+    release_deq = threading.Event()
+    deq_calls = 0
+    exit_calls = 0
+    queue_handle = _Queue()
+
+    def _blocking_deqone() -> Any:
+        nonlocal deq_calls
+        deq_calls += 1
+        deq_entered.set()
+        release_deq.wait(timeout=2.0)
+        return None
+
+    queue_handle.deqone = _blocking_deqone  # type: ignore[attr-defined]
+
+    @contextmanager
+    def _provide_sync_session():
+        nonlocal exit_calls
+        try:
+            conn = SimpleNamespace(queue=lambda _name, payload_type="JSON": queue_handle)
+            yield SimpleNamespace(connection=conn, rollback=lambda: None)
+        finally:
+            exit_calls += 1
+
+    cfg = SimpleNamespace(provide_session=_provide_sync_session, get_observability_runtime=lambda: _StubRuntime())
+    hub = oracle_hub.OracleSyncAQHub(
+        cfg,  # type: ignore[arg-type]
+        queue_name_template="SHARED_AQ_QUEUE",
+        visibility=None,
+        default_visibility=None,
+        wait_ceiling=5,
+    )
+    hub.subscribe("alerts")
+
+    results: list[Any] = []
+    deq_thread_1 = threading.Thread(target=lambda: results.append(hub.dequeue("alerts", 0.5)))
+    deq_thread_1.start()
+    assert deq_entered.wait(timeout=2.0)
+
+    shutdown_thread = threading.Thread(target=hub.shutdown)
+    shutdown_thread.start()
+    deadline = time.monotonic() + 2.0
+    while not hub._shutting_down and time.monotonic() < deadline:
+        threading.Event().wait(0.001)
+    assert hub._shutting_down is True
+    assert shutdown_thread.is_alive() is True
+
+    deq_thread_2 = threading.Thread(target=lambda: results.append(hub.dequeue("alerts", 0.5)))
+    deq_thread_2.start()
+    deq_thread_2.join(timeout=2.0)
+    assert not deq_thread_2.is_alive()
+    release_deq.set()
+
+    deq_thread_1.join(timeout=2.0)
+    shutdown_thread.join(timeout=2.0)
+
+    assert not deq_thread_1.is_alive()
+    assert not shutdown_thread.is_alive()
+    assert results == [None, None]
+    assert deq_calls == 1
+    assert exit_calls == 1
+    assert hub._shutting_down is False
+    assert hub._shutdown_active is False
+
+
+async def test_psqlpy_listener_hub_releases_lock_during_ready_probe_and_warns_on_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """subscribe() releases _lock while awaiting ready probe and logs a warning when the probe times out."""
+    listener = _PsqlpyListener(drop_ready_payloads=True)
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _SlowProbeSession:
+        def __init__(self) -> None:
+            self.driver = _PsqlpyDriver(listener)
+
+        async def __aenter__(self) -> _PsqlpyDriver:
+            probe_started.set()
+            await release_probe.wait()
+            return self.driver
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+    class _SlowProbeConfig(_PsqlpyConfig):
+        def provide_session(self) -> Any:
+            return _SlowProbeSession()
+
+    hub = PsqlpyListenerHub(_SlowProbeConfig(listener))  # type: ignore[arg-type]
+    subscribe_task = asyncio.create_task(hub.subscribe("alerts"))
+    await probe_started.wait()
+    assert hub._lock.locked() is False
+    await hub.unsubscribe("alerts")
+    subscribe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await subscribe_task
+
+    release_probe.set()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="sqlspec.adapters.psqlpy.events.hub"):
+        assert await hub.dequeue("metrics", 0.01) is None
+    assert any("ready probe timed out" in record.message for record in caplog.records)
+    await hub.shutdown()
+
+
+@pytest.mark.parametrize("hub_kind", ["asyncpg", "psycopg"])
+async def test_postgres_async_hub_subscribe_raises_runtime_error_if_connection_missing(
+    monkeypatch: pytest.MonkeyPatch, hub_kind: str
+) -> None:
+    """subscribe() raises RuntimeError instead of asserting when _connection is unexpectedly None."""
+    if hub_kind == "asyncpg":
+        hub: Any = AsyncpgListenerHub(_AsyncpgConfig(_AsyncpgConnection()))  # type: ignore[arg-type]
+    else:
+        hub = PsycopgAsyncListenerHub(_PsycopgAsyncConfig(_PsycopgAsyncConnection()))  # type: ignore[arg-type]
+
+    async def _noop(_self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(type(hub), "_ensure_connection_locked", _noop)
+    with pytest.raises(RuntimeError, match="connection is unavailable"):
+        await hub.subscribe("alerts")
+
+
+async def test_psqlpy_listener_hub_concurrent_subscribe_waits_and_survives_first_cancel() -> None:
+    """A peer subscribe() waits on the shared pending event and survives cancellation of the probing task."""
+    listener = _PsqlpyListener(drop_ready_payloads=True)
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedProbeSession:
+        def __init__(self) -> None:
+            self.driver = _PsqlpyDriver(listener)
+
+        async def __aenter__(self) -> _PsqlpyDriver:
+            probe_started.set()
+            await release_probe.wait()
+            return self.driver
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+    class _GatedProbeConfig(_PsqlpyConfig):
+        def provide_session(self) -> Any:
+            return _GatedProbeSession()
+
+    hub = PsqlpyListenerHub(_GatedProbeConfig(listener))  # type: ignore[arg-type]
+    first_sub = asyncio.create_task(hub.subscribe("alerts"))
+    await probe_started.wait()
+
+    second_sub = asyncio.create_task(hub.subscribe("alerts"))
+    await _wait_for_async_consumers(hub, "alerts", 2)
+    await asyncio.sleep(0)
+    assert second_sub.done() is False
+
+    first_sub.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_sub
+
+    await asyncio.wait_for(second_sub, timeout=1.0)
+    assert "alerts" in hub._queues
+    assert "alerts" in hub._callbacks
+    assert "alerts" in listener.callbacks
+    assert len(hub._queues["alerts"]) == 1
+    assert second_sub in hub._queues["alerts"]
+
+    await listener.emit("alerts", "after-cancel")
+    assert hub._queues["alerts"][second_sub].get_nowait() == "after-cancel"
+
+    release_probe.set()
+    await hub.shutdown()
+
+
+async def test_psqlpy_listener_hub_shutdown_wakes_in_flight_probe_without_resolving_config(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """shutdown() wakes waiting ready probes immediately and prevents unlocked _resolve_listener_config() calls."""
+    listener = _PsqlpyListener(drop_ready_payloads=True)
+    probe_sent = asyncio.Event()
+    resolve_calls = 0
+    original_resolve = PsqlpyListenerHub._resolve_listener_config
+
+    def _counting_resolve(self: PsqlpyListenerHub) -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return original_resolve(self)
+
+    monkeypatch.setattr(PsqlpyListenerHub, "_resolve_listener_config", _counting_resolve)
+
+    class _SignalingDriver(_PsqlpyDriver):
+        async def execute_script(self, statement: Any) -> None:
+            await super().execute_script(statement)
+            probe_sent.set()
+
+    class _SignalingSession:
+        def __init__(self) -> None:
+            self.driver = _SignalingDriver(listener)
+
+        async def __aenter__(self) -> _SignalingDriver:
+            return self.driver
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+    class _SignalingConfig(_PsqlpyConfig):
+        def provide_session(self) -> Any:
+            return _SignalingSession()
+
+    hub = PsqlpyListenerHub(_SignalingConfig(listener))  # type: ignore[arg-type]
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="sqlspec.adapters.psqlpy.events.hub"):
+        sub_task = asyncio.create_task(hub.subscribe("alerts"))
+        await probe_sent.wait()
+        deq_task = asyncio.create_task(hub.dequeue("alerts", 5.0))
+        await _wait_for_async_consumers(hub, "alerts", 2)
+        calls_before_shutdown = resolve_calls
+
+        started = time.monotonic()
+        await hub.shutdown()
+        await asyncio.wait_for(sub_task, timeout=1.0)
+        assert await asyncio.wait_for(deq_task, timeout=1.0) is None
+        assert time.monotonic() - started < 1.0
+
+    assert not any("ready probe timed out" in record.message for record in caplog.records)
+    assert hub._listener_config is None
+    assert resolve_calls == calls_before_shutdown
+
+    blocked_listener = _PsqlpyListener(drop_ready_payloads=True)
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _BlockedSession:
+        def __init__(self) -> None:
+            self.driver = _PsqlpyDriver(blocked_listener)
+
+        async def __aenter__(self) -> _PsqlpyDriver:
+            probe_entered.set()
+            await release_probe.wait()
+            return self.driver
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+    class _BlockedConfig(_PsqlpyConfig):
+        def provide_session(self) -> Any:
+            return _BlockedSession()
+
+    blocked_hub = PsqlpyListenerHub(_BlockedConfig(blocked_listener))  # type: ignore[arg-type]
+    blocked_sub = asyncio.create_task(blocked_hub.subscribe("alerts"))
+    await probe_entered.wait()
+    blocked_calls_before_shutdown = resolve_calls
+    await blocked_hub.shutdown()
+    assert blocked_hub._listener_config is None
+
+    release_probe.set()
+    await asyncio.wait_for(blocked_sub, timeout=1.0)
+    assert blocked_hub._listener_config is None
+    assert resolve_calls == blocked_calls_before_shutdown
+    assert blocked_listener.emitted == []
+
+
+def test_oracle_sync_aq_hub_shutdown_resets_flag_after_interrupted_or_queued_waiter() -> None:
+    """OracleSyncAQHub resets _shutting_down when a waiter is interrupted or after an active shutdown finishes."""
+
+    class _InterruptibleLock:
+        def __init__(self) -> None:
+            self.inner = threading.Lock()
+            self.fail_next = False
+
+        def __enter__(self) -> None:
+            if self.fail_next:
+                self.fail_next = False
+                msg = "lock wait interrupted"
+                raise KeyboardInterrupt(msg)
+            self.inner.acquire()
+
+        def __exit__(self, *_exc_info: object) -> None:
+            self.inner.release()
+
+    @contextmanager
+    def _simple_session():
+        conn = SimpleNamespace(queue=lambda _name, payload_type="JSON": _Queue())
+        yield SimpleNamespace(connection=conn, rollback=lambda: None)
+
+    simple_cfg = SimpleNamespace(provide_session=_simple_session, get_observability_runtime=lambda: _StubRuntime())
+    interrupted_hub = oracle_hub.OracleSyncAQHub(
+        simple_cfg,  # type: ignore[arg-type]
+        queue_name_template="SHARED_AQ_QUEUE",
+        visibility=None,
+        default_visibility=None,
+        wait_ceiling=5,
+    )
+    interrupted_hub.subscribe("alerts")
+    lock_wrapper = _InterruptibleLock()
+    lock_wrapper.fail_next = True
+    interrupted_hub._lock = lock_wrapper  # type: ignore[assignment]
+
+    with pytest.raises(KeyboardInterrupt, match="lock wait interrupted"):
+        interrupted_hub.shutdown()
+
+    assert interrupted_hub._shutting_down is False
+    assert interrupted_hub._shutdown_active is False
+    assert interrupted_hub._shutdown_waiters == 0
+
+    deq_entered = threading.Event()
+    release_deq = threading.Event()
+    exit_entered = threading.Event()
+    release_exit = threading.Event()
+    queue_handle = _Queue()
+
+    def _blocking_deqone() -> Any:
+        deq_entered.set()
+        release_deq.wait(timeout=2.0)
+        return None
+
+    queue_handle.deqone = _blocking_deqone  # type: ignore[attr-defined]
+
+    @contextmanager
+    def _blocking_session():
+        try:
+            conn = SimpleNamespace(queue=lambda _name, payload_type="JSON": queue_handle)
+            yield SimpleNamespace(connection=conn, rollback=lambda: None)
+        finally:
+            exit_entered.set()
+            release_exit.wait(timeout=2.0)
+
+    concurrent_cfg = SimpleNamespace(
+        provide_session=_blocking_session, get_observability_runtime=lambda: _StubRuntime()
+    )
+    hub = oracle_hub.OracleSyncAQHub(
+        concurrent_cfg,  # type: ignore[arg-type]
+        queue_name_template="SHARED_AQ_QUEUE",
+        visibility=None,
+        default_visibility=None,
+        wait_ceiling=5,
+    )
+    hub.subscribe("alerts")
+
+    deq_thread = threading.Thread(target=lambda: hub.dequeue("alerts", 0.5))
+    deq_thread.start()
+    assert deq_entered.wait(timeout=2.0)
+
+    shutdown_1 = threading.Thread(target=hub.shutdown)
+    shutdown_2 = threading.Thread(target=hub.shutdown)
+    shutdown_1.start()
+    deadline = time.monotonic() + 2.0
+    while hub._shutdown_waiters < 1 and time.monotonic() < deadline:
+        threading.Event().wait(0.001)
+    shutdown_2.start()
+    deadline = time.monotonic() + 2.0
+    while hub._shutdown_waiters < 2 and time.monotonic() < deadline:
+        threading.Event().wait(0.001)
+    assert hub._shutdown_waiters == 2
+    assert hub._shutting_down is True
+
+    release_deq.set()
+    assert exit_entered.wait(timeout=2.0)
+    shutdown_2.join(timeout=2.0)
+    assert not shutdown_2.is_alive()
+    assert hub._shutdown_active is True
+    assert hub._shutting_down is True
+    assert hub._shutdown_waiters == 1
+
+    release_exit.set()
+    shutdown_1.join(timeout=2.0)
+    deq_thread.join(timeout=2.0)
+    assert not shutdown_1.is_alive()
+    assert not deq_thread.is_alive()
+    assert hub._shutting_down is False
+    assert hub._shutdown_active is False
+    assert hub._shutdown_waiters == 0

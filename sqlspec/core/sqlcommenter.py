@@ -22,6 +22,11 @@ from sqlspec.utils.correlation import CorrelationContext
 if TYPE_CHECKING:
     from sqlspec.core.statement import StatementConfig
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "SQLCommenterAttributes",
     "SQLCommenterContext",
@@ -40,6 +45,7 @@ _sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlco
 _UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
 _QUOTE_CACHE_LIMIT: Final[int] = 1024
 _QUOTE_CACHE: dict[str, str] = {}
+_QUOTE_CACHE_LOCK: Final = _Lock()
 _STATEMENT_CONFIG_CLS: "type[StatementConfig] | None" = None
 
 
@@ -399,12 +405,19 @@ def _resolve_statement_config_cls() -> "type[StatementConfig] | None":
 
 def _quote_component(value: str) -> str:
     """Percent-encode a sqlcommenter key or value. Callers skip unreserved ASCII first."""
+    global _QUOTE_CACHE
     cached = _QUOTE_CACHE.get(value)
     if cached is not None:
         return cached
     encoded = quote(value, safe="")
-    if len(_QUOTE_CACHE) < _QUOTE_CACHE_LIMIT:
-        _QUOTE_CACHE[value] = encoded
+    with _QUOTE_CACHE_LOCK:
+        cached = _QUOTE_CACHE.get(value)
+        if cached is not None:
+            return cached
+        if len(_QUOTE_CACHE) < _QUOTE_CACHE_LIMIT:
+            updated = dict(_QUOTE_CACHE)
+            updated[value] = encoded
+            _QUOTE_CACHE = updated
     return encoded
 
 

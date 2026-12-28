@@ -1153,12 +1153,13 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         renames: list[VersionRename] = []
         checksum_mismatches: list[tuple[str, str]] = []
 
+        dialect = self._context_dialect()
         for target_version, _ in all_migrations:
             migration = loaded_files.get(target_version)
             if migration is None:
                 continue
             state, applied_replaces, missing_replaces = self._classify_squash_state(
-                target_version, migration, applied_map
+                target_version, migration, applied_map, dialect=dialect
             )
             if state == "already_reconciled":
                 reconciled_old_versions.update(applied_replaces)
@@ -1194,7 +1195,6 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             )
             claimed_versions.add(target_version)
 
-        dialect = self._context_dialect()
         core_migrations = [(v, p) for v, p in all_migrations if not v.startswith("ext_")]
         for old_version, new_version in generate_conversion_map(core_migrations).items():
             if old_version not in applied_map or new_version in claimed_versions:
@@ -2628,7 +2628,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         loaded_files: dict[str, LoadedMigrationMetadata] = {
             version: self.runner.load_migration(file_path, version) for version, file_path in migration_files
         }
-        report = self._verification_report(
+        return self._verification_report(
             applied_migrations,
             loaded_files,
             strict=strict,
@@ -2637,23 +2637,6 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             echo=echo_value,
             summary_only=summary_value,
         )
-        if not report["checksum_mismatches"]:
-            _, rerecord = self._applied_checksum_audit(
-                applied_migrations, migration_files, dialect=self._context_dialect()
-            )
-            if rerecord:
-                self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
-                with self.config.provide_session() as driver, self._hold_migration_lock(driver):
-                    self.tracker.ensure_tracking_table(driver)
-                    self._rerecord_legacy_checksums(
-                        driver,
-                        rerecord,
-                        dry_run=False,
-                        use_logger=use_logger_value,
-                        echo=echo_value,
-                        summary_only=summary_value,
-                    )
-        return report
 
     def squash(
         self,
@@ -3913,7 +3896,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         loaded_files: dict[str, LoadedMigrationMetadata] = {
             version: await self.runner.load_migration(file_path, version) for version, file_path in migration_files
         }
-        report = self._verification_report(
+        return self._verification_report(
             applied_migrations,
             loaded_files,
             strict=strict,
@@ -3922,23 +3905,6 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             echo=echo_value,
             summary_only=summary_value,
         )
-        if not report["checksum_mismatches"]:
-            _, rerecord = self._applied_checksum_audit(
-                applied_migrations, migration_files, dialect=self._context_dialect()
-            )
-            if rerecord:
-                self.tracker.set_output_policy(use_logger=use_logger_value, echo=echo_value, summary_only=summary_value)
-                async with self.config.provide_session() as driver, self._hold_migration_lock(driver):
-                    await self.tracker.ensure_tracking_table(driver)
-                    await self._rerecord_legacy_checksums(
-                        driver,
-                        rerecord,
-                        dry_run=False,
-                        use_logger=use_logger_value,
-                        echo=echo_value,
-                        summary_only=summary_value,
-                    )
-        return report
 
     async def squash(
         self,

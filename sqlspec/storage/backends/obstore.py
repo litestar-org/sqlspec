@@ -493,13 +493,15 @@ class ObStoreBackend:
 
     def is_path_sync(self, path: "str | Path") -> bool:
         """Check if path is a prefix/directory using obstore synchronously."""
+        raw = str(path)
         resolved_path = self._resolve_path(path)
 
-        if str(path).endswith("/") or resolved_path.endswith("/"):
+        if raw.endswith("/") or resolved_path.endswith("/"):
             return True
 
         try:
-            objects = self.list_objects_sync(prefix=str(path), recursive=True)
+            prefix = "" if not raw else f"{raw}/"
+            objects = self.list_objects_sync(prefix=prefix, recursive=True)
             return len(objects) > 0
         except Exception:
             return False

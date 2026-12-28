@@ -83,10 +83,11 @@ def _ambient_extractor(scope: Any) -> str | None:
 
 @contextmanager
 def _litestar(tenant: bool, asynchronous: bool) -> Generator[Harness, None, None]:
-    from litestar import Litestar, get
+    from litestar import Litestar, Request, get
     from litestar.background_tasks import BackgroundTask
+    from litestar.di import NamedDependency
     from litestar.middleware import DefineMiddleware
-    from litestar.params import Dependency
+    from litestar.params import SkipValidation
     from litestar.response import Response, Stream
     from litestar.testing import TestClient
 
@@ -103,13 +104,13 @@ def _litestar(tenant: bool, asynchronous: bool) -> Generator[Harness, None, None
             await session.select_value("SELECT 1")
 
     @get("/db")
-    async def db(db_session: Any = Dependency(skip_validation=True)) -> dict[str, bool]:
+    async def db(db_session: SkipValidation[NamedDependency[Any]]) -> dict[str, bool]:
         await db_session.select_value("SELECT 1")
         await direct()
         return {"ok": True}
 
     @get("/receipt")
-    async def receipt(request: Any) -> dict[str, bool]:
+    async def receipt(request: Request[Any, Any, Any]) -> dict[str, bool]:
         set_request_tenant(request, "receipt")
         await direct()
         return {"ok": True}

@@ -70,6 +70,7 @@ def main(argv: "Sequence[str] | None" = None) -> None:
         ("aiosqlite_async", _train_aiosqlite_async),
         ("routing_and_loader", _train_routing_and_loader),
         ("splitters_hashing_storage_schemas", _train_splitters_hashing_storage_and_schemas),
+        ("concurrency_wire_storage_and_extensions", _train_concurrency_wire_storage_and_extensions),
         ("adbc_sqlite", _train_adbc_sqlite),
         ("librt_probe", _train_librt_probe),
     ]
@@ -1021,6 +1022,95 @@ def _train_splitters_hashing_storage_and_schemas() -> None:
         if pg8000_collect_rows is not None:
             pg8000_collect_rows(tuple_rows, desc_5)
         rows_to_dicts(tuple_rows, cols_5)
+
+
+def _train_concurrency_wire_storage_and_extensions() -> None:
+    """Exercise local storage I/O, wire row writers, sqlcommenter context, executors, loop shards, and web helpers."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import sqlglot
+
+    from sqlspec.core.sqlcommenter import (
+        SQLCommenterContext,
+        append_comment,
+        generate_comment,
+        parse_comment,
+        strip_sqlcomment,
+    )
+    from sqlspec.driver._wire import BinaryRowWriter
+    from sqlspec.extensions._web_common import has_tenant_strategy
+    from sqlspec.storage.backends.local import LocalStore
+    from sqlspec.utils.concurrency._pool import (
+        AsyncLoopShardedResource,
+        SyncLoopShardedResource,
+        get_default_async_executor,
+        shutdown_default_async_executor,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = LocalStore(f"file://{tmp_dir}")
+        payload = b"pgo-wire-bytes"
+        for i in range(100):
+            key = f"item_{i % 10}.bin"
+            store.write_bytes_sync(key, payload, overwrite=True)
+            store.read_bytes_sync(key)
+            store.resolve_uri(key)
+        store.write_text_sync("note.txt", "pgo", overwrite=True)
+        store.read_text_sync("note.txt")
+
+    for use_librt in (True, False):
+        for _ in range(500):
+            writer = BinaryRowWriter(_use_librt=use_librt)
+            writer.write_row_header(3)
+            writer.write_field(b"alice")
+            writer.write_prefixed_field(b"ok", 1)
+            writer.write_null()
+            writer.getvalue()
+
+    attrs = {"controller": "orders", "action": "list", "framework": "litestar", "route": "/orders"}
+    with SQLCommenterContext.scope(attrs):
+        for _ in range(500):
+            current = SQLCommenterContext.get() or {}
+            generate_comment(current)
+            strip_sqlcomment("SELECT id FROM orders /*action='list',controller='orders'*/")
+        expr = sqlglot.parse_one("SELECT id FROM orders")
+        append_comment(expr, attrs)
+        parse_comment(expr)
+
+    tenant_enabled = SimpleNamespace(driver_features={"tenant_strategy": "rls"})
+    tenant_disabled = SimpleNamespace(driver_features={"tenant_strategy": False})
+    tenant_missing = SimpleNamespace(driver_features=None)
+    for _ in range(1000):
+        has_tenant_strategy(tenant_enabled)
+        has_tenant_strategy(tenant_disabled)
+        has_tenant_strategy(tenant_missing)
+
+    async def _exercise_pool_and_shards() -> None:
+        sync_shard: SyncLoopShardedResource[object] = SyncLoopShardedResource(object)
+        async_shard: AsyncLoopShardedResource[object] = AsyncLoopShardedResource(_async_object_factory)
+        for _ in range(500):
+            sync_shard.get()
+            sync_shard.get_existing()
+            _ = len(sync_shard)
+            await async_shard.get()
+            async_shard.get_existing()
+            _ = len(async_shard)
+        sync_shard.discard()
+        sync_shard.clear()
+        await async_shard.discard()
+        await async_shard.aclose()
+
+    try:
+        for _ in range(1000):
+            get_default_async_executor()
+        asyncio.run(_exercise_pool_and_shards())
+    finally:
+        shutdown_default_async_executor(wait=False)
+
+
+async def _async_object_factory() -> object:
+    return object()
 
 
 def _train_librt_probe() -> None:

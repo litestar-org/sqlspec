@@ -31,6 +31,7 @@ from sqlspec.driver._common import (
     SyncCachedStatementExecutor,
     SyncExceptionHandler,
     _build_sql_from_statement_seed,
+    _check_declared_parameters,
     _has_active_observability,
     _raise_database_exception,
     _resolve_fast_params,
@@ -287,7 +288,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                     has_execution_parameters=bool(execution_parameters),
                 )
                 self._check_pending_exception(exc_handler)
-                assert result is not None
+                if result is None:
+                    msg = "Statement execution completed without producing a result"
+                    raise RuntimeError(msg)
                 return result
 
             return self._execute_with_observability_sync(
@@ -575,13 +578,27 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             sql_statement = SQL(statement, parameters, statement_config=config, is_many=True)
         elif isinstance(statement, SQL):
             sql_statement = _build_sql_from_statement_seed(
-                statement, (parameters,), config, is_many=True, kwargs=kwargs
+                statement,
+                (parameters,),
+                config,
+                is_many=True,
+                declared_parameters=statement.declared_parameters,
+                kwargs=kwargs,
             )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
         else:
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
             sql_statement = _build_sql_from_statement_seed(
-                base_statement, (parameters,), config, is_many=True, kwargs=kwargs
+                base_statement,
+                (parameters,),
+                config,
+                is_many=True,
+                declared_parameters=base_statement.declared_parameters,
+                kwargs=kwargs,
             )
+            if sql_statement._declared_parameters:
+                _check_declared_parameters(sql_statement, config.parameter_config.declared_json_coercer)
 
         return self.dispatch_statement_execution(statement=sql_statement, connection=self.connection)
 
@@ -2208,7 +2225,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             _raise_database_exception(exc_handler, exc)
         if exc_handler.pending_exception is not None:
             _raise_database_exception(exc_handler, None)
-        assert result is not None
+        if result is None:
+            msg = "Observed statement execution completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     def _try_raw_select_hit(
@@ -2319,7 +2338,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             exc_handler, self._execute_cached_many_with_cursor, direct_statement, cached
         )
         self._check_pending_exception(exc_handler)
-        assert result is not None
+        if result is None:
+            msg = "Cached execute_many completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     def _execute_cached_many_with_cursor(self, direct_statement: "SQL", cached: CachedQuery) -> "SQLResult":
@@ -2364,7 +2385,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         exc_handler = self.handle_database_exceptions()
         result = self._run_with_exception_handler(exc_handler, self._execute_cache_hit_with_cursor, sql, params, cached)
         self._check_pending_exception(exc_handler)
-        assert result is not None
+        if result is None:
+            msg = "Cached statement execution completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     def _execute_cache_hit_observed(
@@ -2418,7 +2441,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                 exc_handler, self._execute_cached_statement_with_cursor, statement
             )
             self._check_pending_exception(exc_handler)
-            assert result is not None
+            if result is None:
+                msg = "Cached prepared statement execution completed without producing a result"
+                raise RuntimeError(msg)
             return result
         finally:
             self._release_pooled_statement(statement)
@@ -2463,8 +2488,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                     execution_result = self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
             else:
                 execution_result = self.dispatch_execute(cursor, statement)
-            if special_result is None:
-                assert execution_result is not None
+            if special_result is None and execution_result is not None:
                 result = self.build_statement_result(statement, execution_result)
         except Exception as exc:
             error = exc
@@ -2476,7 +2500,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                     exit_suppressed = bool(cursor_manager.__exit__(type(error), error, error.__traceback__))
         if error is not None and not exit_suppressed:
             raise error
-        assert result is not None
+        if result is None:
+            msg = "Cursor statement dispatch completed without producing a result"
+            raise RuntimeError(msg)
         return result
 
     def _execute_cache_hit_with_cursor(
@@ -2543,7 +2569,9 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
                         else None
                     )
                     result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
-            assert result is not None
+            if result is None:
+                msg = "Cached cursor execution completed without producing a result"
+                raise RuntimeError(msg)
             return result
         finally:
             if direct_statement is not None:

@@ -12,6 +12,8 @@ from mypy_extensions import mypyc_attr
 from sqlspec.adapters.pg8000._typing import PG8000_DRIVER_ERRORS, Pg8000Cursor, Pg8000SessionContext
 from sqlspec.adapters.pg8000.core import (
     Pg8000StreamSource,
+    _coerce_many_parameters_with_casts,  # pyright: ignore[reportPrivateUsage]
+    _coerce_parameters_with_casts,  # pyright: ignore[reportPrivateUsage]
     collect_rows,
     create_mapped_exception,
     default_statement_config,
@@ -34,6 +36,8 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.typing import Empty
+from sqlspec.utils.serializers._json import to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
 from sqlspec.utils.type_guards import is_readable, resolve_row_format
 
@@ -124,6 +128,14 @@ class Pg8000Driver(SyncDriverAdapterBase):
             ExecutionResult containing rows or affected row count.
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                self.statement_config.parameter_config.json_serializer or to_json,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,
@@ -168,6 +180,14 @@ class Pg8000Driver(SyncDriverAdapterBase):
             ExecutionResult with batch execution details.
         """
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_many_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                self.statement_config.parameter_config.json_serializer or to_json,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,
@@ -396,6 +416,14 @@ class Pg8000Driver(SyncDriverAdapterBase):
         if not statement.returns_rows():
             return None
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        processed = statement.get_processed_state()
+        if processed is not Empty and processed.parameter_casts and prepared_parameters:
+            prepared_parameters = _coerce_parameters_with_casts(
+                prepared_parameters,
+                processed.parameter_casts,
+                self.statement_config.parameter_config.json_serializer or to_json,
+                named_parameters=processed.parameter_profile.named_parameters,
+            )
         sql = escape_literal_percent(
             sql,
             prepared_parameters,

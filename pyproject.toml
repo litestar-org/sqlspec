@@ -23,7 +23,7 @@ maintainers = [{ name = "Litestar Developers", email = "hello@litestar.dev" }]
 name = "sqlspec"
 readme = "README.md"
 requires-python = ">=3.11, <4.0"
-version = "0.77.1"
+version = "0.78.0"
 
 [project.urls]
 Discord = "https://discord.gg/litestar"
@@ -142,6 +142,8 @@ lint = [
 ]
 test = [
   "aiohttp",
+  "httpx>=0.29",
+  "litestar[cli]",
   "requests",
   "coverage>=7.6.1",
   "covdefaults",
@@ -383,7 +385,7 @@ strip_asserts = true # Strip debug-only asserts in compiled wheels while keeping
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.77.1"
+current_version = "0.78.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"
