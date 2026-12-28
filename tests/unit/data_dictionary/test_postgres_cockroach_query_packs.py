@@ -145,11 +145,14 @@ def test_postgres_and_cockroach_foreign_keys_and_indexes_contracts() -> None:
     assert "pg_catalog.pg_constraint" in pg_fks
     assert "unnest(con.conkey, con.confkey) WITH ORDINALITY" in pg_fks
     assert crdb_fks is not None
-    assert "information_schema.referential_constraints" in crdb_fks
-    assert "pk_kcu.ordinal_position" in crdb_fks
+    assert "pg_catalog.pg_constraint" in crdb_fks
+    assert "con.confkey[keys.ord]" in crdb_fks
     assert crdb_indexes is not None and "AS columns" in crdb_indexes and "AS is_unique" in crdb_indexes
     assert (
         crdb_indexes_by_table is not None
+        and "WITH resolved_table_schema AS (" in crdb_indexes_by_table
+        and "AS schema_name" in crdb_indexes_by_table
+        and "key_ord.ord <= ix.indnkeyatts" in crdb_indexes_by_table
         and "AS columns" in crdb_indexes_by_table
         and "AS is_unique" in crdb_indexes_by_table
     )
@@ -187,12 +190,13 @@ def test_postgres_system_and_constraints_query_contracts() -> None:
 
 
 def test_cockroach_constraints_and_columns_query_contracts() -> None:
-    """CockroachDB constraints and columns queries pre-aggregate and factor scalar subqueries."""
+    """CockroachDB constraints and columns queries use pg_catalog and factor scalar subqueries."""
     loader = DataDictionaryLoader()
     con_query = loader.get_domain_query_text("cockroachdb", "constraints", "by_schema")
     assert con_query is not None
     assert "WITH con_cols AS (" in con_query
-    assert "array_agg(kcu.column_name::text ORDER BY kcu.ordinal_position)" in con_query
+    assert "pg_catalog.pg_constraint" in con_query
+    assert "array_agg(att.attname::text ORDER BY keys.ord)" in con_query
     assert "ARRAY(SELECT kcu.column_name" not in con_query
 
     cols_query = loader.get_domain_query_text("cockroachdb", "columns", "by_schema")
@@ -703,3 +707,49 @@ def test_postgres_indexes_by_table_separates_key_and_included_columns() -> None:
     assert "pg_catalog.pg_get_indexdef(i.oid)::text AS definition" in query_text
     assert ":schema_name" in query_text and ":table_name" in query_text
     assert "ANY(ix.indkey)" not in query_text
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name", "required_fragments", "forbidden_fragments"),
+    [
+        (
+            "ddl",
+            "by_object",
+            (
+                "'CREATE VIEW ' || pg_catalog.quote_ident(n.nspname)",
+                "'CREATE MATERIALIZED VIEW ' || pg_catalog.quote_ident(n.nspname)",
+                "c.relkind IN ('v', 'm')",
+                "p.prokind <> 'a'",
+            ),
+            ("WHEN 'S' THEN 'CREATE SEQUENCE '",),
+        ),
+        (
+            "dependencies",
+            "by_schema",
+            (
+                "dep.classid = 'pg_catalog.pg_class'::regclass",
+                "dep.refclassid = 'pg_catalog.pg_class'::regclass",
+                "dep.refclassid = 'pg_catalog.pg_extension'::regclass",
+            ),
+            (),
+        ),
+        (
+            "privileges",
+            "by_schema",
+            (
+                "c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')",
+                "pg_catalog.acldefault(CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END, c.relowner)",
+            ),
+            ("acldefault('r', c.relowner)",),
+        ),
+    ],
+)
+def test_postgres_ddl_dependencies_and_privileges_sql_contracts(
+    domain: str, query_name: str, required_fragments: tuple[str, ...], forbidden_fragments: tuple[str, ...]
+) -> None:
+    """PostgreSQL ddl, dependencies, and privileges SQL guard catalog classes, kinds, and defaults."""
+    query_text = DataDictionaryLoader().get_domain_query_text("postgres", domain, query_name) or ""
+
+    assert query_text
+    assert all(fragment in query_text for fragment in required_fragments)
+    assert all(fragment not in query_text for fragment in forbidden_fragments)

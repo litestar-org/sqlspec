@@ -8,7 +8,13 @@ import pytest
 
 from sqlspec import sql
 from sqlspec.exceptions import MigrationError
-from sqlspec.migrations.schema import SchemaTarget, ensure_schema_async, ensure_schema_sync, metadata_has_index
+from sqlspec.migrations.schema import (
+    SchemaTarget,
+    _type_token,
+    ensure_schema_async,
+    ensure_schema_sync,
+    metadata_has_index,
+)
 
 
 def test_ensure_diff_engine_reproduces_tracker_self_heal() -> None:
@@ -727,3 +733,18 @@ def test_ensure_rejects_ambiguous_case_insensitive_matches(
     with pytest.raises(MigrationError, match=f"Cannot reconcile {kind}"):
         ensure_schema_sync(driver, [target], manage_schema=True)
     driver.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("raw_type", "expected"),
+    [
+        ("TIMESTAMP(6) WITH TIME ZONE", "timestamp with time zone"),
+        ("INT UNSIGNED", "int"),
+        ("NUMERIC(10, 2) UNSIGNED", "numeric"),
+        ("VARCHAR(255)", "varchar"),
+        ("ARRAY<INT64>", "array"),
+    ],
+)
+def test_type_token_strips_inline_modifiers_and_unsigned(raw_type: str, expected: str) -> None:
+    """_type_token strips inline parenthesized modifiers and unsigned tokens."""
+    assert _type_token(raw_type) == expected

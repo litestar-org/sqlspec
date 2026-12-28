@@ -1683,16 +1683,14 @@ async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_pres
         "-- name: migrate-0001-up\nCREATE TABLE items_good (id INTEGER PRIMARY KEY);\n", encoding="utf-8"
     )
     (migrations_dir / "0002_nontx_bad.sql").write_text(
-        "-- transactional: false\n"
-        "-- name: migrate-0002-up\n"
-        "CREATE TABLE partial_leak (id INTEGER PRIMARY KEY);\n"
-        "THIS IS INVALID SQL;\n",
+        "-- name: migrate-0002-up\nCREATE TABLE partial_leak (id INTEGER PRIMARY KEY);\nTHIS IS INVALID SQL;\n",
         encoding="utf-8",
     )
 
     if is_async:
         cfg_async = AiosqliteConfig(
-            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+            connection_config={"database": str(db_path)},
+            migration_config={"script_location": str(migrations_dir), "transactional": False},
         )
         cmds_async = AsyncMigrationCommands(cfg_async)
         try:
@@ -1708,7 +1706,8 @@ async def test_sqlite_nontransactional_failure_rolls_back_via_savepoint_and_pres
             await cfg_async.close_pool()
     else:
         cfg_sync = SqliteConfig(
-            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+            connection_config={"database": str(db_path)},
+            migration_config={"script_location": str(migrations_dir), "transactional": False},
         )
         cmds_sync = SyncMigrationCommands(cfg_sync)
         try:
@@ -1736,16 +1735,14 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
     migrations_dir = tmp_path / "migrations"
     migrations_dir.mkdir()
     (migrations_dir / "0001_nontx_bad.sql").write_text(
-        "-- transactional: false\n"
-        "-- name: migrate-0001-up\n"
-        "CREATE TABLE partial_leak (id INTEGER PRIMARY KEY);\n"
-        "THIS IS INVALID SQL;\n",
+        "-- name: migrate-0001-up\nCREATE TABLE partial_leak (id INTEGER PRIMARY KEY);\nTHIS IS INVALID SQL;\n",
         encoding="utf-8",
     )
 
     if is_async:
         cfg_async = AiosqliteConfig(
-            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+            connection_config={"database": str(db_path)},
+            migration_config={"script_location": str(migrations_dir), "transactional": False},
         )
         cmds_async = AsyncMigrationCommands(cfg_async)
 
@@ -1768,7 +1765,8 @@ async def test_sqlite_unrecovered_savepoint_failure_rolls_back_outer_transaction
             await cfg_async.close_pool()
     else:
         cfg_sync = SqliteConfig(
-            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+            connection_config={"database": str(db_path)},
+            migration_config={"script_location": str(migrations_dir), "transactional": False},
         )
         cmds_sync = SyncMigrationCommands(cfg_sync)
 

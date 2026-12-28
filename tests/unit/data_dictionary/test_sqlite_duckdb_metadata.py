@@ -1118,3 +1118,71 @@ async def test_duckdb_async_data_dictionary_parity() -> None:
     assert schema_ddl is not None
     assert len(schema_ddl) == 2
     assert len(schema_ddl[1].dependencies) == 1
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name", "params", "key", "expected_present", "expected_absent"),
+    [
+        ("tables", "by_schema", {"schema_name": "main", "table_name": None}, "table_name", "local_tbl", "foreign_tbl"),
+        ("columns", "by_schema", {"schema_name": "main"}, "table_name", "local_tbl", "foreign_tbl"),
+        ("constraints", "by_schema", {"schema_name": "main"}, "table_name", "local_tbl", "foreign_tbl"),
+        ("foreign_keys", "by_schema", {"schema_name": "main"}, "table_name", "child_tbl", "foreign_child"),
+        ("indexes", "by_schema", {"schema_name": "main"}, "index_name", "idx_local_note", "idx_foreign_secret"),
+        ("objects", "by_schema", {"schema_name": "main"}, "object_name", "local_tbl", "foreign_tbl"),
+        ("schemas", "list", {}, "schema_name", "local_schema", "foreign_schema"),
+        ("sequences", "by_schema", {"schema_name": "main"}, "sequence_name", "local_seq", "foreign_seq"),
+        ("types", "by_schema", {"schema_name": "main"}, "type_name", "local_enum", "foreign_enum"),
+        ("views", "by_schema", {"schema_name": "main"}, "view_name", "local_view", "foreign_view"),
+        ("functions", "by_schema", {"schema_name": "main"}, "function_name", "local_fn", "foreign_fn"),
+    ],
+)
+def test_duckdb_catalog_queries_exclude_attached_databases(
+    domain: str, query_name: str, params: dict[str, Any], key: str, expected_present: str, expected_absent: str
+) -> None:
+    """DuckDB catalog queries scope results to current_database() when other databases are attached."""
+    import re
+
+    duckdb = pytest.importorskip("duckdb")
+    connection = duckdb.connect(":memory:")
+    try:
+        connection.execute("CREATE SCHEMA local_schema")
+        connection.execute("CREATE TABLE main.local_tbl (id INT PRIMARY KEY, note VARCHAR)")
+        connection.execute(
+            "CREATE TABLE main.child_tbl (id INT PRIMARY KEY, parent_id INT REFERENCES main.local_tbl(id))"
+        )
+        connection.execute("CREATE INDEX idx_local_note ON main.local_tbl(note)")
+        connection.execute("CREATE VIEW main.local_view AS SELECT id FROM main.local_tbl")
+        connection.execute("CREATE SEQUENCE main.local_seq START 1")
+        connection.execute("CREATE TYPE main.local_enum AS ENUM ('a', 'b')")
+        connection.execute("CREATE MACRO main.local_fn(x) AS x + 1")
+
+        connection.execute("ATTACH ':memory:' AS other_db")
+        connection.execute("CREATE SCHEMA other_db.foreign_schema")
+        connection.execute("CREATE TABLE other_db.main.foreign_tbl (id INT PRIMARY KEY, secret VARCHAR)")
+        connection.execute(
+            "CREATE TABLE other_db.main.foreign_child "
+            "(id INT PRIMARY KEY, parent_id INT REFERENCES other_db.main.foreign_tbl(id))"
+        )
+        connection.execute("CREATE INDEX idx_foreign_secret ON other_db.main.foreign_tbl(secret)")
+        connection.execute("CREATE VIEW other_db.main.foreign_view AS SELECT id FROM other_db.main.foreign_tbl")
+        connection.execute("CREATE SEQUENCE other_db.main.foreign_seq START 1")
+        connection.execute("CREATE TYPE other_db.main.foreign_enum AS ENUM ('x')")
+        connection.execute("CREATE MACRO other_db.main.foreign_fn(x) AS x + 2")
+
+        raw_sql = DataDictionaryLoader().get_domain_query_text("duckdb", domain, query_name) or ""
+        query_sql = re.sub(r":(\w+)", r"$\1", raw_sql)
+        cursor = connection.execute(query_sql, params)
+        col_names = [desc[0] for desc in cursor.description]
+        values = {row[col_names.index(key)] for row in cursor.fetchall()}
+
+        assert expected_present in values
+        assert expected_absent not in values
+    finally:
+        connection.close()
+
+
+def test_duckdb_dependencies_query_excludes_attached_databases() -> None:
+    """DuckDB dependencies query scopes object inventory to current_database()."""
+    query_text = DataDictionaryLoader().get_domain_query_text("duckdb", "dependencies", "by_schema") or ""
+
+    assert query_text.count("database_name = current_database()") == 3

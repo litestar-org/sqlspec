@@ -381,10 +381,10 @@ def test_tsql_returning_statement_cache_isolated() -> None:
     builder = sql.update("t", dialect="tsql").set(a=1).returning("a")
 
     first = builder.to_statement().compile()
-    assert first == ("UPDATE [t] SET [a] = ? OUTPUT INSERTED.[a]", (1,))
+    assert first == ("UPDATE [t] SET [a] = ? OUTPUT [INSERTED].[a]", (1,))
     assert builder.to_statement().compile() == first
     assert builder.to_statement(StatementConfig(dialect="postgres")).sql == 'UPDATE "t" SET "a" = %(a)s RETURNING "a"'
-    assert builder.to_statement().sql == "UPDATE [t] SET [a] = :a OUTPUT INSERTED.[a]"
+    assert builder.to_statement().sql == "UPDATE [t] SET [a] = :a OUTPUT [INSERTED].[a]"
     assert builder.build(dialect="postgres").sql == 'UPDATE "t" SET "a" = %(a)s\nRETURNING "a"'
     assert builder.to_sql(show_parameters=True) == "UPDATE [t] SET [a] = 1\nOUTPUT [INSERTED].[a]"
 
@@ -394,12 +394,12 @@ def test_tsql_returning_statement_cache_isolated() -> None:
     [
         pytest.param(
             lambda: sql.insert("t", dialect="tsql").columns("a").values(1).returning("*"),
-            ("INSERT INTO [t] ([a]) OUTPUT INSERTED.* VALUES (?)", (1,)),
+            ("INSERT INTO [t] ([a]) OUTPUT [INSERTED].* VALUES (?)", (1,)),
             id="insert-star",
         ),
         pytest.param(
             lambda: sql.delete("t", dialect="tsql").where_eq("id", 2).returning("a", "t.b"),
-            ("DELETE [t] OUTPUT DELETED.[a], DELETED.[b] FROM [t] WHERE [id] = ?", (2,)),
+            ("DELETE [t] OUTPUT [DELETED].[a], [DELETED].[b] FROM [t] WHERE [id] = ?", (2,)),
             id="delete-columns",
         ),
     ],

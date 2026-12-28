@@ -642,3 +642,24 @@ config = "lazy_help_pkg.cfg.get_config"
         sys.modules.pop("lazy_help_pkg", None)
         if str(tmp_path) in sys.path:
             sys.path.remove(str(tmp_path))
+
+
+def test_pyproject_discovery_message_goes_to_stderr(tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch") -> None:
+    """Discovery notice prints to stderr so JSON and DDL stdout stay clean."""
+    config_dir = tmp_path / "stderr_cfg"
+    config_dir.mkdir()
+    (config_dir / "__init__.py").write_text("", encoding="utf-8")
+    (config_dir / "config.py").write_text(
+        "from sqlspec.adapters.sqlite import SqliteConfig\n"
+        "def get_config():\n"
+        "    return SqliteConfig(connection_config={'database': ':memory:'}, migration_config={'script_location': 'migrations'})\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text('[tool.sqlspec]\nconfig = "stderr_cfg.config.get_config"\n')
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(get_cli_with_commands(), ["show-config"])
+
+    assert result.exit_code == 0, result.output
+    assert "Using config from pyproject.toml" not in result.stdout
+    assert "Using config from pyproject.toml" in result.stderr

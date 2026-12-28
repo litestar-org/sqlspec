@@ -122,7 +122,6 @@ async def test_db2_litestar_reconcile_repairs_missing_session_index(db2_mode: Dr
     table_rows = [("DB2INST1", "LITESTAR_SESSION", "BASE TABLE")]
     cursors = [
         FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
-        FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=_session_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         FakeDb2Cursor(rows=[], description=db2_description(*_INDEX_COLUMNS)),
         FakeDb2Cursor(),
@@ -148,7 +147,6 @@ async def test_db2_litestar_reconcile_skips_present_uppercase_index(db2_mode: Dr
     index_rows = [("DB2INST1", "LITESTAR_SESSION", "IX_LITESTAR_SESSION_EXP", "EXPIRES_AT", 1, 0, 0)]
     cursors = [
         FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
-        FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=_session_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         FakeDb2Cursor(rows=index_rows, description=db2_description(*_INDEX_COLUMNS)),
     ]
@@ -170,7 +168,6 @@ async def test_db2_events_reconcile_repairs_missing_index_and_skips_when_present
     table_rows = [("DB2INST1", "SQLSPEC_EVENT_QUEUE", "BASE TABLE")]
     missing_cursors = [
         FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
-        FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=_event_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         FakeDb2Cursor(rows=[], description=db2_description(*_INDEX_COLUMNS)),
         FakeDb2Cursor(),
@@ -189,7 +186,6 @@ async def test_db2_events_reconcile_repairs_missing_index_and_skips_when_present
 
     present_index = [("DB2INST1", "SQLSPEC_EVENT_QUEUE", "IDX_SQLSPEC_EVENT_QUEUE_CHANNEL_STATUS", "CHANNEL", 1, 0, 0)]
     present_cursors = [
-        FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=_event_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         FakeDb2Cursor(rows=present_index, description=db2_description(*_INDEX_COLUMNS)),
@@ -275,7 +271,6 @@ async def test_db2_adk_reconcile_entrypoint_repairs_session_and_memory_indexes(d
         ("DB2INST1", "ADK_MEMORY", "IDX_ADK_MEMORY_SESSION", "SESSION_ID", 1, 0, 0),
     ]
     cursors = [
-        FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         FakeDb2Cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         *(
             FakeDb2Cursor(rows=_adk_table_columns(name), description=db2_description(*_COLUMN_COLUMNS))

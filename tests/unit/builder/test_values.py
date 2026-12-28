@@ -251,3 +251,50 @@ def test_values_rejects_duplicate_columns_and_invalid_aliases() -> None:
         Values([(1,)], alias="")
     with pytest.raises(SQLBuilderError, match="alias"):
         Values([(1,)], alias="v\x00")
+
+
+def test_values_add_rows_appends_incrementally_without_rebuild() -> None:
+    """Values.add_rows and Values.as_ preserve existing row tuple nodes without rebuilding."""
+    values = Values([(1, "a")], alias="v", columns=["id", "name"])
+    raw_before = values.get_expression()
+    assert isinstance(raw_before, exp.Values)
+    first_row_node = raw_before.expressions[0]
+
+    values.add_rows([(2, "b")])
+    values.add_rows([(3, "c"), (4, "d")])
+    values.as_("rows_alias")
+
+    raw_after = values.get_expression()
+    assert isinstance(raw_after, exp.Values)
+    assert raw_after.expressions[0] is first_row_node
+
+    built = values.build(dialect="postgres")
+    assert built.parameters == {
+        "id": 1,
+        "name": "a",
+        "id_1": 2,
+        "name_1": "b",
+        "id_2": 3,
+        "name_2": "c",
+        "id_3": 4,
+        "name_3": "d",
+    }
+    assert 'AS "rows_alias"' in built.sql
+
+
+def test_values_extra_cache_key_state_separates_cte_columns() -> None:
+    """Unaliased CTE-bearing Values builders with distinct columns produce distinct cache keys."""
+    cte = sql.select(exp.Literal.number(1).as_("x"))
+    first = sql.values([(1, "a")], columns=["id", "name"]).with_cte("c", cte)
+    second = sql.values([(1, "a")], columns=["user_id", "label"]).with_cte("c", cte)
+    assert first._extra_cache_key_state() == ("id", "name")
+    assert second._extra_cache_key_state() == ("user_id", "label")
+    assert first._cache_key() != second._cache_key()
+
+
+def test_values_add_rows_infers_alias_columns() -> None:
+    """Adding mapping rows to an aliased Values builder without columns updates the alias column list."""
+    values = Values(alias="t")
+    values.add_rows([{"id": 1, "name": "alice"}])
+    built = values.build(dialect="postgres")
+    assert 'AS "t"("id", "name")' in built.sql or "AS t(id, name)" in built.sql

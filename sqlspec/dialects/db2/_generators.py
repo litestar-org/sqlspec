@@ -183,6 +183,8 @@ def datatype_sql(generator: "generator.Generator", expression: exp.DataType) -> 
         return generator.datatype_sql(expression)
     if expression.expressions:
         params = ", ".join(generator.sql(e) for e in expression.expressions)
+        if expression.this == exp.DType.FLOAT:
+            return f"FLOAT({params})"
         return f"{type_str}({params})"
     return DB2_DEFAULT_TYPE_LENGTHS.get(expression.this, type_str)
 
@@ -247,6 +249,15 @@ def str_position_sql(generator: "generator.Generator", expression: exp.StrPositi
 
 def time_to_str_sql(generator: "generator.Generator", expression: exp.TimeToStr | exp.ToChar) -> str:
     """Render datetime formatting with Db2 VARCHAR_FORMAT."""
+    if isinstance(expression, exp.TimeToStr):
+        pair = expression.args.get("sqlspec_db2_format_pair")
+        if (
+            isinstance(pair, tuple)
+            and len(pair) == _TEMPORAL_RANGE_ARITY
+            and expression.args.get("format") == exp.Literal.string(pair[0])
+        ):
+            escaped = str(pair[1]).replace("'", "''")
+            return f"VARCHAR_FORMAT({generator.sql(expression, 'this')}, '{escaped}')"
     return render_varchar_format(generator, expression)
 
 

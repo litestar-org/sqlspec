@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import inspect
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -638,8 +639,10 @@ async def test_migration_commands_route_over_direct_dsn() -> None:
         sync_commands.tracker.version_table_name = "ddl_migrations"
         sync_commands.tracker.version_table_schema = None
         sync_commands.tracker.catalog_schema_name.return_value = None
-        sync_commands.tracker.get_current_version.return_value = "0001"
+        sync_commands.tracker.uses_explicit_applied_columns = False
+        sync_commands.tracker.get_applied_migrations.return_value = [{"version_num": "0001"}]
         assert sync_commands.current() == "0001"
+        sync_commands.tracker.ensure_tracking_table.assert_not_called()
         mock_direct_session.assert_called_once()
         mock_pooled_session.assert_not_called()
 
@@ -673,9 +676,11 @@ async def test_migration_commands_route_over_direct_dsn() -> None:
             async_commands.tracker.version_table_name = "ddl_migrations"
             async_commands.tracker.version_table_schema = None
             async_commands.tracker.catalog_schema_name.return_value = None
+            async_commands.tracker.uses_explicit_applied_columns = False
+            async_commands.tracker.get_applied_migrations = AsyncMock(return_value=[{"version_num": "0001"}])
             async_commands.tracker.ensure_tracking_table = AsyncMock()
-            async_commands.tracker.get_current_version = AsyncMock(return_value="0001")
             assert await async_commands.current() == "0001"
+            async_commands.tracker.ensure_tracking_table.assert_not_called()
             mock_direct_async_session.assert_called_once()
             mock_pooled_async_session.assert_not_called()
 
@@ -707,7 +712,7 @@ def _build_sqlite_mode_config(
 
 
 async def _run_upgrade(config: SqliteConfig | AiosqliteConfig, **kwargs: object) -> None:
-    from typing import Any, cast
+    from typing import cast
 
     cmds = create_migration_commands(config)
     if isinstance(cmds, AsyncMigrationCommands):
@@ -1300,7 +1305,7 @@ def reconcile(context):
 
 
 async def _run_downgrade(config: SqliteConfig | AiosqliteConfig, **kwargs: object) -> None:
-    from typing import Any, cast
+    from typing import cast
 
     cmds = create_migration_commands(config)
     if isinstance(cmds, AsyncMigrationCommands):
@@ -2074,3 +2079,142 @@ async def test_dry_run_and_verify_inspect_python_migrations_via_ast_without_exec
     assert verify_pending["pending_versions"] == ["0001"]
     assert verify_stamped["valid"] is True
     assert verify_stamped["checksum_mismatches"] == []
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_current_and_downgrade_dry_run_do_not_create_tracking_table(tmp_path: Path, is_async: bool) -> None:
+    """current() and downgrade(dry_run=True) stay read-only on an empty database."""
+    migrations_dir = tmp_path / "ro_migrations"
+    migrations_dir.mkdir()
+    db_path = tmp_path / f"ro_{is_async}.db"
+    cfg = _build_sqlite_mode_config(db_path, migrations_dir, is_async=is_async)
+    try:
+        if isinstance(cfg, AiosqliteConfig):
+            async_cmds = AsyncMigrationCommands(cfg)
+            assert await async_cmds.current() is None
+            await async_cmds.downgrade("base", dry_run=True, echo=False)
+            async with cfg.provide_session() as async_driver:
+                tables = await async_driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+        else:
+            sync_cmds = SyncMigrationCommands(cfg)
+            assert sync_cmds.current() is None
+            sync_cmds.downgrade("base", dry_run=True, echo=False)
+            with cfg.provide_session() as sync_driver:
+                tables = sync_driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+    finally:
+        await _close_config_pool(cfg)
+
+    assert "ddl_migrations" not in {row["name"] for row in tables}
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_stamp_preloads_targets_before_clearing_tracking_table(
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stamp leaves existing tracking rows intact when loading a target migration fails."""
+    migrations_dir = tmp_path / "stamp_migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_first.sql").write_text("-- name: migrate-0001-up\nCREATE TABLE a (id INT);\n")
+    (migrations_dir / "0002_second.sql").write_text("-- name: migrate-0002-up\nCREATE TABLE b (id INT);\n")
+    cfg = _build_sqlite_mode_config(tmp_path / f"stamp_{is_async}.db", migrations_dir, is_async=is_async)
+    cmds = create_migration_commands(cfg)
+    try:
+        if isinstance(cmds, AsyncMigrationCommands):
+            await cmds.stamp("0001")
+            orig_load = cmds.runner.load_migration
+
+            async def _fail_second_async(file_path: Path, version: str | None = None) -> Any:
+                if version == "0002":
+                    raise MigrationError("boom loading 0002")
+                return await orig_load(file_path, version)
+
+            monkeypatch.setattr(cmds.runner, "load_migration", _fail_second_async)
+            with pytest.raises(MigrationError, match="boom loading 0002"):
+                await cmds.stamp("0002")
+            assert await cmds.current() == "0001"
+        else:
+            cmds.stamp("0001")
+            orig_load_sync = cmds.runner.load_migration
+
+            def _fail_second_sync(file_path: Path, version: str | None = None) -> Any:
+                if version == "0002":
+                    raise MigrationError("boom loading 0002")
+                return orig_load_sync(file_path, version)
+
+            monkeypatch.setattr(cmds.runner, "load_migration", _fail_second_sync)
+            with pytest.raises(MigrationError, match="boom loading 0002"):
+                cmds.stamp("0002")
+            assert cmds.current() == "0001"
+    finally:
+        await _close_config_pool(cfg)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_fix_excludes_extension_migrations_and_updates_only_renamed_rows(
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fix ignores ext_* migrations and updates DB rows only for files actually renamed on disk."""
+    migrations_dir = tmp_path / "fix_core"
+    migrations_dir.mkdir()
+    ext_dir = tmp_path / "ext_demo"
+    ext_dir.mkdir()
+    (migrations_dir / "20250101010101_core.sql").write_text(
+        "-- name: migrate-20250101010101-up\nCREATE TABLE core_tbl (id INT);\n", encoding="utf-8"
+    )
+    ext_file = ext_dir / "20250102020202_ext.sql"
+    ext_file.write_text("-- name: migrate-20250102020202-up\nCREATE TABLE ext_tbl (id INT);\n", encoding="utf-8")
+
+    cfg = _build_sqlite_mode_config(tmp_path / f"fix_{is_async}.db", migrations_dir, is_async=is_async)
+    try:
+        if isinstance(cfg, AiosqliteConfig):
+            async_cmds = AsyncMigrationCommands(cfg)
+            async_cmds.runner.extension_migrations = {"demo": ext_dir}
+            await async_cmds.stamp("20250101010101")
+            await async_cmds.fix(yes=True)
+            async with cfg.provide_session() as async_driver:
+                rows = await async_driver.select("SELECT version_num FROM ddl_migrations ORDER BY version_num")
+        else:
+            sync_cmds = SyncMigrationCommands(cfg)
+            sync_cmds.runner.extension_migrations = {"demo": ext_dir}
+            sync_cmds.stamp("20250101010101")
+            sync_cmds.fix(yes=True)
+            with cfg.provide_session() as sync_driver:
+                rows = sync_driver.select("SELECT version_num FROM ddl_migrations ORDER BY version_num")
+    finally:
+        await _close_config_pool(cfg)
+
+    assert ext_file.exists()
+    assert (migrations_dir / "0001_core.sql").exists()
+    assert [row["version_num"] for row in rows] == ["0001"]
+
+
+async def test_migration_batch_transaction_async_rolls_back_on_commit_failure() -> None:
+    """_migration_batch_transaction_async rolls back when commit() raises."""
+    from sqlspec.migrations.commands import _migration_batch_transaction_async
+
+    class _FakeDriver:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def _connection_in_transaction(self) -> bool:
+            return False
+
+        async def _connection_in_transaction_async(self) -> bool:
+            return False
+
+        async def begin(self) -> None:
+            self.events.append("begin")
+
+        async def commit(self) -> None:
+            self.events.append("commit")
+            raise RuntimeError("commit failed")
+
+        async def rollback(self) -> None:
+            self.events.append("rollback")
+
+    driver = _FakeDriver()
+    with pytest.raises(RuntimeError, match="commit failed"):
+        async with _migration_batch_transaction_async(object(), driver):
+            driver.events.append("body")
+
+    assert driver.events == ["begin", "body", "commit", "rollback"]

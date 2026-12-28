@@ -624,14 +624,20 @@ def test_sequence_resync_step_planner_is_shared_and_debloated() -> None:
     sybase_steps = fixture_module._plan_sequence_resync_steps("users", [col], dialect_name="sybase", family="sybase")
     assert len(sybase_steps) == 1
     assert sybase_steps[0].skip_when_zero is True
-    assert sybase_steps[0].statement.format(next_val=42) == "EXEC sp_chgattribute 'users', 'identity_burn_max', 0, '42'"
+    assert (
+        sybase_steps[0].statement.replace(fixture_module._NEXT_VAL_PLACEHOLDER, "42")
+        == "EXEC sp_chgattribute 'users', 'identity_burn_max', 0, '42'"
+    )
 
     sa_steps = fixture_module._plan_sequence_resync_steps(
         "DBA.users", [col], dialect_name="sqlanywhere", family="sqlanywhere"
     )
     assert len(sa_steps) == 1
     assert sa_steps[0].skip_when_zero is False
-    assert sa_steps[0].statement.format(next_val=15) == "CALL sa_reset_identity('users', 'DBA', 15)"
+    assert (
+        sa_steps[0].statement.replace(fixture_module._NEXT_VAL_PLACEHOLDER, "15")
+        == "CALL sa_reset_identity('users', 'DBA', 15)"
+    )
 
 
 class _FakeHalfVector:

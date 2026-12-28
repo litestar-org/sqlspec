@@ -211,9 +211,20 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         schema_name = self._resolve_metadata_schema(schema)
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", "by_schema")
+            query_name = (
+                "by_schema_legacy"
+                if (
+                    engine_version is not None
+                    and (
+                        (dialect == "mysql" and engine_version.version < VersionInfo(8, 0, 13))
+                        or (dialect == "mariadb" and engine_version.version < VersionInfo(10, 6, 0))
+                    )
+                )
+                else "by_schema"
+            )
+            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", query_name)
             return await driver.select(
-                query.sql if query.sql is not None else self.get_query("indexes", "by_schema"),
+                query.sql if query.sql is not None else self.get_query("indexes", query_name),
                 schema_name=schema_name,
                 table_name=None,
                 schema_type=IndexMetadata,
@@ -523,9 +534,20 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         schema_name = self._resolve_metadata_schema(schema)
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", "by_schema")
+            query_name = (
+                "by_schema_legacy"
+                if (
+                    engine_version is not None
+                    and (
+                        (dialect == "mysql" and engine_version.version < VersionInfo(8, 0, 13))
+                        or (dialect == "mariadb" and engine_version.version < VersionInfo(10, 6, 0))
+                    )
+                )
+                else "by_schema"
+            )
+            query = get_data_dictionary_loader().get_domain_query(dialect, "indexes", query_name)
             return driver.select(
-                query.sql if query.sql is not None else self.get_query("indexes", "by_schema"),
+                query.sql if query.sql is not None else self.get_query("indexes", query_name),
                 schema_name=schema_name,
                 table_name=None,
                 schema_type=IndexMetadata,

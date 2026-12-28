@@ -6,6 +6,7 @@ before sqlglot parses a statement and are stored as ``sqlspec_db2_*`` args on
 the parsed query, where the Db2 generator handlers render them back.
 """
 
+import re
 from typing import Final, final
 
 from sqlglot import exp
@@ -80,7 +81,18 @@ DB2_TIME_MAPPING: Final[dict[str, str]] = {
     "MI": "%M",
     "SS": "%S",
     "NNNNNN": "%f",
+    "FF12": "%f",
+    "FF11": "%f",
+    "FF10": "%f",
+    "FF9": "%f",
+    "FF8": "%f",
+    "FF7": "%f",
     "FF6": "%f",
+    "FF5": "%f",
+    "FF4": "%f",
+    "FF3": "%f",
+    "FF2": "%f",
+    "FF1": "%f",
     "FF": "%f",
     "MONTH": "%B",
     "MON": "%b",
@@ -91,6 +103,7 @@ DB2_INVERSE_TIME_MAPPING: Final[dict[str, str]] = {"%f": "FF6", "%I": "HH12", "%
 
 _POSSTR_ARGUMENT_COUNT: Final[int] = 2
 _VARCHAR_FORMAT_ARGUMENT_COUNT: Final[int] = 2
+_FRACTIONAL_SECONDS_RE: Final[re.Pattern[str]] = re.compile(r"FF\d+", re.IGNORECASE)
 _TIME_TRIE: Final = new_trie(DB2_TIME_MAPPING)
 _REGISTER_WORDS: Final[tuple[tuple[str, ...], ...]] = tuple(
     sorted((tuple(register.split()) for register in DB2_SPECIAL_REGISTERS), key=len, reverse=True)
@@ -459,7 +472,11 @@ def _canonical_db2_node(node: exp.Expr) -> exp.Expr:
     ):
         value, db2_format = node.expressions
         python_format = format_time(db2_format.name, DB2_TIME_MAPPING, _TIME_TRIE)
-        return exp.TimeToStr(this=value, format=exp.Literal.string(python_format or db2_format.name))
+        resolved_format = python_format or db2_format.name
+        time_node = exp.TimeToStr(this=value, format=exp.Literal.string(resolved_format))
+        if _FRACTIONAL_SECONDS_RE.search(db2_format.name) is not None:
+            time_node.set("sqlspec_db2_format_pair", (resolved_format, db2_format.name))
+        return time_node
     return node
 
 

@@ -369,7 +369,10 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
             return driver.select(
-                self.get_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self.get_query("columns", "by_schema"),
+                schema_name=schema_name,
+                table_name=None,
+                schema_type=ColumnMetadata,
             )
         table_name = self.resolve_identifier(table)
         self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
@@ -757,7 +760,10 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         if table is None:
             self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
             return await driver.select(
-                self.get_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self.get_query("columns", "by_schema"),
+                schema_name=schema_name,
+                table_name=None,
+                schema_type=ColumnMetadata,
             )
         table_name = self.resolve_identifier(table)
         self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")

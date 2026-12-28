@@ -12,7 +12,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NamedTuple, NoReturn, ParamSpec, TypeVar, cast, overload
 
@@ -30,6 +30,7 @@ from sqlspec.migrations.runner import (
     BaseMigrationRunner,
     SyncMigrationRunner,
     _driver_in_transaction_async,
+    _driver_in_transaction_sync,
     extract_replaces_versions,
 )
 from sqlspec.migrations.tracker import AsyncMigrationTracker, SyncMigrationTracker
@@ -172,118 +173,7 @@ _SECTION_LABELS: Final[dict[str, str]] = {
 }
 
 
-def _auto_dump_errors() -> tuple[type[Exception], ...]:
-    """Return exception types treated as non-fatal when post-upgrade schema auto-dump fails."""
-    from sqlglot.errors import SqlglotError
-
-    return (OSError, SQLSpecError, SqlglotError, ValueError)
-
-
 MetadataBuilder = Callable[[dict[str, Any]], tuple[str | None, dict[str, Any]]]
-
-
-def _with_command_span(
-    event: str, metadata_fn: "MetadataBuilder | None" = None, *, dry_run_param: str | None = "dry_run"
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Attach span lifecycle and command metric management to command methods."""
-
-    metric_prefix = f"migrations.command.{event}"
-
-    def decorator(func: Callable[P, R]) -> Callable[P, R]:
-        signature = inspect.signature(func)
-
-        def _prepare(self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, bool, Any]:
-            runtime = self._runtime
-            metadata_args = _bind_arguments(signature, args, kwargs)
-            dry_run = False
-            if dry_run_param is not None:
-                dry_run = bool(metadata_args.get(dry_run_param, False))
-            metadata: dict[str, Any] | None = None
-            version: str | None = None
-            span = None
-            if runtime is not None:
-                runtime.increment_metric(f"{metric_prefix}.invocations")
-                if dry_run_param is not None and dry_run:
-                    runtime.increment_metric(f"{metric_prefix}.dry_run")
-                if metadata_fn is not None:
-                    version, metadata = metadata_fn(metadata_args)
-                span = runtime.start_migration_span(f"command.{event}", version=version, metadata=metadata)
-            return runtime, dry_run, span
-
-        def _finalize(
-            self: Any,
-            runtime: Any,
-            span: Any,
-            start: float,
-            error: "Exception | None",
-            recorded_error: bool,
-            dry_run: bool,
-        ) -> None:
-            command_error = self._last_command_error
-            self._last_command_error = None
-            command_metrics = self._last_command_metrics
-            self._last_command_metrics = None
-            if runtime is None:
-                return
-            if command_error is not None and not recorded_error:
-                runtime.increment_metric(f"{metric_prefix}.errors")
-            if not dry_run and command_metrics:
-                for metric, value in command_metrics.items():
-                    runtime.increment_metric(f"{metric_prefix}.{metric}", value)
-            duration_ms = int((time.perf_counter() - start) * 1000)
-            runtime.end_migration_span(span, duration_ms=duration_ms, error=error or command_error)
-
-        if inspect.iscoroutinefunction(func):
-
-            @functools.wraps(func)
-            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-                self = args[0]
-                runtime, dry_run, span = _prepare(self, args, kwargs)
-                start = time.perf_counter()
-                error: Exception | None = None
-                error_recorded = False
-                try:
-                    async_func = cast("Callable[P, Awaitable[R]]", func)
-                    return await async_func(*args, **kwargs)
-                except Exception as exc:  # pragma: no cover
-                    error = exc
-                    if runtime is not None:
-                        runtime.increment_metric(f"{metric_prefix}.errors")
-                        error_recorded = True
-                    raise
-                finally:
-                    _finalize(self, runtime, span, start, error, error_recorded, dry_run)
-
-            return cast("Callable[P, R]", async_wrapper)
-
-        @functools.wraps(func)
-        def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            self = args[0]
-            runtime, dry_run, span = _prepare(self, args, kwargs)
-            start = time.perf_counter()
-            error: Exception | None = None
-            error_recorded = False
-            try:
-                return func(*args, **kwargs)
-            except Exception as exc:  # pragma: no cover
-                error = exc
-                if runtime is not None:
-                    runtime.increment_metric(f"{metric_prefix}.errors")
-                    error_recorded = True
-                raise
-            finally:
-                _finalize(self, runtime, span, start, error, error_recorded, dry_run)
-
-        return cast("Callable[P, R]", sync_wrapper)
-
-    return decorator
-
-
-def _command_metadata(args: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
-    """Build span metadata (revision, dry_run) shared by upgrade and downgrade commands."""
-    revision = cast("str | None", args.get("revision"))
-    metadata = {"dry_run": str(args.get("dry_run", False)).lower()}
-    return revision, metadata
 
 
 class SquashReconciliation(NamedTuple):
@@ -338,6 +228,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
     tracker: Any
     runner: CommandRunnerT
+    _dry_run_squash_skip_versions: frozenset[str] = frozenset()
 
     def ensure_reconcilers_allow(self, operation: Literal["upgrade", "downgrade"], revision: str) -> None:
         """Validate reconciler compatibility with the requested operation and revision.
@@ -2064,6 +1955,192 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             f"To accept them, run: sqlspec fix --accept-checksums --versions {version_csv}[/]"
         )
 
+    @staticmethod
+    def _resolve_current_from_applied(
+        applied: "list[AppliedMigrationRecord]", verbose: bool
+    ) -> "tuple[str | None, list[AppliedMigrationRecord]]":
+        """Extract the current version and optional verbose history from applied records."""
+        current = applied[-1]["version_num"] if applied else None
+        return current, (applied if verbose else [])
+
+    @staticmethod
+    def _build_stamp_record(
+        version: str, migration: "LoadedMigrationMetadata | None"
+    ) -> "tuple[str, str, str, str | None]":
+        """Build a ``(version, description, checksum, down_checksum)`` tuple for ``stamp``."""
+        if migration is not None:
+            description = migration["description"] or f"Stamped to {version}"
+            return (version, description, migration["checksum"], migration.get("down_checksum"))
+        return (version, f"Stamped to {version}", "manual-stamp", None)
+
+    def _filter_active_applied_for_downgrade(
+        self, applied: "list[AppliedMigrationRecord]"
+    ) -> "tuple[set[str], list[AppliedMigrationRecord]]":
+        """Separate retained extension reconcile versions from downgrade-eligible records."""
+        retained_reconcile = self._retained_reconcile_versions(applied)
+        active_applied = [record for record in applied if record["version_num"] not in retained_reconcile]
+        return retained_reconcile, active_applied
+
+    def _filter_core_migrations_for_fix(self, all_migrations: "list[tuple[str, Path]]") -> "list[tuple[str, Path]]":
+        """Restrict ``fix`` conversion candidates to core migrations inside ``migrations_path``."""
+        resolved_root = self.migrations_path.resolve()
+        return [
+            (version, path)
+            for version, path in all_migrations
+            if not version.startswith("ext_") and path.parent.resolve() == resolved_root
+        ]
+
+    @classmethod
+    def _plan_fix_rename_updates(
+        cls,
+        conversion_map: "dict[str, str]",
+        renamed_paths: "dict[str, Path]",
+        applied_by_version: "dict[str, AppliedMigrationRecord]",
+        dialect: "str | None",
+    ) -> "list[tuple[str, str, tuple[str, str | None] | None]]":
+        """Plan tracking-table updates strictly for migrations actually renamed on disk."""
+        updates: list[tuple[str, str, tuple[str, str | None] | None]] = []
+        for old_version, new_version in conversion_map.items():
+            if old_version not in renamed_paths or old_version not in applied_by_version:
+                continue
+            upgraded = cls._upgraded_rename_checksums(
+                old_version, renamed_paths[old_version], applied_by_version[old_version], dialect
+            )
+            updates.append((old_version, new_version, upgraded))
+        return updates
+
+    @staticmethod
+    def _build_fix_checksum_updates(
+        mismatches: "Sequence[dict[str, Any]]", loaded_by_version: "dict[str, LoadedMigrationMetadata]"
+    ) -> "list[tuple[str, str, str | None, str]]":
+        """Build ``(version, checksum, down_checksum, description)`` tuples for accepted mismatches."""
+        updates: list[tuple[str, str, str | None, str]] = []
+        for item in mismatches:
+            version = str(item["version"])
+            migration = loaded_by_version[version]
+            updates.append((version, str(item["actual"]), item.get("actual_down"), migration["description"]))
+        return updates
+
+    def _record_dry_run_squash_skip_versions(self, plan: "VersionReconciliationPlan | None") -> None:
+        """Store planned squash target and replaced versions to skip during dry-run checksum checks."""
+        if plan is None or not plan.squashes:
+            self._dry_run_squash_skip_versions = frozenset()
+            return
+        skipped: set[str] = set()
+        for squash in plan.squashes:
+            skipped.add(squash.target_version)
+            skipped.update(squash.replaced_versions)
+        self._dry_run_squash_skip_versions = frozenset(skipped)
+
+    def _consume_dry_run_squash_skip_versions(self) -> frozenset[str]:
+        """Return and clear dry-run squash versions skipped during checksum auditing."""
+        skipped = self._dry_run_squash_skip_versions
+        self._dry_run_squash_skip_versions = frozenset()
+        return skipped
+
+    @staticmethod
+    def _command_metadata(args: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        """Build span metadata (revision, dry_run) shared by upgrade and downgrade commands."""
+        revision = cast("str | None", args.get("revision"))
+        metadata = {"dry_run": str(args.get("dry_run", False)).lower()}
+        return revision, metadata
+
+    @staticmethod
+    def _with_command_span(
+        event: str, metadata_fn: "MetadataBuilder | None" = None, *, dry_run_param: str | None = "dry_run"
+    ) -> Callable[[Callable[P, R]], Callable[P, R]]:
+        """Attach span lifecycle and command metric management to command methods."""
+        metric_prefix = f"migrations.command.{event}"
+
+        def decorator(func: Callable[P, R]) -> Callable[P, R]:
+            signature = inspect.signature(func)
+
+            def _prepare(self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, bool, Any]:
+                runtime = self._runtime
+                metadata_args = _bind_arguments(signature, args, kwargs)
+                dry_run = False
+                if dry_run_param is not None:
+                    dry_run = bool(metadata_args.get(dry_run_param, False))
+                metadata: dict[str, Any] | None = None
+                version: str | None = None
+                span = None
+                if runtime is not None:
+                    runtime.increment_metric(f"{metric_prefix}.invocations")
+                    if dry_run_param is not None and dry_run:
+                        runtime.increment_metric(f"{metric_prefix}.dry_run")
+                    if metadata_fn is not None:
+                        version, metadata = metadata_fn(metadata_args)
+                    span = runtime.start_migration_span(f"command.{event}", version=version, metadata=metadata)
+                return runtime, dry_run, span
+
+            def _finalize(
+                self: Any,
+                runtime: Any,
+                span: Any,
+                start: float,
+                error: "Exception | None",
+                recorded_error: bool,
+                dry_run: bool,
+            ) -> None:
+                command_error = self._last_command_error
+                self._last_command_error = None
+                command_metrics = self._last_command_metrics
+                self._last_command_metrics = None
+                if runtime is None:
+                    return
+                if command_error is not None and not recorded_error:
+                    runtime.increment_metric(f"{metric_prefix}.errors")
+                if not dry_run and command_metrics:
+                    for metric, value in command_metrics.items():
+                        runtime.increment_metric(f"{metric_prefix}.{metric}", value)
+                duration_ms = int((time.perf_counter() - start) * 1000)
+                runtime.end_migration_span(span, duration_ms=duration_ms, error=error or command_error)
+
+            if inspect.iscoroutinefunction(func):
+
+                @functools.wraps(func)
+                async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+                    self = args[0]
+                    runtime, dry_run, span = _prepare(self, args, kwargs)
+                    start = time.perf_counter()
+                    error: Exception | None = None
+                    error_recorded = False
+                    try:
+                        async_func = cast("Callable[P, Awaitable[R]]", func)
+                        return await async_func(*args, **kwargs)
+                    except Exception as exc:  # pragma: no cover
+                        error = exc
+                        if runtime is not None:
+                            runtime.increment_metric(f"{metric_prefix}.errors")
+                            error_recorded = True
+                        raise
+                    finally:
+                        _finalize(self, runtime, span, start, error, error_recorded, dry_run)
+
+                return cast("Callable[P, R]", async_wrapper)
+
+            @functools.wraps(func)
+            def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+                self = args[0]
+                runtime, dry_run, span = _prepare(self, args, kwargs)
+                start = time.perf_counter()
+                error: Exception | None = None
+                error_recorded = False
+                try:
+                    return func(*args, **kwargs)
+                except Exception as exc:  # pragma: no cover
+                    error = exc
+                    if runtime is not None:
+                        runtime.increment_metric(f"{metric_prefix}.errors")
+                        error_recorded = True
+                    raise
+                finally:
+                    _finalize(self, runtime, span, start, error, error_recorded, dry_run)
+
+            return cast("Callable[P, R]", sync_wrapper)
+
+        return decorator
+
 
 class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRunner]):
     """Synchronous migration commands."""
@@ -2099,7 +2176,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         self.init_directory(directory, package)
 
     def current(self, verbose: bool = False) -> "str | None":
-        """Show current migration version.
+        """Show current migration version without creating or mutating the tracking table.
 
         Args:
             verbose: Whether to show detailed migration history.
@@ -2108,22 +2185,11 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             The current migration version or None if no migrations applied.
         """
         with self.config.provide_session() as driver:
-            tables = driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
-            tracking_exists = self._tracking_table_exists(tables)
+            applied = self._read_applied_migrations(driver)
+            current, history = self._resolve_current_from_applied(applied, verbose)
+            return self._report_current_version(driver, current, history, verbose)
 
-            applied: list[AppliedMigrationRecord] = []
-            if not tracking_exists:
-                current = None
-            else:
-                self.tracker.ensure_tracking_table(driver)
-                if verbose:
-                    applied = self.tracker.get_applied_migrations(driver)
-                    current = applied[-1]["version_num"] if applied else None
-                else:
-                    current = self.tracker.get_current_version(driver)
-            return self._report_current_version(driver, current, applied, verbose)
-
-    @_with_command_span("upgrade", metadata_fn=_command_metadata)
+    @MigrationCommandsCore._with_command_span("upgrade", metadata_fn=MigrationCommandsCore._command_metadata)
     def upgrade(
         self,
         revision: str = "head",
@@ -2185,6 +2251,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     echo=echo_value,
                     summary_only=summary_value,
                 )
+                skip_versions = self._consume_dry_run_squash_skip_versions()
                 self._enforce_applied_checksums(
                     driver,
                     dry_run=dry_run,
@@ -2193,6 +2260,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     summary_only=summary_value,
                     direction="upgrade",
                     verify_checksums=verify_checksums,
+                    skip_versions=skip_versions or None,
                 )
                 applied_set = set(applied_versions)
 
@@ -2298,7 +2366,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
-    @_with_command_span("downgrade", metadata_fn=_command_metadata)
+    @MigrationCommandsCore._with_command_span("downgrade", metadata_fn=MigrationCommandsCore._command_metadata)
     def downgrade(
         self,
         revision: str = "-1",
@@ -2341,10 +2409,12 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
                 self.runner.set_driver(driver)
-                self.tracker.ensure_tracking_table(driver)
-                applied: list[AppliedMigrationRecord] = self.tracker.get_applied_migrations(driver)
-                retained_reconcile = self._retained_reconcile_versions(applied)
-                active_applied = [m for m in applied if m["version_num"] not in retained_reconcile]
+                if dry_run:
+                    applied = self._read_applied_migrations(driver)
+                else:
+                    self.tracker.ensure_tracking_table(driver)
+                    applied = self.tracker.get_applied_migrations(driver)
+                retained_reconcile, active_applied = self._filter_active_applied_for_downgrade(applied)
                 if runtime is not None:
                     runtime.increment_metric("migrations.command.downgrade.available", float(len(active_applied)))
                 if not active_applied and not (revision == "base" and has_reconcilers):
@@ -2469,18 +2539,16 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 return
 
             target_version, targets = self._plan_stamp_targets(self.runner.get_migration_files(), revision)
-            driver.execute(clear_sql)
-            for v, path in targets:
-                if path.exists():
-                    migration = self.runner.load_migration(path, v)
-                    description = migration["description"] or f"Stamped to {v}"
-                    checksum = migration["checksum"]
-                    down_checksum = migration.get("down_checksum")
-                else:
-                    description = f"Stamped to {v}"
-                    checksum = "manual-stamp"
-                    down_checksum = None
-                self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
+            stamp_records = [
+                self._build_stamp_record(v, self.runner.load_migration(path, v) if path.exists() else None)
+                for v, path in targets
+            ]
+            with _migration_batch_transaction_sync(self.tracker, driver):
+                driver.execute(clear_sql)
+                for v, description, checksum, down_checksum in stamp_records:
+                    self.tracker.record_migration(
+                        driver, v, description, 0, checksum, down_checksum=down_checksum, commit=False
+                    )
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     def revision(
@@ -2740,16 +2808,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                         if self.tracker.is_squash_already_applied(driver, plan.target_version, plan.source_versions)
                     ]
                     self._apply_squash_files(squasher, plans)
-                    for plan in applied_plans:
-                        squash_checksums = self._squash_record_checksums(plan)
-                        self.tracker.replace_with_squash(
-                            driver,
-                            plan.target_version,
-                            plan.source_versions,
-                            description,
-                            squash_checksums.up,
-                            down_checksum=squash_checksums.down,
-                        )
+                    prepared_squashes = [(plan, self._squash_record_checksums(plan)) for plan in applied_plans]
+                    with _migration_batch_transaction_sync(self.tracker, driver):
+                        for plan, squash_checksums in prepared_squashes:
+                            self.tracker.replace_with_squash(
+                                driver,
+                                plan.target_version,
+                                plan.source_versions,
+                                description,
+                                squash_checksums.up,
+                                down_checksum=squash_checksums.down,
+                                commit=False,
+                            )
                     console.print("[green]✓ Updated migration tracking table[/]")
             else:
                 self._apply_squash_files(squasher, plans)
@@ -2785,8 +2855,9 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             versions, accept_checksums=accept_checksums, update_database=update_database
         )
         all_migrations = self.runner.get_migration_files()
+        core_migrations = self._filter_core_migrations_for_fix(all_migrations)
         conversion_map = (
-            {} if (accept_checksums or requested_versions is not None) else generate_conversion_map(all_migrations)
+            {} if (accept_checksums or requested_versions is not None) else generate_conversion_map(core_migrations)
         )
 
         if conversion_map:
@@ -2821,25 +2892,25 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                                 m["version_num"]: m for m in self.tracker.get_applied_migrations(driver)
                             }
                             applied_versions = set(applied_by_version)
-                            updated_count = 0
-                            for old_version, new_version in conversion_map.items():
-                                if old_version not in applied_versions:
-                                    continue
-                                self.tracker.update_version_record(
-                                    driver, old_version, new_version, applied_versions=applied_versions
-                                )
-                                upgraded = self._upgraded_rename_checksums(
-                                    old_version,
-                                    renamed_paths.get(old_version),
-                                    applied_by_version[old_version],
-                                    dialect,
-                                )
-                                if upgraded is not None:
-                                    self.tracker.update_checksum(driver, new_version, upgraded[0], upgraded[1])
-                                updated_count += 1
-                            if updated_count > 0:
+                            planned_updates = self._plan_fix_rename_updates(
+                                conversion_map, renamed_paths, applied_by_version, dialect
+                            )
+                            if planned_updates:
+                                with _migration_batch_transaction_sync(self.tracker, driver):
+                                    for old_version, new_version, upgraded in planned_updates:
+                                        self.tracker.update_version_record(
+                                            driver,
+                                            old_version,
+                                            new_version,
+                                            applied_versions=applied_versions,
+                                            commit=False,
+                                        )
+                                        if upgraded is not None:
+                                            self.tracker.update_checksum(
+                                                driver, new_version, upgraded[0], upgraded[1], commit=False
+                                            )
                                 console.print(
-                                    f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
+                                    f"[green]✓ Updated {len(planned_updates)} version records in migration tracking table[/]"
                                 )
                             else:
                                 console.print("[green]✓ No applied migrations to update in tracking table[/]")
@@ -2925,12 +2996,18 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                 self._report_unaccepted_fix_checksums(mismatches)
                 return
 
-            for item in mismatches:
-                version = str(item["version"])
-                migration = self.runner.load_migration(files_by_version[version], version)
-                self.tracker.update_checksum(
-                    driver, version, str(item["actual"]), item.get("actual_down"), description=migration["description"]
+            loaded_by_version = {
+                str(item["version"]): self.runner.load_migration(
+                    files_by_version[str(item["version"])], str(item["version"])
                 )
+                for item in mismatches
+            }
+            checksum_updates = self._build_fix_checksum_updates(mismatches, loaded_by_version)
+            with _migration_batch_transaction_sync(self.tracker, driver):
+                for version, actual_up, actual_down, description in checksum_updates:
+                    self.tracker.update_checksum(
+                        driver, version, actual_up, actual_down, description=description, commit=False
+                    )
             console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
     def _run_reconcilers(
@@ -3048,6 +3125,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         summary_only: bool,
         records: "list[AppliedMigrationRecord] | None" = None,
         versions: "AbstractSet[str] | None" = None,
+        skip_versions: "AbstractSet[str] | None" = None,
         direction: AuditDirection = "both",
         verify_checksums: "bool | None" = None,
     ) -> None:
@@ -3061,6 +3139,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             summary_only: Whether summary-only logging is enabled.
             records: Applied records to audit. Read from the tracking table when None.
             versions: Optional subset of applied versions to audit.
+            skip_versions: Optional applied versions to exclude from auditing.
             direction: Execution direction to enforce.
             verify_checksums: Optional per-run checksum verification override.
         """
@@ -3075,6 +3154,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             audited,
             self.runner.get_migration_files(),
             versions=versions,
+            skip_versions=skip_versions,
             direction=direction,
             dialect=self._context_dialect(),
         )
@@ -3099,9 +3179,10 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         versions = ", ".join(sorted(rerecord))
         verb = "Would re-record" if dry_run else "Re-recorded"
         if not dry_run:
-            for version in sorted(rerecord):
-                up_digest, down_digest = rerecord[version]
-                self.tracker.update_checksum(driver, version, up_digest, down_digest)
+            with _migration_batch_transaction_sync(self.tracker, driver):
+                for version in sorted(rerecord):
+                    up_digest, down_digest = rerecord[version]
+                    self.tracker.update_checksum(driver, version, up_digest, down_digest, commit=False)
         _output_info(
             use_logger,
             echo,
@@ -3167,6 +3248,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
         Returns:
             Applied version numbers.
         """
+        self._record_dry_run_squash_skip_versions(None)
         if dry_run:
             applied_migrations = self._read_applied_migrations(driver)
         else:
@@ -3182,27 +3264,36 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             plan, dry_run=dry_run, use_logger=use_logger, echo=echo, summary_only=summary_only
         )
         if dry_run:
+            self._record_dry_run_squash_skip_versions(plan)
             return list(plan.applied_versions)
         self._apply_version_reconciliation(driver, plan)
         return [m["version_num"] for m in self.tracker.get_applied_migrations(driver)]
 
     def _apply_version_reconciliation(self, driver: Any, plan: VersionReconciliationPlan) -> None:
-        """Write a reconciliation plan to the tracking table."""
-        for squash in plan.squashes:
-            self.tracker.replace_with_squash(
-                driver,
-                squash.target_version,
-                list(squash.replaced_versions),
-                squash.description,
-                squash.checksum,
-                down_checksum=squash.down_checksum,
-            )
-        for rename in plan.renames:
-            self.tracker.update_version_record(
-                driver, rename.old_version, rename.new_version, applied_versions=set(rename.claimed_versions)
-            )
-            if rename.checksum is not None:
-                self.tracker.update_checksum(driver, rename.new_version, rename.checksum, rename.down_checksum)
+        """Write a reconciliation plan to the tracking table atomically."""
+        with _migration_batch_transaction_sync(self.tracker, driver):
+            for squash in plan.squashes:
+                self.tracker.replace_with_squash(
+                    driver,
+                    squash.target_version,
+                    list(squash.replaced_versions),
+                    squash.description,
+                    squash.checksum,
+                    down_checksum=squash.down_checksum,
+                    commit=False,
+                )
+            for rename in plan.renames:
+                self.tracker.update_version_record(
+                    driver,
+                    rename.old_version,
+                    rename.new_version,
+                    applied_versions=set(rename.claimed_versions),
+                    commit=False,
+                )
+                if rename.checksum is not None:
+                    self.tracker.update_checksum(
+                        driver, rename.new_version, rename.checksum, rename.down_checksum, commit=False
+                    )
 
     def _apply_single_migration(
         self,
@@ -3366,7 +3457,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         self.init_directory(directory, package)
 
     async def current(self, verbose: bool = False) -> "str | None":
-        """Show current migration version.
+        """Show current migration version without creating or mutating the tracking table.
 
         Args:
             verbose: Whether to show detailed migration history.
@@ -3375,22 +3466,11 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             The current migration version or None if no migrations applied.
         """
         async with self.config.provide_session() as driver:
-            tables = await driver.data_dictionary.get_tables(driver, schema=self.tracker.catalog_schema_name())
-            tracking_exists = self._tracking_table_exists(tables)
+            applied = await self._read_applied_migrations(driver)
+            current, history = self._resolve_current_from_applied(applied, verbose)
+            return self._report_current_version(driver, current, history, verbose)
 
-            applied: list[AppliedMigrationRecord] = []
-            if not tracking_exists:
-                current = None
-            else:
-                await self.tracker.ensure_tracking_table(driver)
-                if verbose:
-                    applied = await self.tracker.get_applied_migrations(driver)
-                    current = applied[-1]["version_num"] if applied else None
-                else:
-                    current = await self.tracker.get_current_version(driver)
-            return self._report_current_version(driver, current, applied, verbose)
-
-    @_with_command_span("upgrade", metadata_fn=_command_metadata)
+    @MigrationCommandsCore._with_command_span("upgrade", metadata_fn=MigrationCommandsCore._command_metadata)
     async def upgrade(
         self,
         revision: str = "head",
@@ -3452,6 +3532,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     echo=echo_value,
                     summary_only=summary_value,
                 )
+                skip_versions = self._consume_dry_run_squash_skip_versions()
                 await self._enforce_applied_checksums(
                     driver,
                     dry_run=dry_run,
@@ -3460,6 +3541,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     summary_only=summary_value,
                     direction="upgrade",
                     verify_checksums=verify_checksums,
+                    skip_versions=skip_versions or None,
                 )
                 applied_set = set(applied_versions)
 
@@ -3565,7 +3647,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 except _auto_dump_errors() as exc:
                     self._report_auto_dump_failure(auto_dump_path, exc, use_logger=use_logger_value, echo=echo_value)
 
-    @_with_command_span("downgrade", metadata_fn=_command_metadata)
+    @MigrationCommandsCore._with_command_span("downgrade", metadata_fn=MigrationCommandsCore._command_metadata)
     async def downgrade(
         self,
         revision: str = "-1",
@@ -3608,11 +3690,12 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             async with self.config.provide_session() as driver, self._hold_migration_lock(driver, dry_run=dry_run):
                 db_system = resolve_db_system(type(driver).__name__)
                 self.runner.set_driver(driver)
-                await self.tracker.ensure_tracking_table(driver)
-
-                applied: list[AppliedMigrationRecord] = await self.tracker.get_applied_migrations(driver)
-                retained_reconcile = self._retained_reconcile_versions(applied)
-                active_applied = [m for m in applied if m["version_num"] not in retained_reconcile]
+                if dry_run:
+                    applied = await self._read_applied_migrations(driver)
+                else:
+                    await self.tracker.ensure_tracking_table(driver)
+                    applied = await self.tracker.get_applied_migrations(driver)
+                retained_reconcile, active_applied = self._filter_active_applied_for_downgrade(applied)
                 if runtime is not None:
                     runtime.increment_metric("migrations.command.downgrade.available", float(len(active_applied)))
                 if not active_applied and not (revision == "base" and has_reconcilers):
@@ -3737,18 +3820,16 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 return
 
             target_version, targets = self._plan_stamp_targets(await self.runner.get_migration_files(), revision)
-            await driver.execute(clear_sql)
-            for v, path in targets:
-                if path.exists():
-                    migration = await self.runner.load_migration(path, v)
-                    description = migration["description"] or f"Stamped to {v}"
-                    checksum = migration["checksum"]
-                    down_checksum = migration.get("down_checksum")
-                else:
-                    description = f"Stamped to {v}"
-                    checksum = "manual-stamp"
-                    down_checksum = None
-                await self.tracker.record_migration(driver, v, description, 0, checksum, down_checksum=down_checksum)
+            stamp_records = [
+                self._build_stamp_record(v, await self.runner.load_migration(path, v) if path.exists() else None)
+                for v, path in targets
+            ]
+            async with _migration_batch_transaction_async(self.tracker, driver):
+                await driver.execute(clear_sql)
+                for v, description, checksum, down_checksum in stamp_records:
+                    await self.tracker.record_migration(
+                        driver, v, description, 0, checksum, down_checksum=down_checksum, commit=False
+                    )
             console.print(f"[green]Database stamped at revision {target_version}[/]")
 
     async def revision(
@@ -4013,16 +4094,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                         )
                     ]
                     self._apply_squash_files(squasher, plans)
-                    for plan in applied_plans:
-                        squash_checksums = self._squash_record_checksums(plan)
-                        await self.tracker.replace_with_squash(
-                            driver,
-                            plan.target_version,
-                            plan.source_versions,
-                            description,
-                            squash_checksums.up,
-                            down_checksum=squash_checksums.down,
-                        )
+                    prepared_squashes = [(plan, self._squash_record_checksums(plan)) for plan in applied_plans]
+                    async with _migration_batch_transaction_async(self.tracker, driver):
+                        for plan, squash_checksums in prepared_squashes:
+                            await self.tracker.replace_with_squash(
+                                driver,
+                                plan.target_version,
+                                plan.source_versions,
+                                description,
+                                squash_checksums.up,
+                                down_checksum=squash_checksums.down,
+                                commit=False,
+                            )
                     console.print("[green]✓ Updated migration tracking table[/]")
             else:
                 self._apply_squash_files(squasher, plans)
@@ -4058,8 +4141,9 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             versions, accept_checksums=accept_checksums, update_database=update_database
         )
         all_migrations = await self.runner.get_migration_files()
+        core_migrations = self._filter_core_migrations_for_fix(all_migrations)
         conversion_map = (
-            {} if (accept_checksums or requested_versions is not None) else generate_conversion_map(all_migrations)
+            {} if (accept_checksums or requested_versions is not None) else generate_conversion_map(core_migrations)
         )
 
         if conversion_map:
@@ -4094,25 +4178,25 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                                 m["version_num"]: m for m in await self.tracker.get_applied_migrations(driver)
                             }
                             applied_versions = set(applied_by_version)
-                            updated_count = 0
-                            for old_version, new_version in conversion_map.items():
-                                if old_version not in applied_versions:
-                                    continue
-                                await self.tracker.update_version_record(
-                                    driver, old_version, new_version, applied_versions=applied_versions
-                                )
-                                upgraded = self._upgraded_rename_checksums(
-                                    old_version,
-                                    renamed_paths.get(old_version),
-                                    applied_by_version[old_version],
-                                    dialect,
-                                )
-                                if upgraded is not None:
-                                    await self.tracker.update_checksum(driver, new_version, upgraded[0], upgraded[1])
-                                updated_count += 1
-                            if updated_count > 0:
+                            planned_updates = self._plan_fix_rename_updates(
+                                conversion_map, renamed_paths, applied_by_version, dialect
+                            )
+                            if planned_updates:
+                                async with _migration_batch_transaction_async(self.tracker, driver):
+                                    for old_version, new_version, upgraded in planned_updates:
+                                        await self.tracker.update_version_record(
+                                            driver,
+                                            old_version,
+                                            new_version,
+                                            applied_versions=applied_versions,
+                                            commit=False,
+                                        )
+                                        if upgraded is not None:
+                                            await self.tracker.update_checksum(
+                                                driver, new_version, upgraded[0], upgraded[1], commit=False
+                                            )
                                 console.print(
-                                    f"[green]✓ Updated {updated_count} version records in migration tracking table[/]"
+                                    f"[green]✓ Updated {len(planned_updates)} version records in migration tracking table[/]"
                                 )
                             else:
                                 console.print("[green]✓ No applied migrations to update in tracking table[/]")
@@ -4201,12 +4285,18 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                 self._report_unaccepted_fix_checksums(mismatches)
                 return
 
-            for item in mismatches:
-                version = str(item["version"])
-                migration = await self.runner.load_migration(files_by_version[version], version)
-                await self.tracker.update_checksum(
-                    driver, version, str(item["actual"]), item.get("actual_down"), description=migration["description"]
+            loaded_by_version = {
+                str(item["version"]): await self.runner.load_migration(
+                    files_by_version[str(item["version"])], str(item["version"])
                 )
+                for item in mismatches
+            }
+            checksum_updates = self._build_fix_checksum_updates(mismatches, loaded_by_version)
+            async with _migration_batch_transaction_async(self.tracker, driver):
+                for version, actual_up, actual_down, description in checksum_updates:
+                    await self.tracker.update_checksum(
+                        driver, version, actual_up, actual_down, description=description, commit=False
+                    )
             console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
     async def _run_reconcilers(
@@ -4324,6 +4414,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         summary_only: bool,
         records: "list[AppliedMigrationRecord] | None" = None,
         versions: "AbstractSet[str] | None" = None,
+        skip_versions: "AbstractSet[str] | None" = None,
         direction: AuditDirection = "both",
         verify_checksums: "bool | None" = None,
     ) -> None:
@@ -4337,6 +4428,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             summary_only: Whether summary-only logging is enabled.
             records: Applied records to audit. Read from the tracking table when None.
             versions: Optional subset of applied versions to audit.
+            skip_versions: Optional applied versions to exclude from auditing.
             direction: Execution direction to enforce.
             verify_checksums: Optional per-run checksum verification override.
         """
@@ -4353,6 +4445,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             audited,
             await self.runner.get_migration_files(),
             versions=versions,
+            skip_versions=skip_versions,
             direction=direction,
             dialect=self._context_dialect(),
         )
@@ -4377,9 +4470,10 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         versions = ", ".join(sorted(rerecord))
         verb = "Would re-record" if dry_run else "Re-recorded"
         if not dry_run:
-            for version in sorted(rerecord):
-                up_digest, down_digest = rerecord[version]
-                await self.tracker.update_checksum(driver, version, up_digest, down_digest)
+            async with _migration_batch_transaction_async(self.tracker, driver):
+                for version in sorted(rerecord):
+                    up_digest, down_digest = rerecord[version]
+                    await self.tracker.update_checksum(driver, version, up_digest, down_digest, commit=False)
         _output_info(
             use_logger,
             echo,
@@ -4445,6 +4539,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
         Returns:
             Applied version numbers.
         """
+        self._record_dry_run_squash_skip_versions(None)
         if dry_run:
             applied_migrations = await self._read_applied_migrations(driver)
         else:
@@ -4460,27 +4555,36 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             plan, dry_run=dry_run, use_logger=use_logger, echo=echo, summary_only=summary_only
         )
         if dry_run:
+            self._record_dry_run_squash_skip_versions(plan)
             return list(plan.applied_versions)
         await self._apply_version_reconciliation(driver, plan)
         return [m["version_num"] for m in await self.tracker.get_applied_migrations(driver)]
 
     async def _apply_version_reconciliation(self, driver: Any, plan: VersionReconciliationPlan) -> None:
-        """Write a reconciliation plan to the tracking table."""
-        for squash in plan.squashes:
-            await self.tracker.replace_with_squash(
-                driver,
-                squash.target_version,
-                list(squash.replaced_versions),
-                squash.description,
-                squash.checksum,
-                down_checksum=squash.down_checksum,
-            )
-        for rename in plan.renames:
-            await self.tracker.update_version_record(
-                driver, rename.old_version, rename.new_version, applied_versions=set(rename.claimed_versions)
-            )
-            if rename.checksum is not None:
-                await self.tracker.update_checksum(driver, rename.new_version, rename.checksum, rename.down_checksum)
+        """Write a reconciliation plan to the tracking table atomically."""
+        async with _migration_batch_transaction_async(self.tracker, driver):
+            for squash in plan.squashes:
+                await self.tracker.replace_with_squash(
+                    driver,
+                    squash.target_version,
+                    list(squash.replaced_versions),
+                    squash.description,
+                    squash.checksum,
+                    down_checksum=squash.down_checksum,
+                    commit=False,
+                )
+            for rename in plan.renames:
+                await self.tracker.update_version_record(
+                    driver,
+                    rename.old_version,
+                    rename.new_version,
+                    applied_versions=set(rename.claimed_versions),
+                    commit=False,
+                )
+                if rename.checksum is not None:
+                    await self.tracker.update_checksum(
+                        driver, rename.new_version, rename.checksum, rename.down_checksum, commit=False
+                    )
 
     def _create_squash_runner(self) -> SyncMigrationRunner:
         """Create the synchronous runner the squasher uses to load migration files.
@@ -4651,6 +4755,113 @@ def create_migration_commands(
     if config.is_async:
         return cast("AsyncMigrationCommands[AsyncConfigT]", AsyncMigrationCommands(cast("AsyncConfigT", config)))
     return cast("SyncMigrationCommands[SyncConfigT]", SyncMigrationCommands(cast("SyncConfigT", config)))
+
+
+def _auto_dump_errors() -> tuple[type[Exception], ...]:
+    """Return exception types treated as non-fatal when post-upgrade schema auto-dump fails."""
+    from sqlglot.errors import SqlglotError
+
+    return (OSError, SQLSpecError, SqlglotError, ValueError)
+
+
+@contextmanager
+def _migration_batch_transaction_sync(tracker: Any, driver: Any) -> "Generator[None, None, None]":
+    """Execute a batch of tracking-table mutations atomically inside one transaction or savepoint.
+
+    Yields:
+        Control to the caller while the batch transaction or savepoint is active.
+    """
+    holds_lock = bool(isinstance(tracker, BaseMigrationTracker) and tracker.holds_transaction_scoped_lock(driver))
+    if holds_lock and callable(getattr(driver, "create_savepoint", None)):
+        savepoint = "sqlspec_migration_batch"
+        driver.create_savepoint(savepoint)
+        try:
+            yield
+        except BaseException:
+            with suppress(Exception):
+                driver.rollback_to_savepoint(savepoint)
+            with suppress(Exception):
+                driver.release_savepoint(savepoint)
+            raise
+        driver.release_savepoint(savepoint)
+        return
+    can_manage = (
+        callable(getattr(driver, "begin", None))
+        and callable(getattr(driver, "commit", None))
+        and callable(getattr(driver, "rollback", None))
+    )
+    already_in_tx = callable(getattr(driver, "_connection_in_transaction", None)) and _driver_in_transaction_sync(
+        driver
+    )
+    owns_txn = can_manage and not holds_lock and not already_in_tx
+    if owns_txn:
+        driver.begin()
+    try:
+        yield
+        if owns_txn:
+            driver.commit()
+        else:
+            safe_commit = getattr(tracker, "_safe_commit", None)
+            if callable(safe_commit):
+                safe_commit(driver)
+    except BaseException:
+        if can_manage and not holds_lock:
+            with suppress(Exception):
+                driver.rollback()
+        raise
+
+
+@asynccontextmanager
+async def _migration_batch_transaction_async(tracker: Any, driver: Any) -> "AsyncGenerator[None, None]":
+    """Execute an async batch of tracking-table mutations atomically inside one transaction or savepoint.
+
+    Yields:
+        Control to the caller while the batch transaction or savepoint is active.
+    """
+    holds_lock = bool(isinstance(tracker, BaseMigrationTracker) and tracker.holds_transaction_scoped_lock(driver))
+    if holds_lock and callable(getattr(driver, "create_savepoint", None)):
+        savepoint = "sqlspec_migration_batch"
+        await driver.create_savepoint(savepoint)
+        savepoint_error: BaseException | None = None
+        try:
+            yield
+        except BaseException as exc:
+            savepoint_error = exc
+        if savepoint_error is not None:
+            with suppress(Exception):
+                await driver.rollback_to_savepoint(savepoint)
+            with suppress(Exception):
+                await driver.release_savepoint(savepoint)
+            raise savepoint_error
+        await driver.release_savepoint(savepoint)
+        return
+    can_manage = (
+        callable(getattr(driver, "begin", None))
+        and callable(getattr(driver, "commit", None))
+        and callable(getattr(driver, "rollback", None))
+    )
+    already_in_tx = callable(
+        getattr(driver, "_connection_in_transaction_async", None)
+    ) and await _driver_in_transaction_async(driver)
+    owns_txn = can_manage and not holds_lock and not already_in_tx
+    if owns_txn:
+        await driver.begin()
+    batch_error: BaseException | None = None
+    try:
+        yield
+        if owns_txn:
+            await driver.commit()
+        else:
+            safe_commit = getattr(tracker, "_safe_commit", None)
+            if callable(safe_commit):
+                await cast("Any", safe_commit)(driver)
+    except BaseException as exc:
+        batch_error = exc
+    if batch_error is not None:
+        if can_manage and not holds_lock:
+            with suppress(Exception):
+                await driver.rollback()
+        raise batch_error
 
 
 def _output_info(

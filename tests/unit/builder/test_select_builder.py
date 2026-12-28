@@ -1173,3 +1173,114 @@ def test_select_from_rejects_invalid_table_or_alias_eagerly(table: str, alias: s
     """Invalid table or alias strings raise SQLBuilderError immediately at from_()."""
     with pytest.raises(SQLBuilderError):
         sql.select("id").from_(table, alias=alias)
+
+
+def test_where_and_or_where_parse_with_builder_dialect_and_pyformat_params() -> None:
+    """where() and or_where() parse %s and dialect operators using the builder dialect."""
+    query = (
+        sql
+        .select("id", dialect="postgres")
+        .from_("items")
+        .where("tags @> %s", ["a"])
+        .or_where("meta @> %s", {"k": "v"})
+    )
+    built = query.build()
+    assert "@>" in built.sql
+    assert list(built.parameters.values()) == [["a"], {"k": "v"}]
+
+    mysql_query = sql.select("id", dialect="mysql").from_("items").where("`rank` = %s", 3)
+    mysql_built = mysql_query.build()
+    assert "`rank`" in mysql_built.sql
+    assert list(mysql_built.parameters.values()) == [3]
+
+
+def test_at_parameter_renaming_avoids_collisions_with_where_and_cte() -> None:
+    """@name placeholders rename cleanly when colliding with existing parameters or CTEs."""
+    cte = sql.select("id", dialect="tsql").from_("roots").where("root_id = @id", id=9)
+    query = (
+        sql.select("id", dialect="tsql").with_cte("r", cte).from_("t").where_eq("id", 1).where("parent_id = @id", id=2)
+    )
+    built = query.build()
+    assert built.parameters == {"r_id": 9, "id": 1, "id_1": 2}
+    assert "@r_id" in built.sql
+    assert "@id_1" in built.sql
+
+
+def test_pivot_and_unpivot_attach_to_from_clause() -> None:
+    """pivot() and unpivot() attach Pivot nodes to the Select from_ clause."""
+    pivoted = sql.select("*", dialect="oracle").from_("sales").pivot("sum", "amount", "quarter", ["Q1", "Q2"]).build()
+    assert "PIVOT" in pivoted.sql.upper()
+    assert "Q1" in pivoted.sql
+
+    unpivoted = sql.select("*", dialect="oracle").from_("sales").unpivot("val", "col", ["q1", "q2"]).build()
+    assert "UNPIVOT" in unpivoted.sql.upper()
+
+
+def test_table_hint_does_not_corrupt_quoted_identifiers() -> None:
+    """Table hints attach in FROM/JOIN clauses without embedding comments inside quoted identifiers."""
+    built = (
+        sql
+        .select("id", dialect="postgres")
+        .from_("users")
+        .with_hint("SeqScan(users)", location="table", table="users")
+        .build()
+    )
+    assert '"/*+' not in built.sql
+    assert 'FROM /*+ SeqScan(users) */ "users"' in built.sql
+
+
+def test_having_and_case_when_accept_column_expression_and_sql() -> None:
+    """having() and Case.when() accept ColumnExpression and SQL objects with parameter propagation."""
+    case_expr = sql.case().when(SQL("a > :n", {"n": 1}), "high").when(sql.c.a < 0, "low").else_("mid")
+    query = (
+        sql
+        .select("dept", case_expr.as_("bucket"), dialect="postgres")
+        .from_("t")
+        .group_by("dept")
+        .having(sql.c.id.count() > 2)
+        .having(SQL("SUM(a) > :total", {"total": 10}))
+    )
+    built = query.build()
+    assert "COUNT" in built.sql
+    assert "SUM" in built.sql
+    assert built.parameters == {"n": 1, "total": 10}
+
+
+def test_where_like_resolves_expression_values_like_ilike_and_not_like() -> None:
+    """where_like() and or_where_like() resolve expression operands instead of binding them as parameters."""
+    query = (
+        sql
+        .select("id", dialect="postgres")
+        .from_("users")
+        .where_like("name", sql.func("concat", "%", "a"))
+        .or_where_like("email", sql.c.pattern)
+    )
+    built = query.build()
+    assert "LIKE '%' || 'a'" in built.sql
+    assert 'LIKE "users"."pattern"' in built.sql
+    assert built.parameters == {}
+
+
+@pytest.mark.parametrize("op", ["union", "intersect", "except_"])
+def test_set_operations_preserve_ctes_recursive_and_hints(op: str) -> None:
+    """union(), intersect(), and except_() preserve operand CTEs, RECURSIVE, and hints."""
+    left = (
+        sql
+        .select("id", dialect="postgres")
+        .from_("c")
+        .with_cte("c", "SELECT 1 AS id", recursive=True)
+        .with_hint("SeqScan(c)", location="table", table="c")
+    )
+    right = (
+        sql
+        .select("id", dialect="postgres")
+        .from_("d")
+        .with_cte("d", "SELECT 2 AS id")
+        .with_hint("SeqScan(d)", location="table", table="d")
+    )
+    combined = getattr(left, op)(right)
+    assert set(combined.with_ctes) == {"c", "d"}
+    built = combined.build()
+    assert "WITH RECURSIVE" in built.sql
+    assert "/*+ SeqScan(c) */" in built.sql
+    assert "/*+ SeqScan(d) */" in built.sql

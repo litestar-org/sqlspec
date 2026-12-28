@@ -91,16 +91,16 @@ def _driver_with_results(
 async def test_db2_get_tables(case: DictionaryCase) -> None:
     """Verify get_tables loads query and maps SYSCAT.TABLES rows to TableMetadata."""
     names = ("schema_name", "table_name", "table_type")
-    rows = [("MYSCHEMA", "USERS", "BASE TABLE"), ("MYSCHEMA", "ACTIVE_USERS", "VIEW")]
-    driver, connection = _driver_with_results((names, rows), (names, rows))
+    rows = [("MYSCHEMA", "USERS", "BASE TABLE"), ("MYSCHEMA", "ORDERS", "BASE TABLE")]
+    driver, connection = _driver_with_results((names, rows))
 
     tables = await case.call("get_tables", driver, schema="MYSCHEMA")
 
     assert len(tables) == 2
     assert tables[0] == TableMetadata(schema_name="MYSCHEMA", table_name="USERS", table_type="BASE TABLE")
-    assert tables[1] == TableMetadata(schema_name="MYSCHEMA", table_name="ACTIVE_USERS", table_type="VIEW")
+    assert tables[1] == TableMetadata(schema_name="MYSCHEMA", table_name="ORDERS", table_type="BASE TABLE")
     executed = [cursor.executed[0][0] for cursor in connection.cursors]
-    assert len(executed) == 2
+    assert len(executed) == 1
     assert "SYSCAT.TABLES" in executed[0]
 
 
@@ -276,7 +276,7 @@ async def test_db2_get_tables_empty_and_no_schema(case: DictionaryCase) -> None:
     tables = await case.call("get_tables", mock_driver, schema=None)
 
     assert tables == []
-    assert mock_driver.select.call_count == 2
+    assert mock_driver.select.call_count == 1
     kwargs = mock_driver.select.call_args[1]
     assert kwargs.get("schema_name") is None
 
@@ -405,15 +405,15 @@ async def test_db2_metadata_capabilities_are_exact(case: DictionaryCase) -> None
 async def test_unqualified_lookup_binds_null_schema_and_sql_uses_current_schema(case: DictionaryCase) -> None:
     """Unqualified lookups bind a NULL schema that the SQL resolves to CURRENT SCHEMA."""
     names = ("schema_name", "table_name", "table_type")
-    driver, connection = _driver_with_results((names, []), (names, []))
+    driver, connection = _driver_with_results((names, []))
 
     await case.call("get_tables", driver)
 
-    for cursor in connection.cursors:
-        sql, parameters = cursor.executed[0]
-        assert "COALESCE(CAST(? AS VARCHAR(128)), CURRENT SCHEMA)" in sql
-        assert "? IS NULL OR" not in sql
-        assert set(parameters) == {None}
+    assert len(connection.cursors) == 1
+    sql, parameters = connection.cursors[0].executed[0]
+    assert "COALESCE(CAST(? AS VARCHAR(128)), CURRENT SCHEMA)" in sql
+    assert "? IS NULL OR" not in sql
+    assert set(parameters) == {None}
 
 
 @pytest.mark.parametrize(("service_level", "expected"), [("DB2 v11.5.9.0", (11, 5, 9)), ("DB2 v12.1", (12, 1, 0))])

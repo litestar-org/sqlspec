@@ -32,6 +32,7 @@ from sqlspec.exceptions import SquashValidationError, with_cause
 from sqlspec.migrations._backup import create_backup, remove_backup, restore_backup
 from sqlspec.migrations.base import _ensure_schema_extraction_safe_sync
 from sqlspec.migrations.loaders import _load_migration_sql
+from sqlspec.migrations.runner import _extract_sql_header_directives
 from sqlspec.migrations.templates import escape_python_docstring, sanitize_header_field
 from sqlspec.migrations.validation import (
     validate_extension_consistency,
@@ -58,8 +59,6 @@ __all__ = (
 
 logger = get_logger("sqlspec.migrations.squash")
 
-_TRANSACTIONAL_DIRECTIVE_RE = re.compile(r"^--\s*transactional:\s*(true|false)\s*$", re.MULTILINE | re.IGNORECASE)
-_SCHEMA_DIRECTIVE_RE = re.compile(r"^--\s*schema:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
 _RENAME_TABLE_COMMAND_RE = re.compile(r"^\s*TABLE\s+([^\s;,]+)\s+TO\s+([^\s;,]+)\s*$", re.IGNORECASE)
 _SQUASH_STRATEGIES = frozenset({"concat", "ddl", "schema"})
 _CONCAT_HINT = "Use --strategy concat to keep the original statements verbatim."
@@ -384,13 +383,29 @@ class DDLStateFolder:
         if key in self._tables:
             msg = f"{key} is already a table created earlier in the squash range"
             raise self._refusal(msg)
+        is_materialized = expr.find(exp.MaterializedProperty) is not None
+        query = expr.expression
         if key in self._views and expr.args.get("replace"):
             self._assert_restructurable(key, "CREATE OR REPLACE VIEW")
+            if is_materialized and isinstance(query, exp.Query):
+                self._assert_no_prior_dml_for_materialized_view(query)
             self._views[key] = self._new_entry(expr)
             return
         if self._create_is_noop(expr, key, key in self._views, "VIEW"):
             return
+        if is_materialized and isinstance(query, exp.Query):
+            self._assert_no_prior_dml_for_materialized_view(query)
         self._views[key] = self._new_entry(expr)
+
+    def _assert_no_prior_dml_for_materialized_view(self, query: exp.Query) -> None:
+        for source in self._expand_dependencies(self._query_sources(query)):
+            writer = self._dml_written.get(source)
+            if writer is not None:
+                msg = (
+                    f"CREATE MATERIALIZED VIEW reads {source}, which DML in migration "
+                    f"{writer.origin or '<unknown>'} modifies first; the folded migration would run it before that DML"
+                )
+                raise self._refusal(msg)
 
     def _create_index(self, expr: exp.Create) -> None:
         index = expr.this
@@ -402,6 +417,13 @@ class DDLStateFolder:
         view_entry = self._views.get(table_key)
         if table_key not in self._tables and (view_entry is None or not self._is_materialized(view_entry)):
             msg = f"CREATE INDEX targets {table_key}, which is not created within the squash range"
+            raise self._refusal(msg)
+        if expr.args.get("unique") and table_key in self._dml_written:
+            writer = self._dml_written[table_key]
+            msg = (
+                f"CREATE UNIQUE INDEX on {table_key} follows DML in migration "
+                f"{writer.origin or '<unknown>'}; the folded migration would create the unique index before that DML"
+            )
             raise self._refusal(msg)
         name = index.this
         base_name = self._name_key(name) if isinstance(name, exp.Expr) else ""
@@ -2050,6 +2072,26 @@ class MigrationSquasher:
         if not ready_plans:
             return
 
+        resolved_migrations_dir = self.migrations_path.resolve()
+        target_paths = {plan.target_path for plan in ready_plans}
+        all_source_paths = {
+            source_path
+            for plan in ready_plans
+            for _, source_path in plan.source_migrations
+            if source_path not in target_paths
+        }
+        external_sources = sorted(
+            str(source_path)
+            for source_path in all_source_paths
+            if not source_path.resolve().is_relative_to(resolved_migrations_dir)
+        )
+        if external_sources:
+            msg = (
+                f"Cannot delete source migration(s) outside backup directory '{self.migrations_path}': "
+                f"{', '.join(external_sources)}"
+            )
+            raise SquashValidationError(msg)
+
         planned_contents: list[tuple[SquashPlan, str]] = []
         for plan in ready_plans:
             up_sql, down_sql = self.extract_plan_sql(plan)
@@ -2066,14 +2108,6 @@ class MigrationSquasher:
                 plan.target_path.write_text(content, encoding="utf-8")
                 logger.debug("Wrote squashed migration to %s", plan.target_path)
 
-            target_paths = {plan.target_path for plan in ready_plans}
-            all_source_paths = {
-                source_path
-                for plan in ready_plans
-                for _, source_path in plan.source_migrations
-                if source_path not in target_paths
-            }
-
             for source_path in all_source_paths:
                 if source_path.exists():
                     source_path.unlink()
@@ -2082,7 +2116,7 @@ class MigrationSquasher:
             if cleanup_backup:
                 self.cleanup_backup()
 
-        except Exception:
+        except BaseException:
             self.rollback_backup()
             raise
 
@@ -2373,18 +2407,14 @@ def _stream_migrations(all_migrations: list[tuple[str, Path]], extension: str | 
 
 
 def _extract_sql_directives(path: Path) -> tuple[bool | None, str | None]:
-    """Extract transactional and schema directives from a SQL migration file if it exists."""
+    """Extract transactional and schema directives from a SQL migration file's leading header comments."""
     if path.suffix != ".sql" or not path.exists():
         return None, None
     try:
         content = path.read_text(encoding="utf-8")
     except OSError:
         return None, None
-    tx_match = _TRANSACTIONAL_DIRECTIVE_RE.search(content)
-    transactional = tx_match.group(1).lower() == "true" if tx_match else None
-    schema_match = _SCHEMA_DIRECTIVE_RE.search(content)
-    schema = schema_match.group(1) if schema_match else None
-    return transactional, schema
+    return _extract_sql_header_directives(content)
 
 
 def _coalesce_sql_directives(migrations: list[tuple[str, Path]]) -> tuple[bool | None, str | None]:

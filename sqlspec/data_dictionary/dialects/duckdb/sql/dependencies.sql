@@ -8,7 +8,8 @@ WITH object_inventory AS (
         table_name AS object_name,
         'table' AS object_type
     FROM duckdb_tables()
-    WHERE schema_name = COALESCE(:schema_name, current_schema())
+    WHERE database_name = current_database()
+      AND schema_name = COALESCE(:schema_name, current_schema())
     UNION ALL
     SELECT
         database_name,
@@ -17,7 +18,8 @@ WITH object_inventory AS (
         index_name AS object_name,
         'index' AS object_type
     FROM duckdb_indexes()
-    WHERE schema_name = COALESCE(:schema_name, current_schema())
+    WHERE database_name = current_database()
+      AND schema_name = COALESCE(:schema_name, current_schema())
     UNION ALL
     SELECT
         database_name,
@@ -26,7 +28,8 @@ WITH object_inventory AS (
         view_name AS object_name,
         'view' AS object_type
     FROM duckdb_views()
-    WHERE schema_name = COALESCE(:schema_name, current_schema())
+    WHERE database_name = current_database()
+      AND schema_name = COALESCE(:schema_name, current_schema())
 )
 SELECT
     dependent.database_name,

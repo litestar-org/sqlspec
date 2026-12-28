@@ -708,3 +708,19 @@ def test_read_only_shared_expression_checks_skip_ast_copy_in_helpers_oracle_and_
         assert _managed_explain_options(explain_stmt) == (True, "ALLSTATS LAST")
         assert explain_stmt._raw_expression is explain_shared
         assert explain_stmt._raw_expression_is_shared is True
+
+
+def test_cte_cache_key_skips_ast_deep_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """QueryBuilder._cache_key hashes attached CTEs structurally without copying AST trees."""
+    cte = sql.select("id").from_("events").where_eq("status", "open")
+    query = sql.select("id").from_("recent").with_cte("recent", cte)
+    assert query._expression is not None
+
+    def fail_copy(*args: object, **kwargs: object) -> exp.Expr:
+        msg = "cache key must not deep-copy base or CTE AST trees"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(exp.Expression, "copy", fail_copy)
+    cache_key = query._cache_key()
+    assert isinstance(cache_key, tuple)
+    assert cache_key[0] == "builder"

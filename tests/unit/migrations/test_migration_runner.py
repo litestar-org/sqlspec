@@ -2506,3 +2506,251 @@ def test_duplicate_migration_versions_raise_migration_error(tmp_path: Path, firs
     runner = SyncMigrationRunner(tmp_path)
     with pytest.raises(MigrationError, match="Duplicate migration version '0001'"):
         runner.get_migration_files()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_sqlite_explicit_non_transactional_migration_runs_vacuum_and_pragma(
+    tmp_path: Path, is_async: bool
+) -> None:
+    """Explicit -- transactional: false releases and re-acquires SQLite BEGIN IMMEDIATE so VACUUM succeeds."""
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+    from sqlspec.adapters.sqlite import SqliteConfig
+    from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
+
+    migrations_dir = tmp_path / "vacuum_migrations"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_init.sql").write_text(
+        "-- name: migrate-0001-up\nCREATE TABLE items (id INTEGER PRIMARY KEY);\n", encoding="utf-8"
+    )
+    (migrations_dir / "0002_vacuum.sql").write_text(
+        "-- transactional: false\n"
+        "-- name: migrate-0002-up\n"
+        "PRAGMA foreign_keys = OFF;\n"
+        "VACUUM;\n"
+        "PRAGMA foreign_keys = ON;\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / f"vacuum_{is_async}.db"
+    if is_async:
+        cfg_async = AiosqliteConfig(
+            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+        )
+        try:
+            await AsyncMigrationCommands(cfg_async).upgrade(echo=False)
+            async with cfg_async.provide_session() as driver:
+                rows = await driver.select("SELECT version_num FROM ddl_migrations ORDER BY version_num")
+        finally:
+            await cfg_async.close_pool()
+    else:
+        cfg_sync = SqliteConfig(
+            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+        )
+        try:
+            SyncMigrationCommands(cfg_sync).upgrade(echo=False)
+            with cfg_sync.provide_session() as driver:
+                rows = driver.select("SELECT version_num FROM ddl_migrations ORDER BY version_num")
+        finally:
+            cfg_sync.close_pool()
+
+    assert [row["version_num"] for row in rows] == ["0001", "0002"]
+
+
+def test_directive_scanning_restricted_to_leading_sql_header_comments(tmp_path: Path) -> None:
+    """-- transactional: and -- schema: are ignored inside string literals, -down sections, and .py files."""
+    from sqlspec.migrations.squash import _extract_sql_directives
+
+    sql_path = tmp_path / "0001_body_comments.sql"
+    sql_path.write_text(
+        "-- name: migrate-0001-up\n"
+        "SELECT '\n"
+        "-- transactional: false\n"
+        "-- schema: bad_schema\n"
+        "';\n"
+        "-- name: migrate-0001-down\n"
+        "-- transactional: false\n"
+        "-- schema: other_schema\n"
+        "SELECT 1;\n",
+        encoding="utf-8",
+    )
+    py_path = tmp_path / "0002_python.py"
+    py_path.write_text(
+        '"""\n-- transactional: false\n-- schema: py_schema\n"""\ndef up() -> list[str]:\n    return ["SELECT 1"]\n',
+        encoding="utf-8",
+    )
+
+    runner = SyncMigrationRunner(tmp_path)
+    sql_meta = runner.load_migration(sql_path, "0001")
+    py_meta = runner.load_migration(py_path, "0002")
+
+    assert sql_meta["transactional"] is None
+    assert sql_meta["schema"] is None
+    assert _extract_sql_directives(sql_path) == (None, None)
+    assert py_meta["transactional"] is None
+    assert py_meta["schema"] is None
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_failed_migration_refreshes_runner_cache_for_retry(tmp_path: Path, is_async: bool) -> None:
+    """Editing a failing .sql migration and retrying upgrade on the same config loads the updated SQL."""
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+    from sqlspec.adapters.sqlite import SqliteConfig
+    from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
+
+    migrations_dir = tmp_path / "retry_migrations"
+    migrations_dir.mkdir()
+    mig_file = migrations_dir / "0001_fixable.sql"
+    mig_file.write_text("-- name: migrate-0001-up\nTHIS IS INVALID SQL;\n", encoding="utf-8")
+    db_path = tmp_path / f"retry_{is_async}.db"
+
+    if is_async:
+        cfg_async = AiosqliteConfig(
+            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+        )
+        cmds_async = AsyncMigrationCommands(cfg_async)
+        try:
+            with pytest.raises(MigrationError):
+                await cmds_async.upgrade(echo=False)
+            mig_file.write_text("-- name: migrate-0001-up\nCREATE TABLE fixed_items (id INT);\n", encoding="utf-8")
+            await cmds_async.upgrade(echo=False)
+            async with cfg_async.provide_session() as driver:
+                tables = await driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+        finally:
+            await cfg_async.close_pool()
+    else:
+        cfg_sync = SqliteConfig(
+            connection_config={"database": str(db_path)}, migration_config={"script_location": str(migrations_dir)}
+        )
+        cmds_sync = SyncMigrationCommands(cfg_sync)
+        try:
+            with pytest.raises(MigrationError):
+                cmds_sync.upgrade(echo=False)
+            mig_file.write_text("-- name: migrate-0001-up\nCREATE TABLE fixed_items (id INT);\n", encoding="utf-8")
+            cmds_sync.upgrade(echo=False)
+            with cfg_sync.provide_session() as driver:
+                tables = driver.select("SELECT name FROM sqlite_master WHERE type = 'table'")
+        finally:
+            cfg_sync.close_pool()
+
+    assert "fixed_items" in {row["name"] for row in tables}
+
+
+@pytest.mark.parametrize(
+    ("is_async", "rollback_fails"),
+    [(False, False), (False, True), (True, False), (True, True)],
+    ids=["sync-rollback-ok", "sync-rollback-fail", "async-rollback-ok", "async-rollback-fail"],
+)
+async def test_non_transactional_sqlite_step_rolls_back_and_marks_unrecovered_on_failure(
+    tmp_path: Path, is_async: bool, rollback_fails: bool
+) -> None:
+    """Failed explicit non-transactional SQLite steps roll back open transactions and mark failed rollbacks unrecovered."""
+
+    class _FakeSyncDriver:
+        def __init__(self) -> None:
+            self.in_tx = True
+            self.rollback_calls = 0
+            self.commit_calls = 0
+            self.executed: list[str] = []
+            self.schema_resets = 0
+
+        def _connection_in_transaction(self) -> bool:
+            return self.in_tx
+
+        def _has_implicit_transaction(self) -> bool:
+            return False
+
+        def commit(self) -> None:
+            self.commit_calls += 1
+            self.in_tx = False
+
+        def rollback(self) -> None:
+            self.rollback_calls += 1
+            if rollback_fails:
+                raise RuntimeError("rollback failed")
+            self.in_tx = False
+
+        def set_migration_non_transactional_schema(self, schema: str) -> None:
+            self.executed.append(f"schema:{schema}")
+
+        def reset_migration_session_schema(self) -> None:
+            self.schema_resets += 1
+
+        def execute_script(self, sql: str) -> None:
+            self.in_tx = True
+            raise RuntimeError("script boom")
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if sql == "BEGIN IMMEDIATE":
+                self.in_tx = True
+
+    class _FakeAsyncDriver:
+        def __init__(self) -> None:
+            self.in_tx = True
+            self.rollback_calls = 0
+            self.commit_calls = 0
+            self.executed: list[str] = []
+            self.schema_resets = 0
+
+        def _connection_in_transaction(self) -> bool:
+            return self.in_tx
+
+        async def _connection_in_transaction_async(self) -> bool:
+            return self.in_tx
+
+        async def commit(self) -> None:
+            self.commit_calls += 1
+            self.in_tx = False
+
+        async def rollback(self) -> None:
+            self.rollback_calls += 1
+            if rollback_fails:
+                raise RuntimeError("rollback failed")
+            self.in_tx = False
+
+        async def set_migration_non_transactional_schema(self, schema: str) -> None:
+            self.executed.append(f"schema:{schema}")
+
+        async def reset_migration_session_schema(self) -> None:
+            self.schema_resets += 1
+
+        async def execute_script(self, sql: str) -> None:
+            self.in_tx = True
+            raise RuntimeError("script boom")
+
+        async def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if sql == "BEGIN IMMEDIATE":
+                self.in_tx = True
+
+    if is_async:
+        async_runner = AsyncMigrationRunner(tmp_path)
+        async_driver = _FakeAsyncDriver()
+        with async_runner.use_step_savepoints(async_driver), pytest.raises(RuntimeError, match="script boom"):
+            await async_runner._execute_non_transactional_under_sqlite_lock(
+                cast("Any", async_driver),
+                ["INSERT INTO t VALUES (1);"],
+                default_schema="aux",
+                on_success=None,
+                start_time=0.0,
+            )
+        assert async_driver.rollback_calls == 1
+        assert async_driver.schema_resets == 1
+        assert async_runner.pop_unrecovered_step_failure(async_driver) is rollback_fails
+        if not rollback_fails:
+            assert "BEGIN IMMEDIATE" in async_driver.executed
+    else:
+        sync_runner = SyncMigrationRunner(tmp_path)
+        sync_driver = _FakeSyncDriver()
+        with sync_runner.use_step_savepoints(sync_driver), pytest.raises(RuntimeError, match="script boom"):
+            sync_runner._execute_non_transactional_under_sqlite_lock(
+                cast("Any", sync_driver),
+                ["INSERT INTO t VALUES (1);"],
+                default_schema="aux",
+                on_success=None,
+                start_time=0.0,
+            )
+        assert sync_driver.rollback_calls == 1
+        assert sync_driver.schema_resets == 1
+        assert sync_runner.pop_unrecovered_step_failure(sync_driver) is rollback_fails
+        if not rollback_fails:
+            assert "BEGIN IMMEDIATE" in sync_driver.executed

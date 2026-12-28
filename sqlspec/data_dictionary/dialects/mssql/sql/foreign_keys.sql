@@ -8,7 +8,9 @@ SELECT
     cpa.name AS column_name,
     OBJECT_SCHEMA_NAME(fk.referenced_object_id) AS referenced_schema,
     OBJECT_NAME(fk.referenced_object_id) AS referenced_table,
-    cref.name AS referenced_column
+    cref.name AS referenced_column,
+    fk.delete_referential_action_desc AS on_delete,
+    fk.update_referential_action_desc AS on_update
 FROM sys.foreign_keys fk
 INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
 INNER JOIN sys.columns cpa
@@ -29,7 +31,9 @@ SELECT
     cpa.name AS column_name,
     OBJECT_SCHEMA_NAME(fk.referenced_object_id) AS referenced_schema,
     OBJECT_NAME(fk.referenced_object_id) AS referenced_table,
-    cref.name AS referenced_column
+    cref.name AS referenced_column,
+    fk.delete_referential_action_desc AS on_delete,
+    fk.update_referential_action_desc AS on_update
 FROM sys.foreign_keys fk
 INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
 INNER JOIN sys.columns cpa

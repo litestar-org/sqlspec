@@ -11,7 +11,8 @@ SELECT
     temporary,
     sql AS native_sql
 FROM duckdb_tables()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
   AND NOT internal
 UNION ALL
 SELECT
@@ -25,6 +26,7 @@ SELECT
     temporary,
     sql AS native_sql
 FROM duckdb_views()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
   AND NOT internal
 ORDER BY object_type, object_name;

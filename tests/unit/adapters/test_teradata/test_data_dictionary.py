@@ -33,14 +33,14 @@ def test_missing_version_is_cached() -> None:
     driver.select_one_or_none.assert_called_once()
 
 
-def test_tables_keep_dependency_order_and_append_views() -> None:
+def test_tables_keep_dependency_order_in_single_query() -> None:
     dictionary = TeradataDataDictionary()
     driver = MagicMock()
-    parent = {"schema_name": "mart", "table_name": "parent"}
-    child = {"schema_name": "mart", "table_name": "child"}
-    view = {"schema_name": "mart", "table_name": "view"}
-    driver.select.side_effect = [[parent, child], [child, view, parent]]
-    assert dictionary.get_tables(driver, "mart") == [parent, child, view]
+    parent = {"schema_name": "mart", "table_name": "parent", "table_type": "BASE TABLE"}
+    child = {"schema_name": "mart", "table_name": "child", "table_type": "BASE TABLE"}
+    driver.select.return_value = [parent, child]
+    assert dictionary.get_tables(driver, "mart") == [parent, child]
+    driver.select.assert_called_once()
 
 
 @pytest.mark.parametrize("table", [None, "orders"])

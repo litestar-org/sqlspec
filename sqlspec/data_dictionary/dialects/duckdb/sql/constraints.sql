@@ -12,7 +12,8 @@ SELECT
     referenced_table,
     referenced_column_names
 FROM duckdb_constraints()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
 ORDER BY table_name, constraint_index;
 
 -- name: by_table
@@ -29,6 +30,7 @@ SELECT
     referenced_table,
     referenced_column_names
 FROM duckdb_constraints()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
   AND table_name = :table_name
 ORDER BY constraint_index;

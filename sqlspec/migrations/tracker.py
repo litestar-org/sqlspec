@@ -15,7 +15,14 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.exceptions import IntegrityError, MigrationError, SerializationConflictError, SQLSpecError, with_cause
+from sqlspec.exceptions import (
+    DeadlockError,
+    IntegrityError,
+    MigrationError,
+    SerializationConflictError,
+    SQLSpecError,
+    with_cause,
+)
 from sqlspec.migrations.base import (
     _PG_RELATION_GUARD_SQL,
     BaseMigrationTracker,
@@ -65,24 +72,6 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         self._safe_commit(driver)
 
         self._migrate_schema_if_needed(driver)
-
-    def _recheck_tracking_relation_sync(self, driver: "SyncDriverAdapterBase") -> None:
-        """Pin the tracking schema and validate the PostgreSQL tracking relation.
-
-        Args:
-            driver: The database driver to use.
-
-        Raises:
-            MigrationError: If the schema cannot be resolved or the relation is unsafe.
-        """
-        if not _supports_postgres_row_security(driver):
-            return
-        self._reset_version_table_schema()
-        if self.version_table_schema is None:
-            schema_result = driver.execute("SELECT current_schema() AS schema_name")
-            self._pin_version_table_schema(_resolve_current_schema(schema_result))
-        relation_result = driver.execute(_PG_RELATION_GUARD_SQL, self._pg_relation_guard_parameters())
-        _validate_pg_relation_rows(_extract_catalog_rows(relation_result), self.version_table)
 
     def get_current_version(self, driver: "SyncDriverAdapterBase") -> str | None:
         """Get the latest applied migration version.
@@ -190,6 +179,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         old_version: str,
         new_version: str,
         applied_versions: "set[str] | None" = None,
+        *,
+        commit: bool = True,
     ) -> None:
         """Update migration version record from timestamp to sequential.
 
@@ -204,6 +195,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             old_version: Current timestamp version string.
             new_version: New sequential version string.
             applied_versions: Previously loaded version set for batch reuse.
+            commit: Whether to commit immediately after updating.
 
         Raises:
             ValueError: If neither old_version nor new_version found in database.
@@ -219,7 +211,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             if _resolve_version_update_miss(driver, old_version, new_version, applied_versions):
                 return
 
-        self._safe_commit(driver)
+        if commit:
+            self._safe_commit(driver)
         _log_version_updated(driver, old_version, new_version)
 
     def update_checksum(
@@ -230,6 +223,7 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         down_checksum: "str | None" = None,
         *,
         description: "str | None" = None,
+        commit: bool = True,
     ) -> None:
         """Replace the recorded checksums (and optionally description) of an applied migration.
 
@@ -239,9 +233,11 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             checksum: New upgrade checksum hex string.
             down_checksum: New downgrade checksum hex string, or None.
             description: Optional updated description.
+            commit: Whether to commit immediately after updating.
         """
         driver.execute(self._update_checksum_statement(version, checksum, down_checksum, description=description))
-        self._safe_commit(driver)
+        if commit:
+            self._safe_commit(driver)
 
     def replace_with_squash(
         self,
@@ -252,11 +248,15 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
         checksum: str,
         *,
         down_checksum: "str | None" = None,
+        commit: bool = True,
     ) -> None:
         """Replace multiple migration records with a single squashed record.
 
         Deletes all replaced version records and inserts a new record for the
         squashed migration with metadata about which versions it replaces.
+        When ``commit`` is True and the driver is not already inside a transaction,
+        starts an explicit transaction so autocommit drivers commit DELETE and INSERT
+        atomically and roll back both on failure.
 
         Args:
             driver: The database driver to use.
@@ -265,39 +265,57 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             description: Description of the squashed migration.
             checksum: SHA-256 checksum hex string of the squashed migration upgrade content.
             down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
+            commit: Whether to commit immediately after replacing.
         """
-        driver.execute(self._delete_versions_statement(replaced_versions))
+        can_manage = _can_manage_transaction(driver)
+        holds_lock = self.holds_transaction_scoped_lock(driver)
+        owns_txn = commit and not holds_lock and can_manage and not _is_in_transaction_sync(driver)
+        if owns_txn:
+            driver.begin()
+        replace_error: BaseException | None = None
+        try:
+            driver.execute(self._delete_versions_statement(replaced_versions))
 
-        version_type = self._derive_version_type(squashed_version)
-        replaces_csv = ",".join(replaced_versions) if replaced_versions else None
-        if self._uses_sequenced_insert(driver):
-            statement: Any = self._record_sequenced_migration_statement(
-                squashed_version,
-                version_type,
-                description,
-                0,
-                checksum,
-                self._applied_by(),
-                replaces_csv,
-                down_checksum,
-            )
-        else:
-            seq_result = driver.execute(self._next_execution_sequence_query())
-            next_sequence = self._extract_next_sequence(seq_result)
-            statement = self._record_statement(
-                squashed_version,
-                version_type,
-                next_sequence,
-                description,
-                0,
-                checksum,
-                self._applied_by(),
-                replaced_versions,
-                down_checksum,
-            )
-        driver.execute(statement)
+            version_type = self._derive_version_type(squashed_version)
+            replaces_csv = ",".join(replaced_versions) if replaced_versions else None
+            if self._uses_sequenced_insert(driver):
+                statement: Any = self._record_sequenced_migration_statement(
+                    squashed_version,
+                    version_type,
+                    description,
+                    0,
+                    checksum,
+                    self._applied_by(),
+                    replaces_csv,
+                    down_checksum,
+                )
+            else:
+                seq_result = driver.execute(self._next_execution_sequence_query())
+                next_sequence = self._extract_next_sequence(seq_result)
+                statement = self._record_statement(
+                    squashed_version,
+                    version_type,
+                    next_sequence,
+                    description,
+                    0,
+                    checksum,
+                    self._applied_by(),
+                    replaced_versions,
+                    down_checksum,
+                )
+            driver.execute(statement)
 
-        self._safe_commit(driver)
+            if owns_txn:
+                driver.commit()
+            elif commit:
+                self._safe_commit(driver)
+        except BaseException as exc:
+            replace_error = exc
+        if replace_error is not None:
+            if commit and not holds_lock and can_manage:
+                with suppress(Exception):
+                    driver.rollback()
+            raise replace_error
         _log_squash_recorded(driver, squashed_version, len(replaced_versions))
 
     def is_squash_already_applied(
@@ -339,7 +357,8 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             return
         expires_at = _wall_clock_ms() + self.lock_lease_seconds * _MILLISECONDS_PER_SECOND
         result = driver.execute(self._lease_renew(held[0], held[1], expires_at))
-        if getattr(result, "rows_affected", None) == 0:
+        rows_affected = getattr(result, "rows_affected", None)
+        if rows_affected is None or rows_affected <= 0:
             holder = self._lease_holder(driver.execute(self._lease_owner_query(held[0])))
             if holder != (held[1], expires_at):
                 raise _lease_expired_error()
@@ -365,6 +384,24 @@ class SyncMigrationTracker(BaseMigrationTracker["SyncDriverAdapterBase"]):
             Synchronous context manager holding the migration lock while entered.
         """
         return _SyncMigrationLockContext(self, driver, timeout_seconds=timeout_seconds)
+
+    def _recheck_tracking_relation_sync(self, driver: "SyncDriverAdapterBase") -> None:
+        """Pin the tracking schema and validate the PostgreSQL tracking relation.
+
+        Args:
+            driver: The database driver to use.
+
+        Raises:
+            MigrationError: If the schema cannot be resolved or the relation is unsafe.
+        """
+        if not _supports_postgres_row_security(driver):
+            return
+        self._reset_version_table_schema()
+        if self.version_table_schema is None:
+            schema_result = driver.execute("SELECT current_schema() AS schema_name")
+            self._pin_version_table_schema(_resolve_current_schema(schema_result))
+        relation_result = driver.execute(_PG_RELATION_GUARD_SQL, self._pg_relation_guard_parameters())
+        _validate_pg_relation_rows(_extract_catalog_rows(relation_result), self.version_table)
 
     def _migrate_schema_if_needed(self, driver: "SyncDriverAdapterBase") -> None:
         """Add missing tracking-table columns through the shared schema engine.
@@ -476,24 +513,6 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
 
         await self._migrate_schema_if_needed(driver)
 
-    async def _recheck_tracking_relation_async(self, driver: "AsyncDriverAdapterBase") -> None:
-        """Pin the tracking schema and validate the PostgreSQL tracking relation.
-
-        Args:
-            driver: The database driver to use.
-
-        Raises:
-            MigrationError: If the schema cannot be resolved or the relation is unsafe.
-        """
-        if not _supports_postgres_row_security(driver):
-            return
-        self._reset_version_table_schema()
-        if self.version_table_schema is None:
-            schema_result = await driver.execute("SELECT current_schema() AS schema_name")
-            self._pin_version_table_schema(_resolve_current_schema(schema_result))
-        relation_result = await driver.execute(_PG_RELATION_GUARD_SQL, self._pg_relation_guard_parameters())
-        _validate_pg_relation_rows(_extract_catalog_rows(relation_result), self.version_table)
-
     async def get_current_version(self, driver: "AsyncDriverAdapterBase") -> str | None:
         """Get the latest applied migration version.
 
@@ -600,6 +619,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         old_version: str,
         new_version: str,
         applied_versions: "set[str] | None" = None,
+        *,
+        commit: bool = True,
     ) -> None:
         """Update migration version record from timestamp to sequential.
 
@@ -614,6 +635,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             old_version: Current timestamp version string.
             new_version: New sequential version string.
             applied_versions: Previously loaded version set for batch reuse.
+            commit: Whether to commit immediately after updating.
 
         Raises:
             ValueError: If neither old_version nor new_version found in database.
@@ -629,7 +651,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             if _resolve_version_update_miss(driver, old_version, new_version, applied_versions):
                 return
 
-        await self._safe_commit(driver)
+        if commit:
+            await self._safe_commit(driver)
         _log_version_updated(driver, old_version, new_version)
 
     async def update_checksum(
@@ -640,6 +663,7 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         down_checksum: "str | None" = None,
         *,
         description: "str | None" = None,
+        commit: bool = True,
     ) -> None:
         """Replace the recorded checksums (and optionally description) of an applied migration.
 
@@ -649,9 +673,11 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             checksum: New upgrade checksum hex string.
             down_checksum: New downgrade checksum hex string, or None.
             description: Optional updated description.
+            commit: Whether to commit immediately after updating.
         """
         await driver.execute(self._update_checksum_statement(version, checksum, down_checksum, description=description))
-        await self._safe_commit(driver)
+        if commit:
+            await self._safe_commit(driver)
 
     async def replace_with_squash(
         self,
@@ -662,11 +688,15 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
         checksum: str,
         *,
         down_checksum: "str | None" = None,
+        commit: bool = True,
     ) -> None:
         """Replace multiple migration records with a single squashed record.
 
         Deletes all replaced version records and inserts a new record for the
         squashed migration with metadata about which versions it replaces.
+        When ``commit`` is True and the driver is not already inside a transaction,
+        starts an explicit transaction so autocommit drivers commit DELETE and INSERT
+        atomically and roll back both on failure.
 
         Args:
             driver: The database driver to use.
@@ -675,39 +705,57 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             description: Description of the squashed migration.
             checksum: SHA-256 checksum hex string of the squashed migration upgrade content.
             down_checksum: Optional SHA-256 checksum hex string of the downgrade content.
+            commit: Whether to commit immediately after replacing.
         """
-        await driver.execute(self._delete_versions_statement(replaced_versions))
+        can_manage = _can_manage_transaction(driver)
+        holds_lock = self.holds_transaction_scoped_lock(driver)
+        owns_txn = commit and not holds_lock and can_manage and not await _is_in_transaction_async(driver)
+        if owns_txn:
+            await driver.begin()
+        replace_error: BaseException | None = None
+        try:
+            await driver.execute(self._delete_versions_statement(replaced_versions))
 
-        version_type = self._derive_version_type(squashed_version)
-        replaces_csv = ",".join(replaced_versions) if replaced_versions else None
-        if self._uses_sequenced_insert(driver):
-            statement: Any = self._record_sequenced_migration_statement(
-                squashed_version,
-                version_type,
-                description,
-                0,
-                checksum,
-                self._applied_by(),
-                replaces_csv,
-                down_checksum,
-            )
-        else:
-            seq_result = await driver.execute(self._next_execution_sequence_query())
-            next_sequence = self._extract_next_sequence(seq_result)
-            statement = self._record_statement(
-                squashed_version,
-                version_type,
-                next_sequence,
-                description,
-                0,
-                checksum,
-                self._applied_by(),
-                replaced_versions,
-                down_checksum,
-            )
-        await driver.execute(statement)
+            version_type = self._derive_version_type(squashed_version)
+            replaces_csv = ",".join(replaced_versions) if replaced_versions else None
+            if self._uses_sequenced_insert(driver):
+                statement: Any = self._record_sequenced_migration_statement(
+                    squashed_version,
+                    version_type,
+                    description,
+                    0,
+                    checksum,
+                    self._applied_by(),
+                    replaces_csv,
+                    down_checksum,
+                )
+            else:
+                seq_result = await driver.execute(self._next_execution_sequence_query())
+                next_sequence = self._extract_next_sequence(seq_result)
+                statement = self._record_statement(
+                    squashed_version,
+                    version_type,
+                    next_sequence,
+                    description,
+                    0,
+                    checksum,
+                    self._applied_by(),
+                    replaced_versions,
+                    down_checksum,
+                )
+            await driver.execute(statement)
 
-        await self._safe_commit(driver)
+            if owns_txn:
+                await driver.commit()
+            elif commit:
+                await self._safe_commit(driver)
+        except BaseException as exc:
+            replace_error = exc
+        if replace_error is not None:
+            if commit and not holds_lock and can_manage:
+                with suppress(Exception):
+                    await driver.rollback()
+            raise replace_error
         _log_squash_recorded(driver, squashed_version, len(replaced_versions))
 
     async def is_squash_already_applied(
@@ -749,7 +797,8 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             return
         expires_at = _wall_clock_ms() + self.lock_lease_seconds * _MILLISECONDS_PER_SECOND
         result = await driver.execute(self._lease_renew(held[0], held[1], expires_at))
-        if getattr(result, "rows_affected", None) == 0:
+        rows_affected = getattr(result, "rows_affected", None)
+        if rows_affected is None or rows_affected <= 0:
             holder = self._lease_holder(await driver.execute(self._lease_owner_query(held[0])))
             if holder != (held[1], expires_at):
                 raise _lease_expired_error()
@@ -775,6 +824,24 @@ class AsyncMigrationTracker(BaseMigrationTracker["AsyncDriverAdapterBase"]):
             Asynchronous context manager holding the migration lock while entered.
         """
         return _AsyncMigrationLockContext(self, driver, timeout_seconds=timeout_seconds)
+
+    async def _recheck_tracking_relation_async(self, driver: "AsyncDriverAdapterBase") -> None:
+        """Pin the tracking schema and validate the PostgreSQL tracking relation.
+
+        Args:
+            driver: The database driver to use.
+
+        Raises:
+            MigrationError: If the schema cannot be resolved or the relation is unsafe.
+        """
+        if not _supports_postgres_row_security(driver):
+            return
+        self._reset_version_table_schema()
+        if self.version_table_schema is None:
+            schema_result = await driver.execute("SELECT current_schema() AS schema_name")
+            self._pin_version_table_schema(_resolve_current_schema(schema_result))
+        relation_result = await driver.execute(_PG_RELATION_GUARD_SQL, self._pg_relation_guard_parameters())
+        _validate_pg_relation_rows(_extract_catalog_rows(relation_result), self.version_table)
 
     async def _migrate_schema_if_needed(self, driver: "AsyncDriverAdapterBase") -> None:
         """Add missing tracking-table columns through the shared schema engine.
@@ -1198,6 +1265,29 @@ def _lease_expired_error() -> MigrationError:
     return MigrationError("Migration lock lease expired; another migrator may have taken over")
 
 
+def _can_manage_transaction(driver: Any) -> bool:
+    """Return True when ``driver`` exposes explicit begin, commit, and rollback methods."""
+    return (
+        callable(getattr(driver, "begin", None))
+        and callable(getattr(driver, "commit", None))
+        and callable(getattr(driver, "rollback", None))
+    )
+
+
+def _is_in_transaction_sync(driver: Any) -> bool:
+    """Return whether a synchronous driver currently holds an open transaction."""
+    if not callable(getattr(driver, "_connection_in_transaction", None)):
+        return False
+    return _driver_in_transaction_sync(driver)
+
+
+async def _is_in_transaction_async(driver: Any) -> bool:
+    """Return whether an asynchronous driver currently holds an open transaction."""
+    if not callable(getattr(driver, "_connection_in_transaction_async", None)):
+        return False
+    return await _driver_in_transaction_async(driver)
+
+
 def _postgres_lock_timeout_error(lock_name: str, timeout_seconds: int) -> MigrationError:
     """Build a ``MigrationError`` for PostgreSQL advisory lock acquisition timeout."""
     msg = f"Failed to acquire PostgreSQL migration lock {lock_name!r} within {timeout_seconds}s"
@@ -1249,11 +1339,14 @@ class _SyncMigrationLockContext:
                     "SELECT pg_try_advisory_lock(:lock_id) AS acquired", {"lock_id": self._lock_id}
                 )
                 if _is_postgres_lock_acquired(lock_result):
+                    recheck_error: BaseException | None = None
                     try:
                         self._tracker._recheck_tracking_relation_sync(self._driver)
-                    except MigrationError:
+                    except BaseException as exc:
+                        recheck_error = exc
+                    if recheck_error is not None:
                         self._release_postgres_lock(True)
-                        raise
+                        raise recheck_error
                     return
                 remaining = deadline - _monotonic()
                 if remaining <= 0:
@@ -1290,9 +1383,12 @@ class _SyncMigrationLockContext:
     def _enter_lease(self) -> None:
         tracker = self._tracker
         target = tracker._lock_schema_target()
+        lease_error: SQLSpecError | None = None
         try:
             ensure_schema_sync(self._driver, [target], manage_schema=True, commit=True)
-        except SQLSpecError:
+        except SQLSpecError as exc:
+            lease_error = exc
+        if lease_error is not None:
             with suppress(Exception):
                 if _driver_in_transaction_sync(self._driver):
                     self._driver.rollback()
@@ -1303,11 +1399,14 @@ class _SyncMigrationLockContext:
         lease_ms = tracker.lock_lease_seconds * _MILLISECONDS_PER_SECOND
         while True:
             now_ms = _wall_clock_ms()
+            claim_error: DeadlockError | IntegrityError | SerializationConflictError | None = None
             try:
                 self._driver.execute(tracker._lease_delete_expired(self._lock_name, now_ms))
                 self._driver.execute(tracker._lease_insert(self._lock_name, owner_token, now_ms + lease_ms))
                 tracker._safe_commit(self._driver)
-            except (IntegrityError, SerializationConflictError):
+            except (DeadlockError, IntegrityError, SerializationConflictError) as exc:
+                claim_error = exc
+            if claim_error is not None:
                 with suppress(Exception):
                     if _driver_in_transaction_sync(self._driver):
                         self._driver.rollback()
@@ -1334,10 +1433,29 @@ class _SyncMigrationLockContext:
         self._release_lease()
 
     def _release_lease(self) -> None:
+        if not self._tracker._supports_reliable_rowcount(self._driver):
+            holder = self._tracker._lease_holder(
+                self._driver.execute(self._tracker._lease_owner_query(self._lock_name))
+            )
+            if holder is None or holder[0] != self._owner_token:
+                self._tracker._safe_commit(self._driver)
+                raise _lease_expired_error()
+            self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
+            remaining = self._tracker._lease_holder(
+                self._driver.execute(self._tracker._lease_owner_query(self._lock_name))
+            )
+            self._tracker._safe_commit(self._driver)
+            if remaining is not None:
+                raise _lease_expired_error()
+            return
+        result = self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
+        rows_affected = getattr(result, "rows_affected", None)
+        if rows_affected is not None and rows_affected > 0:
+            self._tracker._safe_commit(self._driver)
+            return
         holder = self._tracker._lease_holder(self._driver.execute(self._tracker._lease_owner_query(self._lock_name)))
-        self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
         self._tracker._safe_commit(self._driver)
-        if holder is None or holder[0] != self._owner_token:
+        if holder is not None or rows_affected == 0:
             raise _lease_expired_error()
 
     def __exit__(
@@ -1437,10 +1555,10 @@ class _AsyncMigrationLockContext:
                     "SELECT pg_try_advisory_lock(:lock_id) AS acquired", {"lock_id": self._lock_id}
                 )
                 if _is_postgres_lock_acquired(lock_result):
-                    recheck_error: MigrationError | None = None
+                    recheck_error: BaseException | None = None
                     try:
                         await self._tracker._recheck_tracking_relation_async(self._driver)
-                    except MigrationError as exc:
+                    except BaseException as exc:
                         recheck_error = exc
                     if recheck_error is not None:
                         await self._release_postgres_lock(True)
@@ -1497,12 +1615,12 @@ class _AsyncMigrationLockContext:
         lease_ms = tracker.lock_lease_seconds * _MILLISECONDS_PER_SECOND
         while True:
             now_ms = _wall_clock_ms()
-            claim_error: IntegrityError | SerializationConflictError | None = None
+            claim_error: DeadlockError | IntegrityError | SerializationConflictError | None = None
             try:
                 await self._driver.execute(tracker._lease_delete_expired(self._lock_name, now_ms))
                 await self._driver.execute(tracker._lease_insert(self._lock_name, owner_token, now_ms + lease_ms))
                 await tracker._safe_commit(self._driver)
-            except (IntegrityError, SerializationConflictError) as exc:
+            except (DeadlockError, IntegrityError, SerializationConflictError) as exc:
                 claim_error = exc
             if claim_error is not None:
                 with suppress(Exception):
@@ -1531,12 +1649,31 @@ class _AsyncMigrationLockContext:
         await self._release_lease()
 
     async def _release_lease(self) -> None:
+        if not self._tracker._supports_reliable_rowcount(self._driver):
+            holder = self._tracker._lease_holder(
+                await self._driver.execute(self._tracker._lease_owner_query(self._lock_name))
+            )
+            if holder is None or holder[0] != self._owner_token:
+                await self._tracker._safe_commit(self._driver)
+                raise _lease_expired_error()
+            await self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
+            remaining = self._tracker._lease_holder(
+                await self._driver.execute(self._tracker._lease_owner_query(self._lock_name))
+            )
+            await self._tracker._safe_commit(self._driver)
+            if remaining is not None:
+                raise _lease_expired_error()
+            return
+        result = await self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
+        rows_affected = getattr(result, "rows_affected", None)
+        if rows_affected is not None and rows_affected > 0:
+            await self._tracker._safe_commit(self._driver)
+            return
         holder = self._tracker._lease_holder(
             await self._driver.execute(self._tracker._lease_owner_query(self._lock_name))
         )
-        await self._driver.execute(self._tracker._lease_release(self._lock_name, self._owner_token))
         await self._tracker._safe_commit(self._driver)
-        if holder is None or holder[0] != self._owner_token:
+        if holder is not None or rows_affected == 0:
             raise _lease_expired_error()
 
     async def __aexit__(

@@ -12,11 +12,18 @@ SELECT
     dep.objid::text AS object_oid,
     dep.refobjid::text AS referenced_oid
 FROM pg_catalog.pg_depend dep
-JOIN pg_catalog.pg_class src ON src.oid = dep.objid
+JOIN pg_catalog.pg_class src
+  ON dep.classid = 'pg_catalog.pg_class'::regclass
+ AND src.oid = dep.objid
 JOIN pg_catalog.pg_namespace src_ns ON src_ns.oid = src.relnamespace
-LEFT JOIN pg_catalog.pg_class target ON target.oid = dep.refobjid
+LEFT JOIN pg_catalog.pg_class target
+  ON dep.refclassid = 'pg_catalog.pg_class'::regclass
+ AND target.oid = dep.refobjid
 LEFT JOIN pg_catalog.pg_namespace target_ns ON target_ns.oid = target.relnamespace
-LEFT JOIN pg_catalog.pg_extension ext ON ext.oid = dep.refobjid AND dep.deptype = 'e'
+LEFT JOIN pg_catalog.pg_extension ext
+  ON dep.refclassid = 'pg_catalog.pg_extension'::regclass
+ AND ext.oid = dep.refobjid
+ AND dep.deptype = 'e'
 WHERE src_ns.nspname = :schema_name
   AND (:object_name::text IS NULL OR src.relname = :object_name)
 UNION ALL

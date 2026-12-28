@@ -8,6 +8,7 @@ import logging
 import math
 import re
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, Union, cast, final
 
 import sqlglot
@@ -15,7 +16,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import DialectType
 from sqlglot.errors import ParseError as SQLGlotParseError
 
-from sqlspec.builder._base import BuiltQuery, QueryBuilder
+from sqlspec.builder._base import BuiltQuery, QueryBuilder, _PlaceholderReplacer, register_subquery_fragment
 from sqlspec.builder._column import Column, ColumnExpression, ColumnNamespace, FunctionColumn
 from sqlspec.builder._column import _convert_value as convert_column_value
 from sqlspec.builder._delete import Delete
@@ -44,6 +45,7 @@ from sqlspec.builder._parsing_utils import (
     extract_expression,
     extract_sql_object_expression,
     parse_column_expression,
+    sql_named_parameters,
     to_expression,
 )
 from sqlspec.builder._select import Case, Select, SubqueryBuilder, WindowFunctionBuilder
@@ -131,10 +133,16 @@ def build_copy_statement(
     options: "Mapping[str, Any] | None" = None,
     dialect: DialectType | None = None,
 ) -> SQL:
+    normalized_dialect = _normalize_copy_dialect(dialect)
     expression = _build_copy_expression(
-        direction=direction, table=table, location=location, columns=columns, options=options
+        direction=direction,
+        table=table,
+        location=location,
+        columns=columns,
+        options=options,
+        dialect=normalized_dialect,
     )
-    rendered = expression.sql(dialect=_normalize_copy_dialect(dialect), copy=False)
+    rendered = expression.sql(dialect=normalized_dialect, copy=False)
     return SQL(rendered)
 
 
@@ -912,17 +920,41 @@ class SQLFactory:
             msg = "Function name must be a non-empty string."
             raise SQLBuilderError(msg)
 
+        resolved_dialect = _normalize_dialect(_resolve_dialect(dialect, self.dialect))
         converted_args: list[exp.Expr] = []
+        merged_params: dict[str, Any] = {}
         for arg in args:
             if isinstance(arg, SQL):
-                converted_args.append(extract_sql_object_expression(arg))
+                named_params = sql_named_parameters(arg)
+                sql_expr = extract_sql_object_expression(
+                    arg,
+                    parse_sql=lambda sql_text: (
+                        exp.maybe_parse(sql_text, dialect=resolved_dialect) or exp.convert(sql_text)
+                    ),
+                )
+                if named_params:
+                    rename_map: dict[str, str] = {}
+                    for param_name, param_value in named_params.items():
+                        target_name = param_name
+                        if target_name in merged_params:
+                            suffix = 1
+                            while f"{param_name}_{suffix}" in merged_params:
+                                suffix += 1
+                            target_name = f"{param_name}_{suffix}"
+                            rename_map[param_name] = target_name
+                        merged_params[target_name] = param_value
+                    if rename_map:
+                        sql_expr = sql_expr.transform(_PlaceholderReplacer(rename_map), copy=False)
+                converted_args.append(sql_expr)
             elif isinstance(arg, Case):
                 converted_args.append(convert_column_value(arg.expression))
             else:
                 converted_args.append(convert_column_value(arg))
 
-        resolved_dialect = _normalize_dialect(_resolve_dialect(dialect, self.dialect))
-        return FunctionColumn(exp.func(name.strip(), *converted_args, dialect=resolved_dialect))
+        func_expr: exp.Expr = exp.func(name.strip(), *converted_args, dialect=resolved_dialect)
+        if merged_params:
+            func_expr = register_subquery_fragment(func_expr, merged_params)
+        return FunctionColumn(func_expr)
 
     @staticmethod
     def var(name: str) -> FunctionColumn:
@@ -1644,7 +1676,7 @@ class SQLFactory:
     @staticmethod
     def _parse_sql_expression(sql: str, dialect: DialectType | None) -> "exp.Expr | None":
         try:
-            return sqlglot.parse_one(sql, read=dialect)
+            return sqlglot.parse_one(sql, read=_normalize_dialect(dialect))
         except SQLGlotParseError:
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -1806,13 +1838,15 @@ def _fingerprint_sql(sql: str) -> str:
 def _normalize_copy_dialect(dialect: DialectType | None) -> str:
     if dialect is None:
         return "postgres"
-    if isinstance(dialect, str):
-        return dialect
-    return str(dialect)
+    normalized = _normalize_dialect(dialect)
+    return normalized if normalized is not None else str(dialect)
 
 
-def _to_copy_schema(table: str, columns: "Sequence[str] | None") -> exp.Expr:
-    base = exp.table_(table)
+def _to_copy_schema(table: str, columns: "Sequence[str] | None", *, dialect: DialectType | None = None) -> exp.Expr:
+    base = _parse_table_reference(table, dialect=dialect)
+    if base.args.get("alias") is not None:
+        msg = f"Invalid table reference {table!r}: COPY does not support table aliases."
+        raise SQLBuilderError(msg)
     if not columns:
         return base
     column_nodes = [exp.column(column_name, copy=False) for column_name in columns]
@@ -1820,9 +1854,18 @@ def _to_copy_schema(table: str, columns: "Sequence[str] | None") -> exp.Expr:
 
 
 def _build_copy_expression(
-    *, direction: str, table: str, location: str, columns: "Sequence[str] | None", options: "Mapping[str, Any] | None"
+    *,
+    direction: str,
+    table: str,
+    location: str,
+    columns: "Sequence[str] | None",
+    options: "Mapping[str, Any] | None",
+    dialect: DialectType | None = None,
 ) -> exp.Copy:
-    copy_args: dict[str, Any] = {"this": _to_copy_schema(table, columns), "files": [exp.Literal.string(location)]}
+    copy_args: dict[str, Any] = {
+        "this": _to_copy_schema(table, columns, dialect=dialect),
+        "files": [exp.Literal.string(location)],
+    }
 
     if direction == "from":
         copy_args["kind"] = True
@@ -1842,17 +1885,32 @@ def _build_copy_expression(
             elif value is None:
                 value_expression = exp.null()
             elif isinstance(value, int):
-                value_expression = exp.Literal.number(value)
+                value_expression = exp.Literal.number(int.__repr__(int(value)))
             elif isinstance(value, float):
                 if not math.isfinite(value):
                     msg = f"COPY option {key!r} numeric value must be finite, got {value!r}"
                     raise SQLBuilderError(msg)
-                value_expression = exp.Literal.number(value)
+                value_expression = exp.Literal.number(float.__repr__(float(value)))
+            elif isinstance(value, Decimal):
+                if not value.is_finite():
+                    msg = f"COPY option {key!r} numeric value must be finite, got {value!r}"
+                    raise SQLBuilderError(msg)
+                value_expression = exp.Literal.number(Decimal.__str__(value))
             elif isinstance(value, (list, tuple)):
-                elements = [exp.Literal.string(str(item)) for item in value]
+                elements: list[exp.Expr] = []
+                for item in value:
+                    item_text = str(item)
+                    if "\x00" in item_text:
+                        msg = f"COPY option {key!r} string value cannot contain NUL bytes"
+                        raise SQLBuilderError(msg)
+                    elements.append(exp.Literal.string(item_text))
                 value_expression = exp.Array(expressions=elements)
             else:
-                value_expression = exp.Literal.string(str(value))
+                text = str(value)
+                if "\x00" in text:
+                    msg = f"COPY option {key!r} string value cannot contain NUL bytes"
+                    raise SQLBuilderError(msg)
+                value_expression = exp.Literal.string(text)
             params.append(exp.CopyParameter(this=identifier, expression=value_expression))
         copy_args["params"] = params
 

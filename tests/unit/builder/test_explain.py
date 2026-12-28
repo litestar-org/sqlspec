@@ -1543,3 +1543,12 @@ def test_build_duckdb_explain_combines_analyze_and_format_json() -> None:
     stmt = SQL("SELECT * FROM users", statement_config=StatementConfig(dialect="duckdb"))
     explained = stmt.explain(analyze=True, format="json")
     assert explained.raw_sql == "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM users"
+
+
+def test_explain_sql_preserves_positional_parameters() -> None:
+    """sql.explain(SQL) preserves positional parameters on the generated EXPLAIN SQL object."""
+    source = SQL("SELECT * FROM users WHERE id = ? AND active = ?", 42, True)
+    explained = sql.explain(source, dialect="sqlite").build()
+    assert explained.positional_parameters == [42, True]
+    assert explained.named_parameters == {}
+    assert "EXPLAIN" in explained.raw_sql

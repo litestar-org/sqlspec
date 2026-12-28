@@ -78,7 +78,7 @@ def get_sqlspec_group() -> "Group":
         if config is None:
             config = discover_config_from_pyproject()
             if config:
-                console.print("[dim]Using config from pyproject.toml[/]")
+                Console(stderr=True).print("[dim]Using config from pyproject.toml[/]")
 
         if config is None:
             console.print("[red]Error: No SQLSpec config found.[/]")
@@ -830,31 +830,48 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
 
         sync_configs = [cfg for cfg in configs if not cfg.is_async]
         async_configs = [cfg for cfg in configs if cfg.is_async]
+        initialized_dirs: set[Path] = set()
 
         for config in sync_configs:
             migration_config_dict = config.migration_config or {}
             target_directory = (
                 str(migration_config_dict.get("script_location", "migrations")) if directory is None else directory
             )
+            resolved_dir = Path(target_directory).resolve()
+            if resolved_dir in initialized_dirs:
+                continue
+            initialized_dirs.add(resolved_dir)
             migration_commands = _create_cli_migration_commands(config)
-            migration_commands.init(directory=target_directory, package=package)
+            try:
+                migration_commands.init(directory=target_directory, package=package)
+            except SQLSpecError as exc:
+                raise click.ClickException(str(exc)) from exc
 
         if async_configs:
+            async_targets: list[tuple[AnyDatabaseConfig, str]] = []
+            for config in async_configs:
+                migration_config_dict = config.migration_config or {}
+                target_directory = (
+                    str(migration_config_dict.get("script_location", "migrations")) if directory is None else directory
+                )
+                resolved_dir = Path(target_directory).resolve()
+                if resolved_dir in initialized_dirs:
+                    continue
+                initialized_dirs.add(resolved_dir)
+                async_targets.append((config, target_directory))
 
             async def _init_async_configs() -> None:
-                for config in async_configs:
-                    migration_config_dict = config.migration_config or {}
-                    target_directory = (
-                        str(migration_config_dict.get("script_location", "migrations"))
-                        if directory is None
-                        else directory
-                    )
+                for config, target_directory in async_targets:
                     migration_commands: AsyncMigrationCommands[Any] = cast(
                         "AsyncMigrationCommands[Any]", _create_cli_migration_commands(config)
                     )
-                    await migration_commands.init(directory=target_directory, package=package)
+                    try:
+                        await migration_commands.init(directory=target_directory, package=package)
+                    except SQLSpecError as exc:
+                        raise click.ClickException(str(exc)) from exc
 
-            run_(_init_async_configs)()
+            if async_targets:
+                run_(_init_async_configs)()
 
     @_safe_group_command(
         database_group, name="create-migration", help="Create a new migration revision.", aliases=["make-migration"]
@@ -1059,8 +1076,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             try:
                 start_version, end_version = parse_version_range(version_range)
             except ValueError as exc:
-                console.print(f"[red]Error: {escape(str(exc))}[/]")
-                raise SystemExit(1) from None
+                raise click.ClickException(str(exc)) from exc
 
         skip_prompt = yes or no_prompt
         squash_kwargs: dict[str, Any] = {

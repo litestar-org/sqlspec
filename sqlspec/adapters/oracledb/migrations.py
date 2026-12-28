@@ -341,6 +341,8 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
         old_version: str,
         new_version: str,
         applied_versions: "set[str] | None" = None,
+        *,
+        commit: bool = True,
     ) -> None:
         """Update migration version record from timestamp to sequential.
 
@@ -355,6 +357,7 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
             old_version: Current timestamp version string.
             new_version: New sequential version string.
             applied_versions: Previously loaded version set for batch reuse.
+            commit: Whether to commit after updating the tracking record.
 
         Raises:
             ValueError: If neither old_version nor new_version found in database.
@@ -378,7 +381,8 @@ class OracleSyncMigrationTracker(SyncMigrationTracker, OracleMigrationTrackerMix
             msg = f"Migration {old_version} not found in database for update to {new_version}"
             raise ValueError(msg)
 
-        driver.commit()
+        if commit:
+            driver.commit()
         _log_version_updated(driver, old_version, new_version)
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:
@@ -575,6 +579,8 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
         old_version: str,
         new_version: str,
         applied_versions: "set[str] | None" = None,
+        *,
+        commit: bool = True,
     ) -> None:
         """Update migration version record from timestamp to sequential.
 
@@ -589,6 +595,7 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
             old_version: Current timestamp version string.
             new_version: New sequential version string.
             applied_versions: Previously loaded version set for batch reuse.
+            commit: Whether to commit after updating the tracking record.
 
         Raises:
             ValueError: If neither old_version nor new_version found in database.
@@ -612,7 +619,8 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
             msg = f"Migration {old_version} not found in database for update to {new_version}"
             raise ValueError(msg)
 
-        await driver.commit()
+        if commit:
+            await driver.commit()
         _log_version_updated(driver, old_version, new_version)
 
     def _qualify_version_table(self, version_table_name: str, version_table_schema: str | None) -> str:

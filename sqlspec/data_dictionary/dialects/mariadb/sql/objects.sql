@@ -13,15 +13,6 @@ FROM information_schema.tables
 WHERE table_schema = COALESCE(:schema_name, DATABASE())
 UNION ALL
 SELECT
-    sequence_schema AS object_schema,
-    sequence_name AS object_name,
-    'SEQUENCE' AS object_type,
-    NULL AS engine,
-    NULL AS comment
-FROM information_schema.sequences
-WHERE sequence_schema = COALESCE(:schema_name, DATABASE())
-UNION ALL
-SELECT
     routine_schema AS object_schema,
     routine_name AS object_name,
     routine_type AS object_type,

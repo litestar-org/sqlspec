@@ -1046,6 +1046,26 @@ def test_ddl_fold_alter_comment_sequence_and_ambiguous_index_refusals() -> None:
             "oracle",
         )
 
+    with pytest.raises(SquashValidationError, match="CREATE MATERIALIZED VIEW"):
+        _fold(
+            [
+                "CREATE TABLE items (id INT, active BOOLEAN);",
+                "INSERT INTO items (id, active) VALUES (1, TRUE);",
+                "CREATE MATERIALIZED VIEW active_items AS SELECT id FROM items WHERE active;",
+            ],
+            "postgres",
+        )
+
+    with pytest.raises(SquashValidationError, match="CREATE UNIQUE INDEX"):
+        _fold(
+            [
+                "CREATE TABLE users (id INT, email TEXT);",
+                "DELETE FROM users WHERE id > 1;",
+                "CREATE UNIQUE INDEX idx_users_email ON users (email);",
+            ],
+            "postgres",
+        )
+
 
 def _fold(migrations: Sequence[str], dialect: str) -> tuple[list[str], list[str]]:
     return fold_migration_ddl(

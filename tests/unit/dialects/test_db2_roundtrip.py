@@ -154,3 +154,32 @@ def test_date_arithmetic_sign_and_embedded_unit() -> None:
     assert negated.sql(dialect="db2") == "a + 2 DAY"
     assert embedded.sql(dialect="db2") == "a - 3 MONTHS"
     assert interval.sql(dialect="db2") == "a + 4 HOUR"
+
+
+def test_varchar_format_preserves_fractional_seconds_precision() -> None:
+    from sqlspec.core.hashing import hash_expression
+
+    ff3_sql = "SELECT VARCHAR_FORMAT(ts, 'YYYY-MM-DD HH24:MI:SS.FF3') FROM t"
+    ff9_sql = "SELECT VARCHAR_FORMAT(ts, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM t"
+    assert sqlglot.transpile(ff3_sql, read="db2", write="db2") == [ff3_sql]
+    assert sqlglot.transpile(ff9_sql, read="db2", write="db2") == [ff9_sql]
+    assert sqlglot.transpile(ff3_sql, read="db2", write="duckdb") == [
+        "SELECT STRFTIME(ts, '%Y-%m-%d %H:%M:%S.%f') FROM t"
+    ]
+    ff3_ast = sqlglot.parse_one(ff3_sql, read="db2")
+    ff9_ast = sqlglot.parse_one(ff9_sql, read="db2")
+    assert hash_expression(ff3_ast) != hash_expression(ff9_ast)
+    assert ff3_ast.copy().sql(dialect="db2") == ff3_sql
+    assert ff9_ast.copy().sql(dialect="db2") == ff9_sql
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("CREATE TABLE t (x FLOAT(24))", "CREATE TABLE t (x FLOAT(24))"),
+        ("CREATE TABLE t (x FLOAT(53))", "CREATE TABLE t (x FLOAT(53))"),
+        ("CREATE TABLE t (x FLOAT)", "CREATE TABLE t (x DOUBLE)"),
+    ],
+)
+def test_db2_float_precision_rendering(source: str, expected: str) -> None:
+    assert sqlglot.transpile(source, read="db2", write="db2") == [expected]

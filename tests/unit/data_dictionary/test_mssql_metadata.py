@@ -516,25 +516,23 @@ def test_mssql_sync_dictionary_table_ddl_skips_index_inputs_when_columns_empty()
     assert not any("ddl_index_inputs" in query_text for query_text, _ in driver.select_calls)
 
 
-def test_mssql_sync_dictionary_tables_merges_ordered_and_catalog_rows() -> None:
-    """get_tables merges ordered FK-graph rows with unordered catalog rows."""
+def test_mssql_sync_dictionary_tables_uses_single_query() -> None:
+    """get_tables issues a single catalog query returning dependency-ordered base tables."""
     dictionary = MssqlSyncDataDictionary()
     by_schema_sql = dictionary.get_domain_query("tables", "by_schema").raw_sql
-    all_by_schema_sql = dictionary.get_domain_query("tables", "all_by_schema").raw_sql
     driver = _ConfigurableSyncDriver(
         query_rows={
-            by_schema_sql: [{"schema_name": "dbo", "table_name": "parent", "table_type": "BASE TABLE"}],
-            all_by_schema_sql: [
+            by_schema_sql: [
                 {"schema_name": "dbo", "table_name": "parent", "table_type": "BASE TABLE"},
                 {"schema_name": "dbo", "table_name": "orphan", "table_type": "BASE TABLE"},
-            ],
+            ]
         }
     )
 
     tables = dictionary.get_tables(cast(Any, driver), schema="dbo")
 
     assert [row["table_name"] for row in tables] == ["parent", "orphan"]
-    assert len(driver.select_calls) == 2
+    assert len(driver.select_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -701,7 +699,6 @@ async def test_mssql_async_data_dictionary_parity() -> None:
     )
     driver.select = AsyncMock(
         side_effect=[
-            [{"table_name": "accounts", "schema_name": "app"}],
             [{"table_name": "accounts", "schema_name": "app"}, {"table_name": "audit", "schema_name": "app"}],
             [{"column_name": "id", "data_type": "int", "table_name": "accounts"}],
             [{"index_name": "pk_accounts", "table_name": "accounts", "columns": ["id"]}],
@@ -752,3 +749,76 @@ async def test_mssql_async_data_dictionary_parity() -> None:
     assert ddl.ddl is not None
     assert "accounts" in ddl.ddl
     assert driver.select_value_or_none.await_count >= 1
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name"),
+    [
+        ("indexes", "by_schema"),
+        ("indexes", "by_table"),
+        ("constraints", "by_schema"),
+        ("constraints", "by_table"),
+        ("ddl", "index_inputs_by_table"),
+    ],
+)
+def test_mssql_catalog_queries_have_no_select_list_subqueries(domain: str, query_name: str) -> None:
+    """SQL Server index, constraint, and DDL queries use OUTER APPLY instead of SELECT-list subqueries."""
+    import sqlglot
+    from sqlglot import exp
+
+    query_text = DataDictionaryLoader().get_domain_query_text("mssql", domain, query_name) or ""
+    assert "OUTER APPLY" in query_text
+    tree = sqlglot.parse_one(query_text, read="tsql")
+    assert all(
+        not list(projection.find_all(exp.Subquery, exp.Select))
+        for select in tree.find_all(exp.Select)
+        for projection in select.expressions
+    )
+
+
+@pytest.mark.parametrize("query_name", ("by_schema", "by_table"))
+def test_mssql_foreign_keys_project_referential_actions(query_name: str) -> None:
+    """SQL Server foreign_keys queries project on_delete and on_update actions."""
+    query_text = DataDictionaryLoader().get_domain_query_text("mssql", "foreign_keys", query_name) or ""
+
+    assert "fk.delete_referential_action_desc AS on_delete" in query_text
+    assert "fk.update_referential_action_desc AS on_update" in query_text
+
+
+def test_mssql_sync_dictionary_resolves_connection_schema_in_ddl_and_profile() -> None:
+    """MssqlSyncDataDictionary resolves SCHEMA_NAME() across DDL and profiling entry points."""
+    dictionary = MssqlSyncDataDictionary()
+    driver = Mock()
+    driver.driver_features = {}
+    driver.select_value_or_none.return_value = "app"
+    driver.select.return_value = []
+
+    with pytest.MonkeyPatch.context() as mp:
+        captured: list[tuple[str, str | None]] = []
+
+        def _capture_schema_ddl(self: Any, drv: Any, schema: str | None = None, **kwargs: Any) -> Any:
+            _ = self, drv, kwargs
+            captured.append(("get_schema_ddl", schema))
+            return Mock()
+
+        def _capture_table_profile(self: Any, drv: Any, table: str, schema: str | None = None, **kwargs: Any) -> Any:
+            _ = self, drv, table, kwargs
+            captured.append(("get_table_profile", schema))
+            return []
+
+        def _capture_infer(self: Any, drv: Any, table: str, schema: str | None = None, **kwargs: Any) -> Any:
+            _ = self, drv, table, kwargs
+            captured.append(("infer_table_ddl_from_data", schema))
+            return Mock()
+
+        from sqlspec.driver import SyncDataDictionaryBase
+
+        mp.setattr(SyncDataDictionaryBase, "get_schema_ddl", _capture_schema_ddl)
+        mp.setattr(SyncDataDictionaryBase, "get_table_profile", _capture_table_profile)
+        mp.setattr(SyncDataDictionaryBase, "infer_table_ddl_from_data", _capture_infer)
+
+        dictionary.get_schema_ddl(driver)
+        dictionary.get_table_profile(driver, "accounts")
+        dictionary.infer_table_ddl_from_data(driver, "accounts")
+
+    assert captured == [("get_schema_ddl", "app"), ("get_table_profile", "app"), ("infer_table_ddl_from_data", "app")]

@@ -377,3 +377,39 @@ def test_update_file_content_preserves_version_comment_format(temp_migrations_di
 
     assert "-- Version:  0002" in updated
     assert "-- Another comment" in updated
+
+
+def test_plan_renames_matches_version_only_sql_file(temp_migrations_dir: Path) -> None:
+    """plan_renames matches ``{version}.sql`` files without a description suffix."""
+    fixer = MigrationFixer(temp_migrations_dir)
+    (temp_migrations_dir / "20251011120000.sql").write_text(
+        "-- NAME: migrate-20251011120000-up\nSELECT 1;\n", encoding="utf-8"
+    )
+
+    renames = fixer.plan_renames({"20251011120000": "0001"})
+
+    assert len(renames) == 1
+    assert renames[0].old_path.name == "20251011120000.sql"
+    assert renames[0].new_path.name == "0001.sql"
+
+
+@pytest.mark.parametrize(
+    ("header_line", "expected_line"),
+    [
+        ("-- NAME: migrate-20251011120000-up", "-- NAME: migrate-0001-up"),
+        ("--name: migrate-20251011120000-down", "--name: migrate-0001-down"),
+        ("-- VERSION: 20251011120000", "-- VERSION: 0001"),
+    ],
+    ids=["upper-name-up", "no-space-name-down", "upper-version"],
+)
+def test_update_file_content_handles_case_insensitive_headers(
+    temp_migrations_dir: Path, header_line: str, expected_line: str
+) -> None:
+    """update_file_content rewrites case-insensitive name and version headers while keeping casing."""
+    fixer = MigrationFixer(temp_migrations_dir)
+    file_path = temp_migrations_dir / "20251011120000.sql"
+    file_path.write_text(f"{header_line}\nSELECT 1;\n", encoding="utf-8")
+
+    fixer.update_file_content(file_path, "20251011120000", "0001")
+
+    assert file_path.read_text(encoding="utf-8") == f"{expected_line}\nSELECT 1;\n"

@@ -2,17 +2,17 @@
 -- dialect: mysql
 SELECT
     tc.constraint_schema AS schema_name,
-    tc.table_name,
-    tc.constraint_name,
-    tc.constraint_type,
-    kcu.column_name,
-    kcu.ordinal_position,
-    kcu.referenced_table_schema,
-    kcu.referenced_table_name,
-    kcu.referenced_column_name,
-    rc.update_rule,
-    rc.delete_rule,
-    cc.check_clause
+    tc.table_name AS table_name,
+    tc.constraint_name AS constraint_name,
+    tc.constraint_type AS constraint_type,
+    kcu.column_name AS column_name,
+    kcu.ordinal_position AS ordinal_position,
+    kcu.referenced_table_schema AS referenced_table_schema,
+    kcu.referenced_table_name AS referenced_table_name,
+    kcu.referenced_column_name AS referenced_column_name,
+    rc.update_rule AS update_rule,
+    rc.delete_rule AS delete_rule,
+    cc.check_clause AS check_clause
 FROM information_schema.table_constraints tc
 LEFT JOIN information_schema.key_column_usage kcu
   ON kcu.constraint_schema = tc.constraint_schema

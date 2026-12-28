@@ -652,3 +652,28 @@ def test_verify_against_ref_detects_edits_deletions_formatting_renames_and_squas
     )
     with pytest.raises(MigrationError, match="git repository"):
         outside_commands.verify(against_ref="main", echo=False)
+
+
+async def test_upgrade_dry_run_skips_planned_resquash_target_checksum_check(
+    tmp_path: Path, make_commands: CommandsFactory
+) -> None:
+    """upgrade(dry_run=True) does not fail checksum checks on a re-squashed target awaiting reconciliation."""
+    migrations_dir = tmp_path / "resquash"
+    migrations_dir.mkdir()
+    (migrations_dir / "0001_release.sql").write_text(
+        "-- Squashed from: 0000\n-- name: migrate-0001-up\nCREATE TABLE users (id INT);\n", encoding="utf-8"
+    )
+    (migrations_dir / "0002_posts.sql").write_text(
+        "-- name: migrate-0002-up\nCREATE TABLE posts (id INT);\n", encoding="utf-8"
+    )
+    commands = make_commands(migrations_dir)
+    await _call(commands, "upgrade", echo=False)
+
+    (migrations_dir / "0002_posts.sql").unlink()
+    (migrations_dir / "0001_release.sql").write_text(
+        "-- Squashed from: 0001, 0002\n-- name: migrate-0001-up\n"
+        "CREATE TABLE users (id INT);\nCREATE TABLE posts (id INT);\n",
+        encoding="utf-8",
+    )
+
+    await _call(commands, "upgrade", dry_run=True, echo=False)

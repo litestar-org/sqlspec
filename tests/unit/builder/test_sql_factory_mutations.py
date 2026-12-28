@@ -461,7 +461,7 @@ def test_build_copy_from_statement_generates_expected_sql() -> None:
     )
     assert isinstance(statement, SQL)
     rendered = statement.raw_sql
-    assert rendered == "COPY \"public.users\" (id, name) FROM 's3://bucket/data.parquet' WITH (FORMAT 'parquet')"
+    assert rendered == "COPY public.users (id, name) FROM 's3://bucket/data.parquet' WITH (FORMAT 'parquet')"
     expression = parse_one(rendered, read="postgres")
     assert expression.args["kind"] is True
 
@@ -472,9 +472,7 @@ def test_build_copy_to_statement_generates_expected_sql() -> None:
     )
     assert isinstance(statement, SQL)
     rendered = statement.raw_sql
-    assert (
-        rendered == "COPY \"public.users\" TO 's3://bucket/output.parquet' WITH (FORMAT 'parquet', COMPRESSION 'gzip')"
-    )
+    assert rendered == "COPY public.users TO 's3://bucket/output.parquet' WITH (FORMAT 'parquet', COMPRESSION 'gzip')"
     expression = parse_one(rendered, read="postgres")
     assert expression.args["kind"] is False
 

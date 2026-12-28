@@ -16,7 +16,7 @@ Extends MySQL `information_schema` catalog queries with MariaDB native `SEQUENCE
 | **Default Schema** | `None` |
 | **Version Pattern** | `(\d+)\.(\d+)\.(\d+)` |
 | **DDL Strategy** | Native `SHOW CREATE` + MariaDB sequence & constraint reflection |
-| **Catalog `.sql` Files** | `17` files (27 named queries) |
+| **Catalog `.sql` Files** | `17` files (28 named queries) |
 
 ### Capabilities & Type Mappings
 
@@ -49,7 +49,7 @@ Extends MySQL `information_schema` catalog queries with MariaDB native `SEQUENCE
 
 ## Catalog SQL Queries
 
-The `mariadb` dialect pack defines 27 named queries across `17` domain `.sql` files loaded via `DataDictionaryLoader` (`sqlspec/data_dictionary/dialects/mariadb/`):
+The `mariadb` dialect pack defines 28 named queries across `17` domain `.sql` files loaded via `DataDictionaryLoader` (`sqlspec/data_dictionary/dialects/mariadb/`):
 
 | Domain Pack | Source File | Named Queries | Bind Parameters |
 | --- | --- | --- | --- |
@@ -58,11 +58,11 @@ The `mariadb` dialect pack defines 27 named queries across `17` domain `.sql` fi
 | `ddl.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/ddl.sql` | `event_by_name`, `function_by_name`, `procedure_by_name`, `sequence_by_name`, `table_by_name`, `trigger_by_name`, `view_by_name` (7 named queries) | *none* |
 | `events.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/events.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `foreign_keys.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/foreign_keys.sql` | `by_table`, `by_schema` (2 named queries) | `:schema_name`, `:table_name` |
-| `indexes.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/indexes.sql` | `by_schema`, `by_table` (2 named queries) | `:schema_name`, `:table_name` |
+| `indexes.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/indexes.sql` | `by_schema`, `by_schema_legacy`, `by_table` (3 named queries) | `:schema_name`, `:table_name` |
 | `objects.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/objects.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `partitions.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/partitions.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `plugins.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/plugins.sql` | `list` (1 named query) | *none* |
-| `privileges.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/privileges.sql` | `by_schema` (1 named query) | `:schema_name` |
+| `privileges.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/privileges.sql` | `by_schema` (1 named query) | `:object_name`, `:schema_name` |
 | `routines.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/routines.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `schemas.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/schemas.sql` | `list` (1 named query) | `:schema_name` |
 | `system.sql` | `sqlspec/data_dictionary/dialects/mariadb/sql/system.sql` | `performance_schema_tables` (1 named query) | *none* |

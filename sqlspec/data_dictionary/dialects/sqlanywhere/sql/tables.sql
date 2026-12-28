@@ -1,11 +1,12 @@
 -- name: by_schema
 -- dialect: sqlanywhere
-WITH RECURSIVE dependency_tree (table_id, schema_name, table_name, dependency_level) AS (
+WITH RECURSIVE dependency_tree (table_id, schema_name, table_name, dependency_level, path) AS (
     SELECT
         t.table_id,
         u.user_name AS schema_name,
         t.table_name AS table_name,
-        0 AS dependency_level
+        0 AS dependency_level,
+        CAST('|' || CAST(t.table_id AS VARCHAR(20)) || '|' AS VARCHAR(4000)) AS path
     FROM SYS.SYSTAB t
     JOIN SYS.SYSUSER u ON t.creator = u.user_id
     WHERE t.table_type = 1
@@ -22,7 +23,8 @@ WITH RECURSIVE dependency_tree (table_id, schema_name, table_name, dependency_le
         child.table_id,
         u.user_name AS schema_name,
         child.table_name AS table_name,
-        parent.dependency_level + 1 AS dependency_level
+        parent.dependency_level + 1 AS dependency_level,
+        CAST(parent.path || CAST(child.table_id AS VARCHAR(20)) || '|' AS VARCHAR(4000)) AS path
     FROM SYS.SYSFKEY fk
     JOIN SYS.SYSTAB child ON child.table_id = fk.foreign_table_id
     JOIN SYS.SYSUSER u ON child.creator = u.user_id
@@ -32,6 +34,7 @@ WITH RECURSIVE dependency_tree (table_id, schema_name, table_name, dependency_le
       AND u.user_name = COALESCE(:schema_name, CURRENT USER)
       AND (:table_name IS NULL OR child.table_name = :table_name)
       AND parent.dependency_level < 20
+      AND parent.path NOT LIKE '%|' || CAST(child.table_id AS VARCHAR(20)) || '|%'
 ),
 dependency_levels AS (
     SELECT

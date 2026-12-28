@@ -74,13 +74,23 @@ class MigrationFixer:
         renames: list[MigrationRename] = []
 
         for old_version, new_version in conversion_map.items():
-            matching_files = list(self.migrations_path.glob(f"{old_version}_*"))
+            matched_by_path: dict[Path, Path] = {
+                path: path for path in self.migrations_path.glob(f"{old_version}_*") if path.is_file()
+            }
+            matched_by_path.update({
+                path: path
+                for path in self.migrations_path.glob(f"{old_version}.*")
+                if path.is_file() and path.stem == old_version
+            })
+            matching_files = sorted(matched_by_path.values(), key=lambda p: p.name)
 
             for old_path in matching_files:
                 suffix = old_path.suffix
-                description = old_path.stem.removeprefix(f"{old_version}_")
-
-                new_filename = f"{new_version}_{description}{suffix}"
+                if old_path.stem == old_version:
+                    new_filename = f"{new_version}{suffix}"
+                else:
+                    description = old_path.stem.removeprefix(f"{old_version}_")
+                    new_filename = f"{new_version}_{description}{suffix}"
                 new_path = self.migrations_path / new_filename
 
                 if new_path.exists() and new_path != old_path:
@@ -90,7 +100,7 @@ class MigrationFixer:
                 if suffix == ".sql":
                     needs_content_update = True
                 elif suffix == ".py" and old_path.is_file():
-                    version_pattern = re.compile(rf"((?:--\s*)?Version:\s+){re.escape(old_version)}\b")
+                    version_pattern = re.compile(rf"((?:--\s*)?Version:\s+){re.escape(old_version)}\b", re.IGNORECASE)
                     needs_content_update = bool(version_pattern.search(old_path.read_text(encoding="utf-8")))
                 else:
                     needs_content_update = False
@@ -158,9 +168,9 @@ class MigrationFixer:
 
         content = file_path.read_text(encoding="utf-8")
 
-        up_pattern = re.compile(rf"(-- name:\s+migrate-){re.escape(old_version)}(-up)\b")
-        down_pattern = re.compile(rf"(-- name:\s+migrate-){re.escape(old_version)}(-down)\b")
-        version_pattern = re.compile(rf"((?:--\s*)?Version:\s+){re.escape(old_version)}\b")
+        up_pattern = re.compile(rf"(--\s*name:\s+migrate-){re.escape(old_version)}(-up)\b", re.IGNORECASE)
+        down_pattern = re.compile(rf"(--\s*name:\s+migrate-){re.escape(old_version)}(-down)\b", re.IGNORECASE)
+        version_pattern = re.compile(rf"((?:--\s*)?Version:\s+){re.escape(old_version)}\b", re.IGNORECASE)
 
         content = up_pattern.sub(rf"\g<1>{new_version}\g<2>", content)
         content = down_pattern.sub(rf"\g<1>{new_version}\g<2>", content)

@@ -39,16 +39,31 @@ WITH dependency_tree (schema_name, table_name, level, path) AS (
       AND child.TABSCHEMA = COALESCE(CAST(:schema_name AS VARCHAR(128)), CURRENT SCHEMA)
       AND (CAST(:table_name AS VARCHAR(128)) IS NULL OR child.TABNAME = :table_name)
       AND LOCATE('/' || RTRIM(child.TABSCHEMA) || '.' || RTRIM(child.TABNAME) || '/', dt.path) = 0
+),
+dependency_levels (schema_name, table_name, dependency_level) AS (
+    SELECT
+        dt.schema_name,
+        dt.table_name,
+        MAX(dt.level) AS dependency_level
+    FROM dependency_tree dt
+    GROUP BY dt.schema_name, dt.table_name
 )
 SELECT
-    dt.schema_name,
-    dt.table_name,
+    RTRIM(t.TABSCHEMA) AS schema_name,
+    RTRIM(t.TABNAME) AS table_name,
     'BASE TABLE' AS table_type,
-    MAX(dt.level) AS dependency_level,
-    MAX(dt.level) AS level
-FROM dependency_tree dt
-GROUP BY dt.schema_name, dt.table_name
-ORDER BY dependency_level, dt.schema_name, dt.table_name;
+    COALESCE(dl.dependency_level, 0) AS dependency_level,
+    COALESCE(dl.dependency_level, 0) AS level
+FROM SYSCAT.TABLES t
+LEFT JOIN dependency_levels dl
+  ON dl.schema_name = RTRIM(t.TABSCHEMA)
+ AND dl.table_name = RTRIM(t.TABNAME)
+WHERE t.TYPE = 'T'
+  AND RTRIM(t.TABSCHEMA) NOT LIKE 'SYS%'
+  AND RTRIM(t.TABSCHEMA) NOT IN ('NULLID', 'SQLJ')
+  AND t.TABSCHEMA = COALESCE(CAST(:schema_name AS VARCHAR(128)), CURRENT SCHEMA)
+  AND (CAST(:table_name AS VARCHAR(128)) IS NULL OR t.TABNAME = :table_name)
+ORDER BY dependency_level, RTRIM(t.TABSCHEMA), RTRIM(t.TABNAME);
 
 -- name: all_by_schema
 -- dialect: db2

@@ -17,6 +17,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import time, timedelta
 from decimal import Decimal
+from inspect import isawaitable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, final
 
@@ -150,6 +151,7 @@ _TEMPORARY_FILE_MODE: Final[int] = 0o666
 _MAX_ZIP_FIXTURE_BYTES: Final[int] = 256 * 1024 * 1024
 _FLOAT32_BYTES: Final[int] = 4
 _PG_VECTOR_HEADER_BYTES: Final[int] = 4
+_NEXT_VAL_PLACEHOLDER: Final[str] = "__SQLSPEC_NEXT_VAL__"
 
 logger = get_logger("sqlspec.utils.fixtures")
 storage_registry: Any = None
@@ -403,16 +405,21 @@ def load_table_fixtures_sync(
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
         columns: list[_TableColumn] | None = _table_columns_sync(driver, family, table) if resync else None
+        insert_dialect: DialectType | None = None
         total_loaded = 0
         for file_path in file_paths:
             rows = _FixtureFileReader.table_fixture_rows(
                 file_path, _FixtureFileReader.read_table_fixture_text(file_path)
             )
-            if columns is None and rows:
+            if not rows:
+                continue
+            if columns is None:
                 columns = _table_columns_sync(driver, family, table)
+            if insert_dialect is None:
+                insert_dialect = _resolve_insert_dialect_sync(driver, dialect, dialect_name, family, columns)
             loaded_count = _insert_table_rows_sync(
                 driver,
-                dialect,
+                insert_dialect,
                 family,
                 table,
                 rows,
@@ -533,14 +540,19 @@ async def load_table_fixtures_async(
     counts: dict[str, int] = {}
     for table, file_paths in table_files:
         columns: list[_TableColumn] | None = await _table_columns_async(driver, family, table) if resync else None
+        insert_dialect: DialectType | None = None
         total_loaded = 0
         for file_path in file_paths:
             rows = _FixtureFileReader.table_fixture_rows(file_path, await _async_read_table_fixture_text(file_path))
-            if columns is None and rows:
+            if not rows:
+                continue
+            if columns is None:
                 columns = await _table_columns_async(driver, family, table)
+            if insert_dialect is None:
+                insert_dialect = await _resolve_insert_dialect_async(driver, dialect, dialect_name, family, columns)
             loaded_count = await _insert_table_rows_async(
                 driver,
-                dialect,
+                insert_dialect,
                 family,
                 table,
                 rows,
@@ -610,8 +622,9 @@ def export_table_fixtures_sync(
         raise ValueError(msg)
     table_names = [_validated_table_name(table) for table in tables]
     dialect = driver.statement_config.dialect
-    family = _dialect_family(_dialect_name(dialect))
-    statement_builder = _FixtureStatementBuilder(dialect, family)
+    dialect_name = _effective_dialect_name(driver, dialect)
+    family = _dialect_family(dialect_name)
+    statement_builder = _FixtureStatementBuilder(_effective_dialect(dialect, dialect_name), family)
     counts: dict[str, int] = {}
     for table in table_names:
         columns = _table_columns_sync(driver, family, table)
@@ -682,8 +695,9 @@ async def export_table_fixtures_async(
         raise ValueError(msg)
     table_names = [_validated_table_name(table) for table in tables]
     dialect = driver.statement_config.dialect
-    family = _dialect_family(_dialect_name(dialect))
-    statement_builder = _FixtureStatementBuilder(dialect, family)
+    dialect_name = _effective_dialect_name(driver, dialect)
+    family = _dialect_family(dialect_name)
+    statement_builder = _FixtureStatementBuilder(_effective_dialect(dialect, dialect_name), family)
     counts: dict[str, int] = {}
     for table in table_names:
         columns = await _table_columns_async(driver, family, table)
@@ -1166,11 +1180,8 @@ class _FixtureStatementBuilder:
     ) -> "list[str]":
         """Return loaded columns eligible for UPDATE SET on an upsert match."""
         excluded = excluded_updates or set()
-        primary_columns = (
-            {column.name for column in table_columns if column.is_primary}
-            if table_columns
-            else set(conflict_key_sets[0])
-        )
+        detected_primary = {column.name for column in table_columns if column.is_primary}
+        primary_columns = detected_primary or set(conflict_key_sets[0])
         identity_columns = {column.name for column in table_columns if column.is_identity}
         skip = primary_columns | identity_columns | excluded
         if skip_key_set is not None:
@@ -1496,17 +1507,62 @@ def _dialect_name(dialect: "DialectType") -> str:
 
 
 def _effective_dialect_name(driver: Any, dialect: "DialectType") -> str:
-    """Return the concrete dialect name, refining postgres-wire drivers via data dictionary metadata."""
+    """Return the concrete dialect name, refining wire-compatible drivers via data dictionary metadata."""
     dialect_name = _dialect_name(dialect)
     data_dictionary = getattr(driver, "data_dictionary", None)
     dd_dialect = getattr(data_dictionary, "dialect", None)
     if isinstance(dd_dialect, str):
         normalized_dd = dd_dialect.lower()
-        if normalized_dd in {"cockroach", "cockroachdb"}:
+        if normalized_dd in {"cockroach", "cockroachdb", "mariadb"}:
             return normalized_dd
         if not dialect_name and normalized_dd not in {"", "generic"}:
             return normalized_dd
     return dialect_name
+
+
+def _effective_dialect(dialect: "DialectType", dialect_name: str) -> "DialectType":
+    """Return the dialect token to pass into SQL generation, preferring refined wire-family names."""
+    if dialect_name in {"cockroach", "cockroachdb", "mariadb"}:
+        return dialect_name
+    return dialect if dialect is not None else (dialect_name or None)
+
+
+def _resolve_insert_dialect_sync(
+    driver: "SyncDriverAdapterBase",
+    dialect: "DialectType",
+    dialect_name: str,
+    family: str,
+    columns: "list[_TableColumn]",
+) -> "DialectType":
+    """Return the insert statement dialect, probing MySQL drivers with vector columns for MariaDB."""
+    if family == "mysql" and dialect_name != "mariadb" and any(_mysql_vector_kind(col.data_type) for col in columns):
+        data_dictionary = getattr(driver, "data_dictionary", None)
+        get_capabilities = getattr(data_dictionary, "get_metadata_capabilities", None)
+        if callable(get_capabilities):
+            profile = get_capabilities(driver)
+            if getattr(profile, "dialect", None) == "mariadb":
+                return "mariadb"
+    return _effective_dialect(dialect, dialect_name)
+
+
+async def _resolve_insert_dialect_async(
+    driver: "AsyncDriverAdapterBase",
+    dialect: "DialectType",
+    dialect_name: str,
+    family: str,
+    columns: "list[_TableColumn]",
+) -> "DialectType":
+    """Return the insert statement dialect asynchronously, probing MySQL drivers with vector columns for MariaDB."""
+    if family == "mysql" and dialect_name != "mariadb" and any(_mysql_vector_kind(col.data_type) for col in columns):
+        data_dictionary = getattr(driver, "data_dictionary", None)
+        get_capabilities = getattr(data_dictionary, "get_metadata_capabilities", None)
+        if callable(get_capabilities):
+            profile = get_capabilities(driver)
+            if isawaitable(profile):
+                profile = await profile
+            if getattr(profile, "dialect", None) == "mariadb":
+                return "mariadb"
+    return _effective_dialect(dialect, dialect_name)
 
 
 def _dialect_family(dialect_name: str) -> str:
@@ -2373,12 +2429,13 @@ def _sequence_resync_statements(
             if not sequence_schema:
                 table_schema, _, _ = table.rpartition(".")
                 sequence_schema = table_schema or "main"
-            quoted_seq = f"{sequence_schema}.{sequence_name}" if sequence_schema else sequence_name
+            quoted_seq = f"{_quoted_identifier_sql(sequence_schema)}.{_quoted_identifier_sql(sequence_name)}"
             statement = (
                 f"WITH seq_info AS ("
                 f"SELECT coalesce(last_value, start_value - increment_by) AS cur_val, increment_by "
                 f"FROM duckdb_sequences() "
-                f"WHERE schema_name = :sequence_schema AND sequence_name = :sequence_name"
+                f"WHERE database_name = current_database() "
+                f"AND schema_name = :sequence_schema AND sequence_name = :sequence_name"
                 f"), "
                 f"table_max AS ("
                 f"SELECT coalesce(max({quoted_column}), 0) AS max_val FROM {_quoted_table_name(table)}"
@@ -2416,13 +2473,6 @@ def _sequence_resync_statements(
                 statements.append((statement, {}))
         return statements
 
-    if family == "tsql":
-        if any(column.is_identity for column in table_columns):
-            table_sql = _FixtureStatementBuilder(family, family).quoted_table_sql(table)
-            statement = f"DBCC CHECKIDENT ('{table_sql}', RESEED)"
-            statements.append((statement, {}))
-        return statements
-
     if family == "sqlite":
         primary_columns = [
             col
@@ -2431,14 +2481,15 @@ def _sequence_resync_statements(
         ]
         if primary_columns:
             quoted_column = _quoted_identifier_sql(primary_columns[0].name)
-            table_base = table.rsplit(".", maxsplit=1)[-1]
+            schema_name, _, table_base = table.rpartition(".")
+            seq_table = f"{_quoted_identifier_sql(schema_name)}.sqlite_sequence" if schema_name else "sqlite_sequence"
             statement = (
                 "WITH max_val AS ("
                 f"SELECT coalesce(max({quoted_column}), 0) AS val "
                 f"FROM {_quoted_table_name(table)}"
                 ") "
-                "UPDATE sqlite_sequence SET seq = max_val.val "
-                "FROM max_val WHERE sqlite_sequence.name = :table_name"
+                f"UPDATE {seq_table} SET seq = max_val.val "
+                f"FROM max_val WHERE {seq_table}.name = :table_name"
             )
             statements.append((statement, {"table_name": table_base}))
         return statements
@@ -2454,7 +2505,7 @@ def _plan_sequence_resync_steps(
         escaped_table = table.replace("'", "''")
         return [
             _ResyncStep(
-                statement=f"EXEC sp_chgattribute '{escaped_table}', 'identity_burn_max', 0, '{{next_val}}'",
+                statement=f"EXEC sp_chgattribute '{escaped_table}', 'identity_burn_max', 0, '{_NEXT_VAL_PLACEHOLDER}'",
                 parameters={},
                 max_query=f"SELECT coalesce(max({_quoted_identifier_sql(column.name)}), 0) FROM {_quoted_table_name(table)}",
                 default_next=0,
@@ -2471,7 +2522,7 @@ def _plan_sequence_resync_steps(
         schema_sql = f"'{escaped_schema}'" if schema_part else "NULL"
         return [
             _ResyncStep(
-                statement=f"CALL sa_reset_identity('{escaped_table}', {schema_sql}, {{next_val}})",
+                statement=f"CALL sa_reset_identity('{escaped_table}', {schema_sql}, {_NEXT_VAL_PLACEHOLDER})",
                 parameters={},
                 max_query=f"SELECT coalesce(max({_quoted_identifier_sql(column.name)}), 0) FROM {_quoted_table_name(table)}",
                 default_next=0,
@@ -2488,7 +2539,7 @@ def _plan_sequence_resync_steps(
             if column.is_identity:
                 steps.append(
                     _ResyncStep(
-                        statement=f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_col} RESTART WITH {{next_val}}",
+                        statement=f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_col} RESTART WITH {_NEXT_VAL_PLACEHOLDER}",
                         parameters={},
                         max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                     )
@@ -2497,7 +2548,7 @@ def _plan_sequence_resync_steps(
                 quoted_seq = _quoted_table_name(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
-                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {{next_val}}",
+                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {_NEXT_VAL_PLACEHOLDER}",
                         parameters={},
                         max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                     )
@@ -2516,7 +2567,7 @@ def _plan_sequence_resync_steps(
                 quoted_seq = _quoted_table_name(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
-                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART START WITH {{next_val}}",
+                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART START WITH {_NEXT_VAL_PLACEHOLDER}",
                         parameters={},
                         max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                     )
@@ -2524,19 +2575,29 @@ def _plan_sequence_resync_steps(
         return steps
 
     if family == "tsql":
-        steps = [
-            _ResyncStep(statement=stmt, parameters=params)
-            for stmt, params in _sequence_resync_statements(table, columns, dialect_name=dialect_name, family=family)
-        ]
+        steps = []
         builder = _FixtureStatementBuilder(family, family)
         quoted_table = builder.quoted_table_sql(table)
+        escaped_table_sql = quoted_table.replace("'", "''")
+        identity_columns = [column for column in columns if column.is_identity]
+        if identity_columns:
+            identity_col = builder.quoted_column_sql(identity_columns[0].name)
+            steps.append(
+                _ResyncStep(
+                    statement=f"DBCC CHECKIDENT ('{escaped_table_sql}', RESEED, {_NEXT_VAL_PLACEHOLDER})",
+                    parameters={},
+                    max_query=f"SELECT coalesce(max({identity_col}), 0) FROM {quoted_table}",
+                    default_next=0,
+                    skip_when_zero=True,
+                )
+            )
         for column in columns:
             if not column.is_identity and column.sequence_name is not None:
                 quoted_col = builder.quoted_column_sql(column.name)
                 quoted_seq = builder.quoted_table_sql(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
-                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {{next_val}}",
+                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {_NEXT_VAL_PLACEHOLDER}",
                         parameters={},
                         max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                     )
@@ -2553,23 +2614,18 @@ def _plan_sequence_resync_steps(
                 quoted_seq = builder.quoted_table_sql(_validated_sequence_identifier(column.sequence_name))
                 steps.append(
                     _ResyncStep(
-                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {{next_val}}",
+                        statement=f"ALTER SEQUENCE {quoted_seq} RESTART WITH {_NEXT_VAL_PLACEHOLDER}",
                         parameters={},
                         max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                     )
                 )
-        auto_columns = [
-            col
-            for col in columns
-            if col.is_identity
-            or (col.is_primary and col.sequence_name is None and ("int" in col.data_type or col.data_type == ""))
-        ]
+        auto_columns = [col for col in columns if col.is_identity]
         if auto_columns:
             column = auto_columns[0]
             quoted_col = builder.quoted_column_sql(column.name)
             steps.append(
                 _ResyncStep(
-                    statement=f"ALTER TABLE {quoted_table} AUTO_INCREMENT = {{next_val}}",
+                    statement=f"ALTER TABLE {quoted_table} AUTO_INCREMENT = {_NEXT_VAL_PLACEHOLDER}",
                     parameters={},
                     max_query=f"SELECT coalesce(max({quoted_col}), 0) + 1 FROM {quoted_table}",
                 )
@@ -2598,12 +2654,13 @@ def _resync_table_sequences_sync(
             next_val = int(max_val or step.default_next)
             if step.skip_when_zero and next_val <= 0:
                 continue
-            driver.execute(step.statement.format(next_val=next_val))
+            driver.execute(step.statement.replace(_NEXT_VAL_PLACEHOLDER, str(next_val)))
         elif step.ignore_missing_sqlite_sequence:
             try:
                 driver.execute(step.statement, step.parameters)
             except Exception as exc:
-                if "no such table: sqlite_sequence" in str(exc).lower():
+                err = str(exc).lower()
+                if "no such table:" in err and "sqlite_sequence" in err:
                     logger.debug("Skipping sqlite_sequence update: sqlite_sequence table does not exist")
                 else:
                     raise
@@ -2626,12 +2683,13 @@ async def _resync_table_sequences_async(
             next_val = int(max_val or step.default_next)
             if step.skip_when_zero and next_val <= 0:
                 continue
-            await driver.execute(step.statement.format(next_val=next_val))
+            await driver.execute(step.statement.replace(_NEXT_VAL_PLACEHOLDER, str(next_val)))
         elif step.ignore_missing_sqlite_sequence:
             try:
                 await driver.execute(step.statement, step.parameters)
             except Exception as exc:
-                if "no such table: sqlite_sequence" in str(exc).lower():
+                err = str(exc).lower()
+                if "no such table:" in err and "sqlite_sequence" in err:
                     logger.debug("Skipping sqlite_sequence update: sqlite_sequence table does not exist")
                 else:
                     raise

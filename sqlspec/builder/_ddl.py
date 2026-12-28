@@ -142,6 +142,7 @@ _TYPE_NAME_PART = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[A-Za-z
 _QUALIFIED_TYPE_NAME_RE = re.compile(rf"^{_TYPE_NAME_PART}(?:\s*\.\s*{_TYPE_NAME_PART}){{0,2}}$")
 _INLINE_ENUM_TYPE_RE = re.compile(r"^\s*ENUM\s*\(", re.IGNORECASE)
 _INLINE_ENUM_DIALECTS = frozenset({"duckdb", "mysql", "clickhouse"})
+_TABLESPACE_PROPERTY_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "oracle", "spangres"})
 _VERBATIM_TYPE_NAME_RE = re.compile(
     r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*(?:\s*\(\s*(?:\d+|MAX)(?:\s*,\s*\d+)?\s*\))?$", re.IGNORECASE
 )
@@ -1244,7 +1245,12 @@ class CreateTable(DDLBuilder, _IfNotExistsDDLMixin):
             props.append(exp.Property(this=exp.to_identifier("ENGINE"), value=exp.to_identifier(engine_name)))
         if self._tablespace:
             tablespace_name = _validate_clause_identifier(self._tablespace, label="tablespace")
-            props.append(exp.Property(this=exp.to_identifier("TABLESPACE"), value=exp.to_identifier(tablespace_name)))
+            if _normalize_dialect(effective_dialect) in _TABLESPACE_PROPERTY_DIALECTS:
+                props.append(exp.TableSpaceProperty(this=exp.to_identifier(tablespace_name)))
+            else:
+                props.append(
+                    exp.Property(this=exp.to_identifier("TABLESPACE"), value=exp.to_identifier(tablespace_name))
+                )
         if self._partition_by:
             props.append(
                 exp.PartitionedByProperty(this=self._parse_partition_by(self._partition_by, effective_dialect))
@@ -1426,7 +1432,8 @@ class _SingleObjectDropBuilder(DDLBuilder, _IfExistsDDLMixin, _CascadeRestrictDD
             kind=self._drop_kind,
             tables=[self._build_drop_this()],
             exists=self._if_exists,
-            cascade=self._cascade,
+            cascade=True if self._cascade is True else None,
+            restrict=True if self._cascade is False else None,
             **self._drop_expression_args(),
         )
 
@@ -2028,23 +2035,31 @@ class CreateSchema(DDLBuilder, _IfNotExistsDDLMixin):
         self._authorization = user_name
         return self
 
+    def _extra_cache_key_state(self) -> Any:
+        """Include AUTHORIZATION clause in builder cache keys."""
+        return ("authorization", self._authorization) if self._authorization else None
+
+    def _has_sql_postprocessing(self) -> bool:
+        return bool(self._authorization)
+
+    def _postprocess_built_sql(self, sql_string: str, dialect: "DialectType" = None) -> str:
+        if not self._authorization:
+            return sql_string
+        effective_dialect = dialect or self._expression_dialect or self.dialect_name
+        norm_dialect = _normalize_dialect(effective_dialect)
+        auth_ident = _parse_ddl_identifier(self._authorization, dialect=norm_dialect)
+        if self._folds_unquoted_to_upper(norm_dialect):
+            auth_ident = cast("exp.Identifier", self._unquote_identifier(auth_ident))
+        auth_sql = auth_ident.sql(dialect=norm_dialect, identify=self._should_identify(norm_dialect), copy=False)
+        return f"{sql_string} AUTHORIZATION {auth_sql}"
+
     def _create_base_expression(self) -> exp.Expr:
         self._require(self._schema_name, "Schema name must be set for CREATE SCHEMA.")
         effective_dialect = self._expression_dialect or self.dialect_name
-        props: list[exp.Property] = []
-        if self._authorization:
-            props.append(
-                exp.Property(
-                    this=exp.to_identifier("AUTHORIZATION"),
-                    value=_parse_ddl_identifier(self._authorization, dialect=effective_dialect),
-                )
-            )
-        properties_node = _wrap_properties(props)
         return exp.Create(
             kind="SCHEMA",
             this=_parse_ddl_identifier(self._schema_name, dialect=effective_dialect),
             exists=self._if_not_exists,
-            properties=properties_node,
         )
 
 
@@ -2187,7 +2202,12 @@ class CreateMaterializedView(DDLBuilder, _IfNotExistsDDLMixin):
             props.append(exp.Property(this=exp.to_identifier("REFRESH_MODE"), value=exp.convert(self._refresh_mode)))
         if self._tablespace:
             tablespace_name = _validate_clause_identifier(self._tablespace, label="tablespace")
-            props.append(exp.Property(this=exp.to_identifier("TABLESPACE"), value=exp.to_identifier(tablespace_name)))
+            if _normalize_dialect(effective_dialect) in _TABLESPACE_PROPERTY_DIALECTS:
+                props.append(exp.TableSpaceProperty(this=exp.to_identifier(tablespace_name)))
+            else:
+                props.append(
+                    exp.Property(this=exp.to_identifier("TABLESPACE"), value=exp.to_identifier(tablespace_name))
+                )
         if self._using_index:
             index_name = _validate_clause_identifier(self._using_index, label="index name")
             props.append(exp.Property(this=exp.to_identifier("USING_INDEX"), value=exp.to_identifier(index_name)))
@@ -2204,7 +2224,7 @@ class CreateMaterializedView(DDLBuilder, _IfNotExistsDDLMixin):
             create_target = exp.Schema(this=create_target, expressions=schema_expr.expressions)
 
         return exp.Create(
-            kind="MATERIALIZED_VIEW",
+            kind="MATERIALIZED VIEW",
             this=create_target,
             exists=self._if_not_exists,
             expression=select_expr,
@@ -2507,9 +2527,7 @@ class AlterTable(DDLBuilder, _IfExistsDDLMixin):
 
         if op_type == "DROP COLUMN":
             return exp.Drop(
-                tables=[_parse_ddl_identifier(cast("str", op.column_name), dialect=effective_dialect)],
-                kind="COLUMN",
-                exists=True,
+                tables=[_parse_ddl_identifier(cast("str", op.column_name), dialect=effective_dialect)], kind="COLUMN"
             )
 
         if op_type == "DROP COLUMN CASCADE":
@@ -2517,7 +2535,6 @@ class AlterTable(DDLBuilder, _IfExistsDDLMixin):
                 tables=[_parse_ddl_identifier(cast("str", op.column_name), dialect=effective_dialect)],
                 kind="COLUMN",
                 cascade=True,
-                exists=True,
             )
 
         if op_type == "ALTER COLUMN TYPE":
@@ -2549,7 +2566,6 @@ class AlterTable(DDLBuilder, _IfExistsDDLMixin):
             return exp.Drop(
                 tables=[_parse_ddl_identifier(cast("str", op.constraint_name), dialect=effective_dialect)],
                 kind="CONSTRAINT",
-                exists=True,
             )
 
         if op_type == "DROP CONSTRAINT CASCADE":
@@ -2557,7 +2573,6 @@ class AlterTable(DDLBuilder, _IfExistsDDLMixin):
                 tables=[_parse_ddl_identifier(cast("str", op.constraint_name), dialect=effective_dialect)],
                 kind="CONSTRAINT",
                 cascade=True,
-                exists=True,
             )
 
         if op_type == "ALTER COLUMN SET NOT NULL":
@@ -2808,7 +2823,7 @@ class CreateSequence(DDLBuilder):
             self._raise_builder_error("SQLite has no sequences; use an INTEGER PRIMARY KEY column instead.")
         table_expr = _parse_ddl_table(self._sequence_name, schema=self._schema, dialect=effective_dialect)
 
-        if norm_dialect == "spanner":
+        if norm_dialect in {"spanner", "spangres"}:
             unsupported = [
                 option
                 for option, value in (

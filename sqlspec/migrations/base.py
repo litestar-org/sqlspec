@@ -59,6 +59,16 @@ _MAX_LOCK_NAME_LENGTH: Final[int] = 64
 _LOCK_NAME_HASH_BYTES: Final[int] = 6
 _LOCK_NAME_PREFIX_LENGTH: Final[int] = _MAX_LOCK_NAME_LENGTH - 1 - (_LOCK_NAME_HASH_BYTES * 2)
 _BRIDGE_DRIVER_CLASS_NAMES: Final[frozenset[str]] = frozenset({"AdbcDriver", "ArrowOdbcDriver"})
+_UNRELIABLE_ROWCOUNT_DRIVER_CLASS_NAMES: Final[frozenset[str]] = frozenset({
+    "AdbcDriver",
+    "ArrowOdbcDriver",
+    "DuckDBDriver",
+    "OracleAsyncDriver",
+    "OracleSyncDriver",
+    "SqlanywhereDriver",
+    "SybaseDriver",
+    "TeradataDriver",
+})
 _DRIVER_BASE_CLASS_NAMES: Final[frozenset[str]] = frozenset({"SyncDriverAdapterBase", "AsyncDriverAdapterBase"})
 _LEASE_LOCK_DIALECTS: Final[frozenset[str]] = frozenset({
     "oracle",
@@ -141,7 +151,8 @@ _MSSQL_SECURITY_POLICY_SQL: Final[str] = (
     "OBJECT_NAME(p.target_object_id) AS table_name, sp.name AS policy_name "
     "FROM sys.security_policies sp "
     "JOIN sys.security_predicates p ON p.object_id = sp.object_id "
-    "WHERE sp.is_enabled = 1"
+    "WHERE sp.is_enabled = 1 "
+    "AND OBJECT_SCHEMA_NAME(p.target_object_id) = COALESCE(:schema_name, SCHEMA_NAME())"
 )
 _MAX_OMITTED_NAMES: Final[int] = 50
 
@@ -320,35 +331,18 @@ class BaseMigrationTracker(Generic[DriverT]):
         self._lease_owners: dict[int, tuple[str, str]] = {}
         self._unsupported_lock_warned = False
 
-    def _pin_version_table_schema(self, schema_name: str) -> None:
-        """Bind the tracking table to an explicit schema.
-
-        Args:
-            schema_name: Schema that stores the tracking table.
-        """
-        schema_identifier = exp.to_identifier(schema_name, quoted=True if schema_name != schema_name.lower() else None)
-        self.version_table_schema = schema_name
-        self._version_table_schema_quoted = bool(schema_identifier.quoted)
-        self.version_table = self._qualify_version_table(self._version_table_sql, schema_identifier.sql(copy=False))
-
-    def _reset_version_table_schema(self) -> None:
-        """Restore the tracking table name and schema captured at construction."""
-        self.version_table = self._configured_version_table
-        self.version_table_schema = self._configured_version_table_schema
-        self._version_table_schema_quoted = self._configured_version_table_schema_quoted
-
-    def _pg_relation_guard_parameters(self) -> "dict[str, str]":
-        """Return the bind parameters of the PostgreSQL tracking relation guard.
-
-        Unquoted identifiers are folded to lowercase, matching how PostgreSQL stores them in the catalog.
-        """
-        schema_name = self.version_table_schema or ""
-        if not self._version_table_schema_quoted:
-            schema_name = schema_name.lower()
-        table_name = self.version_table_name
-        if not self._version_table_quoted:
-            table_name = table_name.lower()
-        return {"schema_name": schema_name, "table_name": table_name}
+    @property
+    def lock_table(self) -> str:
+        """Return the qualified name of the lease lock table."""
+        lock_identifier = exp.to_identifier(
+            f"{self.version_table_name}_lock", quoted=self._version_table_quoted or None
+        )
+        schema_sql: str | None = None
+        if self.version_table_schema:
+            schema_sql = exp.to_identifier(
+                self.version_table_schema, quoted=self._version_table_schema_quoted or None
+            ).sql(copy=False)
+        return self._qualify_version_table(lock_identifier.sql(copy=False), schema_sql)
 
     def set_output_policy(self, *, use_logger: bool, echo: bool, summary_only: bool) -> None:
         """Set output policy for tracker console/logging behavior."""
@@ -406,6 +400,36 @@ class BaseMigrationTracker(Generic[DriverT]):
             Schema name for metadata lookups, or None when the table is unqualified.
         """
         return self.version_table_schema
+
+    def _pin_version_table_schema(self, schema_name: str) -> None:
+        """Bind the tracking table to an explicit schema.
+
+        Args:
+            schema_name: Schema that stores the tracking table.
+        """
+        schema_identifier = exp.to_identifier(schema_name, quoted=True if schema_name != schema_name.lower() else None)
+        self.version_table_schema = schema_name
+        self._version_table_schema_quoted = bool(schema_identifier.quoted)
+        self.version_table = self._qualify_version_table(self._version_table_sql, schema_identifier.sql(copy=False))
+
+    def _reset_version_table_schema(self) -> None:
+        """Restore the tracking table name and schema captured at construction."""
+        self.version_table = self._configured_version_table
+        self.version_table_schema = self._configured_version_table_schema
+        self._version_table_schema_quoted = self._configured_version_table_schema_quoted
+
+    def _pg_relation_guard_parameters(self) -> "dict[str, str]":
+        """Return the bind parameters of the PostgreSQL tracking relation guard.
+
+        Unquoted identifiers are folded to lowercase, matching how PostgreSQL stores them in the catalog.
+        """
+        schema_name = self.version_table_schema or ""
+        if not self._version_table_schema_quoted:
+            schema_name = schema_name.lower()
+        table_name = self.version_table_name
+        if not self._version_table_quoted:
+            table_name = table_name.lower()
+        return {"schema_name": schema_name, "table_name": table_name}
 
     @staticmethod
     def _split_version_table(version_table_name: str) -> "tuple[str, str | None]":
@@ -735,20 +759,6 @@ class BaseMigrationTracker(Generic[DriverT]):
         select_query = select_query.select(*projections).from_(next_seq_subquery, alias="seq_src")
         return Insert(self.version_table).columns(*columns).from_select(select_query)
 
-    @property
-    def lock_table(self) -> str:
-        """Return the qualified name of the lease lock table."""
-        lock_identifier = exp.to_identifier(
-            f"{self.version_table_name}_lock", quoted=self._version_table_quoted or None
-        )
-        schema_sql: str | None = None
-        if self.version_table_schema:
-            schema_sql = exp.to_identifier(
-                self.version_table_schema,
-                quoted=True if self.version_table_schema != self.version_table_schema.lower() else None,
-            ).sql(copy=False)
-        return self._qualify_version_table(lock_identifier.sql(copy=False), schema_sql)
-
     def _warn_unsupported_lock(self, driver: Any) -> None:
         """Log once per tracker that the backend cannot serialize migrations."""
         if self._unsupported_lock_warned:
@@ -871,6 +881,15 @@ class BaseMigrationTracker(Generic[DriverT]):
         if dialect in _UNSUPPORTED_LOCK_DIALECTS:
             return "unsupported"
         return ""
+
+    @classmethod
+    def _supports_reliable_rowcount(cls, driver: Any) -> bool:
+        """Return whether ``driver`` reports accurate non-clamped DML row counts on lease deletes."""
+        reliable = getattr(driver, "supports_reliable_rowcount", None)
+        if isinstance(reliable, bool):
+            return reliable
+        base_names = {base.__name__ for base in type(driver).__mro__}
+        return base_names.isdisjoint(_UNRELIABLE_ROWCOUNT_DRIVER_CLASS_NAMES)
 
     def _uses_sequenced_insert(self, driver: Any) -> bool:
         """Return True when ``driver`` uses single-statement ``execution_sequence`` inserts."""
@@ -1295,18 +1314,20 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
         migration_files: "Sequence[tuple[str, Path]]",
         *,
         versions: "AbstractSet[str] | None" = None,
+        skip_versions: "AbstractSet[str] | None" = None,
         direction: "Literal['upgrade', 'downgrade', 'both']" = "both",
         dialect: "str | None" = None,
     ) -> "tuple[list[dict[str, Any]], dict[str, tuple[str, str | None]]]":
         """Compare applied records against the migration files on disk.
 
-        Retained reconcile versions, versions without a file, and squashed files that still await
-        reconciliation of their own version are skipped.
+        Retained reconcile versions, versions in ``skip_versions``, versions without a file, and
+        squashed files that still await reconciliation of their own version are skipped.
 
         Args:
             applied_migrations: Applied migration records from the tracking table.
             migration_files: Migration files on disk as ``(version, path)`` pairs.
             versions: Optional subset of applied versions to audit. All applied versions when None.
+            skip_versions: Optional applied versions to exclude from auditing, such as planned squash targets.
             direction: Execution direction to enforce (``"upgrade"``, ``"downgrade"``, or ``"both"``).
             dialect: Optional SQL dialect for SQL canonicalization.
 
@@ -1320,7 +1341,11 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
         rerecord: dict[str, tuple[str, str | None]] = {}
         for record in applied_migrations:
             version = record["version_num"]
-            if version in retained or (versions is not None and version not in versions):
+            if (
+                version in retained
+                or (skip_versions is not None and version in skip_versions)
+                or (versions is not None and version not in versions)
+            ):
                 continue
             file_path = files_by_version.get(version)
             if file_path is None:
@@ -1667,8 +1692,21 @@ def _schema_extraction_plan(driver: Any) -> "tuple[str, str, str | None, bool] |
     if dialect == "oracle":
         return "Oracle", _ORACLE_VPD_POLICY_SQL, None, True
     if dialect in {"mssql", "tsql"}:
-        return "SQL Server", _MSSQL_SECURITY_POLICY_SQL, None, False
+        return "SQL Server", _MSSQL_SECURITY_POLICY_SQL, None, True
     return None
+
+
+def _normalize_extraction_schema(driver: Any, schema: str | None) -> str | None:
+    """Normalize an explicit schema name via the driver's data dictionary when available."""
+    if schema is None:
+        return None
+    data_dictionary = getattr(driver, "data_dictionary", None)
+    resolve_schema = getattr(data_dictionary, "resolve_schema", None)
+    if callable(resolve_schema):
+        resolved = resolve_schema(schema)
+        if isinstance(resolved, str):
+            return resolved
+    return schema
 
 
 def _extraction_check_error(backend_label: str, exc: Exception) -> MigrationError:
@@ -1699,7 +1737,7 @@ def _ensure_schema_extraction_safe_sync(
     if plan is None:
         return
     label, refusal_sql, omissions_sql, takes_schema = plan
-    parameters = {"schema_name": schema} if takes_schema else None
+    parameters = {"schema_name": _normalize_extraction_schema(driver, schema)} if takes_schema else None
     try:
         refused = _extract_catalog_rows(driver.execute(refusal_sql, parameters))
         omitted = _extract_catalog_rows(driver.execute(omissions_sql, parameters)) if omissions_sql else []
@@ -1729,7 +1767,7 @@ async def _ensure_schema_extraction_safe_async(
     if plan is None:
         return
     label, refusal_sql, omissions_sql, takes_schema = plan
-    parameters = {"schema_name": schema} if takes_schema else None
+    parameters = {"schema_name": _normalize_extraction_schema(driver, schema)} if takes_schema else None
     try:
         refused = _extract_catalog_rows(await driver.execute(refusal_sql, parameters))
         omitted = _extract_catalog_rows(await driver.execute(omissions_sql, parameters)) if omissions_sql else []

@@ -666,3 +666,85 @@ async def test_mysql_get_indexes_by_table_dispatches_mariadb_and_pre_8013_querie
     assert result == []
     assert len(captured) == 1
     assert ("AS expressions" in captured[0]) is expect_expressions
+
+
+@pytest.mark.parametrize("dialect", ("mysql", "mariadb"))
+@pytest.mark.parametrize(
+    "domain",
+    ("columns", "indexes", "constraints", "views", "routines", "triggers", "partitions", "events", "privileges"),
+)
+def test_mysql_and_mariadb_by_schema_queries_explicitly_alias_all_columns(dialect: str, domain: str) -> None:
+    """MySQL and MariaDB by_schema catalog queries explicitly alias every projection in lowercase."""
+    query_text = DataDictionaryLoader().get_domain_query_text(dialect, domain, "by_schema") or ""
+    parsed = sqlglot.parse_one(query_text, read="mysql")
+    selects = [parsed] if isinstance(parsed, exp.Select) else list(parsed.find_all(exp.Select))
+
+    assert selects
+    assert all(
+        isinstance(projection, exp.Alias) and projection.alias == projection.alias.lower()
+        for select in selects
+        for projection in select.expressions
+    )
+
+
+@pytest.mark.parametrize(
+    ("dictionary_type", "is_async"), ((MySQLSyncDataDictionary, False), (MySQLAsyncDataDictionary, True))
+)
+@pytest.mark.parametrize(
+    ("raw_version", "expect_legacy", "forbidden_column"),
+    (
+        ("5.7.44", True, "expression"),
+        ("8.0.12", True, "expression"),
+        ("8.0.13", False, ""),
+        ("8.4.0", False, ""),
+        ("10.5.20-MariaDB", True, "ignored"),
+        ("10.6.0-MariaDB", False, ""),
+        ("10.11.7-MariaDB", False, ""),
+    ),
+)
+async def test_mysql_and_mariadb_get_indexes_by_schema_version_dispatch(
+    dictionary_type: type[Any], is_async: bool, raw_version: str, expect_legacy: bool, forbidden_column: str
+) -> None:
+    """get_indexes(table=None) routes older MySQL and MariaDB servers to by_schema_legacy."""
+    captured: list[str] = []
+
+    def select_side_effect(statement: Any, **kwargs: Any) -> list[Any]:
+        _ = kwargs
+        captured.append(str(statement.raw_sql if hasattr(statement, "raw_sql") else statement))
+        return []
+
+    driver = Mock(
+        select_value_or_none=AsyncMock(return_value=raw_version) if is_async else Mock(return_value=raw_version),
+        select=AsyncMock(side_effect=select_side_effect) if is_async else Mock(side_effect=select_side_effect),
+    )
+
+    result = dictionary_type().get_indexes(driver, table=None, schema="app")
+    if isawaitable(result):
+        result = await result
+
+    assert result == []
+    assert len(captured) == 1
+    assert ("AS expressions" in captured[0]) is (not expect_legacy and "mariadb" not in raw_version.lower())
+    if forbidden_column:
+        assert forbidden_column not in captured[0]
+
+
+@pytest.mark.parametrize(
+    ("dialect", "domain", "required_fragments", "forbidden_fragments"),
+    (
+        ("mysql", "tables", ("catalog_table.table_type = 'BASE TABLE'",), ()),
+        ("mariadb", "tables", ("catalog_table.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED')",), ()),
+        ("mariadb", "objects", ("table_type = 'SEQUENCE'",), ("information_schema.sequences",)),
+        ("mariadb", "constraints", ("cc.table_name = tc.table_name",), ()),
+        ("mariadb", "privileges", (":object_name IS NULL OR table_name = :object_name",), ()),
+    ),
+)
+def test_mysql_and_mariadb_catalog_filter_contracts(
+    dialect: str, domain: str, required_fragments: tuple[str, ...], forbidden_fragments: tuple[str, ...]
+) -> None:
+    """MySQL and MariaDB catalog queries filter views, sequences, constraints, and privileges accurately."""
+    query_text = DataDictionaryLoader().get_domain_query_text(dialect, domain, "by_schema") or ""
+
+    assert query_text
+    assert all(fragment in query_text for fragment in required_fragments)
+    assert all(fragment not in query_text for fragment in forbidden_fragments)

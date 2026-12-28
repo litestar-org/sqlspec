@@ -84,7 +84,7 @@ class Values(QueryBuilder):
         _validate_values_alias(alias)
         self._alias = alias
         if self._rows:
-            self._rebuild_expression()
+            self._apply_alias()
         return self
 
     def set_columns(self, *columns: str) -> Self:
@@ -174,14 +174,68 @@ class Values(QueryBuilder):
         if self._rows and len(normalized_rows[0]) != len(self._rows[0]):
             msg = "All rows in VALUES clause must have the same number of columns."
             raise SQLBuilderError(msg)
+        columns_changed = self._columns is None and columns is not None
         self._columns = columns
         self._rows.extend(normalized_rows)
-        self._rebuild_expression()
+        self._append_row_expressions(normalized_rows)
+        if self._alias and columns_changed:
+            self._apply_alias()
         return self
+
+    def _extra_cache_key_state(self) -> Any:
+        """Include column names in builder cache keys for unaliased CTE-bearing VALUES."""
+        return tuple(self._columns) if self._columns is not None else None
 
     def _create_base_expression(self) -> exp.Values:
         """Create initial empty VALUES expression."""
         return exp.Values()
+
+    def _apply_alias(self) -> None:
+        """Update alias metadata on the current VALUES expression without rebuilding rows."""
+        values_expr = self._current_values_node()
+        if self._alias:
+            if self._columns:
+                self._expression = exp.alias_(
+                    values_expr, alias=self._alias, table=[exp.to_identifier(c) for c in self._columns], copy=False
+                )
+            else:
+                self._expression = exp.alias_(values_expr, alias=self._alias, copy=False)
+        else:
+            self._expression = values_expr
+
+    def _current_values_node(self) -> exp.Values:
+        """Return the underlying exp.Values node, unwrapping any table alias."""
+        current = self._raw_expr
+        if isinstance(current, exp.Alias) and isinstance(current.this, exp.Values):
+            return current.this
+        if isinstance(current, exp.Values):
+            return current
+        return exp.Values()
+
+    def _append_row_expressions(self, rows: "list[list[Any]]") -> None:
+        """Append newly added rows to the VALUES expression incrementally."""
+        values_expr = self._current_values_node()
+        columns = self._columns
+        column_count = len(columns) if columns else 0
+        for row in rows:
+            row_expressions: list[exp.Expr] = []
+            for col_idx, val in enumerate(row):
+                col_name = columns[col_idx] if columns and col_idx < column_count else f"col_{col_idx + 1}"
+                resolved = resolve_value_expression(val, self, col_name)
+                if resolved is not None:
+                    row_expressions.append(resolved)
+                else:
+                    placeholder, _ = self.create_placeholder(val, col_name)
+                    row_expressions.append(placeholder)
+            values_expr.append("expressions", exp.Tuple(expressions=row_expressions))
+        if self._alias:
+            if not (
+                (isinstance(self._raw_expr, exp.Alias) and self._raw_expr.this is values_expr)
+                or (self._raw_expr is values_expr and values_expr.args.get("alias") is not None)
+            ):
+                self._apply_alias()
+        elif self._raw_expr is not values_expr:
+            self._expression = values_expr
 
     def _rebuild_expression(self) -> None:
         """Rebuild the underlying sqlglot expression and parameter bindings."""
@@ -196,33 +250,9 @@ class Values(QueryBuilder):
         self._parameter_name_counters.clear()
         self._parameter_counter = 0
 
-        tuple_expressions: list[exp.Tuple] = []
-        for row in self._rows:
-            row_expressions: list[exp.Expr] = []
-            for col_idx, val in enumerate(row):
-                if self._columns and col_idx < len(self._columns):
-                    col_name = self._columns[col_idx]
-                else:
-                    col_name = f"col_{col_idx + 1}"
-
-                resolved = resolve_value_expression(val, self, col_name)
-                if resolved is not None:
-                    row_expressions.append(resolved)
-                else:
-                    placeholder, _ = self.create_placeholder(val, col_name)
-                    row_expressions.append(placeholder)
-            tuple_expressions.append(exp.Tuple(expressions=row_expressions))
-
-        values_expr = exp.Values(expressions=tuple_expressions)
-        if self._alias:
-            if self._columns:
-                self._expression = exp.alias_(
-                    values_expr, alias=self._alias, table=[exp.to_identifier(c) for c in self._columns], copy=False
-                )
-            else:
-                self._expression = exp.alias_(values_expr, alias=self._alias, copy=False)
-        else:
-            self._expression = values_expr
+        self._expression = exp.Values()
+        self._append_row_expressions(self._rows)
+        self._apply_alias()
 
     def _build_final_expression(self, *, copy: bool = False) -> exp.Expr:
         """Construct the final expression for the VALUES clause.

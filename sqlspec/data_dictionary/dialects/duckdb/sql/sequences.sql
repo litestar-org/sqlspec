@@ -15,5 +15,6 @@ SELECT
     tags,
     sql AS native_sql
 FROM duckdb_sequences()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
 ORDER BY sequence_name;

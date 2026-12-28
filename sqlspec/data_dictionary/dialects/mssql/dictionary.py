@@ -28,7 +28,6 @@ from sqlspec.data_dictionary.dialects.mssql.config import (
     extract_mssql_version_value,
     get_mssql_data_dictionary_options,
     list_mssql_available_features,
-    merge_mssql_table_lists,
     parse_mssql_engine_edition,
     parse_mssql_version_components,
     resolve_mssql_feature_flag,
@@ -131,22 +130,15 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         return self.get_dialect_config().get_optimal_type(type_category)
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
-        """Get tables sorted by dependency order with catalog fallback."""
+        """Get tables sorted by dependency order from a single catalog query."""
         schema_name = self.resolve_connection_schema(driver, schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        ordered = cast(
+        return cast(
             "list[TableMetadata]",
             driver.select(
                 self.get_domain_query("tables", "by_schema"), schema_name=schema_name, schema_type=TableMetadata
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_domain_query("tables", "all_by_schema"), schema_name=schema_name, schema_type=TableMetadata
-            ),
-        )
-        return merge_mssql_table_lists(ordered, all_rows)
 
     def get_columns(
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
@@ -330,6 +322,98 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         rows = driver.select(query)
         return build_mssql_system_metadata_result(metadata_request, rows)
 
+    def get_object_ddl(
+        self,
+        driver: Any,
+        object_name: str,
+        *,
+        schema: "str | None" = None,
+        object_type: str = "table",
+        include_dependencies: bool = True,
+        prefer_native: bool = True,
+        redact: bool = True,
+        target_dialect: "str | None" = None,
+    ) -> "DDLResult":
+        """Get one object's DDL, defaulting schema to the connection's current schema."""
+        resolved_schema = self.resolve_connection_schema(driver, schema)
+        return super().get_object_ddl(
+            driver,
+            object_name,
+            schema=resolved_schema,
+            object_type=object_type,
+            include_dependencies=include_dependencies,
+            prefer_native=prefer_native,
+            redact=redact,
+            target_dialect=target_dialect,
+        )
+
+    def get_schema_ddl(
+        self,
+        driver: Any,
+        schema: "str | None" = None,
+        *,
+        include_domains: "Sequence[str] | None" = None,
+        exclude_domains: "Sequence[str] | None" = None,
+        exclude_tables: "Sequence[str] | None" = (),
+        direction: "Literal['create', 'drop']" = "create",
+        include_dependencies: bool = True,
+        prefer_native: bool = True,
+        redact: bool = True,
+        target_dialect: "str | None" = None,
+    ) -> "MetadataResult":
+        """Get schema DDL items, defaulting schema to the connection's current schema."""
+        resolved_schema = self.resolve_connection_schema(driver, schema)
+        return super().get_schema_ddl(
+            driver,
+            schema=resolved_schema,
+            include_domains=include_domains,
+            exclude_domains=exclude_domains,
+            exclude_tables=exclude_tables,
+            direction=direction,
+            include_dependencies=include_dependencies,
+            prefer_native=prefer_native,
+            redact=redact,
+            target_dialect=target_dialect,
+        )
+
+    def get_table_profile(
+        self,
+        driver: Any,
+        table: str,
+        schema: "str | None" = None,
+        *,
+        sample_size: int = 1000,
+        target_dialect: "str | None" = None,
+    ) -> "list[ColumnProfileMetadata]":
+        """Profile live table columns, defaulting schema to the connection's current schema."""
+        resolved_schema = self.resolve_connection_schema(driver, schema)
+        return super().get_table_profile(
+            driver, table, schema=resolved_schema, sample_size=sample_size, target_dialect=target_dialect
+        )
+
+    def infer_table_ddl_from_data(
+        self,
+        driver: Any,
+        table: str,
+        schema: "str | None" = None,
+        *,
+        target_table: "str | None" = None,
+        target_dialect: "str | None" = None,
+        sample_size: int = 1000,
+        primary_key: "str | Sequence[str] | None" = None,
+    ) -> "DDLResult":
+        """Synthesize a refined table DDLResult, defaulting schema to the connection's current schema."""
+        resolved_schema = self.resolve_connection_schema(driver, schema)
+        return super().infer_table_ddl_from_data(
+            driver,
+            table,
+            schema=resolved_schema,
+            target_table=target_table,
+            target_dialect=target_dialect,
+            sample_size=sample_size,
+            primary_key=primary_key,
+        )
+
     def _get_native_object_ddl(
         self,
         driver: "SyncDriverAdapterBase",
@@ -344,20 +428,21 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         _ = include_dependencies, redact
         if object_type.lower() != "table":
             return None
+        resolved_schema = self.resolve_connection_schema(driver, schema)
         columns = driver.select(
-            self.get_domain_query("ddl", "table_inputs_by_table"), schema_name=schema, table_name=object_name
+            self.get_domain_query("ddl", "table_inputs_by_table"), schema_name=resolved_schema, table_name=object_name
         )
         if not columns:
-            return build_mssql_table_ddl_result(schema, object_name, columns, object_type=object_type)
+            return build_mssql_table_ddl_result(resolved_schema, object_name, columns, object_type=object_type)
         indexes = driver.select(
-            self.get_domain_query("ddl", "index_inputs_by_table"), schema_name=schema, table_name=object_name
+            self.get_domain_query("ddl", "index_inputs_by_table"), schema_name=resolved_schema, table_name=object_name
         )
         constraints = driver.select(
-            self.get_domain_query("constraints", "by_table"), schema_name=schema, table_name=object_name
+            self.get_domain_query("constraints", "by_table"), schema_name=resolved_schema, table_name=object_name
         )
-        foreign_keys = self.get_foreign_keys(driver, table=object_name, schema=schema)
+        foreign_keys = self.get_foreign_keys(driver, table=object_name, schema=resolved_schema)
         return build_mssql_table_ddl_result(
-            schema,
+            resolved_schema,
             object_name,
             columns,
             indexes,
@@ -445,22 +530,15 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
         return self.get_dialect_config().get_optimal_type(type_category)
 
     async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
-        """Get tables sorted by dependency order with catalog fallback."""
+        """Get tables sorted by dependency order from a single catalog query."""
         schema_name = await self.resolve_connection_schema(driver, schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        ordered = cast(
+        return cast(
             "list[TableMetadata]",
             await driver.select(
                 self.get_domain_query("tables", "by_schema"), schema_name=schema_name, schema_type=TableMetadata
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            await driver.select(
-                self.get_domain_query("tables", "all_by_schema"), schema_name=schema_name, schema_type=TableMetadata
-            ),
-        )
-        return merge_mssql_table_lists(ordered, all_rows)
 
     async def get_columns(
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None

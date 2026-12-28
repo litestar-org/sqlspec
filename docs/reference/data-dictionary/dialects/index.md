@@ -14,8 +14,8 @@ SQLSpec ships 16 dialect-specific SQL catalog packs under `sqlspec/data_dictiona
 | **CockroachDB** (`cockroachdb`) | `public` | Native `crdb_internal.create_statement` + AST fallback | `15` | `18` | [CockroachDB Catalog](cockroachdb.md) |
 | **SQLite** (`sqlite`) | `None` | Native `sqlite_master.sql` + `PRAGMA` synthesis | `15` | `23` | [SQLite Catalog](sqlite.md) |
 | **DuckDB** (`duckdb`) | `None` | Native `duckdb_*().sql` catalog functions + AST synthesis | `17` | `24` | [DuckDB Catalog](duckdb.md) |
-| **MySQL** (`mysql`) | `None` | Native `SHOW CREATE` + `information_schema` synthesis | `18` | `27` | [MySQL Catalog](mysql.md) |
-| **MariaDB** (`mariadb`) | `None` | Native `SHOW CREATE` + MariaDB sequence & constraint reflection | `17` | `27` | [MariaDB Catalog](mariadb.md) |
+| **MySQL** (`mysql`) | `None` | Native `SHOW CREATE` + `information_schema` synthesis | `18` | `28` | [MySQL Catalog](mysql.md) |
+| **MariaDB** (`mariadb`) | `None` | Native `SHOW CREATE` + MariaDB sequence & constraint reflection | `17` | `28` | [MariaDB Catalog](mariadb.md) |
 | **Oracle Database** (`oracle`) | `None` | Native `DBMS_METADATA.GET_DDL` + AST fallback | `22` | `36` | [Oracle Database Catalog](oracle.md) |
 | **SQL Server** (`mssql`) | `dbo` | AST synthesis + `OBJECT_DEFINITION()` for views/routines/triggers | `19` | `31` | [SQL Server Catalog](mssql.md) |
 | **Teradata Vantage** (`teradata`) | `None` | DBC.TableTextV object text and catalog-backed AST synthesis | `9` | `17` | [Teradata Vantage Catalog](teradata.md) |
@@ -26,7 +26,7 @@ SQLSpec ships 16 dialect-specific SQL catalog packs under `sqlspec/data_dictiona
 | **IBM Db2** (`db2`) | `None` | AST synthesis + `SYSCAT` catalog text definitions | `9` | `14` | [IBM Db2 Catalog](db2.md) |
 | **Google BigQuery** (`bigquery`) | `None` | Native `INFORMATION_SCHEMA.TABLES.ddl` + AST fallback | `14` | `30` | [Google BigQuery Catalog](bigquery.md) |
 | **Google Cloud Spanner** (`spanner`) | `None` | AST synthesis with `INTERLEAVE IN PARENT` & `ROW DELETION POLICY` (`GoogleSQL` & `PostgreSQL` modes) | `5` | `8` | [Google Cloud Spanner Catalog](spanner.md) |
-| **Total (`16` dialects)** | - | - | **`219`** | **`353`** | - |
+| **Total (`16` dialects)** | - | - | **`219`** | **`355`** | - |
 
 ## Cross-Dialect Capability Matrix
 
