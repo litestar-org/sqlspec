@@ -10,6 +10,7 @@ from mypy_extensions import mypyc_attr
 from sqlspec.adapters.sqlanywhere._typing import (
     SqlanywhereConnection,
     SqlanywhereCursor,
+    SqlanywhereError,
     SqlanywhereRawCursor,
     SqlanywhereSessionContext,
 )
@@ -76,7 +77,7 @@ class SqlanywhereExceptionHandler(BaseSyncExceptionHandler):
     def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: "BaseException") -> bool:
         if exc_type is None:
             return False
-        if isinstance(exc_val, Exception) and not isinstance(exc_val, SQLSpecError):
+        if isinstance(exc_val, SqlanywhereError):
             self.pending_exception = create_mapped_exception(exc_val, logger=logger)
             return True
         return False
@@ -170,7 +171,7 @@ class SqlanywhereDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: SqlanywhereSyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[Any, ...], list[str]] = {}
         self._cache_hit_executor = (
             execute_cache_hit if cache_hit_hooks_unchanged(type(self), SqlanywhereDriver) else None
         )
@@ -243,6 +244,12 @@ class SqlanywhereDriver(SyncDriverAdapterBase):
         try:
             self.connection.commit()
             self._transaction_active = False
+        except SqlanywhereError as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
+            msg = f"Failed to commit SQL Anywhere transaction: {exc}"
+            error = type(mapped)(msg)
+            error.__cause__ = exc
+            raise error from exc
         except Exception as exc:
             msg = f"Failed to commit SQL Anywhere transaction: {exc}"
             error = TransactionError(msg)
@@ -252,6 +259,12 @@ class SqlanywhereDriver(SyncDriverAdapterBase):
     def rollback(self) -> None:
         try:
             self.connection.rollback()
+        except SqlanywhereError as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
+            msg = f"Failed to rollback SQL Anywhere transaction: {exc}"
+            error = type(mapped)(msg)
+            error.__cause__ = exc
+            raise error from exc
         except Exception as exc:
             msg = f"Failed to rollback SQL Anywhere transaction: {exc}"
             error = TransactionError(msg)

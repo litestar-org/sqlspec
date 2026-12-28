@@ -2,6 +2,7 @@
 
 import datetime as dt
 import inspect
+import itertools
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -25,6 +26,7 @@ from sqlspec.utils.schema._coercers import (
     _convert_to_time,
     is_sequence_input,
     partial_evict_dict,
+    resolve_union_leaf_types,
 )
 from sqlspec.utils.schema._numpy import _convert_numpy_to_list, _is_list_type_target
 from sqlspec.utils.type_guards import is_msgspec_struct
@@ -91,7 +93,6 @@ _TUPLE_HYDRATION_LEAF_TYPES: Final[frozenset[type]] = frozenset({
 _MAPPING_TYPE_ARGUMENT_COUNT: Final[int] = 2
 _MAX_FIELD_TYPE_DEPTH: Final[int] = 8
 _SCHEMA_CACHE_MAX_SIZE: Final[int] = 1024
-_NULLABLE_UNION_ARGUMENT_COUNT: Final[int] = 2
 _THREE_FIELDS: Final[int] = 3
 _FOUR_FIELDS: Final[int] = 4
 _FIVE_FIELDS: Final[int] = 5
@@ -99,314 +100,8 @@ _KW_BATCH_CONVERT_THRESHOLD: Final[int] = 16
 _USE_NATIVE_HYDRATION: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES))
 _CACHE_MISS: Final = object()
 _TUPLE_HYDRATE_FALLBACK: Final = object()
+_UNSET_SKIP_TYPES: Final[frozenset[type[Any]]] = frozenset({UnsetType})
 _UUID_UTILS_TYPE: "type[Any] | None" = None
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _MsgspecTuplePlan:
-    """Compiled tuple-hydration metadata for a flat msgspec Struct."""
-
-    __slots__ = (
-        "allowed_types_seq",
-        "can_use_exact_python_names",
-        "constructor",
-        "encode_names",
-        "field_names",
-        "field_specs",
-        "forbid_unknown",
-        "is_kw_only",
-    )
-
-    def __init__(
-        self,
-        constructor: "type[Any]",
-        forbid_unknown: bool,
-        is_kw_only: bool,
-        can_use_exact_python_names: bool,
-        field_specs: "tuple[tuple[str, str, tuple[type[Any], ...], bool, Any, bool], ...]",
-        field_names: "tuple[str, ...]",
-        encode_names: "tuple[str, ...]",
-        allowed_types_seq: "tuple[tuple[type[Any], ...], ...]",
-    ) -> None:
-        self.constructor = constructor
-        self.forbid_unknown = forbid_unknown
-        self.is_kw_only = is_kw_only
-        self.can_use_exact_python_names = can_use_exact_python_names
-        self.field_specs = field_specs
-        self.field_names = field_names
-        self.encode_names = encode_names
-        self.allowed_types_seq = allowed_types_seq
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _MsgspecMappedPlan:
-    """Cached column-to-field layout plan for mapped or kw_only msgspec tuple hydration."""
-
-    __slots__ = (
-        "expected_len",
-        "is_kw_only",
-        "kw_encode_names",
-        "kw_exact_order",
-        "kw_indices",
-        "kw_mapping",
-        "pos_mapping",
-    )
-
-    def __init__(
-        self,
-        expected_len: int,
-        is_kw_only: bool,
-        pos_mapping: "tuple[tuple[bool, int, tuple[type[Any], ...], Any], ...]",
-        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
-        kw_encode_names: "tuple[str, ...]" = (),
-        kw_indices: "tuple[int, ...]" = (),
-        kw_exact_order: bool = False,
-    ) -> None:
-        self.expected_len = expected_len
-        self.is_kw_only = is_kw_only
-        self.pos_mapping = pos_mapping
-        self.kw_mapping = kw_mapping
-        self.kw_encode_names = kw_encode_names
-        self.kw_indices = kw_indices
-        self.kw_exact_order = kw_exact_order
-
-
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _MsgspecPlan:
-    """Cached field, alias-normalization, and tuple-hydration plan for a msgspec target."""
-
-    __slots__ = (
-        "encoded_names",
-        "fields",
-        "has_nested_struct",
-        "has_renames",
-        "list_type",
-        "needs_dec_hook",
-        "nested_fields",
-        "python_names",
-        "tuple_plan",
-    )
-
-    def __init__(
-        self,
-        fields: "tuple[tuple[str, str, Any], ...]",
-        nested_fields: "tuple[tuple[str, str, Any], ...]",
-        python_names: "frozenset[str]",
-        encoded_names: "frozenset[str]",
-        has_renames: bool,
-        has_nested_struct: bool,
-        needs_dec_hook: bool,
-        list_type: Any,
-        tuple_plan: "_MsgspecTuplePlan | None",
-    ) -> None:
-        self.fields = fields
-        self.nested_fields = nested_fields
-        self.python_names = python_names
-        self.encoded_names = encoded_names
-        self.has_renames = has_renames
-        self.has_nested_struct = has_nested_struct
-        self.needs_dec_hook = needs_dec_hook
-        self.list_type = list_type
-        self.tuple_plan = tuple_plan
-
-
-def _is_msgspec_target(target_type: Any, *, depth: int = 0) -> bool:
-    """Return whether ``target_type`` is a msgspec Struct, generic Struct, Annotated Struct, or Struct union."""
-    if not MSGSPEC_INSTALLED or depth > _MAX_FIELD_TYPE_DEPTH:
-        return False
-    if is_msgspec_struct(target_type):
-        return True
-    origin = get_origin(target_type)
-    if origin is Annotated:
-        args = get_args(target_type)
-        return bool(args) and _is_msgspec_target(args[0], depth=depth + 1)
-    if origin is Union or origin is UnionType:
-        args = get_args(target_type)
-        if not args:
-            return False
-        has_struct = False
-        for arg in args:
-            if arg is _NONE_TYPE:
-                continue
-            if not _is_msgspec_target(arg, depth=depth + 1):
-                return False
-            has_struct = True
-        return has_struct
-    return False
-
-
-def _build_msgspec_tuple_plan(
-    schema_type: Any,
-    raw_fields: "tuple[Any, ...]",
-    has_nested_struct: bool,
-    python_names: "frozenset[str]",
-    nodefault_sentinel: Any,
-) -> "_MsgspecTuplePlan | None":
-    """Build a direct tuple-hydration plan when safe, otherwise return None.
-
-    Supports flat positional, ``rename=``, parameterized generic, and ``kw_only=True``
-    ``msgspec.Struct`` definitions while excluding ``Annotated[..., Meta(...)]``,
-    ``__post_init__``, ``tag``/``tag_field``, and ``array_like`` structs so validation
-    constraints always run via ``msgspec.convert``.
-    """
-    if has_nested_struct or not raw_fields:
-        return None
-    origin = get_origin(schema_type) or schema_type
-    if not isinstance(origin, type):
-        return None
-    if getattr(origin, "__post_init__", None) is not None:
-        return None
-    struct_cfg = getattr(origin, "__struct_config__", None)
-    if struct_cfg is not None and (
-        getattr(struct_cfg, "array_like", False)
-        or getattr(struct_cfg, "tag", None) is not None
-        or getattr(struct_cfg, "tag_field", None) is not None
-    ):
-        return None
-    try:
-        sig = inspect.signature(origin)
-    except (ValueError, TypeError):
-        return None
-    params = list(sig.parameters.values())
-    if len(params) != len(raw_fields):
-        return None
-
-    has_kw_only = False
-    has_pos_only = False
-    for param in params:
-        kind = param.kind
-        if kind is inspect.Parameter.KEYWORD_ONLY:
-            has_kw_only = True
-        elif kind is inspect.Parameter.POSITIONAL_ONLY:
-            has_pos_only = True
-        elif kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD:
-            return None
-    if has_kw_only and has_pos_only:
-        return None
-
-    field_specs: list[tuple[str, str, tuple[type[Any], ...], bool, Any, bool]] = []
-    field_names_list: list[str] = []
-    encode_names_list: list[str] = []
-    allowed_types_list: list[tuple[type[Any], ...]] = []
-    can_use_exact_python_names = True
-
-    for field, param in zip(raw_fields, params, strict=True):
-        if param.name != field.name:
-            return None
-        allowed_types = _resolve_tuple_field_types(field.type)
-        if allowed_types is None:
-            return None
-        if field.required:
-            has_default = False
-            default_value = nodefault_sentinel
-        elif field.default is not nodefault_sentinel and field.default_factory is nodefault_sentinel:
-            has_default = True
-            default_value = field.default
-        else:
-            has_default = False
-            default_value = nodefault_sentinel
-        if field.encode_name != field.name and field.encode_name in python_names:
-            can_use_exact_python_names = False
-        field_specs.append((field.name, field.encode_name, allowed_types, has_default, default_value, field.required))
-        field_names_list.append(field.name)
-        encode_names_list.append(field.encode_name)
-        allowed_types_list.append(allowed_types)
-
-    forbid_unknown = bool(struct_cfg is not None and getattr(struct_cfg, "forbid_unknown_fields", False))
-    return _MsgspecTuplePlan(
-        constructor=origin,
-        forbid_unknown=forbid_unknown,
-        is_kw_only=has_kw_only,
-        can_use_exact_python_names=can_use_exact_python_names,
-        field_specs=tuple(field_specs),
-        field_names=tuple(field_names_list),
-        encode_names=tuple(encode_names_list),
-        allowed_types_seq=tuple(allowed_types_list),
-    )
-
-
-def _resolve_msgspec_mapped_plan(
-    col_tuple: "tuple[str, ...]", plan: _MsgspecPlan, tuple_plan: _MsgspecTuplePlan
-) -> "_MsgspecMappedPlan | None":
-    if tuple_plan.forbid_unknown:
-        for col in col_tuple:
-            if col not in plan.python_names and col not in plan.encoded_names:
-                return None
-    col_index = {col: idx for idx, col in enumerate(col_tuple)}
-    if tuple_plan.is_kw_only:
-        kw_mapping: list[tuple[str, int, tuple[type[Any], ...]]] = []
-        kw_encode_names: list[str] = []
-        kw_indices: list[int] = []
-        for field_name, encode_name, allowed_types, _has_default, _default_value, required in tuple_plan.field_specs:
-            idx = col_index.get(encode_name)
-            if idx is None and encode_name != field_name:
-                idx = col_index.get(field_name)
-            if idx is not None:
-                kw_mapping.append((field_name, idx, allowed_types))
-                kw_encode_names.append(encode_name)
-                kw_indices.append(idx)
-            elif required:
-                return None
-        expected_len = len(col_tuple)
-        indices_tuple = tuple(kw_indices)
-        return _MsgspecMappedPlan(
-            expected_len=expected_len,
-            is_kw_only=True,
-            pos_mapping=(),
-            kw_mapping=tuple(kw_mapping),
-            kw_encode_names=tuple(kw_encode_names),
-            kw_indices=indices_tuple,
-            kw_exact_order=indices_tuple == tuple(range(expected_len)),
-        )
-    pos_mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
-    for field_name, encode_name, allowed_types, has_default, default_value, _required in tuple_plan.field_specs:
-        idx = col_index.get(encode_name)
-        if idx is None and encode_name != field_name:
-            idx = col_index.get(field_name)
-        if idx is not None:
-            pos_mapping.append((True, idx, allowed_types, None))
-        elif has_default:
-            pos_mapping.append((False, 0, allowed_types, default_value))
-        else:
-            return None
-    return _MsgspecMappedPlan(
-        expected_len=len(col_tuple), is_kw_only=False, pos_mapping=tuple(pos_mapping), kw_mapping=()
-    )
-
-
-def _materialize_non_dict_mappings(data: Any, *, is_batch: bool) -> Any:
-    """Convert non-dict Mapping inputs to plain dicts, returning None when no copy is needed."""
-    if is_batch:
-        converted: list[Any] | None = None
-        for index, item in enumerate(data):
-            if type(item) is not dict and isinstance(item, Mapping):
-                if converted is None:
-                    converted = list(data[:index])
-                converted.append(dict(item))
-            elif converted is not None:
-                converted.append(item)
-        return converted
-    if type(data) is not dict and isinstance(data, Mapping):
-        return dict(data)
-    return None
-
-
-def _resolve_uuid_utils_type() -> "type[Any] | None":
-    """Return ``uuid_utils.UUID`` lazily when ``uuid_utils`` is already loaded in ``sys.modules``."""
-    global _UUID_UTILS_TYPE
-    if _UUID_UTILS_TYPE is not None:
-        return _UUID_UTILS_TYPE
-    uuid_utils_mod = sys.modules.get("uuid_utils")
-    if uuid_utils_mod is None:
-        return None
-    uuid_cls = getattr(uuid_utils_mod, "UUID", None)
-    if isinstance(uuid_cls, type):
-        _UUID_UTILS_TYPE = uuid_cls
-        return uuid_cls
-    return None
 
 
 @final
@@ -530,7 +225,7 @@ class MsgspecCodec:
                 obj=transformed_data, type=target_type, from_attributes=True, dec_hook=_default_msgspec_deserializer
             )
 
-    def get_plan(self, schema_type: Any) -> _MsgspecPlan:
+    def get_plan(self, schema_type: Any) -> "_MsgspecPlan":
         """Return or compute the cached field, nested-normalization, and tuple-hydration plan."""
         cached = self._field_cache.get(schema_type)
         if cached is not None:
@@ -545,7 +240,16 @@ class MsgspecCodec:
             unwrapped = ann_args[0]
 
         unwrapped_origin = get_origin(unwrapped)
-        if unwrapped_origin is Union or unwrapped_origin is UnionType:
+        is_union_target = unwrapped_origin is Union or unwrapped_origin is UnionType
+        struct_target: Any = None
+        if is_union_target:
+            candidate_target = _unwrap_msgspec_target(unwrapped)
+            if candidate_target is not None and is_msgspec_struct(candidate_target):
+                struct_target = candidate_target
+        else:
+            struct_target = unwrapped
+
+        if struct_target is None:
             plan = _MsgspecPlan(
                 fields=(),
                 nested_fields=(),
@@ -560,13 +264,13 @@ class MsgspecCodec:
         else:
             from msgspec import structs
 
-            raw_fields = structs.fields(cast("Any", unwrapped))
+            raw_fields = structs.fields(cast("Any", struct_target))
             fields_list: list[tuple[str, str, Any]] = []
             nested_fields_list: list[tuple[str, str, Any]] = []
             python_names_set: set[str] = set()
             encoded_names_set: set[str] = set()
             has_renames = False
-            needs_dec_hook = False
+            needs_dec_hook = is_union_target
             for field in raw_fields:
                 field_name = field.name
                 encode_name = field.encode_name
@@ -586,8 +290,8 @@ class MsgspecCodec:
             has_nested_struct = bool(nested_fields_list)
             tuple_plan = (
                 None
-                if is_annotated
-                else _build_msgspec_tuple_plan(unwrapped, raw_fields, has_nested_struct, python_names, NODEFAULT)
+                if (is_annotated or is_union_target)
+                else _build_msgspec_tuple_plan(struct_target, raw_fields, has_nested_struct, python_names, NODEFAULT)
             )
             plan = _MsgspecPlan(
                 fields=tuple(fields_list),
@@ -736,7 +440,7 @@ class MsgspecCodec:
         return decoder
 
     def _get_mapped_plan(
-        self, schema_type: Any, col_tuple: "tuple[str, ...]", plan: _MsgspecPlan, tuple_plan: _MsgspecTuplePlan
+        self, schema_type: Any, col_tuple: "tuple[str, ...]", plan: "_MsgspecPlan", tuple_plan: "_MsgspecTuplePlan"
     ) -> "_MsgspecMappedPlan | None":
         cache_key = (schema_type, col_tuple)
         cached = self._mapped_plan_cache.get(cache_key, _CACHE_MISS)
@@ -808,7 +512,7 @@ class MsgspecCodec:
             return data
         return self._normalize_struct_with_plan(data, plan, normalize_nested=normalize_nested)
 
-    def _normalize_struct_with_plan(self, data: Any, plan: _MsgspecPlan, *, normalize_nested: bool) -> Any:
+    def _normalize_struct_with_plan(self, data: Any, plan: "_MsgspecPlan", *, normalize_nested: bool) -> Any:
         if type(data) is not dict and not isinstance(data, Mapping):
             return data
 
@@ -997,9 +701,9 @@ class MsgspecCodec:
         rows: "list[Any]",
         column_names: "list[str]",
         schema_type: Any,
-        plan: _MsgspecPlan,
+        plan: "_MsgspecPlan",
         constructor: "type[Any]",
-        mapped_plan: _MsgspecMappedPlan,
+        mapped_plan: "_MsgspecMappedPlan",
     ) -> "list[Any] | None":
         """Hydrate tuple rows into a ``kw_only`` Struct without per-row helper calls.
 
@@ -1033,7 +737,7 @@ class MsgspecCodec:
         return self._hydrate_kw_rows_many(rows, column_names, schema_type, constructor, expected_len, kw_mapping)
 
     @staticmethod
-    def _build_kw_batch_dicts(rows: "list[Any]", mapped_plan: _MsgspecMappedPlan) -> "list[dict[str, Any]] | None":
+    def _build_kw_batch_dicts(rows: "list[Any]", mapped_plan: "_MsgspecMappedPlan") -> "list[dict[str, Any]] | None":
         """Build encoded-key dicts for batch ``msgspec.convert``, returning ``None`` on malformed rows."""
         expected_len = mapped_plan.expected_len
         encode_names = mapped_plan.kw_encode_names
@@ -1453,42 +1157,34 @@ def _default_msgspec_deserializer(
     return value
 
 
-def _resolve_tuple_field_types(field_type: Any, *, depth: int = 0) -> "tuple[type[Any], ...] | None":
-    if depth > _MAX_FIELD_TYPE_DEPTH:
-        return None
-    if get_origin(field_type) is Annotated:
-        return None
-    if field_type in _TUPLE_HYDRATION_LEAF_TYPES:
-        return (cast("type[Any]", field_type),)
-    origin = get_origin(field_type)
-    if origin is Union or origin is UnionType:
-        args = get_args(field_type)
-        if not args:
-            return None
-        resolved: list[type[Any]] = []
-        for arg in args:
-            if arg is UnsetType:
-                continue
-            sub_types = _resolve_tuple_field_types(arg, depth=depth + 1)
-            if sub_types is None:
-                return None
-            resolved.extend(sub_types)
-        return tuple(resolved) if resolved else None
-    return None
+def _resolve_tuple_field_types(field_type: Any) -> "tuple[type[Any], ...] | None":
+    return resolve_union_leaf_types(
+        field_type, _TUPLE_HYDRATION_LEAF_TYPES, skip_types=_UNSET_SKIP_TYPES, max_depth=_MAX_FIELD_TYPE_DEPTH
+    )
 
 
 def _unwrap_msgspec_target(target_type: Any) -> Any:
     while get_origin(target_type) is Annotated:
-        target_type = get_args(target_type)[0]
+        args = get_args(target_type)
+        if not args:
+            return None
+        target_type = args[0]
 
     origin = get_origin(target_type)
     if origin is Union or origin is UnionType:
-        args = get_args(target_type)
-        if len(args) == _NULLABLE_UNION_ARGUMENT_COUNT:
-            if args[0] is _NONE_TYPE and args[1] is not _NONE_TYPE:
-                return _unwrap_msgspec_target(args[1])
-            if args[1] is _NONE_TYPE and args[0] is not _NONE_TYPE:
-                return _unwrap_msgspec_target(args[0])
+        remaining: list[Any] = []
+        for arg in get_args(target_type):
+            candidate = arg
+            while get_origin(candidate) is Annotated:
+                ann_args = get_args(candidate)
+                if not ann_args:
+                    break
+                candidate = ann_args[0]
+            if candidate is _NONE_TYPE or candidate is UnsetType:
+                continue
+            remaining.append(candidate)
+        if len(remaining) == 1:
+            return _unwrap_msgspec_target(remaining[0])
         return None
     return target_type
 
@@ -1553,6 +1249,312 @@ def _hydrate_single_exact_row(
         if type(val) not in allowed:
             return _TUPLE_HYDRATE_FALLBACK
     return constructor(*row)
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _MsgspecTuplePlan:
+    """Compiled tuple-hydration metadata for a flat msgspec Struct."""
+
+    __slots__ = (
+        "allowed_types_seq",
+        "can_use_exact_python_names",
+        "constructor",
+        "encode_names",
+        "field_names",
+        "field_specs",
+        "forbid_unknown",
+        "is_kw_only",
+    )
+
+    def __init__(
+        self,
+        constructor: "type[Any]",
+        forbid_unknown: bool,
+        is_kw_only: bool,
+        can_use_exact_python_names: bool,
+        field_specs: "tuple[tuple[str, str, tuple[type[Any], ...], bool, Any, bool], ...]",
+        field_names: "tuple[str, ...]",
+        encode_names: "tuple[str, ...]",
+        allowed_types_seq: "tuple[tuple[type[Any], ...], ...]",
+    ) -> None:
+        self.constructor = constructor
+        self.forbid_unknown = forbid_unknown
+        self.is_kw_only = is_kw_only
+        self.can_use_exact_python_names = can_use_exact_python_names
+        self.field_specs = field_specs
+        self.field_names = field_names
+        self.encode_names = encode_names
+        self.allowed_types_seq = allowed_types_seq
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _MsgspecMappedPlan:
+    """Cached column-to-field layout plan for mapped or kw_only msgspec tuple hydration."""
+
+    __slots__ = (
+        "expected_len",
+        "is_kw_only",
+        "kw_encode_names",
+        "kw_exact_order",
+        "kw_indices",
+        "kw_mapping",
+        "pos_mapping",
+    )
+
+    def __init__(
+        self,
+        expected_len: int,
+        is_kw_only: bool,
+        pos_mapping: "tuple[tuple[bool, int, tuple[type[Any], ...], Any], ...]",
+        kw_mapping: "tuple[tuple[str, int, tuple[type[Any], ...]], ...]",
+        kw_encode_names: "tuple[str, ...]" = (),
+        kw_indices: "tuple[int, ...]" = (),
+        kw_exact_order: bool = False,
+    ) -> None:
+        self.expected_len = expected_len
+        self.is_kw_only = is_kw_only
+        self.pos_mapping = pos_mapping
+        self.kw_mapping = kw_mapping
+        self.kw_encode_names = kw_encode_names
+        self.kw_indices = kw_indices
+        self.kw_exact_order = kw_exact_order
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _MsgspecPlan:
+    """Cached field, alias-normalization, and tuple-hydration plan for a msgspec target."""
+
+    __slots__ = (
+        "encoded_names",
+        "fields",
+        "has_nested_struct",
+        "has_renames",
+        "list_type",
+        "needs_dec_hook",
+        "nested_fields",
+        "python_names",
+        "tuple_plan",
+    )
+
+    def __init__(
+        self,
+        fields: "tuple[tuple[str, str, Any], ...]",
+        nested_fields: "tuple[tuple[str, str, Any], ...]",
+        python_names: "frozenset[str]",
+        encoded_names: "frozenset[str]",
+        has_renames: bool,
+        has_nested_struct: bool,
+        needs_dec_hook: bool,
+        list_type: Any,
+        tuple_plan: "_MsgspecTuplePlan | None",
+    ) -> None:
+        self.fields = fields
+        self.nested_fields = nested_fields
+        self.python_names = python_names
+        self.encoded_names = encoded_names
+        self.has_renames = has_renames
+        self.has_nested_struct = has_nested_struct
+        self.needs_dec_hook = needs_dec_hook
+        self.list_type = list_type
+        self.tuple_plan = tuple_plan
+
+
+def _is_msgspec_target(target_type: Any, *, depth: int = 0) -> bool:
+    """Return whether ``target_type`` is a msgspec Struct, generic Struct, Annotated Struct, or Struct union."""
+    if not MSGSPEC_INSTALLED or depth > _MAX_FIELD_TYPE_DEPTH:
+        return False
+    if is_msgspec_struct(target_type):
+        return True
+    origin = get_origin(target_type)
+    if origin is Annotated:
+        args = get_args(target_type)
+        return bool(args) and _is_msgspec_target(args[0], depth=depth + 1)
+    if origin is Union or origin is UnionType:
+        args = get_args(target_type)
+        if not args:
+            return False
+        has_struct = False
+        for arg in args:
+            if arg is _NONE_TYPE:
+                continue
+            if not _is_msgspec_target(arg, depth=depth + 1):
+                return False
+            has_struct = True
+        return has_struct
+    return False
+
+
+def _build_msgspec_tuple_plan(
+    schema_type: Any,
+    raw_fields: "tuple[Any, ...]",
+    has_nested_struct: bool,
+    python_names: "frozenset[str]",
+    nodefault_sentinel: Any,
+) -> "_MsgspecTuplePlan | None":
+    """Build a direct tuple-hydration plan when safe, otherwise return None."""
+    if has_nested_struct or not raw_fields:
+        return None
+    origin = get_origin(schema_type) or schema_type
+    if not isinstance(origin, type):
+        return None
+    if getattr(origin, "__post_init__", None) is not None:
+        return None
+    struct_cfg = getattr(origin, "__struct_config__", None)
+    if struct_cfg is not None and (
+        getattr(struct_cfg, "array_like", False)
+        or getattr(struct_cfg, "tag", None) is not None
+        or getattr(struct_cfg, "tag_field", None) is not None
+    ):
+        return None
+    try:
+        sig = inspect.signature(origin)
+    except (ValueError, TypeError):
+        return None
+    params = list(sig.parameters.values())
+    if len(params) != len(raw_fields):
+        return None
+
+    has_kw_only = False
+    has_pos_only = False
+    for param in params:
+        kind = param.kind
+        if kind is inspect.Parameter.KEYWORD_ONLY:
+            has_kw_only = True
+        elif kind is inspect.Parameter.POSITIONAL_ONLY:
+            has_pos_only = True
+        elif kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            return None
+    if has_kw_only and has_pos_only:
+        return None
+
+    field_specs: list[tuple[str, str, tuple[type[Any], ...], bool, Any, bool]] = []
+    field_names_list: list[str] = []
+    encode_names_list: list[str] = []
+    allowed_types_list: list[tuple[type[Any], ...]] = []
+    can_use_exact_python_names = True
+
+    for field, param in zip(raw_fields, params, strict=True):
+        if param.name != field.name:
+            return None
+        allowed_types = _resolve_tuple_field_types(field.type)
+        if allowed_types is None:
+            return None
+        if field.required:
+            has_default = False
+            default_value = nodefault_sentinel
+        elif field.default is not nodefault_sentinel and field.default_factory is nodefault_sentinel:
+            has_default = True
+            default_value = field.default
+        else:
+            has_default = False
+            default_value = nodefault_sentinel
+        if field.encode_name != field.name and field.encode_name in python_names:
+            can_use_exact_python_names = False
+        field_specs.append((field.name, field.encode_name, allowed_types, has_default, default_value, field.required))
+        field_names_list.append(field.name)
+        encode_names_list.append(field.encode_name)
+        allowed_types_list.append(allowed_types)
+
+    forbid_unknown = bool(struct_cfg is not None and getattr(struct_cfg, "forbid_unknown_fields", False))
+    return _MsgspecTuplePlan(
+        constructor=origin,
+        forbid_unknown=forbid_unknown,
+        is_kw_only=has_kw_only,
+        can_use_exact_python_names=can_use_exact_python_names,
+        field_specs=tuple(field_specs),
+        field_names=tuple(field_names_list),
+        encode_names=tuple(encode_names_list),
+        allowed_types_seq=tuple(allowed_types_list),
+    )
+
+
+def _resolve_msgspec_mapped_plan(
+    col_tuple: "tuple[str, ...]", plan: "_MsgspecPlan", tuple_plan: "_MsgspecTuplePlan"
+) -> "_MsgspecMappedPlan | None":
+    if tuple_plan.forbid_unknown:
+        for col in col_tuple:
+            if col not in plan.python_names and col not in plan.encoded_names:
+                return None
+    col_index = {col: idx for idx, col in enumerate(col_tuple)}
+    if tuple_plan.is_kw_only:
+        kw_mapping: list[tuple[str, int, tuple[type[Any], ...]]] = []
+        kw_encode_names: list[str] = []
+        kw_indices: list[int] = []
+        for field_name, encode_name, allowed_types, _has_default, _default_value, required in tuple_plan.field_specs:
+            idx = col_index.get(encode_name)
+            if idx is None and encode_name != field_name:
+                idx = col_index.get(field_name)
+            if idx is not None:
+                kw_mapping.append((field_name, idx, allowed_types))
+                kw_encode_names.append(encode_name)
+                kw_indices.append(idx)
+            elif required:
+                return None
+        expected_len = len(col_tuple)
+        indices_tuple = tuple(kw_indices)
+        return _MsgspecMappedPlan(
+            expected_len=expected_len,
+            is_kw_only=True,
+            pos_mapping=(),
+            kw_mapping=tuple(kw_mapping),
+            kw_encode_names=tuple(kw_encode_names),
+            kw_indices=indices_tuple,
+            kw_exact_order=indices_tuple == tuple(range(expected_len)),
+        )
+    pos_mapping: list[tuple[bool, int, tuple[type[Any], ...], Any]] = []
+    for field_name, encode_name, allowed_types, has_default, default_value, _required in tuple_plan.field_specs:
+        idx = col_index.get(encode_name)
+        if idx is None and encode_name != field_name:
+            idx = col_index.get(field_name)
+        if idx is not None:
+            pos_mapping.append((True, idx, allowed_types, None))
+        elif has_default:
+            pos_mapping.append((False, 0, allowed_types, default_value))
+        else:
+            return None
+    return _MsgspecMappedPlan(
+        expected_len=len(col_tuple), is_kw_only=False, pos_mapping=tuple(pos_mapping), kw_mapping=()
+    )
+
+
+def _materialize_non_dict_mappings(data: Any, *, is_batch: bool) -> Any:
+    """Convert non-dict Mapping inputs to plain dicts, returning None when no copy is needed."""
+    if is_batch:
+        converted: list[Any] | None = None
+        for index, item in enumerate(data):
+            if type(item) is not dict and isinstance(item, Mapping):
+                if converted is None:
+                    data_type = type(data)
+                    converted = (
+                        list(data[:index])
+                        if (data_type is list or data_type is tuple)
+                        else list(itertools.islice(data, index))
+                    )
+                converted.append(dict(item))
+            elif converted is not None:
+                converted.append(item)
+        return converted
+    if type(data) is not dict and isinstance(data, Mapping):
+        return dict(data)
+    return None
+
+
+def _resolve_uuid_utils_type() -> "type[Any] | None":
+    """Return ``uuid_utils.UUID`` lazily when ``uuid_utils`` is already loaded in ``sys.modules``."""
+    global _UUID_UTILS_TYPE
+    if _UUID_UTILS_TYPE is not None:
+        return _UUID_UTILS_TYPE
+    uuid_utils_mod = sys.modules.get("uuid_utils")
+    if uuid_utils_mod is None:
+        return None
+    uuid_cls = getattr(uuid_utils_mod, "UUID", None)
+    if isinstance(uuid_cls, type):
+        _UUID_UTILS_TYPE = uuid_cls
+        return uuid_cls
+    return None
 
 
 MSGSPEC_CODEC: Final[MsgspecCodec] = MsgspecCodec()

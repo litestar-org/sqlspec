@@ -8,6 +8,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from sqlspec.adapters.snowflake._typing import SnowflakeConnection, SnowflakeCursor, SnowflakeSessionContext
 from sqlspec.adapters.snowflake.core import (
     apply_driver_features,
+    build_profile,
     create_mapped_exception,
     default_statement_config,
     is_snowflake_error,
@@ -224,8 +225,25 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
         if isinstance(extra, Mapping):
             static["extra"] = {key: value for key, value in extra.items() if key != "auth_token_provider"}
         normalized_static = normalize_connection_params(static)
+        override_paramstyle = raw.get("paramstyle") is not None or (
+            isinstance(extra, Mapping) and extra.get("paramstyle") is not None
+        )
+        effective_statement_config = statement_config
+        if effective_statement_config is not None and override_paramstyle:
+            profile = build_profile(paramstyle=normalized_static["paramstyle"])
+            parameter_config = effective_statement_config.parameter_config
+            if (
+                parameter_config.default_execution_parameter_style != profile.default_execution_style
+                or parameter_config.supported_execution_parameter_styles != profile.supported_execution_styles
+            ):
+                effective_statement_config = effective_statement_config.replace(
+                    parameter_config=parameter_config.replace(
+                        default_execution_parameter_style=profile.default_execution_style,
+                        supported_execution_parameter_styles=set(profile.supported_execution_styles or ()),
+                    )
+                )
         processed_statement, features = apply_driver_features(
-            statement_config, driver_features, paramstyle=normalized_static["paramstyle"]
+            effective_statement_config, driver_features, paramstyle=normalized_static["paramstyle"]
         )
         self._user_connection_hook: Callable[[SnowflakeConnection], None] | None = features.pop(
             "on_connection_create", None

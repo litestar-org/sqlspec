@@ -223,10 +223,10 @@ def test_resolve_column_names() -> None:
     assert resolve_column_names(description, lowercase=False) == ["ID", "Name"]
     assert resolve_column_names(None, lowercase=True) == []
 
-    cache: dict[int, tuple[object, list[str]]] = {}
+    cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
     names = resolve_column_names(description, cache, lowercase=True)
     assert names == ["id", "Name"]
-    assert resolve_column_names(description, cache, lowercase=True) is names
+    assert resolve_column_names([("ID", 1, 10), ("Name", 2, 50)], cache, lowercase=True) is names
 
 
 def test_resolve_rowcount() -> None:

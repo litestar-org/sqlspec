@@ -1468,3 +1468,36 @@ async def test_spanner_connection_context_evicts_non_multiplexed_session_on_fail
         else:
             manager.put_session.assert_called_once_with(session)
             session.delete.assert_not_called()
+
+
+async def test_async_connection_context_awaits_async_on_connection_create_hook() -> None:
+    """SpannerAsyncConnectionContext awaits coroutine functions registered as on_connection_create."""
+    seen: list[Any] = []
+    wrapped = object()
+
+    async def _hook(conn: Any) -> Any:
+        seen.append(conn)
+        return wrapped
+
+    raw_snapshot = object()
+
+    class _SnapshotCtx:
+        async def __aenter__(self) -> Any:
+            return raw_snapshot
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+    database = SimpleNamespace(snapshot=lambda **_kwargs: _SnapshotCtx())
+    config = SpannerAsyncConfig(
+        connection_config={"project": "p", "instance_id": "i", "database_id": "d"},
+        driver_features={"on_connection_create": _hook},
+    )
+
+    async def _get_db() -> Any:
+        return database
+
+    object.__setattr__(config, "get_database", _get_db)
+    async with config.provide_connection(transaction=False) as conn:
+        assert conn is wrapped
+    assert seen == [raw_snapshot]

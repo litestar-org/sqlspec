@@ -220,3 +220,21 @@ def test_stream_source_runs_inside_active_except_handler() -> None:
         assert stream is not None
         rows = list(stream)
         assert len(rows) == 2
+
+
+def test_select_to_arrow_reader_closes_cursor_on_base_exception() -> None:
+    """select_to_arrow(return_format='reader') closes the cursor when a BaseException is raised."""
+    pytest.importorskip("pyarrow")
+    cursor = DummyCursor()
+
+    def _interrupt(sql: str, parameters: Any = None) -> None:
+        raise KeyboardInterrupt("stop")
+
+    cursor.execute = _interrupt
+    connection = DummyConnection()
+    connection.cursor_obj = cursor
+    driver = MssqlPythonDriver(cast("Any", connection))
+
+    with pytest.raises(KeyboardInterrupt, match="stop"):
+        driver.select_to_arrow("SELECT 1", return_format="reader")
+    assert cursor.closed is True

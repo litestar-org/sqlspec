@@ -10,7 +10,7 @@ from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config
+from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config, resolve_plugin_state
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.extensions.flask._state import FlaskConfigState
 from sqlspec.extensions.flask._utils import get_or_create_db_session, get_request_tenant, set_request_tenant
@@ -47,19 +47,10 @@ _ROUTING_SCOPE_KEY: Final = "sqlspec_routing_token"
 _RESOURCE_CONTEXTS_KEY: Final = "sqlspec_read_routing_contexts"
 _TENANT_SCOPE_KEY: Final = "sqlspec_tenant_token"
 _TENANT_BINDING_KEY: Final = "sqlspec_tenant_binding"
+_PREV_CORRELATION_KEY: Final = "_sqlspec_previous_correlation_id"
+_PREV_SQLCOMMENTER_KEY: Final = "_sqlspec_previous_sqlcommenter"
+_STREAM_FINALIZER_KEY: Final = "_sqlspec_stream_finalizer"
 _FLASK_PROXIES: tuple[Any, Any, Any] | None = None
-
-
-def _get_flask_proxies() -> tuple[Any, Any, Any]:
-    """Lazily import and cache Flask's ``(g, request, current_app)`` context proxies."""
-    global _FLASK_PROXIES
-    proxies = _FLASK_PROXIES
-    if proxies is None:
-        from flask import current_app, g, request
-
-        proxies = (g, request, current_app)
-        _FLASK_PROXIES = proxies
-    return proxies
 
 
 class SQLSpecPlugin:
@@ -160,17 +151,29 @@ class SQLSpecPlugin:
             self._portal.start()
             log_with_context(logger, logging.DEBUG, "extension.init", framework="flask", stage="portal_started")
 
+        opened_states: list[FlaskConfigState] = []
         pools: dict[str, Any] = {}
-        for config_state in self._config_states:
-            if config_state.config.supports_connection_pooling:
-                if config_state.is_async:
-                    pool = self._call_portal(config_state, config_state.config.create_pool)
-                else:
-                    pool = config_state.config.create_pool()
-                pools[config_state.session_key] = pool
-                log_with_context(
-                    logger, logging.DEBUG, "session.create", framework="flask", session_key=config_state.session_key
-                )
+        try:
+            for config_state in self._config_states:
+                if config_state.config.supports_connection_pooling:
+                    if config_state.is_async:
+                        pool = self._call_portal(config_state, config_state.config.create_pool)
+                    else:
+                        pool = config_state.config.create_pool()
+                    opened_states.append(config_state)
+                    pools[config_state.session_key] = pool
+                    log_with_context(
+                        logger, logging.DEBUG, "session.create", framework="flask", session_key=config_state.session_key
+                    )
+        except BaseException:
+            for opened in reversed(opened_states):
+                self._close_pool_state(opened)
+            if self._portal is not None:
+                try:
+                    self._portal.stop()
+                finally:
+                    self._portal = None
+            raise
 
         app.extensions["sqlspec"] = {"plugin": self, "pools": pools}
 
@@ -536,6 +539,8 @@ class SQLSpecPlugin:
             if req_headers is None:
                 req_headers = request_proxy.headers
             correlation_id = self._extractor.extract(req_headers.get)
+            if _PREV_CORRELATION_KEY not in g_data:
+                g_data[_PREV_CORRELATION_KEY] = CorrelationContext.get()
             g_data["correlation_id"] = correlation_id
             CorrelationContext.set(correlation_id)
 
@@ -544,6 +549,8 @@ class SQLSpecPlugin:
             endpoint = request_proxy.endpoint
             if endpoint is not None:
                 attrs["action"] = endpoint
+            if _PREV_SQLCOMMENTER_KEY not in g_data:
+                g_data[_PREV_SQLCOMMENTER_KEY] = SQLCommenterContext.get()
             SQLCommenterContext.set(attrs)
 
         if self._tenant_configs and _TENANT_SCOPE_KEY not in g_data:
@@ -582,35 +589,21 @@ class SQLSpecPlugin:
             if correlation_id:
                 response.headers["X-Correlation-ID"] = correlation_id
 
-        if self._db_g_keys.isdisjoint(g_data):
-            return response
-
         if response.is_streamed:
-            entries: list[tuple[Any, ...]] = []
-            for config_state in self._di_states:
-                connection = g_data.get(config_state.connection_key)
-                if connection is None:
-                    continue
-                payload_key = config_state.tenant_payload_key
-                session = g_data.pop(config_state.session_cache_key, None)
-                g_data.pop(config_state.portal_session_key, None)
-                g_data.pop(config_state.connection_key, None)
-                conn_ctx = g_data.pop(config_state.connection_ctx_key, None)
-                has_captured_payload = payload_key in g_data
-                captured_payload = g_data.pop(payload_key, None)
-                entries.append((config_state, session, connection, conn_ctx, captured_payload, has_captured_payload))
-            raw_contexts = g_data.pop(_RESOURCE_CONTEXTS_KEY, None) or []
-            resource_contexts = list(reversed(raw_contexts))
-            for _, resource_key, _, _, _ in resource_contexts:
-                g_data.pop(resource_key, None)
-            if entries or resource_contexts:
+            if self._di_states or self._routing_session_states:
+                entries, resource_contexts = self._pop_streamed_resources(g_data)
                 release = _StreamedResponseFinalizer(
-                    self, response.status_code, entries, resource_contexts=resource_contexts
+                    self, response.status_code, entries, resource_contexts=resource_contexts, g_data=g_data
                 )
+                g_data[_STREAM_FINALIZER_KEY] = release
                 response.response = release.wrap_body(response.response)
                 response.call_on_close(release)
             return response
 
+        if self._db_g_keys.isdisjoint(g_data):
+            return response
+
+        primary_exc: BaseException | None = None
         for config_state in self._di_states:
             session = g_data.get(config_state.session_cache_key)
             connection = g_data.get(config_state.connection_key)
@@ -618,10 +611,14 @@ class SQLSpecPlugin:
             if session is None and connection is None:
                 continue
 
-            if config_state.should_commit(response.status_code):
-                self._execute_commit(session, config_state, connection=connection)
-            elif config_state.should_rollback(response.status_code):
-                self._execute_rollback(session, config_state, connection=connection)
+            try:
+                if primary_exc is None and config_state.should_commit(response.status_code):
+                    self._execute_commit(session, config_state, connection=connection)
+                else:
+                    self._execute_rollback(session, config_state, connection=connection)
+            except BaseException as exc:
+                if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
+                    primary_exc = exc
 
         for config_state in self._routing_session_states:
             routing_key = config_state.routing_session_key
@@ -629,10 +626,16 @@ class SQLSpecPlugin:
                 continue
             facade = g_data.get(routing_key)
             if facade is not None and facade.pinned_to_primary:
-                if config_state.should_commit(response.status_code):
-                    self._execute_commit(facade, config_state)
-                elif config_state.should_rollback(response.status_code):
-                    self._execute_rollback(facade, config_state)
+                try:
+                    if primary_exc is None and config_state.should_commit(response.status_code):
+                        self._execute_commit(facade, config_state)
+                    else:
+                        self._execute_rollback(facade, config_state)
+                except BaseException as exc:
+                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
+                        primary_exc = exc
+        if primary_exc is not None:
+            raise primary_exc
         return response
 
     def _teardown_appcontext_handler(self, _exc: "BaseException | None" = None) -> None:
@@ -672,11 +675,21 @@ class SQLSpecPlugin:
             g_data = cast("DictProtocol", g_proxy).__dict__
 
         if self._enable_correlation:
-            CorrelationContext.clear()
+            if _PREV_CORRELATION_KEY in g_data:
+                CorrelationContext.set(g_data.pop(_PREV_CORRELATION_KEY))
             g_data.pop("correlation_id", None)
 
-        if self._enable_sqlcommenter:
-            SQLCommenterContext.set(None)
+        if self._enable_sqlcommenter and _PREV_SQLCOMMENTER_KEY in g_data:
+            SQLCommenterContext.set(g_data.pop(_PREV_SQLCOMMENTER_KEY))
+
+        finalizer = g_data.get(_STREAM_FINALIZER_KEY)
+        if isinstance(finalizer, _StreamedResponseFinalizer):
+            if _exc is not None:
+                finalizer.record_exception(_exc)
+            late_entries, late_resources = self._pop_streamed_resources(g_data)
+            if late_entries or late_resources:
+                finalizer.attach_resources(late_entries, late_resources)
+            return
 
         if self._db_g_keys.isdisjoint(g_data):
             return
@@ -906,6 +919,27 @@ class SQLSpecPlugin:
         g_data[config_state.connection_key] = connection
         return connection
 
+    def _pop_streamed_resources(self, g_data: dict[str, Any]) -> "tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]":
+        """Detach open connections, sessions, and routing contexts from ``flask.g`` for stream finalization."""
+        entries: list[tuple[Any, ...]] = []
+        for config_state in self._di_states:
+            connection = g_data.get(config_state.connection_key)
+            if connection is None:
+                continue
+            payload_key = config_state.tenant_payload_key
+            session = g_data.pop(config_state.session_cache_key, None)
+            g_data.pop(config_state.portal_session_key, None)
+            g_data.pop(config_state.connection_key, None)
+            conn_ctx = g_data.pop(config_state.connection_ctx_key, None)
+            has_captured_payload = payload_key in g_data
+            captured_payload = g_data.pop(payload_key, None)
+            entries.append((config_state, session, connection, conn_ctx, captured_payload, has_captured_payload))
+        raw_contexts = g_data.pop(_RESOURCE_CONTEXTS_KEY, None) or []
+        resource_contexts = list(reversed(raw_contexts))
+        for _, resource_key, _, _, _ in resource_contexts:
+            g_data.pop(resource_key, None)
+        return entries, resource_contexts
+
     def _config_state_by_key(self, key: Any) -> FlaskConfigState:
         """Get config state by session/connection/bind key, unique type, or instance.
 
@@ -918,35 +952,17 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: If identifier is not found or ambiguous.
         """
-        if isinstance(key, str):
-            for state in self._config_states:
-                if state.session_key == key:
-                    return state
-            for state in self._config_states:
-                if key in {
-                    state.connection_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.routing_session_key,
-                    getattr(state.config, "bind_key", None),
-                }:
-                    return state
-            msg = f"No configuration found for key: {key}"
-            raise ImproperConfigurationError(msg)
-        if isinstance(key, type):
-            matches = [state for state in self._config_states if type(state.config) is key]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{key.__name__}'; specify a session_key or bind_key."
-                raise ImproperConfigurationError(msg)
-            msg = f"No configuration found for type: {key.__name__}"
-            raise ImproperConfigurationError(msg)
-        for state in self._config_states:
-            if state.config is key:
-                return state
-        msg = f"No configuration found for key: {key!r}"
-        raise ImproperConfigurationError(msg)
+        return cast(
+            "FlaskConfigState",
+            resolve_plugin_state(
+                self._config_states,
+                key,
+                error_type=ImproperConfigurationError,
+                missing_key_template="No configuration found for key: {key}",
+                missing_type_template="No configuration found for type: {type_name}",
+                missing_object_template="No configuration found for key: {key!r}",
+            ),
+        )
 
     def _close_pool_state(self, config_state: FlaskConfigState) -> None:
         """Close pool associated with configuration state."""
@@ -1101,7 +1117,7 @@ class SQLSpecPlugin:
 class _StreamedResponseFinalizer:
     """Finalize and release request connections when a streamed response closes."""
 
-    __slots__ = ("_completed", "_entries", "_plugin", "_resource_contexts", "_status_code")
+    __slots__ = ("_completed", "_entries", "_exc_info", "_g_data", "_plugin", "_resource_contexts", "_status_code")
 
     def __init__(
         self,
@@ -1110,48 +1126,78 @@ class _StreamedResponseFinalizer:
         entries: "list[tuple[Any, ...]]",
         *,
         resource_contexts: "list[tuple[Any, ...]] | None" = None,
+        g_data: "dict[str, Any] | None" = None,
     ) -> None:
         self._plugin = plugin
         self._status_code = status_code
         self._entries = entries
         self._resource_contexts = resource_contexts or []
+        self._g_data = g_data
         self._completed = False
+        self._exc_info: tuple[Any, Any, Any] = (None, None, None)
 
     def wrap_body(self, iterable: "Iterable[Any]") -> "Iterator[Any]":
-        """Yield every item from the streamed response body and record full completion."""
+        """Yield every item from the streamed response body and record completion or failure."""
         close = getattr(iterable, "close", None)
         try:
             yield from iterable
             self._completed = True
+        except BaseException as exc:
+            self._exc_info = (type(exc), exc, exc.__traceback__)
+            raise
         finally:
             if callable(close):
                 close()
 
     def __call__(self) -> None:
         """Finalize transactions and release connections once when the response closes."""
+        g_data = self._g_data
+        self._g_data = None
+        if g_data is not None:
+            g_data.pop(_STREAM_FINALIZER_KEY, None)
+            late_entries, late_resources = self._plugin._pop_streamed_resources(g_data)
+            self.attach_resources(late_entries, late_resources)
         if not self._entries and not self._resource_contexts:
             return
         entries = list(self._entries)
         self._entries.clear()
         resource_contexts = list(self._resource_contexts)
         self._resource_contexts.clear()
+        exc_info = self._exc_info
         primary_exc: BaseException | None = None
         for config_state, resource_key, context, resource, captured_payload in resource_contexts:
             try:
                 try:
                     if resource_key == config_state.routing_session_key and resource.pinned_to_primary:
-                        if self._completed and config_state.should_commit(self._status_code):
+                        if (
+                            self._completed
+                            and exc_info[1] is None
+                            and primary_exc is None
+                            and config_state.should_commit(self._status_code)
+                        ):
                             self._plugin._execute_commit(resource, config_state)
                         else:
                             self._plugin._execute_rollback(resource, config_state)
+                except BaseException as exc:
+                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
+                        primary_exc = exc
                 finally:
+                    exit_info = (
+                        exc_info
+                        if exc_info[1] is not None
+                        else (
+                            (type(primary_exc), primary_exc, primary_exc.__traceback__)
+                            if primary_exc is not None
+                            else (None, None, None)
+                        )
+                    )
                     if config_state.is_async:
                         self._plugin._call_portal(
-                            config_state, context.__aexit__, None, None, None, tenant_override=captured_payload
+                            config_state, context.__aexit__, *exit_info, tenant_override=captured_payload
                         )
                     else:
                         with TenantContext.bind(captured_payload):
-                            context.__exit__(None, None, None)
+                            context.__exit__(*exit_info)
             except BaseException as exc:
                 if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
                     primary_exc = exc
@@ -1159,22 +1205,58 @@ class _StreamedResponseFinalizer:
             try:
                 try:
                     if session is not None or connection is not None:
-                        if self._completed and config_state.should_commit(self._status_code):
+                        if (
+                            self._completed
+                            and exc_info[1] is None
+                            and primary_exc is None
+                            and config_state.should_commit(self._status_code)
+                        ):
                             self._plugin._execute_commit(session, config_state, connection=connection)
                         else:
                             self._plugin._execute_rollback(session, config_state, connection=connection)
+                except BaseException as exc:
+                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
+                        primary_exc = exc
                 finally:
+                    exit_info = (
+                        exc_info
+                        if exc_info[1] is not None
+                        else (
+                            (type(primary_exc), primary_exc, primary_exc.__traceback__)
+                            if primary_exc is not None
+                            else (None, None, None)
+                        )
+                    )
                     self._plugin._release_request_connection(
-                        config_state,
-                        session,
-                        connection,
-                        conn_ctx,
-                        captured_payload,
-                        has_captured_payload,
-                        (None, None, None),
+                        config_state, session, connection, conn_ctx, captured_payload, has_captured_payload, exit_info
                     )
             except BaseException as exc:
                 if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
                     primary_exc = exc
         if primary_exc is not None:
             raise primary_exc
+
+    def attach_resources(self, entries: "list[tuple[Any, ...]]", resource_contexts: "list[tuple[Any, ...]]") -> None:
+        """Attach resources opened after ``after_request`` so finalization runs on response close."""
+        if entries:
+            self._entries.extend(entries)
+        if resource_contexts:
+            self._resource_contexts = [*resource_contexts, *self._resource_contexts]
+
+    def record_exception(self, exc: BaseException) -> None:
+        """Record a teardown exception so finalization rolls back instead of committing."""
+        current = self._exc_info[1]
+        if current is None or (isinstance(current, Exception) and not isinstance(exc, Exception)):
+            self._exc_info = (type(exc), exc, exc.__traceback__)
+
+
+def _get_flask_proxies() -> tuple[Any, Any, Any]:
+    """Lazily import and cache Flask's ``(g, request, current_app)`` context proxies."""
+    global _FLASK_PROXIES
+    proxies = _FLASK_PROXIES
+    if proxies is None:
+        from flask import current_app, g, request
+
+        proxies = (g, request, current_app)
+        _FLASK_PROXIES = proxies
+    return proxies

@@ -1918,3 +1918,90 @@ async def test_obstore_delete_many_and_partial_missing_fallback(
                 store.delete_many_sync(["keep.txt", "subdir"])
         assert (tmp_path / "keep.txt").exists()
         assert (tmp_path / "subdir" / "nested.txt").exists()
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_obstore_same_path_move_preserves_existing_and_errors_when_missing(use_async: bool) -> None:
+    """Moving an object onto itself verifies existence without deleting the object."""
+    store = ObStoreBackend("memory://")
+    store.write_bytes_sync("same.txt", b"payload")
+
+    if use_async:
+        await store.move_async("same.txt", "same.txt")
+        assert await store.read_bytes_async("same.txt") == b"payload"
+        with pytest.raises(FileNotFoundInStorageError):
+            await store.move_async("missing.txt", "missing.txt")
+    else:
+        store.move_sync("same.txt", "same.txt")
+        assert store.read_bytes_sync("same.txt") == b"payload"
+        with pytest.raises(FileNotFoundInStorageError):
+            store.move_sync("missing.txt", "missing.txt")
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+@pytest.mark.parametrize("root_path", ["", ".", "./.", "/./.", "file:///", "file:///."])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_obstore_rejects_normalized_remote_root_delete(root_path: str, use_async: bool) -> None:
+    """ObStoreBackend refuses recursive deletion of normalized remote root paths."""
+    store = ObStoreBackend("memory://")
+    store.write_bytes_sync("keep.txt", b"keep")
+
+    if use_async:
+        with pytest.raises(StorageOperationFailedError, match="storage root"):
+            await store.delete_async(root_path, recursive=True)
+    else:
+        with pytest.raises(StorageOperationFailedError, match="storage root"):
+            store.delete_sync(root_path, recursive=True)
+
+    assert store.read_bytes_sync("keep.txt") == b"keep"
+
+
+@pytest.mark.skipif(not (OBSTORE_INSTALLED and PYARROW_INSTALLED), reason="obstore or pyarrow missing")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_obstore_cas_mode_routed_on_write_arrow_and_rejected_on_open_write_stream(use_async: bool) -> None:
+    """Conditional CAS mode dicts fail loudly on direct streams and route to put/put_async for write_arrow."""
+    import pyarrow as pa
+
+    store = ObStoreBackend("memory://")
+    store.write_bytes_sync("cas.parquet", b"init")
+    etag = store.get_metadata_sync("cas.parquet")["e_tag"]
+    table = pa.table({"id": [1, 2]})
+
+    if use_async:
+        with pytest.raises(StorageCapabilityError):
+            async with store.open_write_stream_async("cas.parquet", mode={"e_tag": etag}):
+                pass
+        await store.write_arrow_async("cas.parquet", table, mode={"e_tag": etag})
+        with pytest.raises(StorageOperationFailedError):
+            await store.write_arrow_async("cas.parquet", table, mode={"e_tag": "stale-etag"})
+    else:
+        with pytest.raises(StorageCapabilityError):
+            with store.open_write_stream_sync("cas.parquet", mode={"e_tag": etag}):
+                pass
+        store.write_arrow_sync("cas.parquet", table, mode={"e_tag": etag})
+        with pytest.raises(StorageOperationFailedError):
+            store.write_arrow_sync("cas.parquet", table, mode={"e_tag": "stale-etag"})
+
+    assert store.read_arrow_sync("cas.parquet").to_pydict() == {"id": [1, 2]}
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+async def test_obstore_read_bytes_async_offloads_large_buffer_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_read_obstore_bytes_async offloads to_bytes() via async_ when payload exceeds 65536 bytes."""
+    import sqlspec.storage.backends.obstore as obstore_module
+
+    offloaded: list[str] = []
+    real_async = obstore_module.async_
+
+    def _tracking_async(func: Any) -> Any:
+        offloaded.append(getattr(func, "__name__", repr(func)))
+        return real_async(func)
+
+    monkeypatch.setattr(obstore_module, "async_", _tracking_async)
+    store = ObStoreBackend("memory://")
+    large = b"x" * 70_000
+    await store.write_bytes_async("large.bin", large)
+    data = await store.read_bytes_async("large.bin")
+    assert data == large
+    assert "to_bytes" in offloaded

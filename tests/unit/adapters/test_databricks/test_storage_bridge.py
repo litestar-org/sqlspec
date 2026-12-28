@@ -94,17 +94,17 @@ def test_is_local_path_allowed_matches_single_and_sequence_roots(tmp_path: Path)
 
 
 def test_volume_sql_builders_escape_single_quotes() -> None:
-    """PUT, COPY INTO, and REMOVE SQL builders double embedded single quotes cleanly."""
+    """PUT, COPY INTO, and REMOVE SQL builders escape embedded single quotes for Spark SQL."""
     put_sql = build_put_volume_sql("/tmp/o'brien/data.parquet", "/Volumes/main/raw/stage/o'part.parquet")
     copy_sql = build_copy_into_volume_sql("`main`.`raw`.`orders`", "/Volumes/main/raw/stage/o'part.parquet")
     remove_sql = build_remove_volume_sql("/Volumes/main/raw/stage/o'part.parquet")
 
-    assert put_sql == "PUT '/tmp/o''brien/data.parquet' INTO '/Volumes/main/raw/stage/o''part.parquet' OVERWRITE"
+    assert put_sql == "PUT '/tmp/o\\'brien/data.parquet' INTO '/Volumes/main/raw/stage/o\\'part.parquet' OVERWRITE"
     assert (
         copy_sql
-        == "COPY INTO `main`.`raw`.`orders` FROM '/Volumes/main/raw/stage/o''part.parquet' FILEFORMAT = PARQUET"
+        == "COPY INTO `main`.`raw`.`orders` FROM '/Volumes/main/raw/stage/o\\'part.parquet' FILEFORMAT = PARQUET"
     )
-    assert remove_sql == "REMOVE '/Volumes/main/raw/stage/o''part.parquet'"
+    assert remove_sql == "REMOVE '/Volumes/main/raw/stage/o\\'part.parquet'"
 
 
 @pytest.mark.parametrize("attr_name", ["staging_allowed_local_path", "_staging_allowed_local_path"])

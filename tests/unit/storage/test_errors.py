@@ -125,3 +125,43 @@ def test_non_404_oserror_and_http_error_remain_operation_failed(raw_error: Excep
 
     assert not isinstance(excinfo.value, FileNotFoundInStorageError)
     assert excinfo.value.__cause__ is raw_error
+
+
+class _S3PreconditionError(Exception):
+    def __init__(self, response: dict[str, object]) -> None:
+        self.response = response
+        super().__init__("precondition failed")
+
+
+def _wrap_cause(wrapper: Exception, cause: Exception) -> Exception:
+    wrapper.__cause__ = cause
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "raw_error",
+    [
+        _S3PreconditionError({"Error": {"Code": "PreconditionFailed"}}),
+        _S3PreconditionError({"ResponseMetadata": {"HTTPStatusCode": 412}}),
+        _wrap_cause(OSError("s3fs failed"), _S3PreconditionError({"Error": {"Code": "PreconditionFailed"}})),
+        HttpError(412, "Precondition Failed"),
+        HttpError("412", "Precondition Failed"),
+        OSError('{"error": {"code": 412, "errors": [{"reason": "conditionNotMet"}]}}'),
+        OSError("bucket/key: 412"),
+    ],
+    ids=[
+        "s3-code-precondition-failed",
+        "s3-http-412",
+        "s3-wrapped-cause",
+        "gcs-http-error-int-412",
+        "gcs-http-error-str-412",
+        "gcs-oserror-json-412",
+        "gcs-oserror-suffix-412",
+    ],
+)
+def test_raise_normalized_storage_error_for_precondition_conflicts(raw_error: Exception) -> None:
+    """S3 PreconditionFailed and GCS HTTP 412 errors map to FileExistsInStorageError."""
+    with pytest.raises(FileExistsInStorageError) as excinfo:
+        raise_storage_error(raw_error, backend="fsspec", operation="write_bytes", path="bucket/key")
+
+    assert excinfo.value.__cause__ is raw_error

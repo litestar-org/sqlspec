@@ -1,18 +1,30 @@
 """Compiled attrs and cattrs conversion, plan caching, and tuple hydration codec."""
 
+import datetime as dt
 import inspect
 from collections.abc import Callable, Mapping, Sized
-from types import GenericAlias, UnionType
-from typing import Annotated, Any, Final, Union, cast, final, get_args, get_origin
+from decimal import Decimal
+from types import GenericAlias
+from typing import Any, Final, cast, final
+from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec import typing as sqlspec_typing
 from sqlspec.utils import module_loader
 from sqlspec.utils.module_loader import import_optional, import_optional_attr
-from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
+from sqlspec.utils.schema._coercers import (
+    _convert_to_date,
+    _convert_to_datetime,
+    _convert_to_decimal,
+    _convert_to_time,
+    _convert_to_uuid,
+    is_sequence_input,
+    partial_evict_dict,
+    resolve_union_leaf_types,
+)
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
-from sqlspec.utils.type_guards import is_attrs_instance, is_dict
+from sqlspec.utils.type_guards import is_attrs_instance
 
 try:
     from librt.threading import Lock as _Lock
@@ -112,7 +124,11 @@ class AttrsCodec:
         data_type = type(data)
         is_batch = data_type is list or data_type is tuple or is_sequence_input(data)
         if state.cattrs_installed and state.cattrs_structure is not None and state.cattrs_unstructure is not None:
-            cattrs_structure = state.cattrs_structure
+            cattrs_structure = (
+                state.default_converter_structure
+                if state.default_converter_structure is not None and _is_unmodified_global_converter(state)
+                else state.cattrs_structure
+            )
             if not is_batch:
                 if data_type is dict:
                     return cattrs_structure(data, schema_type)
@@ -447,6 +463,7 @@ class _AttrsRuntimeState:
         "cattrs_mod_dict",
         "cattrs_structure",
         "cattrs_unstructure",
+        "default_converter_structure",
         "default_handler_count",
         "default_single_registry",
         "generation",
@@ -466,6 +483,7 @@ class _AttrsRuntimeState:
         cattrs_mod_dict: "dict[str, Any] | None",
         cattrs_structure: "Callable[[Any, Any], Any] | None",
         cattrs_unstructure: "Callable[[Any], Any] | None",
+        default_converter_structure: "Callable[[Any, Any], Any] | None",
         global_converter: Any,
         global_converter_valid: bool,
         global_structure_func: Any,
@@ -484,6 +502,7 @@ class _AttrsRuntimeState:
         self.cattrs_mod_dict = cattrs_mod_dict
         self.cattrs_structure = cattrs_structure
         self.cattrs_unstructure = cattrs_unstructure
+        self.default_converter_structure = default_converter_structure
         self.global_converter = global_converter
         self.global_converter_valid = global_converter_valid
         self.global_structure_func = global_structure_func
@@ -607,6 +626,9 @@ def _build_runtime_state(generation: int, cattrs_installed: bool) -> _AttrsRunti
                         global_handler_pairs = handler_pairs
                         has_union_registry = hasattr(candidate_converter, "_union_struct_registry")
                         global_converter_valid = True
+    default_converter_structure: Callable[[Any, Any], Any] | None = None
+    if global_converter_valid and global_converter is not None:
+        default_converter_structure = _build_default_cattrs_structure(global_converter)
     attrs_asdict = cast("Callable[[Any], dict[str, Any]] | None", import_optional_attr("attrs", "asdict"))
     attrs_nothing = import_optional_attr("attrs", "NOTHING")
     attrs_factory_type = cast("type[Any] | None", import_optional_attr("attrs", "Factory"))
@@ -616,6 +638,7 @@ def _build_runtime_state(generation: int, cattrs_installed: bool) -> _AttrsRunti
         cattrs_mod_dict=cattrs_mod_dict,
         cattrs_structure=cattrs_structure,
         cattrs_unstructure=cattrs_unstructure,
+        default_converter_structure=default_converter_structure,
         global_converter=global_converter,
         global_converter_valid=global_converter_valid,
         global_structure_func=global_structure_func,
@@ -733,26 +756,35 @@ def _build_attrs_tuple_plan(
     return _AttrsTuplePlan(field_names, frozenset(field_names), allowed_types_seq, specs_tuple)
 
 
-def _resolve_attrs_tuple_field_types(annotation: Any, *, depth: int = 0) -> "tuple[type[Any], ...] | None":
-    if depth > _MAX_FIELD_TYPE_DEPTH or annotation is None:
+def _build_default_cattrs_structure(global_converter: Any) -> "Callable[[Any, Any], Any] | None":
+    """Return ``structure`` from a copy of ``global_converter`` with scalar pass-through/parse hooks."""
+    copy_fn = getattr(global_converter, "copy", None)
+    if not callable(copy_fn):
         return None
-    if get_origin(annotation) is Annotated:
+    try:
+        converter: Any = copy_fn()
+        converter.register_structure_hook(
+            dt.datetime, lambda value, _cls: value if type(value) is dt.datetime else _convert_to_datetime(value)
+        )
+        converter.register_structure_hook(
+            dt.date, lambda value, _cls: value if type(value) is dt.date else _convert_to_date(value)
+        )
+        converter.register_structure_hook(
+            dt.time, lambda value, _cls: value if type(value) is dt.time else _convert_to_time(value)
+        )
+        converter.register_structure_hook(
+            UUID, lambda value, _cls: value if type(value) is UUID else _convert_to_uuid(value)
+        )
+        converter.register_structure_hook(
+            Decimal, lambda value, _cls: value if type(value) is Decimal else _convert_to_decimal(value)
+        )
+        return cast("Callable[[Any, Any], Any]", converter.structure)
+    except Exception:
         return None
-    if annotation in _ATTRS_TUPLE_LEAF_TYPES:
-        return (cast("type[Any]", annotation),)
-    origin = get_origin(annotation)
-    if origin is Union or origin is UnionType:
-        args = get_args(annotation)
-        if not args:
-            return None
-        resolved: list[type[Any]] = []
-        for arg in args:
-            sub_types = _resolve_attrs_tuple_field_types(arg, depth=depth + 1)
-            if sub_types is None:
-                return None
-            resolved.extend(sub_types)
-        return tuple(resolved) if resolved else None
-    return None
+
+
+def _resolve_attrs_tuple_field_types(annotation: Any) -> "tuple[type[Any], ...] | None":
+    return resolve_union_leaf_types(annotation, _ATTRS_TUPLE_LEAF_TYPES, max_depth=_MAX_FIELD_TYPE_DEPTH)
 
 
 def _all_exact_dicts(items: Any) -> bool:
@@ -767,7 +799,7 @@ def _all_exact_dicts(items: Any) -> bool:
 def _coerce_attrs_item(item: Any, schema_type: Any, attrs_asdict: "Callable[[Any], dict[str, Any]]") -> Any:
     if isinstance(item, schema_type):
         return item
-    if is_dict(item):
+    if isinstance(item, Mapping):
         return schema_type(**item)
     if is_attrs_instance(item):
         return schema_type(**attrs_asdict(item))

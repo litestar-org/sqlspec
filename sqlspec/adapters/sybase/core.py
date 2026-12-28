@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sized
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import unquote, urlsplit
 
+from sqlspec.adapters.sybase._typing import SybaseError
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
@@ -79,7 +80,11 @@ DEFAULT_SYBASE_TDS_VERSION: Final[str] = "5.0"
 logger = get_logger("sqlspec.adapters.sybase")
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
+_READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[25006\]|\bSQLSTATE[=:\s]+['\"]?25006\b)", re.IGNORECASE
+)
 _IMPLICIT_UPPER_COLUMN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
+_MIN_QUOTED_LEN: Final[int] = 2
 _SYBASE_CONSTRAINT_547: Final[int] = 547
 _SYBASE_READ_ONLY: Final[int] = 3906
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -139,8 +144,10 @@ _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
 def quote_bracket_identifier(identifier: str) -> str:
     """Quote a Sybase T-SQL identifier with square brackets."""
     cleaned = identifier.strip()
-    if (cleaned.startswith("[") and cleaned.endswith("]")) or (cleaned.startswith('"') and cleaned.endswith('"')):
-        cleaned = cleaned[1:-1].replace("]]", "]").replace('""', '"')
+    if len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].replace("]]", "]")
+    elif len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1].replace('""', '"')
     return f"[{cleaned.replace(']', ']]')}]"
 
 
@@ -323,15 +330,18 @@ def apply_driver_features(
 
 def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = None) -> SQLSpecError:
     """Map a Sybase ASE exception to SQLSpec's exception hierarchy."""
+    raw_sqlstate = getattr(error, "sqlstate", None)
+    sqlstate = raw_sqlstate.strip().upper() if isinstance(raw_sqlstate, str) else None
+    raw_message = str(error)
+    error_number = extract_error_number(error)
     if (
-        getattr(error, "sqlstate", None) == "25006"
-        or "25006" in str(error)
-        or extract_error_number(error) == _SYBASE_READ_ONLY
+        sqlstate == "25006"
+        or _READ_ONLY_SQLSTATE_PATTERN.search(raw_message) is not None
+        or error_number == _SYBASE_READ_ONLY
     ):
-        mapped_readonly = ReadOnlyTransactionError(str(error))
+        mapped_readonly = ReadOnlyTransactionError(raw_message)
         mapped_readonly.__cause__ = error
         return mapped_readonly
-    error_number = extract_error_number(error)
 
     if error_number == _SYBASE_CONSTRAINT_547:
         message = str(error)
@@ -366,23 +376,24 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
 def resolve_column_names(
     description: "Sequence[Any] | None",
-    column_name_cache: "dict[tuple[int, bool], tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[tuple[Any, ...], bool], list[str]] | None" = None,
     *,
     lowercase: bool = False,
 ) -> "list[str]":
     """Resolve ordered column names from cursor metadata."""
     if not description:
         return []
+    raw_names = tuple(desc[0] for desc in description)
     if column_name_cache is None:
-        return _normalize_column_names([desc[0] for desc in description], lowercase)
-    cache_key = (id(description), lowercase)
+        return _normalize_column_names(list(raw_names), lowercase)
+    cache_key = (raw_names, lowercase)
     cached = column_name_cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    column_names = _normalize_column_names([desc[0] for desc in description], lowercase)
+    if cached is not None:
+        return cached
+    column_names = _normalize_column_names(list(raw_names), lowercase)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
-    column_name_cache[cache_key] = (description, column_names)
+    column_name_cache[cache_key] = column_names
     return column_names
 
 
@@ -420,7 +431,7 @@ def resolve_column_types(description: "Sequence[Any] | None", *, lowercase: bool
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
-    column_name_cache: "dict[tuple[int, bool], tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[tuple[Any, ...], bool], list[str]] | None" = None,
     *,
     lowercase: bool = False,
 ) -> "tuple[list[Any], list[str], Literal['dict', 'tuple', 'record']]":
@@ -512,7 +523,7 @@ def execute_cache_hit(
             _close_cursor(cursor)
     except SQLSpecError:
         raise
-    except Exception as exc:
+    except SybaseError as exc:
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc

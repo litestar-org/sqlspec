@@ -127,6 +127,7 @@ SQLITE_INTERRUPT_CODE = 9
 SQLITE_PERM_CODE = 3
 SQLITE_TOOBIG_CODE = 18
 SQLITE_AUTH_CODE = 23
+SQLITE_MISUSE_CODE = 21
 SQLITE_RANGE_CODE = 25
 SQLITE_NOTADB_CODE = 26
 SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT = sys.version_info >= (3, 12)
@@ -182,14 +183,6 @@ async def end_transaction(
             "commit" in conn_dict or "rollback" in conn_dict or "execute" in conn_dict
         )
         if not has_method_override:
-            if commit:
-                worker_queue = getattr(connection, "_tx", None)
-                if worker_queue is not None and worker_queue.empty():
-                    try:
-                        if not raw_conn.in_transaction:
-                            return
-                    except (ValueError, sqlite3.ProgrammingError):
-                        return
             await run_on_worker_thread(
                 connection, _end_transaction_on_worker, raw_conn, commit=commit, supports_autocommit=supports_autocommit
             )
@@ -372,18 +365,6 @@ async def execute_cache_hit(
     )
 
 
-def _execute_raw_select_on_worker(
-    connection: "AiosqliteConnection", sql: str, parameters: Any
-) -> "tuple[list[Any], Any]":
-    """Execute a row-returning query on the worker thread without lastrowid lookup."""
-    raw_connection = connection._conn
-    cursor = cast("Any", raw_connection.execute(sql, normalize_execute_parameters(parameters)))
-    try:
-        return cursor.fetchall(), cursor.description
-    finally:
-        _close_cursor(cursor)
-
-
 async def execute_raw_select_hit(
     connection: "AiosqliteConnection",
     sql: str,
@@ -529,20 +510,6 @@ def resolve_lastrowid(
     if not _target_rowid_eligibility(connection, expression, eligibility_cache):
         return None
     return normalize_lastrowid(cursor, operation_type, rowcount)
-
-
-def _target_rowid_eligibility(connection: Any, expression: Any, eligibility_cache: "dict[Any, bool]") -> "bool | None":
-    """Return whether the INSERT target of ``expression`` is a rowid table, or None without a target."""
-    target = _resolve_insert_target(expression)
-    if target is None:
-        return None
-    supports_rowid = eligibility_cache.get(target)
-    if supports_rowid is None:
-        supports_rowid = _target_supports_rowid(connection, target)
-        if len(eligibility_cache) >= _ROWID_ELIGIBILITY_CACHE_SIZE:
-            eligibility_cache.clear()
-        eligibility_cache[target] = supports_rowid
-    return supports_rowid
 
 
 def format_identifier(identifier: str) -> str:
@@ -831,6 +798,8 @@ def create_mapped_exception(error: BaseException, *, logger: Any | None = None) 
         return _create_aiosqlite_error(error, error_code, OperationalError, "operational error")
     if primary_code == SQLITE_MISMATCH_CODE or error_name == "SQLITE_MISMATCH":
         return _create_aiosqlite_error(error, error_code, DataError, "data error")
+    if primary_code == SQLITE_MISUSE_CODE or error_name == "SQLITE_MISUSE":
+        return _create_aiosqlite_error(error, error_code, DataError, "programming error")
     if "syntax" in error_msg:
         return _create_aiosqlite_error(error, error_code, SQLParsingError, "SQL syntax error")
     if isinstance(error, sqlite3.ProgrammingError):
@@ -978,6 +947,32 @@ def _close_cursor(cursor: Any) -> None:
         cursor.close()
     except Exception:
         return
+
+
+def _execute_raw_select_on_worker(
+    connection: "AiosqliteConnection", sql: str, parameters: Any
+) -> "tuple[list[Any], Any]":
+    """Execute a row-returning query on the worker thread without lastrowid lookup."""
+    raw_connection = connection._conn
+    cursor = cast("Any", raw_connection.execute(sql, normalize_execute_parameters(parameters)))
+    try:
+        return cursor.fetchall(), cursor.description
+    finally:
+        _close_cursor(cursor)
+
+
+def _target_rowid_eligibility(connection: Any, expression: Any, eligibility_cache: "dict[Any, bool]") -> "bool | None":
+    """Return whether the INSERT target of ``expression`` is a rowid table, or None without a target."""
+    target = _resolve_insert_target(expression)
+    if target is None:
+        return None
+    supports_rowid = eligibility_cache.get(target)
+    if supports_rowid is None:
+        supports_rowid = _target_supports_rowid(connection, target)
+        if len(eligibility_cache) >= _ROWID_ELIGIBILITY_CACHE_SIZE:
+            eligibility_cache.clear()
+        eligibility_cache[target] = supports_rowid
+    return supports_rowid
 
 
 def _end_transaction_on_worker(raw_conn: Any, *, commit: bool, supports_autocommit: bool) -> None:

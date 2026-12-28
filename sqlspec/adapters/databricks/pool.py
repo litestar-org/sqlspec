@@ -1,8 +1,9 @@
 """Bounded exclusive Databricks connection pooling."""
 
+import contextlib
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast, final
 
 from mypy_extensions import mypyc_attr
@@ -24,7 +25,7 @@ __all__ = ("DatabricksConnectionPool",)
 class DatabricksConnectionPool(SyncBoundedConnectionPool):
     """Own bounded exclusive sessions and reuse healthy handles between leases."""
 
-    __slots__ = ("_connection_parameters", "_ignore_transactions")
+    __slots__ = ("_connection_parameters", "_ignore_transactions", "_on_connection_create")
 
     def __init__(
         self,
@@ -35,11 +36,13 @@ class DatabricksConnectionPool(SyncBoundedConnectionPool):
         timeout: object = 30.0,
         recycle_seconds: object = 3600,
         health_check_interval: object = 60.0,
+        on_connection_create: "Callable[[DatabricksConnection], None] | None" = None,
         observability_runtime: "ObservabilityRuntime | None" = None,
     ) -> None:
         """Configure capacity, idle health checks, recycling, and connection observability."""
         self._connection_parameters = dict(connection_parameters)
         self._ignore_transactions = _resolve_ignore_transactions(self._connection_parameters)
+        self._on_connection_create = on_connection_create
         super().__init__(
             min_size=min_size,
             max_size=max_size,
@@ -77,11 +80,19 @@ class DatabricksConnectionPool(SyncBoundedConnectionPool):
         params = normalize_connection_params(self._connection_parameters, require_endpoint=True)
         self._ignore_transactions = bool(params.get("ignore_transactions", True))
         try:
-            return cast("DatabricksConnection", connector.connect(**params))
+            connection = cast("DatabricksConnection", connector.connect(**params))
         except Exception as exc:
             if is_databricks_error(exc):
                 raise create_mapped_exception(exc) from exc
             raise
+        if self._on_connection_create is not None:
+            try:
+                self._on_connection_create(connection)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    connection.close()
+                raise
+        return connection
 
     def _is_connection_closed(self, entry: _PooledEntry) -> bool:
         if super()._is_connection_closed(entry):

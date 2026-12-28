@@ -714,6 +714,8 @@ class _SqliteConnectionLease:
                         end_transaction(connection, commit=False)
                     except Exception:
                         pool._retire_failed_connection(connection)
+                    else:
+                        pool._reset_connection_or_retire(connection)
                 else:
                     try:
                         end_transaction(connection, commit=True)
@@ -722,6 +724,8 @@ class _SqliteConnectionLease:
                             end_transaction(connection, commit=False)
                         except Exception:
                             pool._retire_failed_connection(connection)
+                        else:
+                            pool._reset_connection_or_retire(connection)
                         raise
                     pool._reset_connection_or_retire(connection)
         finally:

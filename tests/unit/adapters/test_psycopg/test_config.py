@@ -878,6 +878,40 @@ async def test_psycopg_enable_alloydb_columnar_and_derive_direct_config() -> Non
     async_conn.execute.assert_awaited_once_with("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
 
 
+@pytest.mark.parametrize("config_cls", [PsycopgSyncConfig, PsycopgAsyncConfig])
+def test_psycopg_derive_direct_config_parity(config_cls: type[PsycopgSyncConfig | PsycopgAsyncConfig]) -> None:
+    """derive_direct_config preserves observability_config, explicit prepare_threshold=None, and _tenant_key."""
+    from sqlspec.observability import ObservabilityConfig
+
+    obs = ObservabilityConfig()
+    pooled = config_cls(
+        connection_config={"conninfo": "postgresql://pooler:6432/db", "prepare_threshold": None},
+        driver_features=cast(
+            "Any",
+            {
+                "pooler_mode": "transaction",
+                "direct_dsn": "postgresql://direct:5432/db",
+                "_statement_cache_holder": object(),
+                "active_extensions": {"vector"},
+                "storage_capabilities": {"arrow_import_enabled": True},
+            },
+        ),
+        observability_config=obs,
+    )
+    pooled_storage = {"sentinel": True}
+    pooled.driver_features["storage_capabilities"] = cast("Any", pooled_storage)
+    direct = pooled.derive_direct_config()
+    assert direct.observability_config is obs
+    assert "prepare_threshold" in direct.connection_config
+    assert direct.connection_config["prepare_threshold"] is None
+    assert direct.driver_features["enable_alloydb"] is False
+    assert direct.driver_features["_statement_cache_holder"] is not pooled.driver_features["_statement_cache_holder"]
+    assert "active_extensions" not in direct.driver_features
+    assert direct.driver_features["storage_capabilities"] is not pooled_storage
+    assert "sentinel" not in cast("dict[str, Any]", direct.driver_features["storage_capabilities"])
+    assert direct._tenant_key is pooled._tenant_key
+
+
 def test_psycopg_driver_features_enable_pgcopy_binary() -> None:
     """PsycopgDriverFeatures accepts enable_pgcopy_binary and apply_driver_features provides default."""
     from sqlspec.adapters.psycopg.config import PsycopgDriverFeatures

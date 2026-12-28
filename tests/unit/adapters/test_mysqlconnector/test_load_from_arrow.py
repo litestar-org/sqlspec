@@ -2,7 +2,7 @@
 
 import asyncio
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -205,3 +205,98 @@ async def test_async_load_from_arrow_binds_the_infile_path_as_a_parameter() -> N
     parameters = conn._cursor.execute_parameters[0]
     assert "LOAD DATA LOCAL INFILE %s INTO TABLE" in statement
     assert parameters[0] not in statement
+
+
+def test_sync_allow_local_infile_in_path_without_flag_uses_target_dir(tmp_path: Path) -> None:
+    conn = _FakeSyncConnection()
+    config = MysqlConnectorSyncConfig(connection_config={"allow_local_infile_in_path": str(tmp_path)})
+    assert config.driver_features["enable_local_infile_bulk_load"] is True
+    driver = MysqlConnectorSyncDriver(
+        connection=cast("Any", conn), driver_features={**config.driver_features, "storage_capabilities": _CAPS}
+    )
+
+    driver.load_from_arrow("pct%orders", pa.table({"a%b": [1]}))
+
+    statement = conn._cursor.execute_calls[0]
+    infile_path = Path(conn._cursor.execute_parameters[0][0])
+    assert "`pct%orders`" in statement
+    assert "`a%b`" in statement
+    assert "%%" not in statement
+    assert infile_path.parent == tmp_path
+    assert not infile_path.exists()
+
+
+async def test_async_allow_local_infile_in_path_without_flag_uses_target_dir(tmp_path: Path) -> None:
+    conn = _FakeAsyncConnection()
+    config = MysqlConnectorAsyncConfig(connection_config={"allow_local_infile_in_path": str(tmp_path)})
+    assert config.driver_features["enable_local_infile_bulk_load"] is True
+    driver = MysqlConnectorAsyncDriver(
+        connection=cast("Any", conn), driver_features={**config.driver_features, "storage_capabilities": _CAPS}
+    )
+
+    await driver.load_from_arrow("pct%orders", pa.table({"a%b": [1]}))
+
+    statement = conn._cursor.execute_calls[0]
+    infile_path = Path(conn._cursor.execute_parameters[0][0])
+    assert "`pct%orders`" in statement
+    assert "`a%b`" in statement
+    assert "%%" not in statement
+    assert infile_path.parent == tmp_path
+    assert not await asyncio.to_thread(infile_path.exists)
+
+
+async def test_async_load_from_arrow_cancelled_writer_cleans_up_tempfile(tmp_path: Path, monkeypatch: Any) -> None:
+    import os
+    from threading import Event
+
+    started = Event()
+    release = Event()
+    finished = Event()
+    original_fdopen = os.fdopen
+
+    def _blocking_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        file_obj = original_fdopen(fd, *args, **kwargs)
+
+        class _SlowWriter:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *exc_info: Any) -> None:
+                try:
+                    file_obj.close()
+                finally:
+                    finished.set()
+
+            def write(self, data: bytes) -> int:
+                written = int(file_obj.write(data))
+                file_obj.flush()
+                started.set()
+                release.wait(timeout=5)
+                return written
+
+        return _SlowWriter()
+
+    monkeypatch.setattr(os, "fdopen", _blocking_fdopen)
+    conn = _FakeAsyncConnection()
+    config = MysqlConnectorAsyncConfig(connection_config={"allow_local_infile_in_path": str(tmp_path)})
+    driver = MysqlConnectorAsyncDriver(
+        connection=cast("Any", conn), driver_features={**config.driver_features, "storage_capabilities": _CAPS}
+    )
+    task = asyncio.create_task(driver.load_from_arrow("orders", pa.table({"id": [1]})))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("Expected CancelledError")
+        assert await asyncio.to_thread(finished.wait, 5)
+        assert await asyncio.to_thread(lambda: list(tmp_path.glob("*.tsv"))) == []
+        assert conn._cursor.execute_calls == []
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

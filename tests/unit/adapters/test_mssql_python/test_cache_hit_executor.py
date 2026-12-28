@@ -158,3 +158,49 @@ def test_cache_hit_propagates_non_driver_errors_unchanged() -> None:
 
     with pytest.raises(ValueError, match="not a driver error"):
         _run_executor(driver, UPDATE_SQL, ("Ada", 2))
+
+
+def test_cache_hit_tracks_implicit_transaction_and_declines_without_box() -> None:
+    """Warm cache hits track _implicit_transaction when autocommit is off and decline bare dict state."""
+    cursor = _Cursor(rows=[(1, "Ada")], description=[("id",), ("name",)])
+    driver, connection = _driver(cursor)
+    connection.autocommit = False
+    driver.execute(SELECT_SQL, 1)
+    driver._implicit_transaction = False
+    driver._transaction_active = False
+
+    bare_result = execute_cache_hit(
+        driver.connection,
+        SELECT_SQL,
+        (2,),
+        cast("Any", driver._stmt_cache.get(SELECT_SQL)),
+        driver.statement_config,
+        {},
+    )
+    assert bare_result is None
+
+    result = driver.execute(SELECT_SQL, 2)
+    assert result.get_data() == [{"id": 1, "name": "Ada"}]
+    assert driver._implicit_transaction is True
+    assert driver._connection_in_transaction() is True
+
+
+def test_execute_cache_hit_triggers_auto_begin_on_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_execute_cache_hit calls begin() when _auto_begin_on_write is enabled for a cached write."""
+    cursor = _Cursor(rowcount=1)
+    driver, connection = _driver(cursor)
+    began: list[bool] = []
+    connection.autocommit = True
+    driver.execute(UPDATE_SQL, "Ada", 1)
+    cached = cast("Any", driver._stmt_cache.get(UPDATE_SQL))
+    driver._auto_begin_on_write = True
+
+    def _recording_begin(self: MssqlPythonDriver) -> None:
+        began.append(True)
+        self._transaction_active = True
+
+    monkeypatch.setattr(MssqlPythonDriver, "begin", _recording_begin)
+
+    driver._execute_cache_hit(UPDATE_SQL, ("Grace", 2), cached)
+
+    assert began == [True]

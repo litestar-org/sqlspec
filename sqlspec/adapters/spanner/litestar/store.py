@@ -110,9 +110,12 @@ class _SpannerLitestarStoreCommonMixin:
         return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
     def _build_params(
-        self, key: str, expires_at: "datetime | None" = None, data: "bytes | None" = None
+        self, key: str, expires_at: "datetime | None" = None, data: "bytes | None" = None, *, include_data: bool = True
     ) -> "dict[str, Any]":
-        return {"session_id": key, "data": bytes_to_spanner(data), "expires_at": self._ensure_utc(expires_at)}
+        params: dict[str, Any] = {"session_id": key, "expires_at": self._ensure_utc(expires_at)}
+        if include_data:
+            params["data"] = bytes_to_spanner(data)
+        return params
 
     def _get_param_types(
         self, session_id: bool = True, expires_at: bool = False, data: bool = False
@@ -246,7 +249,7 @@ class SpannerSyncStore(_SpannerLitestarStoreCommonMixin, BaseSyncSQLSpecStore["S
             self._run_in_transaction(
                 _SpannerSyncUpdateJob(
                     self._build_renew_session_sql(),
-                    self._build_params(key, new_expires),
+                    self._build_params(key, new_expires, include_data=False),
                     self._get_param_types(expires_at=True),
                 )
             )
@@ -310,7 +313,7 @@ class SpannerAsyncStore(_SpannerLitestarStoreCommonMixin, BaseSQLSpecStore["Span
             await self._run_in_transaction(
                 _SpannerAsyncUpdateJob(
                     self._build_renew_session_sql(),
-                    self._build_params(key, new_expires),
+                    self._build_params(key, new_expires, include_data=False),
                     self._get_param_types(expires_at=True),
                 )
             )

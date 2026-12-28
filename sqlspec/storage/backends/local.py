@@ -28,11 +28,13 @@ from sqlspec.storage._arrow_payload import (
 )
 from sqlspec.storage._arrow_stream import iter_parquet_row_groups, open_parquet_file, validate_parquet_stream_options
 from sqlspec.storage._paths import (
-    FILE_SCHEME_PREFIX,
     check_local_delete_target,
     ensure_path_within_root,
+    extract_uri_scheme,
+    is_file_uri,
     parse_file_uri_path,
     reject_parent_traversal,
+    validate_tree_symlinks,
 )
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet, log_storage_event
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator, AsyncThreadedBytesIterator
@@ -89,7 +91,11 @@ class LocalStore:
                 - file:///home/user/storage + base_path="subdir" -> /home/user/storage/subdir
                 - file:///home/user/storage + base_path="/other" -> /other (absolute takes precedence)
         """
-        if uri.startswith(FILE_SCHEME_PREFIX):
+        scheme = extract_uri_scheme(uri) if uri else None
+        if scheme is not None:
+            if scheme != "file":
+                msg = f"Unsupported URI scheme for LocalStore: {scheme}:// (expected file:// or local path)"
+                raise ValueError(msg)
             path = parse_file_uri_path(uri)
             resolved_base = Path(path).resolve() if path else Path.cwd().resolve()
         elif uri:
@@ -242,7 +248,7 @@ class LocalStore:
                     if self._fallback_fast_write_error(path, target, data, overwrite, error):
                         return
                     raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=target)
-            self._write_fd(fd, data, target)
+            self._write_fd(fd, data, target, cleanup_on_error=not overwrite)
             return
 
         self._write_bytes_resolved(path, data, overwrite)
@@ -338,7 +344,7 @@ class LocalStore:
             StorageOperationFailedError: If ``path`` is the store root, or a directory and ``recursive`` is False.
         """
         _ = kwargs
-        resolved = self._resolve_path(path)
+        resolved = self._resolve_path(path, follow_leaf_symlink=False)
         check_local_delete_target(resolved, self._base_path, recursive=recursive, root_resolved=True)
         try:
             self._delete_path(resolved, missing_ok=missing_ok)
@@ -362,7 +368,7 @@ class LocalStore:
             StorageOperationFailedError: If any target is the store root or a directory.
         """
         _ = kwargs
-        resolved_paths = [self._resolve_path(path) for path in paths]
+        resolved_paths = [self._resolve_path(path, follow_leaf_symlink=False) for path in paths]
         if not resolved_paths:
             return
         for resolved in resolved_paths:
@@ -379,17 +385,20 @@ class LocalStore:
         dst = self._resolve_path(destination)
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self._copy_path(src, dst)
+            self._copy_path(src, dst, self._base_path)
         except Exception as error:
             raise_storage_error(error, backend=self.backend_type, operation="copy", path=f"{src}->{dst}")
 
     def move_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Move file or directory synchronously."""
-        src = self._resolve_path(source)
-        dst = self._resolve_path(destination)
+        src = self._resolve_path(source, follow_leaf_symlink=False)
+        dst = self._resolve_path(destination, follow_leaf_symlink=False)
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.move(str(src), str(dst))
+            if dst.is_symlink():
+                Path(src).replace(dst)
+            else:
+                shutil.move(str(src), str(dst))
         except Exception as error:
             raise_storage_error(error, backend=self.backend_type, operation="move", path=f"{src}->{dst}")
 
@@ -402,7 +411,7 @@ class LocalStore:
             return []
         reject_parent_traversal(pattern)
         base_path = self._base_path
-        normalized_pattern = parse_file_uri_path(pattern) if pattern.startswith(FILE_SCHEME_PREFIX) else pattern
+        normalized_pattern = parse_file_uri_path(pattern) if is_file_uri(pattern) else pattern
         pattern_path = Path(normalized_pattern)
         if pattern_path.is_absolute():
             try:
@@ -509,7 +518,14 @@ class LocalStore:
                 operation="stream_arrow",
                 path=resolved_str,
             )
-            yield from iter_parquet_row_groups(parquet_file, batch_size=batch_size, arrow_schema=arrow_schema, **kwargs)
+            try:
+                yield from iter_parquet_row_groups(
+                    parquet_file, batch_size=batch_size, arrow_schema=arrow_schema, **kwargs
+                )
+            finally:
+                close_fn = getattr(parquet_file, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     @overload
     def sign_sync(self, paths: str, expires_in: int = 3600, for_upload: bool = False) -> str: ...
@@ -711,7 +727,7 @@ class LocalStore:
             raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=str(resolved))
         return False
 
-    def _write_fd(self, fd: int, data: bytes, target: str) -> None:
+    def _write_fd(self, fd: int, data: bytes, target: str, *, cleanup_on_error: bool = False) -> None:
         closed = False
         try:
             total = len(data)
@@ -727,11 +743,17 @@ class LocalStore:
             if not closed:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+            if cleanup_on_error:
+                with contextlib.suppress(OSError):
+                    os.unlink(target)  # noqa: PTH108
             raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=target)
         except BaseException:
             if not closed:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+            if cleanup_on_error:
+                with contextlib.suppress(OSError):
+                    os.unlink(target)  # noqa: PTH108
             raise
 
     def _write_bytes_resolved(self, path: "str | Path", data: bytes, overwrite: bool) -> None:
@@ -739,20 +761,28 @@ class LocalStore:
         mode = "wb" if overwrite else "xb"
         try:
             try:
-                with resolved.open(mode) as file_obj:
-                    file_obj.write(data)
+                file_obj = resolved.open(mode)
             except FileNotFoundError:
                 resolved.parent.mkdir(parents=True, exist_ok=True)
-                with resolved.open(mode) as file_obj:
+                file_obj = resolved.open(mode)
+            try:
+                with file_obj:
                     file_obj.write(data)
+            except BaseException:
+                if not overwrite:
+                    with contextlib.suppress(OSError):
+                        resolved.unlink(missing_ok=True)
+                raise
         except Exception as error:
             raise_storage_error(error, backend=self.backend_type, operation="write_bytes", path=str(resolved))
 
-    def _resolve_path(self, path: "str | Path") -> Path:
+    def _resolve_path(self, path: "str | Path", *, follow_leaf_symlink: bool = True) -> Path:
         """Resolve path relative to base_path, refusing anything outside it.
 
         Args:
             path: Path to resolve (absolute or relative).
+            follow_leaf_symlink: When ``False``, resolve parent directories without
+                dereferencing a trailing symlink entry.
 
         Returns:
             Resolved Path object inside ``base_path``.
@@ -762,9 +792,11 @@ class LocalStore:
         """
         target: str | Path = path
         target_str = path if isinstance(path, str) else str(path)
-        if target_str.startswith(FILE_SCHEME_PREFIX):
+        if is_file_uri(target_str):
             target = parse_file_uri_path(target_str)
-        relative = ensure_path_within_root(target, self._base_path, root_resolved=True)
+        relative = ensure_path_within_root(
+            target, self._base_path, root_resolved=True, follow_leaf_symlink=follow_leaf_symlink
+        )
         return self._base_path if not relative else self._base_path / relative
 
     def _collect_metadata(self, resolved: "Path") -> "dict[str, object]":
@@ -792,7 +824,9 @@ class LocalStore:
     @staticmethod
     def _delete_path(resolved: "Path", *, missing_ok: bool = False) -> None:
         try:
-            if resolved.is_dir():
+            if resolved.is_symlink():
+                resolved.unlink(missing_ok=missing_ok)
+            elif resolved.is_dir():
                 shutil.rmtree(resolved)
             elif resolved.exists():
                 resolved.unlink(missing_ok=missing_ok)
@@ -801,8 +835,10 @@ class LocalStore:
                 raise
 
     @staticmethod
-    def _copy_path(src: "Path", dst: "Path") -> None:
+    def _copy_path(src: "Path", dst: "Path", root: "Path | None" = None) -> None:
         if src.is_dir():
+            if root is not None:
+                validate_tree_symlinks(src, root, root_resolved=True)
             shutil.copytree(src, dst, dirs_exist_ok=True)
         else:
             shutil.copy2(src, dst)
@@ -864,7 +900,8 @@ def _publish_local_stage(stage: "Path", destination: "Path", *, overwrite: bool)
     try:
         if overwrite:
             if destination.exists():
-                shutil.copymode(destination, stage)
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copymode(destination, stage)
             Path(stage).replace(destination)
             return
 

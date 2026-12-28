@@ -297,7 +297,7 @@ async def test_repeated_select_keeps_lowercase_columns_and_normalizes_list_param
 
 def test_resolve_column_names_caps_cache_at_256_entries() -> None:
     """resolve_column_names evicts oldest entries when cache reaches 256 descriptions."""
-    cache: dict[int, tuple[Any, list[str]]] = {}
+    cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
     descriptions = [[(f"COL_{i}",)] for i in range(300)]
     for desc in descriptions:
         resolve_column_names(desc, cache, lowercase=True)
@@ -383,3 +383,26 @@ async def test_db2_select_to_storage_writes_parquet(db2_mode: DriverMode, tmp_pa
     )
     with pytest.raises(StorageCapabilityError):
         await db2_mode.call(disabled_driver.select_to_storage, "SELECT 1 FROM SYSIBM.SYSDUMMY1", parquet_path)
+
+
+def test_db2_apply_driver_features_reuses_unchanged_statement_config() -> None:
+    """apply_driver_features returns the original StatementConfig when defaults already match."""
+    from sqlspec.adapters.db2.core import apply_driver_features
+
+    updated, _ = apply_driver_features(default_statement_config, None)
+    assert updated is default_statement_config
+
+
+async def test_db2_migration_schema_helpers_under_active_exception_and_empty_row(db2_mode: DriverMode) -> None:
+    """Migration schema helpers work inside an active except block and guard empty fetchone results."""
+    cursor = FakeDb2Cursor(rows=[])
+    driver = db2_mode.driver(FakeDb2Connection(lambda: cursor))
+    try:
+        raise ValueError("ambient error")
+    except ValueError:
+        await db2_mode.call(driver.set_migration_session_schema, "APP")
+        assert driver._migration_schema_restore is None
+        assert await db2_mode.call(driver.has_schema, "APP") is False
+        driver._migration_schema_restore = "APP"
+        await db2_mode.call(driver.reset_migration_session_schema)
+        assert driver._migration_schema_restore is None

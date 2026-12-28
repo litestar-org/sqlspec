@@ -54,19 +54,27 @@ class MssqlPythonSessionContextStrategy(MssqlTenantSettings):
 class MssqlPythonTenantLease(SyncTenantLease):
     """Fail-closed tenant lease over mssql_python connections."""
 
-    __slots__ = ("_config",)
+    __slots__ = ("_config", "_pool")
 
     def __init__(self, config: Any, strategy: "SyncTenantStrategy") -> None:
         super().__init__(strategy)
         self._config = config
+        self._pool: Any = None
 
     def _acquire(self) -> Any:
-        return self._config.provide_pool().acquire()
+        pool = self._config.provide_pool()
+        connection = pool.acquire()
+        self._pool = pool
+        return connection
 
     def _release(self, connection: Any) -> None:
-        self._config.provide_pool().release(connection)
+        pool, self._pool = self._pool, None
+        target_pool = pool if pool is not None else self._config.connection_instance
+        if target_pool is not None:
+            target_pool.release(connection)
 
     def _invalidate(self, connection: Any) -> None:
+        self._pool = None
         connection.close()
 
     def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:

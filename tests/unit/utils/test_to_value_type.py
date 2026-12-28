@@ -1337,3 +1337,21 @@ def test_typed_dict_short_circuit_and_mapping_conversion() -> None:
     assert converted_tuple[0] is exact_dict
     assert type(converted_tuple[1]) is dict
     assert converted_tuple[1] == {"name": "Bob", "email": "bob@example.com"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"name": "Ada", "email": "ada@example.com"}',
+        bytearray(b'{"name": "Ada", "email": "ada@example.com"}'),
+        memoryview(b'{"name": "Ada", "email": "ada@example.com"}'),
+    ],
+    ids=["bytes", "bytearray", "memoryview"],
+)
+def test_to_value_type_decodes_json_buffers_uniformly_for_schemas(payload: bytes | bytearray | memoryview) -> None:
+    """to_value_type decodes bytes, bytearray, and memoryview JSON uniformly for dataclass and Pydantic schemas."""
+    from sqlspec.typing import PYDANTIC_INSTALLED
+
+    assert to_value_type(payload, UserDataclass) == UserDataclass(name="Ada", email="ada@example.com")
+    if PYDANTIC_INSTALLED:
+        assert to_value_type(payload, UserPydantic) == UserPydantic(name="Ada", email="ada@example.com")

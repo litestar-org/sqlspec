@@ -308,7 +308,7 @@ def test_bigquery_litestar_store_includes_partition_filter_when_required() -> No
     now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
 
     class _FakeDriver:
-        def select_one(self, sql: str, **_kwargs: Any) -> dict[str, Any]:
+        def select_one_or_none(self, sql: str, **_kwargs: Any) -> dict[str, Any]:
             selected.append(sql)
             return {"data": b"payload", "expires_at": now}
 
@@ -344,7 +344,7 @@ def test_bigquery_litestar_store_omits_partition_filter_by_default() -> None:
     now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
 
     class _FakeDriver:
-        def select_one(self, sql: str, **_kwargs: Any) -> dict[str, Any]:
+        def select_one_or_none(self, sql: str, **_kwargs: Any) -> dict[str, Any]:
             selected.append(sql)
             return {"data": b"payload", "expires_at": now}
 

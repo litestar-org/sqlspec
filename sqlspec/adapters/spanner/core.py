@@ -21,6 +21,7 @@ from sqlspec.adapters.spanner.type_converter import coerce_params_for_spanner, i
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, TypedParameter
 from sqlspec.core.statement import StatementConfig
+from sqlspec.core.type_converter import should_json_encode_sequence
 from sqlspec.driver._exception_handler import _run_with_async_exception_handler, _run_with_sync_exception_handler
 from sqlspec.driver._stream import rows_to_dicts
 from sqlspec.exceptions import (
@@ -284,21 +285,32 @@ def infer_param_types(params: "dict[str, Any] | list[Any] | tuple[Any, ...] | No
 def build_param_type_signature(params: "dict[str, Any] | None") -> "tuple[tuple[str, type[Any], Any], ...]":
     """Build a hashable signature for Spanner param type inference caching.
 
-    The declared type is part of the key because every NULL has the same runtime
-    type, so two differently-typed NULLs would otherwise share a cache entry.
+    Includes declared ``original_type`` and ``semantic_name`` for ``TypedParameter``
+    values as well as sequence element shape so differently typed NULLs, semantic
+    overrides such as ``FLOAT32`` or ``VECTOR``, and arrays with different element
+    types do not collide in the batch parameter-type cache.
 
     Args:
         params: Parameter mapping as supplied, before coercion.
 
     Returns:
-        Tuple signature of parameter name, runtime type, and declared type.
+        Tuple signature of parameter name, runtime type, and declared or element metadata.
     """
     if not params:
         return ()
     signature: list[tuple[str, type[Any], Any]] = []
     for key, value in params.items():
         if type(value) is TypedParameter:
-            signature.append((key, type(value.value), value.original_type))
+            raw_value = value.value
+            seq_sig = _sequence_type_signature(raw_value) if isinstance(raw_value, (list, tuple)) else None
+            metadata: Any = (
+                (value.original_type, value.semantic_name, seq_sig)
+                if seq_sig is not None
+                else (value.original_type, value.semantic_name)
+            )
+            signature.append((key, type(raw_value), metadata))
+        elif isinstance(value, (list, tuple)):
+            signature.append((key, type(value), _sequence_type_signature(value)))
         else:
             signature.append((key, type(value), None))
     return tuple(signature)
@@ -1138,6 +1150,18 @@ def _coerce_declared_json(value: Any, declared_type: str) -> Any:
     """Tag declared JSON and JSONB values so Spanner infers a JSON parameter type."""
     _ = declared_type
     return TypedParameter(value, type(value), "JSON")
+
+
+def _sequence_type_signature(value: Any) -> "tuple[Any, ...]":
+    """Return a hashable element-shape signature for sequence parameters."""
+    if should_json_encode_sequence(value):
+        return ("json",)
+    if not value:
+        return ("empty",)
+    for item in value:
+        if item is not None:
+            return ("elem", type(item))
+    return ("nulls",)
 
 
 driver_profile = build_profile()

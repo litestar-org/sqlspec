@@ -153,11 +153,11 @@ def test_resolve_column_names(description: Any, lowercase: bool, expected: list[
 
 
 def test_resolve_column_names_cache_hit_and_eviction() -> None:
-    """Verify ``resolve_column_names`` caches by description identity and evicts beyond 256 entries."""
-    cache: dict[int, tuple[Any, list[str]]] = {}
+    """Verify ``resolve_column_names`` caches by column names and evicts beyond 256 entries."""
+    cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
     description = [("USER_ID",), ("MixedCase",), ("1COL",)]
     first = resolve_column_names(description, cache, lowercase=True)
-    second = resolve_column_names(description, cache, lowercase=True)
+    second = resolve_column_names([("USER_ID",), ("MixedCase",), ("1COL",)], cache, lowercase=True)
     assert first == ["user_id", "MixedCase", "1COL"]
     assert second is first
 
@@ -278,7 +278,7 @@ def test_cache_hit_write_commits_and_normalizes_rowcount(
     cursor = pydrda_mode.make_cursor(rowcount=cursor_rowcount)
     connection = pydrda_mode.make_connection(cursors=[cursor])
     autocommit_box = [autocommit_enabled]
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, autocommit_box)
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, autocommit_box)
 
     result = pydrda_mode.execute_cache_hit(connection, sql, [1, _SAMPLE_UUID], cached, default_statement_config, state)
 
@@ -297,7 +297,7 @@ def test_cache_hit_write_observes_live_autocommit_box_mutation(pydrda_mode: Pydr
     second_cursor = pydrda_mode.make_cursor(rowcount=1)
     connection = pydrda_mode.make_connection(cursors=[first_cursor, second_cursor])
     autocommit_box = [True]
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, autocommit_box)
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, autocommit_box)
 
     pydrda_mode.execute_cache_hit(connection, sql, (1,), cached, default_statement_config, state)
     assert connection.commits == 1
@@ -316,7 +316,7 @@ def test_cache_hit_savepoint_and_wire_sql_override(pydrda_mode: PydrdaDriverMode
     )
     cursor = pydrda_mode.make_cursor(rowcount=0)
     connection = pydrda_mode.make_connection(cursors=[cursor])
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, [True])
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, [True])
 
     result = pydrda_mode.execute_cache_hit(
         connection, sql, None, cached, default_statement_config, state, wire_sql=wire_sql
@@ -339,8 +339,8 @@ def test_cache_hit_select_attaches_column_types_and_coerces_rows(pydrda_mode: Py
     ]
     cursor = pydrda_mode.make_cursor(rows=[(None, None, bytearray(b"ok"))], description=description)
     connection = pydrda_mode.make_connection(cursors=[cursor])
-    cache: dict[int, tuple[Any, list[str]]] = {}
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = (cache, True, [True])
+    cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = (cache, True, [True])
 
     result = pydrda_mode.execute_cache_hit(connection, sql, [1], cached, default_statement_config, state)
 
@@ -363,7 +363,7 @@ def test_cache_hit_final_table_select_commits_when_autocommit_enabled(
     description = [("ID", 496, None, None, None, None, False)]
     cursor = pydrda_mode.make_cursor(rows=[(42,)], description=description)
     connection = pydrda_mode.make_connection(cursors=[cursor])
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, [autocommit_enabled])
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, [autocommit_enabled])
 
     result = pydrda_mode.execute_cache_hit(connection, sql, (42,), cached, default_statement_config, state)
 
@@ -390,7 +390,7 @@ def test_cache_hit_maps_driver_errors_and_closes_cursor(
     cached = _build_cached_query(sql, 1)
     cursor = pydrda_mode.make_cursor(error=driver_error)
     connection = pydrda_mode.make_connection(cursors=[cursor])
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, [True])
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, [True])
 
     with pytest.raises(expected_exc_type) as exc_info:
         pydrda_mode.execute_cache_hit(connection, sql, (1,), cached, default_statement_config, state)
@@ -405,7 +405,7 @@ def test_execute_cache_hit_async_supports_awaitable_cursor_and_sync_close() -> N
     cached = _build_cached_query(sql, 7)
     cursor = _SyncCloseAsyncCursor(rowcount=1)
     connection = _AwaitableCursorConnection(cursor)
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]] = ({}, True, [True])
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]] = ({}, True, [True])
 
     result = asyncio.run(execute_cache_hit_async(connection, sql, (7,), cached, default_statement_config, state))
 
@@ -607,3 +607,9 @@ async def test_force_close_async_connection_bounds_hanging_close(monkeypatch: py
     await pydrda_core.force_close_async_connection(conn)
     assert conn.sock.closed is True
     assert conn.writer.closed is True
+
+
+def test_pydrda_apply_driver_features_reuses_unchanged_statement_config() -> None:
+    """apply_driver_features returns the original StatementConfig when defaults already match."""
+    updated, _ = apply_driver_features(default_statement_config, None)
+    assert updated is default_statement_config

@@ -1,6 +1,7 @@
 """Compiled dataclass, TypedDict, and ForeignKeyMetadata conversion codec."""
 
 import inspect
+import itertools
 from collections.abc import Mapping
 from dataclasses import MISSING, fields
 from typing import Any, Final, cast, final
@@ -90,16 +91,17 @@ class DataclassCodec:
         if data_type is dict:
             return schema_type(**data)
         if data_type is list or data_type is tuple or is_sequence_input(data):
-            return [schema_type(**item) if (type(item) is dict or isinstance(item, dict)) else item for item in data]
-        if isinstance(data, dict):
+            return [schema_type(**item) if (type(item) is dict or isinstance(item, Mapping)) else item for item in data]
+        if isinstance(data, Mapping):
             return schema_type(**data)
         return data
 
     def convert_typed_dict(self, data: Any, schema_type: Any = None) -> Any:
         """Convert data to a TypedDict representation.
 
-        Short-circuits exact ``dict`` and ``list`` inputs immediately without
-        sequence or mapping traversal.
+        Short-circuits exact ``dict`` inputs and avoids copying lists that
+        already contain only exact ``dict`` elements while normalizing non-dict
+        ``Mapping`` entries inside lists or sequences.
 
         Args:
             data: Input mapping, sequence, or passthrough value.
@@ -109,17 +111,24 @@ class DataclassCodec:
             Converted dict or list of dicts, or original value.
         """
         data_type = type(data)
-        if data_type is dict or data_type is list:
+        if data_type is dict:
             return data
-        if isinstance(data, list):
-            return data
-        if data_type is tuple or is_sequence_input(data):
-            return [
-                item
-                if type(item) is dict
-                else (dict(item) if isinstance(item, Mapping) and not isinstance(item, dict) else item)
-                for item in data
-            ]
+        if data_type is list or data_type is tuple or is_sequence_input(data):
+            converted: list[Any] | None = None
+            for index, item in enumerate(data):
+                if type(item) is not dict and isinstance(item, Mapping):
+                    if converted is None:
+                        converted = (
+                            list(data[:index])
+                            if (data_type is list or data_type is tuple)
+                            else list(itertools.islice(data, index))
+                        )
+                    converted.append(dict(item))
+                elif converted is not None:
+                    converted.append(item)
+            if converted is not None:
+                return converted
+            return data if (data_type is list or isinstance(data, list)) else list(data)
         if isinstance(data, Mapping) and not isinstance(data, dict):
             return dict(data)
         return data

@@ -115,6 +115,7 @@ class DuckDBConnectionPool:
         "_recycle",
         "_reset_session_on_release",
         "_secrets",
+        "_thread_connections",
         "_thread_local",
     )
 
@@ -168,6 +169,7 @@ class DuckDBConnectionPool:
         self._profile_paths: dict[int, Path] = {}
         self._installed_signatures: set[tuple[Any, ...]] = set()
         self._thread_local = threading.local()
+        self._thread_connections: dict[threading.Thread, DuckDBConnection] = {}
         self._connection_registry: set[DuckDBConnection] = set()
         self._idle_task_holders: list[dict[str, Any]] = []
         self._generation = 0
@@ -194,8 +196,6 @@ class DuckDBConnectionPool:
         Returns:
             DuckDBConnection: A newly opened, fully configured connection.
         """
-        loaded_extensions: set[str] = set()
-        storage_protocols: set[str] = set()
         connect_parameters = {}
         config_dict = {}
 
@@ -210,107 +210,52 @@ class DuckDBConnectionPool:
         connection, deferred_parquet_metadata_cache = _open_duckdb_connection(
             connect_parameters, config_dict, has_extensions=bool(self._extensions)
         )
-
-        for ext_config in self._extensions:
-            ext_name = ext_config.get("name")
-            if not ext_name:
-                continue
-
-            required = bool(ext_config.get("required", False))
-            install_kwargs: dict[str, Any] = {k: ext_config[k] for k in _EXPLICIT_INSTALL_KEYS if k in ext_config}
-            force_install = bool(ext_config.get("force_install", False))
-            explicit_install = bool(ext_config.get("install", False)) or force_install or bool(install_kwargs)
-
-            install_error: str | None = None
-            if explicit_install:
-                install_error = self._install_extension_once(
-                    connection, ext_name, install_kwargs, force_install, required
-                )
-
-            try:
-                connection.load_extension(ext_name)
-            except Exception as exc:
-                if required:
-                    raise
-                if explicit_install:
-                    log_with_context(
-                        logger,
-                        logging.WARNING,
-                        "pool.extension.setup.failed",
-                        adapter=_ADAPTER_NAME,
-                        pool_id=self._pool_id,
-                        database=self._database_name,
-                        extension=ext_name,
-                        install_error=install_error,
-                        load_error=str(exc),
-                    )
-                else:
-                    log_with_context(
-                        logger,
-                        logging.WARNING,
-                        "pool.extension.load.failed",
-                        adapter=_ADAPTER_NAME,
-                        pool_id=self._pool_id,
-                        database=self._database_name,
-                        extension=ext_name,
-                        error=str(exc),
-                    )
-            else:
-                loaded_extensions.add(ext_name)
-                storage_protocols.update(ext_config.get("storage_protocols", ()))
-                if ext_name == "gcs":
-                    storage_protocols.add("gcss")
-                if install_error is not None:
-                    log_with_context(
-                        logger,
-                        logging.DEBUG,
-                        "pool.extension.install.failed",
-                        adapter=_ADAPTER_NAME,
-                        pool_id=self._pool_id,
-                        database=self._database_name,
-                        extension=ext_name,
-                        error=install_error,
-                    )
-
-        if deferred_parquet_metadata_cache is not None:
-            with suppress(Exception):
-                connection.execute(
-                    f"SET parquet_metadata_cache = {'true' if deferred_parquet_metadata_cache else 'false'}"
-                )
-
-        created_secrets: list[dict[str, Any]] = []
-        secret_refresh_times: dict[str, float] = {}
-        now_monotonic = time.monotonic()
-        for secret_config in self._secrets:
-            resolved_secret = _resolve_secret_config(secret_config)
-            if _create_secret(connection, resolved_secret):
-                created_secrets.append({**resolved_secret, "value": dict(resolved_secret.get("value") or {})})
-                if callable(secret_config.get("value_provider")) and resolved_secret.get("name"):
-                    secret_refresh_times[str(resolved_secret["name"])] = now_monotonic
-
-        if self._on_connection_create:
-            modified = self._on_connection_create(connection)
-            if modified is not None:
-                connection = modified
         profile_path: Path | None = None
-        if self._enable_statement_profiling:
-            profile_path = create_duckdb_profile_path()
-            configure_duckdb_statement_profiling(connection, profile_path)
-            with self._lock:
-                self._profile_paths[id(connection)] = profile_path
-        storage_protocols.update(connection.list_filesystems())
-        if record_thread_state and self._reset_session_on_release:
-            baseline = _database_baseline(connection)
-            with self._lock:
-                self._baseline_databases[id(connection)] = baseline
-        if record_thread_state:
-            state = self._get_or_create_connection_holder()
-            state["storage_extensions"] = frozenset(loaded_extensions)
-            state["storage_secrets"] = tuple(created_secrets)
-            state["secret_refresh_times"] = secret_refresh_times
-            state["storage_protocols"] = frozenset(storage_protocols)
-            state["profile_path"] = profile_path
-            state.pop("_cached_storage_settings", None)
+        baseline_recorded = False
+        try:
+            loaded_extensions, storage_protocols = self._load_configured_extensions(connection)
+            if deferred_parquet_metadata_cache is not None:
+                with suppress(Exception):
+                    connection.execute(
+                        f"SET parquet_metadata_cache = {'true' if deferred_parquet_metadata_cache else 'false'}"
+                    )
+
+            created_secrets, secret_refresh_times = self._create_configured_secrets(connection)
+            if self._on_connection_create:
+                modified = self._on_connection_create(connection)
+                if modified is not None:
+                    connection = modified
+            if self._enable_statement_profiling:
+                profile_path = create_duckdb_profile_path()
+                configure_duckdb_statement_profiling(connection, profile_path)
+                with self._lock:
+                    self._profile_paths[id(connection)] = profile_path
+            storage_protocols.update(connection.list_filesystems())
+            if record_thread_state and self._reset_session_on_release:
+                baseline = _database_baseline(connection)
+                with self._lock:
+                    self._baseline_databases[id(connection)] = baseline
+                    baseline_recorded = True
+            if record_thread_state:
+                state = self._get_or_create_connection_holder()
+                state["storage_extensions"] = frozenset(loaded_extensions)
+                state["storage_secrets"] = tuple(created_secrets)
+                state["secret_refresh_times"] = secret_refresh_times
+                state["storage_protocols"] = frozenset(storage_protocols)
+                state["profile_path"] = profile_path
+                state.pop("_cached_storage_settings", None)
+        except BaseException:
+            if profile_path is not None or baseline_recorded:
+                with self._lock:
+                    if profile_path is not None:
+                        self._profile_paths.pop(id(connection), None)
+                    if baseline_recorded:
+                        self._baseline_databases.pop(id(connection), None)
+            with suppress(Exception):
+                connection.close()
+            if profile_path is not None:
+                cleanup_duckdb_profile_path(profile_path)
+            raise
         return connection
 
     @contextmanager
@@ -340,6 +285,8 @@ class DuckDBConnectionPool:
                     connection.rollback()
                 if not self._is_memory_db:
                     self._close_thread_connection()
+                else:
+                    self._reset_connection_or_retire(connection)
             raise
         else:
             if depth == 0 and not state.get("manual_acquire"):
@@ -361,6 +308,8 @@ class DuckDBConnectionPool:
             self._idle_task_holders.clear()
             orphaned = set(self._connection_registry)
             self._connection_registry.clear()
+            self._thread_connections.clear()
+            self._baseline_databases.clear()
             profile_paths = list(self._profile_paths.values())
             self._profile_paths.clear()
             self._generation += 1
@@ -376,6 +325,7 @@ class DuckDBConnectionPool:
 
     def size(self) -> int:
         """Return the number of active connections registered with this pool."""
+        self._prune_dead_threads()
         with self._lock:
             return len(self._connection_registry)
 
@@ -448,11 +398,95 @@ class DuckDBConnectionPool:
             )
             self._close_thread_connection()
 
+    def _load_configured_extensions(self, connection: DuckDBConnection) -> "tuple[set[str], set[str]]":
+        """Install and load configured extensions on a newly opened DuckDB connection."""
+        loaded_extensions: set[str] = set()
+        storage_protocols: set[str] = set()
+        for ext_config in self._extensions:
+            ext_name = ext_config.get("name")
+            if not ext_name:
+                continue
+
+            required = bool(ext_config.get("required", False))
+            install_kwargs: dict[str, Any] = {k: ext_config[k] for k in _EXPLICIT_INSTALL_KEYS if k in ext_config}
+            force_install = bool(ext_config.get("force_install", False))
+            explicit_install = bool(ext_config.get("install", False)) or force_install or bool(install_kwargs)
+
+            install_error: str | None = None
+            if explicit_install:
+                install_error = self._install_extension_once(
+                    connection, ext_name, install_kwargs, force_install, required
+                )
+
+            try:
+                connection.load_extension(ext_name)
+            except Exception as exc:
+                if required:
+                    raise
+                if explicit_install:
+                    log_with_context(
+                        logger,
+                        logging.WARNING,
+                        "pool.extension.setup.failed",
+                        adapter=_ADAPTER_NAME,
+                        pool_id=self._pool_id,
+                        database=self._database_name,
+                        extension=ext_name,
+                        install_error=install_error,
+                        load_error=str(exc),
+                    )
+                else:
+                    log_with_context(
+                        logger,
+                        logging.WARNING,
+                        "pool.extension.load.failed",
+                        adapter=_ADAPTER_NAME,
+                        pool_id=self._pool_id,
+                        database=self._database_name,
+                        extension=ext_name,
+                        error=str(exc),
+                    )
+            else:
+                loaded_extensions.add(ext_name)
+                storage_protocols.update(ext_config.get("storage_protocols", ()))
+                if ext_name == "gcs":
+                    storage_protocols.add("gcss")
+                if install_error is not None:
+                    log_with_context(
+                        logger,
+                        logging.DEBUG,
+                        "pool.extension.install.failed",
+                        adapter=_ADAPTER_NAME,
+                        pool_id=self._pool_id,
+                        database=self._database_name,
+                        extension=ext_name,
+                        error=install_error,
+                    )
+        return loaded_extensions, storage_protocols
+
+    def _create_configured_secrets(
+        self, connection: DuckDBConnection
+    ) -> "tuple[list[dict[str, Any]], dict[str, float]]":
+        """Create configured DuckDB secrets and record refresh timestamps for dynamic providers."""
+        created_secrets: list[dict[str, Any]] = []
+        secret_refresh_times: dict[str, float] = {}
+        now_monotonic = time.monotonic()
+        for secret_config in self._secrets:
+            resolved_secret = _resolve_secret_config(secret_config)
+            if _create_secret(connection, resolved_secret):
+                created_secrets.append({**resolved_secret, "value": dict(resolved_secret.get("value") or {})})
+                if callable(secret_config.get("value_provider")) and resolved_secret.get("name"):
+                    secret_refresh_times[str(resolved_secret["name"])] = now_monotonic
+        return created_secrets, secret_refresh_times
+
     def _create_connection(self) -> DuckDBConnection:
         """Create a pool-owned connection and record it for shutdown."""
         connection = self.new_connection(record_thread_state=True)
+        task = _current_async_task()
         with self._lock:
             self._connection_registry.add(connection)
+            if task is None:
+                self._thread_connections[threading.current_thread()] = connection
         return connection
 
     def _storage_settings(self, connection: DuckDBConnection) -> "dict[str, Any]":
@@ -537,7 +571,9 @@ class DuckDBConnectionPool:
             return cast("DuckDBConnection", thread_state["connection"])
 
         if self._recycle > 0 and _now() - float(thread_state["created_at"]) > self._recycle:
-            self._retire_connection(cast("DuckDBConnection", thread_state["connection"]))
+            self._retire_connection(cast("DuckDBConnection", thread_state.pop("connection")))
+            thread_state.pop("created_at", None)
+            thread_state.pop("last_used", None)
             now = _now()
             thread_state["connection"] = self._create_connection()
             thread_state["created_at"] = now
@@ -558,7 +594,9 @@ class DuckDBConnectionPool:
                 idle_seconds=round(idle_time, 1),
                 reason="failed_health_check",
             )
-            self._retire_connection(cast("DuckDBConnection", thread_state["connection"]))
+            self._retire_connection(cast("DuckDBConnection", thread_state.pop("connection")))
+            thread_state.pop("created_at", None)
+            thread_state.pop("last_used", None)
             thread_state["connection"] = self._create_connection()
             thread_state["created_at"] = _now()
 
@@ -706,11 +744,31 @@ class DuckDBConnectionPool:
                     return
         self._retire_connection(connection)
 
+    def _prune_dead_threads(self) -> None:
+        """Close and unregister connections owned by threads that have exited."""
+        stale_items: list[tuple[DuckDBConnection, Path | None]] = []
+        with self._lock:
+            dead_threads = [thread for thread in self._thread_connections if not thread.is_alive()]
+            for thread in dead_threads:
+                connection = self._thread_connections.pop(thread, None)
+                if connection is not None:
+                    self._connection_registry.discard(connection)
+                    self._baseline_databases.pop(id(connection), None)
+                    profile_path = self._profile_paths.pop(id(connection), None)
+                    stale_items.append((connection, profile_path))
+        for connection, profile_path in stale_items:
+            with suppress(Exception):
+                connection.close()
+            cleanup_duckdb_profile_path(profile_path)
+
     def _retire_connection(self, connection: DuckDBConnection) -> None:
         """Close a pool-owned connection and drop it from the shutdown registry."""
         with self._lock:
             self._connection_registry.discard(connection)
             self._baseline_databases.pop(id(connection), None)
+            dead_threads = [thread for thread, conn in self._thread_connections.items() if conn is connection]
+            for thread in dead_threads:
+                self._thread_connections.pop(thread, None)
             profile_path = self._profile_paths.pop(id(connection), None)
         with suppress(Exception):
             connection.close()

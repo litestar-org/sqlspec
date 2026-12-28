@@ -99,11 +99,11 @@ class Pg8000TenantLease(SyncTenantLease):
             raise
 
     def _finish_transaction(self, connection: Any, exc_type: type[BaseException] | None) -> None:
+        """Roll back any uncommitted transaction before tenant session restoration."""
+        _ = exc_type
         if getattr(connection, "autocommit", False):
             return
-        if exc_type is None:
-            connection.commit()
-        else:
+        if getattr(connection, "_in_transaction", False):
             connection.rollback()
 
 

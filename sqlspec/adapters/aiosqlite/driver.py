@@ -141,7 +141,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
 
     async def dispatch_execute(self, cursor: "AiosqliteRawCursor", statement: "SQL") -> "ExecutionResult":
         """Execute single SQL statement."""
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         self._invalidate_rowid_target_cache(statement.operation_type)
         normalized_parameters = normalize_execute_parameters(prepared_parameters)
 
@@ -185,7 +185,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
 
     async def dispatch_execute_many(self, cursor: "AiosqliteRawCursor", statement: "SQL") -> "ExecutionResult":
         """Execute SQL with multiple parameter sets."""
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         self._invalidate_rowid_target_cache(statement.operation_type)
         affected_rows = await run_on_worker_thread(
             self.connection, execute_many_on_worker_thread, self.connection, sql, prepared_parameters
@@ -256,7 +256,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
         """Return a native aiosqlite row stream backed by chunked ``fetchmany``."""
         if not statement.returns_rows():
             return None
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(AiosqliteStreamSource(self, sql, prepared_parameters, chunk_size))
 
     def handle_database_exceptions(self) -> "AiosqliteExceptionHandler":

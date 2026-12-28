@@ -614,3 +614,17 @@ def test_handler_registration_is_idempotent(direction: str) -> None:
     assert handler(*arguments) == "fallback"
     inner.assert_called_once_with(*arguments)
     fallback.assert_called_once_with(*arguments)
+
+
+def test_oracle_11g_uses_clob_instead_of_blob_binding() -> None:
+    """Oracle 11g reports uses_blob()=False and routes JSON payloads through DB_TYPE_CLOB."""
+    from sqlspec.adapters.oracledb.core import _OracleJsonBindingState
+
+    cursor = _mock_cursor_with_major(11)
+    cursor.connection.version = "11.2.0.4"
+    cursor.connection._sqlspec_oracle_compatible_major = 11
+    state = _OracleJsonBindingState(cursor.connection, None)
+    assert state.uses_blob() is False
+
+    json_input_type_handler(cursor, {"a": 1}, 1)
+    assert cursor.var.call_args.args[0] is oracledb.DB_TYPE_CLOB

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import threading
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
@@ -21,13 +22,20 @@ __all__ = ("AsyncArrowBatchIterator", "AsyncObStoreStreamIterator", "AsyncThread
 
 
 class AsyncArrowBatchIterator:
-    """Async iterator wrapper for sync Arrow batch iterators."""
+    """Async iterator wrapper for sync Arrow batch iterators.
 
-    __slots__ = ("_closed", "_sync_iter")
+    Serializes :meth:`aclose` behind any in-flight executor step using both an
+    awaited future reference and an internal lock so cancelling iteration never
+    triggers concurrent generator access.
+    """
+
+    __slots__ = ("_closed", "_in_flight", "_iter_lock", "_sync_iter")
 
     def __init__(self, sync_iterator: "Iterator[ArrowRecordBatch]") -> None:
         self._sync_iter = sync_iterator
         self._closed = False
+        self._in_flight: asyncio.Future[Any] | None = None
+        self._iter_lock = threading.Lock()
 
     def __aiter__(self) -> "AsyncArrowBatchIterator":
         return self
@@ -40,26 +48,49 @@ class AsyncArrowBatchIterator:
     ) -> None:
         await self.aclose()
 
-    def __anext__(self) -> Any:
-        return asyncio.get_running_loop().run_in_executor(get_default_async_executor(), self._sync_next)
+    async def __anext__(self) -> "ArrowRecordBatch":
+        if self._closed:
+            raise StopAsyncIteration
+        future = asyncio.get_running_loop().run_in_executor(get_default_async_executor(), self._sync_next)
+        self._in_flight = future
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            if not future.done():
+                future.add_done_callback(_consume_cancelled_future)
+            raise
+        finally:
+            if future.done() and self._in_flight is future:
+                self._in_flight = None
 
     async def aclose(self) -> None:
-        """Close the underlying generator and its active storage reader."""
+        """Close the underlying generator and its active storage reader after any in-flight next step."""
         if self._closed:
             return
         self._closed = True
+        in_flight = self._in_flight
+        if in_flight is not None and not in_flight.done():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(in_flight)
+            if self._in_flight is in_flight:
+                self._in_flight = None
         close = getattr(self._sync_iter, "close", None)
         if close is not None:
-            await asyncio.get_running_loop().run_in_executor(get_default_async_executor(), close)
+            await asyncio.get_running_loop().run_in_executor(get_default_async_executor(), self._sync_close, close)
 
     def _sync_next(self) -> "ArrowRecordBatch":
-        if self._closed:
-            raise StopAsyncIteration
-        try:
-            return next(self._sync_iter)
-        except StopIteration:
-            self._closed = True
+        with self._iter_lock:
+            if self._closed:
+                raise StopAsyncIteration
+            try:
+                return next(self._sync_iter)
+            except StopIteration:
+                self._closed = True
         raise StopAsyncIteration
+
+    def _sync_close(self, close: Any) -> None:
+        with self._iter_lock:
+            close()
 
 
 class AsyncObStoreStreamIterator:
@@ -404,3 +435,9 @@ class ObjectStoreBase:
     ) -> "str | list[str]":
         """Generate signed URL(s) asynchronously."""
         raise NotImplementedError
+
+
+def _consume_cancelled_future(future: "asyncio.Future[Any]") -> None:
+    """Retrieve exceptions from abandoned executor futures to prevent unretrieved-exception warnings."""
+    if not future.cancelled():
+        future.exception()

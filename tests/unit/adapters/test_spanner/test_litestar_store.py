@@ -460,3 +460,56 @@ async def test_spanner_litestar_get_renews_only_for_positive_duration(
         result = await async_store.get("s1", renew_for=renew_for)
         assert result == b"abc"
         assert async_db.run_in_transaction.await_count == expected_txn_calls
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_litestar_renewal_omits_data_param_when_absent_from_param_types(mode: str) -> None:
+    """Session renewal UPDATE params exclude data when data is omitted from param_types."""
+    future_time = datetime.now(UTC) + timedelta(seconds=120)
+    row = {"data": bytes_to_spanner(b"abc"), "expires_at": future_time}
+    captured: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    if mode == "sync":
+
+        def _exec_sync(_sql: str, params: dict[str, Any], param_types: dict[str, Any]) -> int:
+            captured.append((params, param_types))
+            return 1
+
+        txn = MagicMock()
+        txn.execute_update.side_effect = _exec_sync
+        db = MagicMock()
+        db.run_in_transaction.side_effect = lambda fn: fn(txn)
+        driver = MagicMock()
+        driver.select_one_or_none.return_value = row
+        cfg = MagicMock()
+        cfg.extension_config = {"litestar": {"session_table": "sess"}}
+        cfg.get_database.return_value = db
+        cfg.provide_replica_session.side_effect = lambda: _context_manager_yielding(driver)
+        assert SpannerSyncStore(cfg)._get("s1", renew_for=60) == b"abc"  # pyright: ignore[reportPrivateUsage]
+    else:
+        async_txn = MagicMock()
+
+        async def _exec(_sql: str, params: dict[str, Any], param_types: dict[str, Any]) -> int:
+            captured.append((params, param_types))
+            return 1
+
+        async_txn.execute_update = AsyncMock(side_effect=_exec)
+        async_db = MagicMock()
+
+        async def _run_in_txn(fn: Any) -> Any:
+            return await fn(async_txn)
+
+        async_db.run_in_transaction = AsyncMock(side_effect=_run_in_txn)
+        async_driver = MagicMock()
+        async_driver.select_one_or_none = AsyncMock(return_value=row)
+        async_cfg = MagicMock()
+        async_cfg.extension_config = {"litestar": {"session_table": "sess"}}
+        async_cfg.get_database = AsyncMock(return_value=async_db)
+        async_cfg.provide_replica_session.side_effect = lambda: _async_context_manager_yielding(async_driver)
+        assert await SpannerAsyncStore(async_cfg).get("s1", renew_for=60) == b"abc"
+
+    assert len(captured) == 1
+    params, ptypes = captured[0]
+    assert "data" not in params
+    assert "data" not in ptypes
+    assert set(params.keys()) == set(ptypes.keys()) == {"session_id", "expires_at"}

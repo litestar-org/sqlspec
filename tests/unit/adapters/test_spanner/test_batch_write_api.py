@@ -129,3 +129,25 @@ def test_batch_write_accepts_database_backed_snapshot() -> None:
     job = driver.load_from_arrow("users", pa.table({"id": [1]}))
     assert job.telemetry["rows_processed"] == 1
     assert database.mutation_groups_obj.batch_write_calls == 1
+
+
+def test_batch_write_routes_on_conflict_nothing_through_staged_load(
+    batch_write_driver: SpannerSyncDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batch write mode routes conflict_keys with on_conflict='nothing' through staged merge SQL."""
+    conn = cast("_FakeBatchTransaction", batch_write_driver.connection)
+    staged_calls: list[dict[str, Any]] = []
+
+    def _fake_staged(_driver: Any, table: str, _source: Any, **kwargs: Any) -> Any:
+        staged_calls.append({"table": table, "kwargs": kwargs})
+        return batch_write_driver._storage_job({"destination": table, "rows_processed": 1, "format": "arrow"})
+
+    monkeypatch.setattr("sqlspec.storage._ingest.execute_staged_load_sync", _fake_staged)
+
+    batch_write_driver.load_from_arrow(
+        "users", pa.table({"id": [1], "name": ["a"]}), conflict_keys=["id"], on_conflict="nothing"
+    )
+
+    assert len(staged_calls) == 1
+    assert staged_calls[0]["kwargs"]["on_conflict"] == "nothing"
+    assert conn.database.mutation_groups_obj.batch_write_calls == 0

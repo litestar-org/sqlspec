@@ -523,12 +523,12 @@ def extract_insert_table(sql: str, expression: "exp.Expr | None" = None, *, allo
     return None
 
 
-def resolve_column_names(schema: Any | None, cache: "dict[int, tuple[Any, list[str]]]") -> list[str]:
-    """Resolve and cache BigQuery schema column names.
+def resolve_column_names(schema: Any | None, cache: "dict[Any, Any]") -> list[str]:
+    """Resolve and cache BigQuery schema column names by field-name tuple.
 
     Args:
         schema: BigQuery schema object.
-        cache: Driver-local cache keyed by ``id(schema)``.
+        cache: Driver-local cache keyed by the tuple of schema field names.
 
     Returns:
         Resolved column names.
@@ -536,15 +536,15 @@ def resolve_column_names(schema: Any | None, cache: "dict[int, tuple[Any, list[s
     if not schema:
         return []
 
-    cache_key = id(schema)
+    cache_key = tuple(field.name for field in schema)
     cached = cache.get(cache_key)
-    if cached is not None and cached[0] is schema:
-        return cached[1]
+    if cached is not None:
+        return cast("list[str]", cached)
 
-    column_names = [field.name for field in schema]
+    column_names = list(cache_key)
     if len(cache) >= COLUMN_CACHE_MAX_SIZE:
         cache.pop(next(iter(cache)))
-    cache[cache_key] = (schema, column_names)
+    cache[cache_key] = column_names
     return column_names
 
 
@@ -614,7 +614,7 @@ def collect_rows(
     schema: Any | None,
     *,
     column_names: "list[str] | None" = None,
-    column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[Any, Any] | None" = None,
 ) -> "tuple[list[Any], list[str]]":
     """Collect BigQuery rows and schema into structured lists.
 

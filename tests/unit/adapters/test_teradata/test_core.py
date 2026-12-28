@@ -363,3 +363,20 @@ def test_teradata_column_pattern_rejects_trailing_newline() -> None:
     """Implicit uppercase column folding must preserve identifiers ending with a newline."""
     assert IMPLICIT_UPPER_COLUMN_PATTERN.match("COL\n") is None
     assert resolve_column_names([("COL\n",)], {}, enable_lowercase_column_names=True) == ["COL\n"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expect_readonly"),
+    [
+        ("Violation of PRIMARY KEY constraint. The duplicate key value is (25006).", False),
+        ("[25006] transaction is read-only", True),
+        ("SQLSTATE=25006 operation denied", True),
+    ],
+)
+def test_teradata_anchored_25006_sqlstate_matching(message: str, expect_readonly: bool) -> None:
+    """Only anchored 25006 SQLSTATE tokens map to ReadOnlyTransactionError."""
+    from sqlspec.adapters.teradata.core import create_mapped_exception
+    from sqlspec.exceptions import ReadOnlyTransactionError
+
+    mapped = create_mapped_exception(Exception(message))
+    assert isinstance(mapped, ReadOnlyTransactionError) is expect_readonly

@@ -2,7 +2,7 @@
 
 import errno
 import logging
-from typing import TYPE_CHECKING, Final, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeVar
 
 from sqlspec.exceptions import (
     FileExistsInStorageError,
@@ -37,8 +37,14 @@ _NOT_FOUND_NAMES: Final[frozenset[str]] = frozenset({
     "NoSuchBucket",
     "NoSuchFile",
 })
-_ALREADY_EXISTS_NAMES: Final[frozenset[str]] = frozenset({"AlreadyExistsError", "ObjectAlreadyExists"})
+_ALREADY_EXISTS_NAMES: Final[frozenset[str]] = frozenset({
+    "AlreadyExistsError",
+    "ObjectAlreadyExists",
+    "PreconditionFailed",
+    "PreconditionFailedError",
+})
 _HTTP_NOT_FOUND_CODES: Final[frozenset[int | str]] = frozenset({404, "404"})
+_HTTP_PRECONDITION_FAILED_CODES: Final[frozenset[int | str]] = frozenset({412, "412"})
 
 
 class StorageError:
@@ -123,17 +129,33 @@ def is_missing_error(error: Exception) -> bool:
     return name == "HttpError" and getattr(error, "code", None) in _HTTP_NOT_FOUND_CODES
 
 
-def _is_gcs_not_found_payload(payload: object) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    nested = payload.get("error")
-    target = nested if isinstance(nested, dict) else payload
-    if target.get("code") in _HTTP_NOT_FOUND_CODES:
+def _extract_gcs_error_target(error: OSError, marker_tokens: "tuple[str, ...]") -> "dict[str, Any] | None":
+    message = str(error).strip()
+    if not message:
+        return None
+    if not any(token in message for token in marker_tokens):
+        return None
+    brace_start = message.find("{")
+    brace_end = message.rfind("}")
+    if brace_start == -1 or brace_end <= brace_start:
+        return None
+    try:
+        parsed = from_json(message[brace_start : brace_end + 1])
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    nested = parsed.get("error")
+    return nested if isinstance(nested, dict) else parsed
+
+
+def _is_gcs_error_match(target: "dict[str, Any]", codes: "frozenset[int | str]", reasons: "frozenset[str]") -> bool:
+    if target.get("code") in codes:
         return True
     errors = target.get("errors")
     if isinstance(errors, list):
         for entry in errors:
-            if isinstance(entry, dict) and entry.get("reason") == "notFound":
+            if isinstance(entry, dict) and entry.get("reason") in reasons:
                 return True
     return False
 
@@ -144,17 +166,41 @@ def _is_http_not_found_oserror(error: OSError) -> bool:
         return False
     if message.endswith(": 404"):
         return True
-    if "404" not in message and "notFound" not in message:
+    target = _extract_gcs_error_target(error, ("404", "notFound"))
+    if target is None:
         return False
-    brace_start = message.find("{")
-    brace_end = message.rfind("}")
-    if brace_start == -1 or brace_end <= brace_start:
+    return _is_gcs_error_match(target, _HTTP_NOT_FOUND_CODES, frozenset({"notFound"}))
+
+
+def _is_http_precondition_failed_oserror(error: OSError) -> bool:
+    message = str(error).strip()
+    if not message:
         return False
-    try:
-        parsed = from_json(message[brace_start : brace_end + 1])
-    except Exception:
+    if message.endswith(": 412"):
+        return True
+    target = _extract_gcs_error_target(error, ("412", "conditionNotMet", "preconditionFailed", "PreconditionFailed"))
+    if target is None:
         return False
-    return _is_gcs_not_found_payload(parsed)
+    return _is_gcs_error_match(
+        target, _HTTP_PRECONDITION_FAILED_CODES, frozenset({"conditionNotMet", "preconditionFailed"})
+    )
+
+
+def _is_s3_or_gcs_precondition_error(error: BaseException) -> bool:
+    name = error.__class__.__name__
+    if name in _ALREADY_EXISTS_NAMES:
+        return True
+    if name == "HttpError" and getattr(error, "code", None) in _HTTP_PRECONDITION_FAILED_CODES:
+        return True
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        error_payload = response.get("Error")
+        if isinstance(error_payload, dict) and error_payload.get("Code") == "PreconditionFailed":
+            return True
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") in _HTTP_PRECONDITION_FAILED_CODES:
+            return True
+    return isinstance(error, OSError) and error.errno is None and _is_http_precondition_failed_oserror(error)
 
 
 def _is_exists_error(error: Exception) -> bool:
@@ -164,8 +210,11 @@ def _is_exists_error(error: Exception) -> bool:
     if isinstance(error, OSError) and error.errno == errno.EEXIST:
         return True
 
-    name = error.__class__.__name__
-    return name in _ALREADY_EXISTS_NAMES
+    if _is_s3_or_gcs_precondition_error(error):
+        return True
+
+    cause = getattr(error, "__cause__", None)
+    return isinstance(cause, BaseException) and _is_s3_or_gcs_precondition_error(cause)
 
 
 def _is_retryable(error: Exception) -> bool:

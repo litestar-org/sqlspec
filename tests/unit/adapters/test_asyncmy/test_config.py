@@ -671,3 +671,38 @@ def test_asyncmy_pool_params_custom_statement_config_and_driver_features() -> No
     assert callable(config.driver_features["json_serializer"])
     assert callable(config.driver_features["json_deserializer"])
     assert partial_config.driver_features["json_serializer"] is features["json_serializer"]
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_asyncmy_reset_and_rollback_check_connected_attribute(connected: bool) -> None:
+    """_reset_session and _rollback_before_release respect .connected on connections lacking .closed."""
+    from types import SimpleNamespace
+
+    from sqlspec.adapters.asyncmy.config import _reset_session, _rollback_before_release
+
+    execute_command = AsyncMock()
+    read_ok_packet = AsyncMock()
+    rollback = AsyncMock()
+    read_packet = AsyncMock()
+    conn = SimpleNamespace(
+        connected=connected,
+        _execute_command=execute_command,
+        _read_ok_packet=read_ok_packet,
+        read_packet=read_packet,
+        rollback=rollback,
+        get_autocommit=lambda: False,
+        close=lambda: None,
+    )
+    config = AsyncmyConfig(connection_config={"host": "localhost", "db": "test"})
+
+    await _rollback_before_release(conn)
+    await _reset_session(config, conn)
+
+    if connected:
+        rollback.assert_awaited_once()
+        assert execute_command.await_count >= 1
+        read_ok_packet.assert_awaited_once()
+    else:
+        rollback.assert_not_awaited()
+        execute_command.assert_not_awaited()
+        read_ok_packet.assert_not_awaited()

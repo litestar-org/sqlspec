@@ -200,3 +200,22 @@ def test_sync_stack_executes_and_commits_without_a_storage_capability_flag() -> 
     assert [result.rows_affected for result in results] == [1, 1]
     assert connection.executed == [("INSERT INTO items VALUES (:1)", [1]), ("INSERT INTO items VALUES (:1)", (2,))]
     assert connection.commits == 1
+
+
+async def test_oracle_async_execute_stack_native_rolls_back_on_cancelled_error() -> None:
+    """OracleAsyncDriver._execute_stack_native rolls back and re-raises CancelledError unchanged."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from sqlspec.adapters.oracledb.driver import OracleAsyncDriver
+
+    connection = MagicMock()
+    connection.transaction_in_progress = False
+    connection.run_pipeline = AsyncMock(side_effect=asyncio.CancelledError())
+    connection.rollback = AsyncMock()
+    driver = OracleAsyncDriver(cast("Any", connection))
+    stack = StatementStack().push_execute("INSERT INTO items VALUES (:1)", (1,))
+    with patch("sqlspec.adapters.oracledb.driver.create_oracle_pipeline", return_value=MagicMock()):
+        with pytest.raises(asyncio.CancelledError):
+            await driver._execute_stack_native(stack, continue_on_error=False)
+    connection.rollback.assert_awaited_once()

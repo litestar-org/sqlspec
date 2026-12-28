@@ -1,6 +1,7 @@
 """Unit tests for the psycopg cache-hit executors."""
 
 import inspect
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -71,3 +72,24 @@ async def test_execute_cache_hit_declines_literal_percent(
 
     assert result is None
     connection.cursor.assert_not_called()
+
+
+async def test_execute_cache_hit_preserves_column_types(is_async: bool) -> None:
+    """Warm cache hits forward cursor.description column types to SQLResult."""
+    cursor = _cursor(is_async)
+    cursor.description = [
+        SimpleNamespace(name="id", type_code=20, precision=None, scale=None),
+        SimpleNamespace(name="amount", type_code=1700, precision=10, scale=2),
+    ]
+    if is_async:
+        cursor.fetchall = AsyncMock(return_value=[])
+    else:
+        cursor.fetchall.return_value = []
+    connection = _connection(cursor)
+    sql = "SELECT id, amount FROM ledger"
+    cached = _cached(sql, "SELECT", returns_rows=True)
+
+    result = await _execute(is_async, connection, sql, (), cached)
+
+    assert result is not None
+    assert result.get_metadata("column_types") == {"id": "int64", "amount": "decimal(10,2)"}

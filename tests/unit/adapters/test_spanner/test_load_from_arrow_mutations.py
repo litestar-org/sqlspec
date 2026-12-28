@@ -106,3 +106,71 @@ def test_load_from_arrow_rerun_is_idempotent(mutations_driver: SpannerSyncDriver
     mutations_driver.load_from_arrow("users", arrow_table)
 
     assert len(txn.insert_or_update_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("load_kwargs", "expected_key", "expected_value"),
+    [
+        pytest.param(
+            {"exclude_update_columns": ["created_at"]}, "exclude_update_columns", ["created_at"], id="exclude"
+        ),
+        pytest.param({"type_casts": {"id": "INT64"}}, "type_casts", {"id": "INT64"}, id="type-casts"),
+    ],
+)
+def test_load_from_arrow_routes_exclude_and_type_casts_through_staged_load(
+    mutations_driver: SpannerSyncDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    load_kwargs: dict[str, Any],
+    expected_key: str,
+    expected_value: Any,
+) -> None:
+    """exclude_update_columns and type_casts route through staged merge SQL instead of direct mutations."""
+    assert "_pending_execute_options" not in SpannerSyncDriver.__slots__
+    staged_calls: list[dict[str, Any]] = []
+
+    def _fake_staged(_driver: Any, table: str, _source: Any, **kwargs: Any) -> Any:
+        staged_calls.append(kwargs)
+        return mutations_driver._storage_job({"destination": table, "rows_processed": 1, "format": "arrow"})
+
+    monkeypatch.setattr("sqlspec.storage._ingest.execute_staged_load_sync", _fake_staged)
+
+    mutations_driver.load_from_arrow("users", pa.table({"id": [1], "created_at": ["t"]}), **load_kwargs)
+
+    assert len(staged_calls) == 1
+    assert staged_calls[0][expected_key] == expected_value
+
+
+@pytest.mark.parametrize(
+    "load_kwargs",
+    [
+        pytest.param({"exclude_update_columns": ["created_at"]}, id="exclude"),
+        pytest.param({"type_casts": {"id": "INT64"}}, id="type-casts"),
+        pytest.param({"conflict_keys": ["id"], "on_conflict": "nothing"}, id="on-conflict-nothing"),
+    ],
+)
+def test_load_from_arrow_stages_real_ingest_and_rejects_explicit_false(
+    mutations_driver: SpannerSyncDriver, monkeypatch: pytest.MonkeyPatch, load_kwargs: dict[str, Any]
+) -> None:
+    """Real staged-load path creates and merges a stage table when stage_table is omitted, and rejects False."""
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    executed_sql: list[str] = []
+
+    def _recording_execute(_self: Any, sql: Any, *_args: Any, **_kwargs: Any) -> Any:
+        executed_sql.append(str(sql))
+        return None
+
+    monkeypatch.setattr(SpannerSyncDriver, "execute", _recording_execute)
+    if "on_conflict" in load_kwargs:
+        mutations_driver.driver_features["enable_batch_write_api"] = True
+        monkeypatch.setattr(SpannerSyncDriver, "_batch_write_mutations", lambda *_args, **_kwargs: None)
+
+    arrow_table = pa.table({"id": [1], "created_at": ["t"]})
+    with pytest.raises(ImproperConfigurationError, match="stage_table=False"):
+        mutations_driver.load_from_arrow("users", arrow_table, stage_table=False, **load_kwargs)
+
+    job = mutations_driver.load_from_arrow("users", arrow_table, **load_kwargs)
+    assert job.telemetry["destination"] == "users"
+    assert any("CREATE TABLE" in sql for sql in executed_sql)
+    assert any("MERGE" in sql or "INSERT" in sql for sql in executed_sql)
+    assert any("DROP TABLE" in sql for sql in executed_sql)

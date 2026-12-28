@@ -583,3 +583,40 @@ def test_describe_tsql_column_types_parses_cursor_rows(rows: list[Any], expected
         describe_tsql_column_types(cursor, "SELECT 1", None, default_statement_config.parameter_validator) == expected
     )
     assert len(cursor.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_readonly"),
+    [
+        ("Violation of PRIMARY KEY constraint. The duplicate key value is (25006).", False),
+        ("[25006] transaction is read-only", True),
+        ("SQLSTATE=25006 transaction is read-only", True),
+    ],
+)
+def test_pymssql_anchored_25006_matching(message: str, expected_readonly: bool) -> None:
+    """Unanchored 25006 values in constraint messages do not map to ReadOnlyTransactionError."""
+    from sqlspec.exceptions import ReadOnlyTransactionError
+
+    mapped = create_mapped_exception(Exception(message))
+    assert isinstance(mapped, ReadOnlyTransactionError) is expected_readonly
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pymssql_apply_driver_features_wires_enable_uuid_conversion(enabled: bool) -> None:
+    """enable_uuid_conversion toggles UUID coercions on the resulting StatementConfig."""
+    from sqlspec.adapters.pymssql.core import apply_driver_features
+
+    updated, features = apply_driver_features(default_statement_config, {"enable_uuid_conversion": enabled})
+    assert features["enable_uuid_conversion"] is enabled
+    assert (UUID in updated.parameter_config.type_coercion_map) is enabled
+
+
+def test_pymssql_resolve_column_names_hits_cache_across_distinct_descriptions() -> None:
+    """resolve_column_names reuses cached results for distinct description tuples with equal names."""
+    from sqlspec.adapters.pymssql.core import resolve_column_names
+
+    cache: dict[tuple[Any, ...], list[str]] = {}
+    first = resolve_column_names([("id",), ("name",)], cache)
+    second = resolve_column_names([("id",), ("name",)], cache)
+    assert first == ["id", "name"]
+    assert second is first

@@ -55,7 +55,7 @@ class FlaskConfigState:
     enable_routing_middleware: bool = True
     routing_header: str | None = None
     primary_pin_cookie: str | None = None
-    primary_pin_secret: str | bytes | None = None
+    primary_pin_secret: str | bytes | None = field(default=None, repr=False)
     auto_begin_on_write: bool = field(default=False, init=False, repr=False, compare=False)
     has_tenant_strategy: bool = field(default=False, init=False, repr=False, compare=False)
     uses_request_routing: bool = field(default=False, init=False, repr=False, compare=False)

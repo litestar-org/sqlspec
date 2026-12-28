@@ -740,3 +740,27 @@ async def test_db2_create_connection_maps_native_driver_error(config_type: Any, 
             await config.close_pool()
         else:
             config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("spec_input", "expected_overrides"),
+    [
+        ("[::1]", {"hostname": "::1", "read_only": True}),
+        ("[::1]:50001", {"hostname": "::1", "port": 50001, "read_only": True}),
+    ],
+)
+def test_db2_replica_overrides_accepts_ipv6_brackets(spec_input: str, expected_overrides: dict[str, Any]) -> None:
+    """_build_db2_replica_overrides preserves IPv6 hostnames with or without an explicit port."""
+    from sqlspec.adapters.db2.config import _build_db2_replica_overrides
+
+    result = _build_db2_replica_overrides(spec_input, {"database": "SAMPLE"})
+    assert result["connection_config_overrides"] == expected_overrides
+
+
+@pytest.mark.parametrize("bad_spec", [False, "[::1", "[::1]:abc", "db.local:notaport", "[]:50000"])
+def test_db2_replica_overrides_rejects_false_and_malformed_endpoints(bad_spec: Any) -> None:
+    """_build_db2_replica_overrides raises ImproperConfigurationError for False or invalid endpoints."""
+    from sqlspec.adapters.db2.config import _build_db2_replica_overrides
+
+    with pytest.raises(ImproperConfigurationError):
+        _build_db2_replica_overrides(bad_spec, {"database": "SAMPLE"})

@@ -2,10 +2,11 @@
 
 import asyncio
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from sqlspec.adapters.aiomysql.config import AiomysqlConfig
 from sqlspec.adapters.aiomysql.driver import AiomysqlDriver
@@ -133,3 +134,73 @@ async def test_load_from_arrow_percent_in_column_escapes_pyformat() -> None:
 
     assert job.telemetry["rows_processed"] == 2
     assert "(`discount%%rate`)" in conn._cursor.execute_calls[0]
+
+
+async def test_load_from_arrow_executemany_fallback_escapes_percent_identifiers() -> None:
+    """The executemany fallback path escapes literal percent characters in table and column names."""
+    conn = _FakeConnection()
+    driver = _make_driver(conn, enable_local_infile=False)
+
+    await driver.load_from_arrow("pct%orders", pa.table({"discount%rate": [1, 2]}))
+
+    insert_sql, rows = conn._cursor.executemany_calls[0]
+    assert "`pct%%orders`" in insert_sql
+    assert "`discount%%rate`" in insert_sql
+    assert rows == [(1,), (2,)]
+
+
+async def test_load_from_arrow_cancelled_writer_cleans_up_tempfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling during temp-file creation waits for the worker thread and unlinks the file."""
+    import os
+    import tempfile
+    from threading import Event
+
+    started = Event()
+    release = Event()
+    finished = Event()
+    created_paths: list[Path] = []
+    original_fdopen = os.fdopen
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def _blocking_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        file_obj = original_fdopen(fd, *args, **kwargs)
+        created_paths.extend(tmp_path.glob("*.tsv"))
+
+        class _SlowWriter:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *exc_info: Any) -> None:
+                try:
+                    file_obj.close()
+                finally:
+                    finished.set()
+
+            def write(self, data: bytes) -> int:
+                written = int(file_obj.write(data))
+                file_obj.flush()
+                started.set()
+                release.wait(timeout=5)
+                return written
+
+        return _SlowWriter()
+
+    monkeypatch.setattr(os, "fdopen", _blocking_fdopen)
+    conn = _FakeConnection()
+    driver = _make_driver(conn, enable_local_infile=True)
+    task = asyncio.create_task(driver.load_from_arrow("orders", pa.table({"id": [1]})))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        assert await asyncio.to_thread(finished.wait, 5)
+        assert await asyncio.to_thread(lambda: list(tmp_path.glob("*.tsv"))) == []
+        assert conn._cursor.execute_calls == []
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

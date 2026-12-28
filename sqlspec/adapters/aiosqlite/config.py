@@ -550,7 +550,7 @@ def _build_runtime_setup(features: "dict[str, Any]") -> "dict[str, Any] | None":
     runtime_setup: dict[str, Any] = {}
     for key in _RUNTIME_FEATURE_KEYS:
         if key in features:
-            runtime_setup[key] = features.pop(key)
+            runtime_setup[key] = features[key]
     if not runtime_setup:
         return None
 

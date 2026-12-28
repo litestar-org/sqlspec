@@ -249,9 +249,9 @@ def test_starlette_commit_failure_rolls_back_and_finalizes_remaining_configs(
     plugin = SQLSpecPlugin([config_a, config_b], app)
     with TestClient(app, raise_server_exceptions=True) as client, pytest.raises(RuntimeError, match="commit failed"):
         client.post("/write")
-    assert rollbacks == ["a"]
+    assert rollbacks == ["a", "b"]
     with config_b.provide_session() as verify_b:
-        assert verify_b.select_value("SELECT origin FROM notes WHERE id=4") == "b"
+        assert verify_b.select_value_or_none("SELECT origin FROM notes WHERE id=4") is None
     config_a.close_pool()
     config_b.close_pool()
 

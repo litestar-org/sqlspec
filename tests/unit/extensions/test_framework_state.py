@@ -916,3 +916,45 @@ def test_flask_async_config_stream_closed_through_portal(tmp_path: Path) -> None
             next(streams[0])
     finally:
         plugin.shutdown()
+
+
+@pytest.mark.parametrize("framework", _STATE_FRAMEWORKS)
+def test_primary_pin_secret_hidden_from_state_repr(framework: str) -> None:
+    """Dataclass repr omits primary_pin_secret on every framework configuration state holder."""
+    plugin = _build_framework_plugin(
+        framework, {"primary_pin_cookie": "sqlspec_pin", "primary_pin_secret": "ultra-secret-token"}
+    )
+    state = plugin._config_states[0] if hasattr(plugin, "_config_states") else plugin._plugin_configs[0]
+    assert "ultra-secret-token" not in repr(state)
+
+
+def test_litestar_cleanup_target_hides_primary_pin_secret_from_repr() -> None:
+    """_ConnectionCleanupTarget repr omits primary_pin_secret."""
+    from sqlspec.extensions.litestar.plugin import _ConnectionCleanupTarget
+
+    target = _ConnectionCleanupTarget(
+        connection_key="db_connection",
+        session_key="db_session",
+        commit_mode="autocommit",
+        extra_commit_statuses=frozenset(),
+        extra_rollback_statuses=frozenset(),
+        primary_pin_cookie="sqlspec_pin",
+        primary_pin_secret=b"cleanup-secret-token",
+    )
+    assert "cleanup-secret-token" not in repr(target)
+
+
+@pytest.mark.parametrize("statuses", [[404, 409], (404, 409)], ids=["list", "tuple"])
+def test_litestar_overlap_validation_runs_when_disable_di_true(statuses: Any) -> None:
+    """Litestar validates overlapping commit and rollback statuses even when disable_di=True."""
+    from sqlspec.adapters.sqlite import SqliteConfig
+    from sqlspec.extensions.litestar import SQLSpecPlugin
+
+    config = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={
+            "litestar": {"disable_di": True, "extra_commit_statuses": statuses, "extra_rollback_statuses": [409]}
+        },
+    )
+    with pytest.raises(ImproperConfigurationError, match="must not share any status codes"):
+        SQLSpecPlugin(config)

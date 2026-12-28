@@ -102,7 +102,7 @@ class BigQueryStore(BaseSyncSQLSpecStore["BigQueryConfig"]):
         AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
         """
         with self._config.provide_session() as driver:
-            result = driver.select_one(sql, session_id=key)
+            result = driver.select_one_or_none(sql, session_id=key)
             if result is None:
                 return None
             data = result.get("data")
@@ -153,7 +153,7 @@ class BigQueryStore(BaseSyncSQLSpecStore["BigQueryConfig"]):
         LIMIT 1
         """
         with self._config.provide_session() as driver:
-            return driver.select_one(sql, session_id=key) is not None
+            return driver.select_one_or_none(sql, session_id=key) is not None
 
     def _expires_in(self, key: str) -> "int | None":
         sql = f"""
@@ -161,7 +161,7 @@ class BigQueryStore(BaseSyncSQLSpecStore["BigQueryConfig"]):
         WHERE session_id = @session_id{self._partition_filter()}
         """
         with self._config.provide_session() as driver:
-            result = driver.select_one(sql, session_id=key)
+            result = driver.select_one_or_none(sql, session_id=key)
             if result is None:
                 return None
             return self._seconds_until_expiry(self._ensure_utc(result.get("expires_at")))

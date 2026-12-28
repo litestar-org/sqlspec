@@ -70,6 +70,9 @@ _DDL_PREFIX_PATTERN = re.compile(
 )
 _QUERY_BAND_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 _ERROR_CODE_PATTERN = re.compile(r"\[Error\s+(\d+)\]", re.IGNORECASE)
+_READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[25006\]|\bSQLSTATE[=:\s]+['\"]?25006\b)", re.IGNORECASE
+)
 _ERROR_CODE_MAPPING: dict[int, type[SQLSpecError]] = {
     **dict.fromkeys((2801, 2802, 2803), UniqueViolationError),
     **dict.fromkeys((2700, 2701, 5312, 5313), ForeignKeyViolationError),
@@ -352,12 +355,15 @@ def extract_error_code(error: BaseException) -> int | None:
 
 def create_mapped_exception(error: BaseException, *, logger: Logger | None = None) -> SQLSpecError:
     """Map native database codes, retaining the original cause."""
+    raw_sqlstate = getattr(error, "sqlstate", None)
+    sqlstate = raw_sqlstate.strip().upper() if isinstance(raw_sqlstate, str) else None
+    raw_message = str(error)
     if (
-        getattr(error, "sqlstate", None) == "25006"
-        or "25006" in str(error)
-        or "read-only transaction" in str(error).lower()
+        sqlstate == "25006"
+        or _READ_ONLY_SQLSTATE_PATTERN.search(raw_message) is not None
+        or "read-only transaction" in raw_message.lower()
     ):
-        mapped_readonly = ReadOnlyTransactionError(str(error))
+        mapped_readonly = ReadOnlyTransactionError(raw_message)
         mapped_readonly.__cause__ = error
         return mapped_readonly
     code = extract_error_code(error)

@@ -1,7 +1,8 @@
 """Psqlpy session store for Litestar integration."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, NotRequired
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired
 
+from sqlspec.adapters.psqlpy._typing import PsqlpyError
 from sqlspec.adapters.psqlpy.core import build_postgres_storage_params_sql
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import PostgresAsyncStoreBase
@@ -10,6 +11,8 @@ if TYPE_CHECKING:
     from sqlspec.adapters.psqlpy.config import PsqlpyConfig
 
 __all__ = ("PsqlpyLitestarConfig", "PsqlpyStore")
+
+_UNDEFINED_TABLE_SQLSTATE: Final[str] = "42P01"
 
 
 class PsqlpyLitestarConfig(LitestarConfig):
@@ -52,6 +55,14 @@ class PsqlpyStore(PostgresAsyncStoreBase["PsqlpyConfig"]):
             include_autovacuum=True,
             section="litestar",
         )
+
+    def _is_missing_table_error(self, exc: BaseException) -> bool:
+        if not isinstance(exc, PsqlpyError):
+            return False
+        if getattr(exc, "sqlstate", None) == _UNDEFINED_TABLE_SQLSTATE:
+            return True
+        lowered = str(exc).lower()
+        return "undefinedtable" in lowered or ("relation " in lowered and "does not exist" in lowered)
 
     async def _fetch_one_async(
         self, conn: Any, sql: Any, params: tuple[Any, ...] = (), *, dict_cursor: bool = False

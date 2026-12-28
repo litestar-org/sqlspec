@@ -1161,3 +1161,42 @@ def test_mssql_python_maps_978_and_preserves_hook_runtime_error(monkeypatch: pyt
         assert hook_conn.closed is True
     finally:
         hook_cfg.close_pool()
+
+
+def test_mssql_python_contexts_and_tenant_lease_release_to_captured_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Connection contexts and tenant leases release to the captured pool even after close_pool()."""
+    from unittest.mock import MagicMock
+
+    from sqlspec.adapters.mssql_python.config import (
+        MssqlPythonConnectionContext,
+        _MssqlPythonSyncSessionConnectionHandler,
+    )
+    from sqlspec.adapters.mssql_python.tenant import MssqlPythonTenantLease
+
+    pool = MagicMock()
+    conn = DummyConnection()
+    pool.acquire.return_value = conn
+    config = MssqlPythonConfig(connection_config={"server": "localhost"}, connection_instance=pool)
+    monkeypatch.setattr(
+        MssqlPythonConfig, "provide_pool", lambda _self: (_ for _ in ()).throw(AssertionError("recreated pool"))
+    )
+
+    ctx = MssqlPythonConnectionContext(config)
+    ctx._pool = pool
+    ctx._conn = cast("Any", conn)
+    config.connection_instance = None
+    ctx.__exit__(None, None, None)
+    pool.release.assert_called_once_with(conn)
+
+    pool.release.reset_mock()
+    handler = _MssqlPythonSyncSessionConnectionHandler(config)
+    handler._pool = pool
+    handler._conn = cast("Any", conn)
+    handler.release_connection(cast("Any", conn))
+    pool.release.assert_called_once_with(conn)
+
+    pool.release.reset_mock()
+    lease = MssqlPythonTenantLease(config, MagicMock())
+    lease._pool = pool
+    lease._release(conn)
+    pool.release.assert_called_once_with(conn)

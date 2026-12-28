@@ -566,3 +566,25 @@ def test_clear_cache_hit_executor_preserves_oracle_session_state(is_async: bool)
     session.driver._otel_tracing_enabled = False
     assert session.driver._oracle_version_cache is replacement_cache
     assert session.driver._otel_tracing_enabled is False
+
+
+async def test_cache_hit_declines_when_oracle_suspend_on_success_enabled(is_async: bool) -> None:
+    """Cache-hit executors return None when oracle_suspend_on_success is True so full dispatch handles suspension."""
+    session = _Session(is_async)
+    await session.execute(SELECT_SQL)
+    suspend_config = session.driver.statement_config.replace(execution_args={"oracle_suspend_on_success": True})
+    session.driver.statement_config = suspend_config
+    session.cursor.execute.reset_mock()
+
+    outcome = await session.run_executor(SELECT_SQL, ())
+    assert outcome is None
+    session.cursor.execute.assert_not_called()
+
+    session.cursor.fetchall.return_value = [(1, "first")]
+    cached = cast("Any", session.driver._stmt_cache.get(SELECT_SQL))
+    if is_async:
+        result = await session.driver._execute_cache_hit_with_cursor(SELECT_SQL, (), cached)
+    else:
+        result = session.driver._execute_cache_hit_with_cursor(SELECT_SQL, (), cached)
+    assert result.get_data() == [{"id": 1, "body": "first"}]
+    assert session.cursor.execute.call_args.kwargs.get("suspend_on_success") is True

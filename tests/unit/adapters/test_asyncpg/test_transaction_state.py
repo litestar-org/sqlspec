@@ -16,7 +16,7 @@ from sqlspec.adapters.asyncpg.core import AsyncpgStreamSource, build_postgres_st
 from sqlspec.adapters.asyncpg.driver import AsyncpgDriver
 from sqlspec.adapters.asyncpg.events.backend import AsyncpgEventsBackend, AsyncpgHybridEventsBackend
 from sqlspec.adapters.asyncpg.litestar.store import AsyncpgStore
-from sqlspec.core import SQL, StatementConfig, StatementStack
+from sqlspec.core import SQL, SQLResult, StatementConfig, StatementStack
 from sqlspec.exceptions import DatabaseConnectionError, DeadlockError, QueryTimeoutError
 
 
@@ -586,3 +586,106 @@ async def test_asyncpg_cache_hit_with_cursor() -> None:
     upd2 = await driver.execute("UPDATE t SET x = 1")
     assert upd2.rows_affected == 1
     assert conn.execute.call_count == 2
+
+
+@pytest.mark.parametrize("enable_json_codecs", [True, False])
+async def test_hybrid_publish_durable_respects_json_codec_setting(enable_json_codecs: bool) -> None:
+    """Hybrid _publish_durable avoids double-encoding JSONB when json codecs are active."""
+    executed_statements: list[SQL] = []
+    driver = MagicMock()
+    driver.begin = AsyncMock()
+    driver.commit = AsyncMock()
+    driver.rollback = AsyncMock()
+
+    async def capture_execute(statement: SQL) -> None:
+        executed_statements.append(statement)
+
+    driver.execute = AsyncMock(side_effect=capture_execute)
+
+    @asynccontextmanager
+    async def fake_session(*_a: Any, **_k: Any) -> AsyncGenerator[Any, None]:
+        yield driver
+
+    config = MagicMock()
+    config.is_async = True
+    config.driver_features = {"enable_json_codecs": enable_json_codecs}
+    config.get_observability_runtime.return_value = MagicMock()
+    config.provide_session = fake_session
+
+    queue = MagicMock()
+    queue._insert_statement = "INSERT INTO q (payload_json, metadata_json) VALUES (:payload_json, :metadata_json)"
+    queue._statement_config = StatementConfig(dialect="postgres")
+
+    hybrid = AsyncpgHybridEventsBackend(config, queue)
+    await hybrid.publish("chan", {"k": 1}, {"source": "test"})
+
+    insert_stmt = executed_statements[0]
+    notify_stmt = executed_statements[1]
+    assert insert_stmt.named_parameters["payload_json"] == ({"k": 1} if enable_json_codecs else '{"k":1}')
+    assert insert_stmt.named_parameters["metadata_json"] == (
+        {"source": "test"} if enable_json_codecs else '{"source":"test"}'
+    )
+    assert isinstance(notify_stmt.positional_parameters[1], str)
+
+
+async def test_asyncpg_execute_stack_native_honors_begin_and_columnar_setup() -> None:
+    """_execute_stack_native runs AlloyDB columnar setup and delegates to subclass begin() hooks."""
+    conn = MagicMock()
+    tx = AsyncMock()
+    tx.__aenter__ = AsyncMock()
+    tx.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction.return_value = tx
+    conn.is_in_transaction.return_value = False
+    conn.fetch = AsyncMock(return_value=[])
+    conn.execute = AsyncMock(return_value="SET")
+
+    driver = AsyncpgDriver(
+        cast("Any", conn), driver_features={"enable_alloydb_columnar": True, "pooler_mode": "transaction"}
+    )
+    stack = StatementStack().push_execute("SELECT 1")
+
+    results = await driver.execute_stack(stack)
+
+    assert len(results) == 1
+    tx.__aenter__.assert_awaited_once()
+    tx.__aexit__.assert_awaited_once()
+    conn.execute.assert_awaited_once_with("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
+
+    events: list[str] = []
+
+    class _CustomBeginDriver(AsyncpgDriver):
+        async def begin(self) -> None:
+            events.append("begin")
+
+        async def commit(self) -> None:
+            events.append("commit")
+
+        async def rollback(self) -> None:
+            events.append("rollback")
+
+    sub_driver = _CustomBeginDriver(cast("Any", conn))
+    sub_results = await sub_driver.execute_stack(stack)
+
+    assert len(sub_results) == 1
+    assert events == ["begin", "commit"]
+
+
+async def test_asyncpg_execute_stack_routes_copy_through_special_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """COPY operations in StatementStack bypass the prepared-statement fast path."""
+    conn = MagicMock()
+    tx = AsyncMock()
+    conn.transaction.return_value = tx
+    conn.is_in_transaction.return_value = False
+    conn.execute = AsyncMock(return_value="COPY 1")
+    driver = AsyncpgDriver(cast("Any", conn))
+    special = AsyncMock(return_value=SQLResult(data=None, rows_affected=1))
+    cached_exec = AsyncMock()
+    monkeypatch.setattr(AsyncpgDriver, "dispatch_special_handling", special)
+    monkeypatch.setattr(AsyncpgDriver, "_execute_cached_statement", cached_exec)
+
+    stack = StatementStack().push_execute("COPY users TO STDOUT")
+    results = await driver.execute_stack(stack)
+
+    assert len(results) == 1
+    special.assert_awaited_once()
+    cached_exec.assert_not_awaited()

@@ -41,10 +41,13 @@ from sqlspec.storage._paths import (
     check_local_delete_target,
     ensure_path_within_root,
     extract_glob_static_prefix,
-    glob_to_regex,
+    extract_uri_scheme,
     is_file_destination,
+    is_file_uri,
+    match_glob,
     parse_file_uri_path,
     reject_parent_traversal,
+    reject_remote_root_delete,
     resolve_storage_path,
     strip_storage_base_paths,
 )
@@ -115,6 +118,7 @@ _ATOMIC_COPY_CREATE_PROTOCOLS: Final[frozenset[str]] = frozenset({
     "abfss",
 })
 _S3_PROTOCOLS: Final[frozenset[str]] = frozenset({"s3", "s3a"})
+_ASYNC_TO_BYTES_OFFLOAD_THRESHOLD: Final[int] = 65_536
 
 __all__ = ("ObStoreBackend",)
 
@@ -174,11 +178,12 @@ class ObStoreBackend:
         self.store: ObjectStore | Any
         self._is_local_store = False
         self._local_store_root = ""
-        self.protocol = uri.split("://", 1)[0] if "://" in uri else "file"
+        scheme = extract_uri_scheme(uri)
+        self.protocol = scheme if scheme is not None else "file"
         try:
-            if uri.startswith("memory://"):
+            if scheme == "memory":
                 self.store = obs_store.MemoryStore()
-            elif uri.startswith("file://"):
+            elif scheme == "file":
                 path_str = parse_file_uri_path(uri)
                 if path_str:
                     path_obj = Path(path_str)
@@ -372,17 +377,19 @@ class ObStoreBackend:
                 ``recursive`` is False.
         """
         _ = kwargs
-        resolved_path = self._resolve_path(path)
         if self._is_local_store:
-            directory = self._local_delete_directory(resolved_path, recursive=recursive)
-            operation: Callable[[], Any] = (
-                partial(_rmtree_local_dir, directory, missing_ok)
-                if directory is not None
-                else partial(_delete_obstore_single_sync, self.store, resolved_path, missing_ok)
-            )
+            resolved_path = self._resolve_path(path, follow_leaf_symlink=False)
+            directory, symlink_target = self._local_delete_target(resolved_path, recursive=recursive)
+            if symlink_target is not None:
+                operation: Callable[[], Any] = partial(symlink_target.unlink, missing_ok=missing_ok)
+            elif directory is not None:
+                operation = partial(_rmtree_local_dir, directory, missing_ok)
+            else:
+                operation = partial(_delete_obstore_single_sync, self.store, resolved_path, missing_ok)
             execute_sync_storage_operation(operation, backend=self.backend_type, operation="delete", path=resolved_path)
         elif recursive:
-            _reject_remote_root_delete(path)
+            resolved_path = self._resolve_path(path)
+            reject_remote_root_delete(resolved_path, self.base_path)
             targets = self._list_delete_targets_sync(str(path), resolved_path)
             if not targets:
                 if not missing_ok:
@@ -395,6 +402,7 @@ class ObStoreBackend:
             else:
                 self._delete_resolved_batch_sync(targets, missing_ok=missing_ok, operation="delete")
         else:
+            resolved_path = self._resolve_path(path)
             execute_sync_storage_operation(
                 partial(_delete_obstore_single_sync, self.store, resolved_path, missing_ok),
                 backend=self.backend_type,
@@ -424,13 +432,30 @@ class ObStoreBackend:
             StorageOperationFailedError: If deleting a local root or directory, or on backend errors.
         """
         _ = kwargs
-        resolved_paths = [self._resolve_path(path) for path in paths]
+        is_local = self._is_local_store
+        resolved_paths = [self._resolve_path(path, follow_leaf_symlink=not is_local) for path in paths]
         if not resolved_paths:
             return
-        if self._is_local_store:
+        if is_local:
+            symlink_targets: list[tuple[str, Path]] = []
+            batch_paths: list[str] = []
             for resolved_path in resolved_paths:
-                self._local_delete_directory(resolved_path, recursive=False)
-        self._delete_resolved_batch_sync(resolved_paths, missing_ok=missing_ok, operation="delete_many")
+                _, symlink_target = self._local_delete_target(resolved_path, recursive=False)
+                if symlink_target is not None:
+                    symlink_targets.append((resolved_path, symlink_target))
+                else:
+                    batch_paths.append(resolved_path)
+            for link_key, link_target in symlink_targets:
+                execute_sync_storage_operation(
+                    partial(link_target.unlink, missing_ok=missing_ok),
+                    backend=self.backend_type,
+                    operation="delete_many",
+                    path=link_key,
+                )
+            if batch_paths:
+                self._delete_resolved_batch_sync(batch_paths, missing_ok=missing_ok, operation="delete_many")
+        else:
+            self._delete_resolved_batch_sync(resolved_paths, missing_ok=missing_ok, operation="delete_many")
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -465,14 +490,22 @@ class ObStoreBackend:
     def move_sync(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Move object using obstore synchronously."""
         _ = kwargs
-        source_path = self._resolve_path(source)
-        dest_path = self._resolve_path(destination)
-        execute_sync_storage_operation(
-            partial(self.store.rename, source_path, dest_path),
-            backend=self.backend_type,
-            operation="move",
-            path=f"{source_path}->{dest_path}",
-        )
+        source_path = self._resolve_path(source, follow_leaf_symlink=False)
+        dest_path = self._resolve_path(destination, follow_leaf_symlink=False)
+        if source_path == dest_path:
+            execute_sync_storage_operation(
+                partial(self.store.head, source_path),
+                backend=self.backend_type,
+                operation="move",
+                path=f"{source_path}->{dest_path}",
+            )
+        else:
+            execute_sync_storage_operation(
+                partial(self.store.rename, source_path, dest_path),
+                backend=self.backend_type,
+                operation="move",
+                path=f"{source_path}->{dest_path}",
+            )
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -495,14 +528,15 @@ class ObStoreBackend:
             return []
         reject_parent_traversal(pattern)
         if getattr(self, "_is_local_store", False):
-            pattern_path = Path(pattern)
+            normalized_pattern = parse_file_uri_path(pattern) if is_file_uri(pattern) else pattern
+            pattern_path = Path(normalized_pattern)
             if pattern_path.is_absolute() and self._local_store_root:
                 try:
                     rel_pattern = pattern_path.relative_to(Path(self._local_store_root)).as_posix()
                 except ValueError as exc:
                     raise with_cause(StoragePathTraversalError(pattern, self._local_store_root), exc) from exc
             else:
-                rel_pattern = pattern
+                rel_pattern = normalized_pattern
             resolved_pattern = rel_pattern
             list_prefix = extract_glob_static_prefix(rel_pattern)
         else:
@@ -512,8 +546,7 @@ class ObStoreBackend:
             static_prefix = extract_glob_static_prefix(rel_pattern)
             list_prefix = f"{clean_base}/{static_prefix}" if clean_base else static_prefix
         all_objects = self._list_resolved_sync(list_prefix, recursive=True)
-        matcher = glob_to_regex(rel_pattern)
-        results = [obj for obj in all_objects if matcher.match(obj)]
+        results = [obj for obj in all_objects if match_glob(rel_pattern, obj)]
         log_storage_event(
             "storage.list",
             backend_type=self.backend_type,
@@ -685,8 +718,13 @@ class ObStoreBackend:
         resolved_path = self._resolve_path(path)
         format_hint, compression, merged_write_options, store_kwargs = _split_obstore_arrow_write_kwargs(kwargs)
 
-        is_create_only = (not overwrite) or (store_kwargs.get("mode") == "create")
-        if not is_create_only:
+        explicit_mode = store_kwargs.get("mode")
+        if not overwrite and explicit_mode is not None and explicit_mode != "create":
+            msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
+            raise ValueError(msg)
+        is_conditional_mode = explicit_mode is not None and explicit_mode not in ("overwrite", "create")
+        is_create_only = (not overwrite) or (explicit_mode == "create")
+        if not is_create_only and not is_conditional_mode:
             store_kwargs.pop("use_multipart", None)
             writer_options = _resolve_obstore_writer_options(store_kwargs)
 
@@ -705,11 +743,7 @@ class ObStoreBackend:
             execute_sync_storage_operation(
                 _do_stream_write, backend=self.backend_type, operation="write_arrow", path=resolved_path
             )
-        elif self._can_stream_create_only(store_kwargs):
-            explicit_mode = store_kwargs.get("mode")
-            if not overwrite and explicit_mode is not None and explicit_mode != "create":
-                msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
-                raise ValueError(msg)
+        elif is_create_only and self._can_stream_create_only(store_kwargs):
             stage_store_kwargs = {k: v for k, v in store_kwargs.items() if k not in {"mode", "use_multipart"}}
             writer_options = _resolve_obstore_writer_options(stage_store_kwargs)
             stage = _obstore_stage_key(resolved_path)
@@ -847,7 +881,7 @@ class ObStoreBackend:
     async def read_bytes_async(self, path: "str | Path", **kwargs: Any) -> bytes:
         """Read bytes from storage asynchronously."""
         _ = kwargs
-        resolved_path = self._resolve_path(path)
+        resolved_path = await self._resolve_path_async(path)
         if getattr(self, "_is_local_store", False):
             target: Callable[[], Awaitable[bytes]] = async_((Path(self._local_store_root) / resolved_path).read_bytes)
         else:
@@ -870,7 +904,7 @@ class ObStoreBackend:
     ) -> None:
         """Write bytes to storage asynchronously."""
         options = _resolve_obstore_put_options(overwrite, kwargs)
-        resolved_path = self._resolve_path(path)
+        resolved_path = await self._resolve_path_async(path)
         await execute_async_storage_operation(
             partial(self.store.put_async, resolved_path, data, **options),
             backend=self.backend_type,
@@ -895,7 +929,7 @@ class ObStoreBackend:
         without buffering the entire file into memory.
         """
         _ = kwargs
-        resolved_path = self._resolve_path(path)
+        resolved_path = await self._resolve_path_async(path)
         effective_chunk_size = chunk_size or 65536
 
         result = await execute_async_storage_operation(
@@ -913,7 +947,11 @@ class ObStoreBackend:
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> "list[str]":
         """List objects in storage asynchronously as sorted backend-relative POSIX keys."""
         _ = kwargs
-        resolved_prefix = self._resolve_list_prefix(prefix)
+        resolved_prefix = (
+            await async_(self._resolve_list_prefix)(prefix)
+            if getattr(self, "_is_local_store", False)
+            else self._resolve_list_prefix(prefix)
+        )
 
         results = await execute_async_storage_operation(
             partial(self._list_resolved_async, resolved_prefix, recursive),
@@ -978,19 +1016,22 @@ class ObStoreBackend:
     ) -> None:
         """Delete an object or prefix from storage asynchronously."""
         _ = kwargs
-        resolved_path = self._resolve_path(path)
         if self._is_local_store:
-            directory = self._local_delete_directory(resolved_path, recursive=recursive)
-            operation: Callable[[], Awaitable[Any]] = (
-                async_(partial(_rmtree_local_dir, directory, missing_ok))
-                if directory is not None
-                else partial(_delete_obstore_single_async, self.store, resolved_path, missing_ok)
+            resolved_path, directory, symlink_target = await async_(self._prepare_local_delete_async_sync)(
+                path, recursive=recursive
             )
+            if symlink_target is not None:
+                operation: Callable[[], Awaitable[Any]] = async_(partial(symlink_target.unlink, missing_ok=missing_ok))
+            elif directory is not None:
+                operation = async_(partial(_rmtree_local_dir, directory, missing_ok))
+            else:
+                operation = partial(_delete_obstore_single_async, self.store, resolved_path, missing_ok)
             await execute_async_storage_operation(
                 operation, backend=self.backend_type, operation="delete", path=resolved_path
             )
         elif recursive:
-            _reject_remote_root_delete(path)
+            resolved_path = self._resolve_path(path)
+            reject_remote_root_delete(resolved_path, self.base_path)
             targets = await self._list_delete_targets_async(str(path), resolved_path)
             if not targets:
                 if not missing_ok:
@@ -1003,6 +1044,7 @@ class ObStoreBackend:
             else:
                 await self._delete_resolved_batch_async(targets, missing_ok=missing_ok, operation="delete")
         else:
+            resolved_path = self._resolve_path(path)
             await execute_async_storage_operation(
                 partial(_delete_obstore_single_async, self.store, resolved_path, missing_ok),
                 backend=self.backend_type,
@@ -1021,13 +1063,23 @@ class ObStoreBackend:
     async def delete_many_async(self, paths: "Iterable[str | Path]", *, missing_ok: bool = True, **kwargs: Any) -> None:
         """Delete multiple objects from storage asynchronously."""
         _ = kwargs
-        resolved_paths = [self._resolve_path(path) for path in paths]
-        if not resolved_paths:
+        path_list = list(paths)
+        if not path_list:
             return
         if self._is_local_store:
-            for resolved_path in resolved_paths:
-                self._local_delete_directory(resolved_path, recursive=False)
-        await self._delete_resolved_batch_async(resolved_paths, missing_ok=missing_ok, operation="delete_many")
+            resolved_paths, symlink_targets, batch_paths = await async_(self._prepare_local_delete_many_sync)(path_list)
+            for link_key, link_target in symlink_targets:
+                await execute_async_storage_operation(
+                    async_(partial(link_target.unlink, missing_ok=missing_ok)),
+                    backend=self.backend_type,
+                    operation="delete_many",
+                    path=link_key,
+                )
+            if batch_paths:
+                await self._delete_resolved_batch_async(batch_paths, missing_ok=missing_ok, operation="delete_many")
+        else:
+            resolved_paths = [self._resolve_path(path) for path in path_list]
+            await self._delete_resolved_batch_async(resolved_paths, missing_ok=missing_ok, operation="delete_many")
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -1041,8 +1093,8 @@ class ObStoreBackend:
     async def copy_async(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Copy object in storage asynchronously."""
         _ = kwargs
-        source_path = self._resolve_path(source)
-        dest_path = self._resolve_path(destination)
+        source_path = await self._resolve_path_async(source)
+        dest_path = await self._resolve_path_async(destination)
 
         await execute_async_storage_operation(
             partial(self.store.copy_async, source_path, dest_path),
@@ -1063,15 +1115,22 @@ class ObStoreBackend:
     async def move_async(self, source: "str | Path", destination: "str | Path", **kwargs: Any) -> None:
         """Move object in storage asynchronously."""
         _ = kwargs
-        source_path = self._resolve_path(source)
-        dest_path = self._resolve_path(destination)
-
-        await execute_async_storage_operation(
-            partial(self.store.rename_async, source_path, dest_path),
-            backend=self.backend_type,
-            operation="move",
-            path=f"{source_path}->{dest_path}",
-        )
+        source_path = await self._resolve_path_async(source, follow_leaf_symlink=False)
+        dest_path = await self._resolve_path_async(destination, follow_leaf_symlink=False)
+        if source_path == dest_path:
+            await execute_async_storage_operation(
+                partial(self.store.head_async, source_path),
+                backend=self.backend_type,
+                operation="move",
+                path=f"{source_path}->{dest_path}",
+            )
+        else:
+            await execute_async_storage_operation(
+                partial(self.store.rename_async, source_path, dest_path),
+                backend=self.backend_type,
+                operation="move",
+                path=f"{source_path}->{dest_path}",
+            )
         log_storage_event(
             "storage.write",
             backend_type=self.backend_type,
@@ -1156,8 +1215,13 @@ class ObStoreBackend:
         resolved_path = self._resolve_path(path)
         format_hint, compression, merged_write_options, store_kwargs = _split_obstore_arrow_write_kwargs(kwargs)
 
-        is_create_only = (not overwrite) or (store_kwargs.get("mode") == "create")
-        if not is_create_only:
+        explicit_mode = store_kwargs.get("mode")
+        if not overwrite and explicit_mode is not None and explicit_mode != "create":
+            msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
+            raise ValueError(msg)
+        is_conditional_mode = explicit_mode is not None and explicit_mode not in ("overwrite", "create")
+        is_create_only = (not overwrite) or (explicit_mode == "create")
+        if not is_create_only and not is_conditional_mode:
             store_kwargs.pop("use_multipart", None)
             writer_options = _resolve_obstore_writer_options(store_kwargs)
 
@@ -1184,11 +1248,7 @@ class ObStoreBackend:
             await execute_async_storage_operation(
                 _do_stream_write_async, backend=self.backend_type, operation="write_arrow", path=resolved_path
             )
-        elif self._can_stream_create_only(store_kwargs):
-            explicit_mode = store_kwargs.get("mode")
-            if not overwrite and explicit_mode is not None and explicit_mode != "create":
-                msg = f"Conflicting write options: overwrite=False requires mode='create', got mode={explicit_mode!r}"
-                raise ValueError(msg)
+        elif is_create_only and self._can_stream_create_only(store_kwargs):
             stage_store_kwargs = {k: v for k, v in store_kwargs.items() if k not in {"mode", "use_multipart"}}
             writer_options = _resolve_obstore_writer_options(stage_store_kwargs)
             stage = _obstore_stage_key(resolved_path)
@@ -1332,9 +1392,14 @@ class ObStoreBackend:
         stage_kwargs = {k: v for k, v in kwargs.items() if k != "mode"}
         return _resolve_obstore_writer_options(stage_kwargs)
 
-    def _resolve_path(self, path: "str | Path") -> str:
+    def _resolve_path(self, path: "str | Path", *, follow_leaf_symlink: bool = True) -> str:
         if getattr(self, "_is_local_store", False):
-            return self._local_store_path(path)
+            return self._local_store_path(path, follow_leaf_symlink=follow_leaf_symlink)
+        return resolve_storage_path(path, self.base_path, self.protocol, strip_file_scheme=True)
+
+    async def _resolve_path_async(self, path: "str | Path", *, follow_leaf_symlink: bool = True) -> str:
+        if getattr(self, "_is_local_store", False):
+            return await async_(self._local_store_path)(path, follow_leaf_symlink=follow_leaf_symlink)
         return resolve_storage_path(path, self.base_path, self.protocol, strip_file_scheme=True)
 
     def _resolve_list_prefix(self, prefix: str) -> str:
@@ -1357,13 +1422,36 @@ class ObStoreBackend:
             return self._local_store_path(prefix)
         return resolve_storage_path(prefix, self.base_path, self.protocol, strip_file_scheme=True)
 
-    def _local_delete_directory(self, resolved_path: str, *, recursive: bool) -> "Path | None":
-        """Validate a delete on a local ``file://`` store and return the directory to remove, if any."""
+    def _local_delete_target(self, resolved_path: str, *, recursive: bool) -> "tuple[Path | None, Path | None]":
+        """Validate a local ``file://`` delete target and return ``(directory, symlink)``."""
         if not self._is_local_store:
-            return None
+            return None, None
         target = Path(self._local_store_root) / resolved_path
         check_local_delete_target(target, self._local_store_root, recursive=recursive)
-        return target if target.is_dir() else None
+        if target.is_symlink():
+            return None, target
+        return (target if target.is_dir() else None), None
+
+    def _prepare_local_delete_async_sync(
+        self, path: "str | Path", *, recursive: bool
+    ) -> "tuple[str, Path | None, Path | None]":
+        resolved_path = self._local_store_path(path, follow_leaf_symlink=False)
+        directory, symlink_target = self._local_delete_target(resolved_path, recursive=recursive)
+        return resolved_path, directory, symlink_target
+
+    def _prepare_local_delete_many_sync(
+        self, paths: "list[str | Path]"
+    ) -> "tuple[list[str], list[tuple[str, Path]], list[str]]":
+        resolved_paths = [self._local_store_path(path, follow_leaf_symlink=False) for path in paths]
+        symlink_targets: list[tuple[str, Path]] = []
+        batch_paths: list[str] = []
+        for resolved_path in resolved_paths:
+            _, symlink_target = self._local_delete_target(resolved_path, recursive=False)
+            if symlink_target is not None:
+                symlink_targets.append((resolved_path, symlink_target))
+            else:
+                batch_paths.append(resolved_path)
+        return resolved_paths, symlink_targets, batch_paths
 
     def _list_delete_targets_sync(self, raw_path: str, resolved_path: str) -> "list[str]":
         clean_resolved = resolved_path.rstrip("/")
@@ -1450,11 +1538,13 @@ class ObStoreBackend:
             else:
                 raise_storage_error(exc, backend=self.backend_type, operation=operation, path=resolved_paths[0])
 
-    def _local_store_path(self, path: "str | Path") -> str:
+    def _local_store_path(self, path: "str | Path", *, follow_leaf_symlink: bool = True) -> str:
         """Resolve path for LocalStore, which expects relative paths from its root.
 
         Args:
             path: Caller-supplied storage path.
+            follow_leaf_symlink: When ``False``, resolve parent directories without
+                dereferencing a trailing symlink entry.
 
         Returns:
             The path relative to the store root.
@@ -1464,10 +1554,10 @@ class ObStoreBackend:
         """
         target: str | Path = path
         target_str = str(path)
-        if target_str.startswith("file://"):
+        if is_file_uri(target_str):
             target = parse_file_uri_path(target_str)
         root = getattr(self, "_local_store_root", "") or str(Path.cwd().resolve())
-        return ensure_path_within_root(target, root)
+        return ensure_path_within_root(target, root, follow_leaf_symlink=follow_leaf_symlink)
 
     def _list_resolved_sync(self, resolved_prefix: str, recursive: bool) -> "list[str]":
         """List object keys under a prefix that is already store-relative.
@@ -1509,6 +1599,8 @@ class ObStoreBackend:
                 clean_prefix = resolved_prefix.strip("/")
                 base_depth = clean_prefix.count("/") + 1 if clean_prefix else 0
                 objects = [obj for obj in objects if obj.lstrip("/").count("/") <= base_depth]
+        if getattr(self, "_is_local_store", False):
+            return await async_(self._normalize_listed_keys)(objects)
         return self._normalize_listed_keys(objects)
 
     def _normalize_listed_keys(self, objects: list[str]) -> list[str]:
@@ -1544,13 +1636,6 @@ class ObStoreBackend:
 
         resolved_paths = [self._resolve_path(path) for path in path_list]
         return method, expires_delta, resolved_paths, is_single
-
-
-def _reject_remote_root_delete(path: "str | Path") -> None:
-    raw = str(path).strip("/")
-    if not raw or raw == ".":
-        msg = "Refusing to delete the storage root"
-        raise StorageOperationFailedError(msg)
 
 
 def _rmtree_local_dir(directory: Path, missing_ok: bool) -> None:
@@ -1660,9 +1745,11 @@ def _validate_obstore_buffer_sizes(buffer_size: Any, chunk_size: Any) -> None:
 
 
 async def _read_obstore_bytes_async(store: Any, resolved_path: str) -> bytes:
-    """Read bytes via obstore asynchronously."""
+    """Read bytes via obstore asynchronously, offloading large buffer copies off the event loop."""
     result = await store.get_async(resolved_path)
     bytes_obj = await result.bytes_async()
+    if len(bytes_obj) > _ASYNC_TO_BYTES_OFFLOAD_THRESHOLD:
+        return cast("bytes", await async_(bytes_obj.to_bytes)())
     return cast("bytes", bytes_obj.to_bytes())
 
 
@@ -1770,6 +1857,13 @@ def _resolve_obstore_writer_options(kwargs: "dict[str, Any]") -> "dict[str, Any]
             names = ", ".join(unsupported)
             msg = f"Unsupported write stream keyword argument(s) for ObStoreBackend: {names}"
             raise TypeError(msg)
+
+    mode = kwargs.get("mode")
+    if mode is not None and mode != "overwrite":
+        msg = (
+            f"Direct write streams do not support mode={mode!r}; use write_bytes or write_arrow for conditional writes."
+        )
+        raise StorageCapabilityError(msg, capability="conditional_write_stream")
 
     buffer_size = kwargs.get("buffer_size")
     chunk_size = kwargs.get("chunk_size")

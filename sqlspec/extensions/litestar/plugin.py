@@ -58,6 +58,7 @@ from sqlspec.extensions._web_common import (
     should_commit_status,
     tenant_receipt_key,
     uses_request_routing,
+    validate_commit_rollback_overlap,
 )
 from sqlspec.extensions.litestar._utils import (
     _REQUEST_HOLDER,
@@ -105,7 +106,7 @@ from sqlspec.extensions.litestar.tenant import (
     resolve_route_tenant,
 )
 from sqlspec.typing import NUMPY_INSTALLED, ConnectionT, PoolT, SchemaT, import_optional_attr
-from sqlspec.utils.config_tools import resolve_extension_commit_mode
+from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
 from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.logging import get_logger, log_with_context
@@ -589,7 +590,7 @@ class PluginConfigState:
     enable_routing_middleware: bool = True
     routing_header: str | None = None
     primary_pin_cookie: str | None = None
-    primary_pin_secret: bytes | None = None
+    primary_pin_secret: bytes | None = field(default=None, repr=False)
     connection_provider: "Callable[[State, Scope], AsyncGenerator[Any, None]] | None" = field(default=None, init=False)
     pool_provider: "Callable[[State, Scope], Any] | None" = field(default=None, init=False)
     session_provider: "Callable[..., AsyncGenerator[Any, None]] | None" = field(default=None, init=False)
@@ -625,6 +626,9 @@ class PluginConfigState:
     )
 
     def __post_init__(self) -> None:
+        self.extra_commit_statuses = normalize_extension_status_codes(self.extra_commit_statuses)
+        self.extra_rollback_statuses = normalize_extension_status_codes(self.extra_rollback_statuses)
+        validate_commit_rollback_overlap(self.extra_commit_statuses, self.extra_rollback_statuses)
         self.is_async = bool(getattr(self.config, "is_async", False))
         self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
         self.has_tenant_strategy = has_tenant_strategy(self.config)
@@ -1967,8 +1971,9 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         if connection is not None:
             return connection
 
+        supports_pooling = getattr(plugin_state.config, "supports_connection_pooling", True)
         pool = state.get(plugin_state.pool_key)
-        if pool is None:
+        if supports_pooling and pool is None:
             self._raise_missing_connection(plugin_state.connection_key)
 
         payload = _resolve_connection_tenant_sync(
@@ -1982,7 +1987,12 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         set_sqlspec_scope_state(scope, payload_key, payload)
         try:
             with TenantContext.bind(payload):
-                cm = cast("AbstractContextManager[Any]", plugin_state.config.provide_connection(pool))
+                cm = cast(
+                    "AbstractContextManager[Any]",
+                    plugin_state.config.provide_connection(pool)
+                    if supports_pooling
+                    else plugin_state.config.provide_connection(),
+                )
                 connection = cm.__enter__()
         except BaseException:
             delete_sqlspec_scope_state(scope, payload_key)
@@ -1997,27 +2007,44 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         if connection is not None:
             return connection
 
-        pool = state.get(plugin_state.pool_key)
-        if pool is None:
-            self._raise_missing_connection(plugin_state.connection_key)
+        lock_key = f"{plugin_state.connection_key}_lock"
+        lock = get_sqlspec_scope_state(scope, lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            set_sqlspec_scope_state(scope, lock_key, lock)
 
-        payload = await _resolve_connection_tenant_async(
-            plugin_state.config,
-            scope,
-            plugin_state.connection_key,
-            cache_key=plugin_state.resolved_tenant_key,
-            payload_key=plugin_state.tenant_payload_key,
-        )
-        try:
-            with TenantContext.bind(payload):
-                cm = cast("AbstractAsyncContextManager[Any]", plugin_state.config.provide_connection(pool))
-                connection = await cm.__aenter__()
-        except BaseException:
-            delete_sqlspec_scope_state(scope, plugin_state.tenant_payload_key)
-            raise
-        set_sqlspec_scope_state(scope, plugin_state.connection_ctx_key, cm)
-        set_sqlspec_scope_state(scope, plugin_state.connection_key, connection)
-        return connection
+        async with lock:
+            connection = get_sqlspec_scope_state(scope, plugin_state.connection_key)
+            if connection is not None:
+                return connection
+
+            supports_pooling = getattr(plugin_state.config, "supports_connection_pooling", True)
+            pool = state.get(plugin_state.pool_key)
+            if supports_pooling and pool is None:
+                self._raise_missing_connection(plugin_state.connection_key)
+
+            payload = await _resolve_connection_tenant_async(
+                plugin_state.config,
+                scope,
+                plugin_state.connection_key,
+                cache_key=plugin_state.resolved_tenant_key,
+                payload_key=plugin_state.tenant_payload_key,
+            )
+            try:
+                with TenantContext.bind(payload):
+                    cm = cast(
+                        "AbstractAsyncContextManager[Any]",
+                        plugin_state.config.provide_connection(pool)
+                        if supports_pooling
+                        else plugin_state.config.provide_connection(),
+                    )
+                    connection = await cm.__aenter__()
+            except BaseException:
+                delete_sqlspec_scope_state(scope, plugin_state.tenant_payload_key)
+                raise
+            set_sqlspec_scope_state(scope, plugin_state.connection_ctx_key, cm)
+            set_sqlspec_scope_state(scope, plugin_state.connection_key, connection)
+            return connection
 
     def _create_deferred_session(self, plugin_state: PluginConfigState, state: "State", scope: "Scope") -> Any:
         """Return a session that opens the asynchronous request connection on its first awaited call."""
@@ -2318,7 +2345,7 @@ class _ConnectionCleanupTarget:
     enable_routing_middleware: bool = False
     routing_header_bytes: bytes | None = None
     primary_pin_cookie: str | None = None
-    primary_pin_secret: bytes | None = None
+    primary_pin_secret: bytes | None = field(default=None, repr=False)
     is_async: bool = False
     auto_begin_on_write: bool = False
     ctx_scope_key: str = field(default="", init=False)

@@ -178,7 +178,7 @@ class Db2SyncDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: Db2SyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
         self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", True))
         self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), Db2SyncDriver) else None
         self._cache_hit_state = (self._column_name_cache, self._lowercase_columns)
@@ -273,8 +273,9 @@ class Db2SyncDriver(SyncDriverAdapterBase):
             if enabled:
                 self.connection.set_autocommit(False)
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to begin Db2 transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._restore_autocommit = enabled
@@ -289,8 +290,9 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.commit()
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to commit Db2 transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._transaction_active = False
@@ -302,16 +304,25 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         Raises:
             SQLSpecError: When the driver reports an error.
         """
+        rollback_error: BaseException | None = None
         try:
             self.connection.rollback()
-        except Db2Error as exc:
-            msg = f"Failed to rollback Db2 transaction: {exc}"
-            error = SQLSpecError(msg)
-            error.__cause__ = exc
-            raise error from exc
-        finally:
-            self._transaction_active = False
-            self._restore_connection_autocommit()
+        except BaseException as exc:
+            rollback_error = exc
+        self._transaction_active = False
+        if rollback_error is not None:
+            try:
+                self._restore_connection_autocommit()
+            except Exception:
+                self._restore_autocommit = False
+            if isinstance(rollback_error, Db2Error):
+                mapped = create_mapped_exception(rollback_error, logger=logger)
+                msg = f"Failed to rollback Db2 transaction: {rollback_error}"
+                error = type(mapped)(msg)
+                error.__cause__ = rollback_error
+                raise error from rollback_error
+            raise rollback_error
+        self._restore_connection_autocommit()
 
     def with_cursor(self, connection: Any) -> "Db2SyncCursor":
         return Db2SyncCursor(connection)
@@ -358,13 +369,22 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         Args:
             schema: Schema to make current. Unquoted all-lowercase names fold to uppercase.
         """
+
+        def _set_schema() -> None:
+            with self.with_cursor(self.connection) as cursor:
+                if self._migration_schema_restore is None:
+                    cursor.execute("VALUES CURRENT SCHEMA")
+                    row = cursor.fetchone()
+                    if row is not None and row[0] is not None:
+                        self._migration_schema_restore = str(row[0])
+                cursor.execute(build_set_schema_sql(schema))
+
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            if self._migration_schema_restore is None:
-                cursor.execute("VALUES CURRENT SCHEMA")
-                row = cursor.fetchone()
-                self._migration_schema_restore = str(row[0])
-            cursor.execute(build_set_schema_sql(schema))
+        if sys.exc_info()[1] is None:
+            with handler:
+                _set_schema()
+        else:
+            self._run_with_exception_handler(handler, _set_schema)
         self._check_pending_exception(handler)
 
     def reset_migration_session_schema(self) -> None:
@@ -378,9 +398,17 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         if previous_schema is None:
             return
         self._migration_schema_restore = None
+
+        def _reset_schema() -> None:
+            with self.with_cursor(self.connection) as cursor:
+                cursor.execute(build_set_schema_sql(quote_identifier(previous_schema)))
+
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute(build_set_schema_sql(quote_identifier(previous_schema)))
+        if sys.exc_info()[1] is None:
+            with handler:
+                _reset_schema()
+        else:
+            self._run_with_exception_handler(handler, _reset_schema)
         self._check_pending_exception(handler)
 
     def has_schema(self, schema: str) -> bool:
@@ -392,11 +420,21 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         Returns:
             True when ``SYSCAT.SCHEMATA`` lists the schema.
         """
+
+        def _check_schema() -> bool:
+            with self.with_cursor(self.connection) as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?", (normalize_identifier(schema, "db2"),)
+                )
+                return cursor.fetchone() is not None
+
         exists = False
         handler = self.handle_database_exceptions()
-        with handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT 1 FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?", (normalize_identifier(schema, "db2"),))
-            exists = cursor.fetchone() is not None
+        if sys.exc_info()[1] is None:
+            with handler:
+                exists = _check_schema()
+        else:
+            exists = bool(self._run_with_exception_handler(handler, _check_schema))
         self._check_pending_exception(handler)
         return exists
 
@@ -449,8 +487,9 @@ class Db2SyncDriver(SyncDriverAdapterBase):
         try:
             self.connection.set_autocommit(True)
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to restore Db2 autocommit: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._restore_autocommit = False
@@ -570,7 +609,7 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: Db2AsyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
         self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", True))
         self._cache_hit_executor = (
             execute_cache_hit_async if cache_hit_hooks_unchanged(type(self), Db2AsyncDriver) else None
@@ -667,8 +706,9 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
             if enabled:
                 await self.connection.set_autocommit(False)
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to begin Db2 transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._restore_autocommit = enabled
@@ -683,8 +723,9 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.commit()
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to commit Db2 transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._transaction_active = False
@@ -696,18 +737,25 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
         Raises:
             SQLSpecError: When the driver reports an error.
         """
-        rollback_error: Db2Error | None = None
+        rollback_error: BaseException | None = None
         try:
             await self.connection.rollback()
-        except Db2Error as exc:
+        except BaseException as exc:
             rollback_error = exc
         self._transaction_active = False
-        await self._restore_connection_autocommit()
         if rollback_error is not None:
-            msg = f"Failed to rollback Db2 transaction: {rollback_error}"
-            error = SQLSpecError(msg)
-            error.__cause__ = rollback_error
-            raise error from rollback_error
+            try:
+                await self._restore_connection_autocommit()
+            except Exception:
+                self._restore_autocommit = False
+            if isinstance(rollback_error, Db2Error):
+                mapped = create_mapped_exception(rollback_error, logger=logger)
+                msg = f"Failed to rollback Db2 transaction: {rollback_error}"
+                error = type(mapped)(msg)
+                error.__cause__ = rollback_error
+                raise error from rollback_error
+            raise rollback_error
+        await self._restore_connection_autocommit()
 
     def with_cursor(self, connection: Any) -> "Db2AsyncCursor":
         return Db2AsyncCursor(connection)
@@ -764,8 +812,10 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
             if self._migration_schema_restore is None:
                 await self._run_with_exception_handler(handler, cursor.execute, "VALUES CURRENT SCHEMA")
                 self._check_pending_exception(handler)
-                row = await cursor.fetchone()
-                self._migration_schema_restore = str(row[0])
+                row = await self._run_with_exception_handler(handler, cursor.fetchone)
+                self._check_pending_exception(handler)
+                if row is not None and row[0] is not None:
+                    self._migration_schema_restore = str(row[0])
             await self._run_with_exception_handler(handler, cursor.execute, build_set_schema_sql(schema))
             self._check_pending_exception(handler)
         except BaseException as exc:
@@ -818,7 +868,8 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
                 (normalize_identifier(schema, "db2"),),
             )
             self._check_pending_exception(handler)
-            row = await cursor.fetchone()
+            row = await self._run_with_exception_handler(handler, cursor.fetchone)
+            self._check_pending_exception(handler)
             schema_exists = row is not None
         except BaseException as exc:
             cursor_error = exc
@@ -877,8 +928,9 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
         try:
             await self.connection.set_autocommit(True)
         except Db2Error as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to restore Db2 autocommit: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         self._restore_autocommit = False

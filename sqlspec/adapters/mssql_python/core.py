@@ -80,6 +80,9 @@ _MAX_BULK_QUALIFIED_PARTS: Final[int] = 2
 _MIN_QUOTED_LEN: Final[int] = 2
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
+_ODBC_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[([0-9A-Z]{5})\]|\b(?:SQLSTATE|Driver\s+Error|DDBC\s+Error)[=:\s]+['\"]?([0-9A-Z]{5})\b)", re.IGNORECASE
+)
 _MSSQL_CONSTRAINT_547: Final[int] = 547
 _REPLICA_UNAVAILABLE_CODE: Final[int] = 976
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -180,8 +183,10 @@ _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
 def quote_bracket_identifier(identifier: str) -> str:
     """Quote a T-SQL identifier with square brackets."""
     cleaned = identifier.strip()
-    if (cleaned.startswith("[") and cleaned.endswith("]")) or (cleaned.startswith('"') and cleaned.endswith('"')):
-        cleaned = cleaned[1:-1].replace("]]", "]").replace('""', '"')
+    if len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].replace("]]", "]")
+    elif len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1].replace('""', '"')
     return f"[{cleaned.replace(']', ']]')}]"
 
 
@@ -248,28 +253,28 @@ def build_insert_statement(table: str, columns: "list[str]") -> str:
 
 
 def resolve_column_names(
-    description: "Sequence[Any] | None", column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None
+    description: "Sequence[Any] | None", column_name_cache: "dict[tuple[str, ...], list[str]] | None" = None
 ) -> "list[str]":
     """Resolve ordered column names from cursor metadata."""
     if not description:
         return []
+    raw_names = tuple(str(desc[0]) for desc in description)
     if column_name_cache is None:
-        return [str(desc[0]) for desc in description]
-    cache_key = id(description)
-    cached = column_name_cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    column_names = [str(desc[0]) for desc in description]
+        return list(raw_names)
+    cached = column_name_cache.get(raw_names)
+    if cached is not None:
+        return cached
+    column_names = list(raw_names)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
-    column_name_cache[cache_key] = (description, column_names)
+    column_name_cache[raw_names] = column_names
     return column_names
 
 
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
-    column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[str, ...], list[str]] | None" = None,
 ) -> "tuple[list[tuple[Any, ...]], list[str], Literal['tuple']]":
     """Collect mssql-python rows as plain tuples alongside column names."""
     column_names = resolve_column_names(description, column_name_cache)
@@ -357,13 +362,20 @@ def extract_sqlstate(error: BaseException) -> str | None:
     val = getattr(error, "sqlstate", None)
     if isinstance(val, str) and val:
         return val.strip().upper()
-    if hasattr(error, "args") and len(error.args) > 1:
-        second = error.args[1]
+    args: tuple[Any, ...] = getattr(error, "args", ())
+    if len(args) > 1:
+        second = args[1]
         if isinstance(second, str) and len(second.strip()) == _SQLSTATE_LENGTH:
             return second.strip().upper()
-    message = str(error).upper()
-    for code in _ODBC_SQLSTATE_MAP:
-        if code in message:
+    if len(args) >= 1:
+        first = args[0]
+        if isinstance(first, str):
+            stripped_first = first.strip().upper()
+            if len(stripped_first) == _SQLSTATE_LENGTH and stripped_first in _ODBC_SQLSTATE_MAP:
+                return stripped_first
+    for match in _ODBC_SQLSTATE_PATTERN.finditer(str(error)):
+        code = (match.group(1) or match.group(2)).upper()
+        if code in _ODBC_SQLSTATE_MAP:
             return code
     return None
 
@@ -438,9 +450,9 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    column_name_cache: "dict[int, tuple[Any, list[str]]]",
+    state: "dict[tuple[str, ...], list[str]] | tuple[dict[tuple[str, ...], list[str]], list[bool]]",
     wire_sql: "str | None" = None,
-) -> "SQLResult":
+) -> "SQLResult | None":
     """Execute a cached statement on an mssql-python connection and build its result.
 
     Args:
@@ -449,15 +461,24 @@ def execute_cache_hit(
         params: Parameters the caller passed, already valid for the compiled SQL.
         cached: Cached compilation of ``sql``.
         statement_config: Statement configuration the result uses to rebuild its statement.
-        column_name_cache: Session-local cache of resolved column names.
+        state: Session-local column name cache, or ``(column_name_cache, implicit_tx_box)``.
         wire_sql: Optional wire SQL override with sqlcommenter formatting applied.
 
     Returns:
-        The statement result.
+        The statement result, or ``None`` when ``autocommit`` is disabled and no transaction flag box was provided.
 
     Raises:
         SQLSpecError: Mapped from any mssql-python error the statement raises.
     """
+    if isinstance(state, tuple):
+        column_name_cache, implicit_tx_box = state
+    else:
+        column_name_cache = state
+        implicit_tx_box = None
+    if not bool(getattr(connection, "autocommit", True)):
+        if implicit_tx_box is None:
+            return None
+        implicit_tx_box[0] = True
     parameters = normalize_execute_parameters(params) or ()
     compiled_sql = cached.compiled_sql if wire_sql is None else wire_sql
     try:
@@ -489,14 +510,6 @@ def execute_cache_hit(
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
 
 
 def apply_driver_features(
@@ -656,6 +669,14 @@ def build_statement_config(
         json_serializer=json_serializer or to_json,
         json_deserializer=json_deserializer or from_json,
     )
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
 
 
 def _constraint_exception_from_message(error: BaseException) -> "SQLSpecError | None":

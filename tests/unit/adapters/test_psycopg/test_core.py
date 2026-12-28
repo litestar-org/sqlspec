@@ -438,7 +438,7 @@ async def test_psycopg_async_stream_source_and_cockroach_delegation() -> None:
 
     underlying_double = SimpleNamespace(column_types={"a": "int64"})
     sync_wrapper = CockroachPsycopgSyncStreamSource(
-        cast("Any", SimpleNamespace(connection=None)), cast("Any", underlying_double), False
+        cast("Any", SimpleNamespace(connection=None)), cast("Any", object()), cast("Any", underlying_double)
     )
     async_wrapper = CockroachPsycopgAsyncStreamSource(
         cast("Any", object()), cast("Any", object()), cast("Any", underlying_double)
@@ -459,3 +459,30 @@ def test_read_only_transaction_maps_native_error_with_cause() -> None:
     assert isinstance(mapped, ReadOnlyTransactionError)
     assert mapped.__cause__ is error
     assert "read-only transaction" in str(mapped).lower()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_name"),
+    [
+        (pg_errors.InvalidPassword("bad password"), "PermissionDeniedError"),
+        (pg_errors.DiskFull("disk full"), "OperationalError"),
+        (pg_errors.OutOfMemory("out of memory"), "OperationalError"),
+        (pg_errors.TransactionRollback("rollback"), "TransactionError"),
+        (pg_errors.IoError("io error"), "OperationalError"),
+        (pg_errors.AdminShutdown("shutdown"), "ConnectionTimeoutError"),
+    ],
+)
+def test_create_mapped_exception_classifies_sqlstate_before_operational_fallback(
+    error: BaseException, expected_name: str
+) -> None:
+    """SQLSTATE subclasses of OperationalError map by SQLSTATE before the broad fallback."""
+    import psycopg
+
+    from sqlspec.exceptions import DatabaseConnectionError
+
+    mapped = create_mapped_exception(error)
+    assert type(mapped).__name__ == expected_name
+    assert mapped.__cause__ is error
+
+    bare_operational = psycopg.OperationalError("connection lost")
+    assert isinstance(create_mapped_exception(bare_operational), DatabaseConnectionError)

@@ -188,7 +188,7 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
             )
 
         affected_rows = resolve_rowcount(cursor)
-        last_id = normalize_lastrowid(cursor)
+        last_id = normalize_lastrowid(cursor) if statement.operation_type == "INSERT" and affected_rows > 0 else None
         return self.create_execution_result(cursor, rowcount_override=affected_rows, last_inserted_id=last_id)
 
     def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
@@ -229,10 +229,16 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
         """Return a native mysql-connector row stream backed by an unbuffered cursor."""
         if not statement.returns_rows():
             return None
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(
             MysqlConnectorSyncStreamSource(
-                self, sql, prepared_parameters, chunk_size, MYSQLCONNECTOR_JSON_TYPE_CODES, self._cursor_options
+                self,
+                sql,
+                prepared_parameters,
+                chunk_size,
+                MYSQLCONNECTOR_JSON_TYPE_CODES,
+                self._cursor_options,
+                statement_config=statement.statement_config,
             )
         )
 
@@ -312,11 +318,12 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
             )
             if use_infile:
                 payload = encode_records_for_local_infile(records)
-                fd, tmp_name = tempfile.mkstemp(suffix=".tsv")
+                infile_dir = _resolve_local_infile_dir(self.driver_features, self.connection)
+                fd, tmp_name = tempfile.mkstemp(suffix=".tsv", dir=infile_dir)
                 try:
                     with os.fdopen(fd, "wb") as tmp:
                         tmp.write(payload)
-                    load_sql = build_load_data_statement(table, columns, escape_percent=True)
+                    load_sql = build_load_data_statement(table, columns)
                     exc_handler = self.handle_database_exceptions()
                     self._run_with_exception_handler(
                         exc_handler, self._execute_cursor_statement_unprepared, load_sql, (tmp_name,)
@@ -479,7 +486,7 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
             )
 
         affected_rows = resolve_rowcount(cursor)
-        last_id = normalize_lastrowid(cursor)
+        last_id = normalize_lastrowid(cursor) if statement.operation_type == "INSERT" and affected_rows > 0 else None
         return self.create_execution_result(cursor, rowcount_override=affected_rows, last_inserted_id=last_id)
 
     async def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
@@ -526,10 +533,16 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
         """Return a native mysql-connector row stream backed by an unbuffered cursor."""
         if not statement.returns_rows():
             return None
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(
             MysqlConnectorAsyncStreamSource(
-                self, sql, prepared_parameters, chunk_size, MYSQLCONNECTOR_JSON_TYPE_CODES, self._cursor_options
+                self,
+                sql,
+                prepared_parameters,
+                chunk_size,
+                MYSQLCONNECTOR_JSON_TYPE_CODES,
+                self._cursor_options,
+                statement_config=statement.statement_config,
             )
         )
 
@@ -611,22 +624,7 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
             )
             if use_infile:
                 payload = encode_records_for_local_infile(records)
-                fd, tmp_name = tempfile.mkstemp(suffix=".tsv")
-                load_error: BaseException | None = None
-                try:
-                    with os.fdopen(fd, "wb") as tmp:
-                        tmp.write(payload)
-                    load_sql = build_load_data_statement(table, columns, escape_percent=True)
-                    exc_handler = self.handle_database_exceptions()
-                    await self._run_with_exception_handler(
-                        exc_handler, self._execute_cursor_statement_unprepared, load_sql, (tmp_name,)
-                    )
-                    self._check_pending_exception(exc_handler)
-                except BaseException as exc:
-                    load_error = exc
-                await asyncio.to_thread(Path(tmp_name).unlink, True)
-                if load_error is not None:
-                    raise load_error
+                await self._load_from_arrow_via_local_infile(table, columns, payload)
             else:
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
@@ -698,9 +696,78 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
             cursor_error = exc
         await exit_async_context(cursor_context, cursor_error)
 
+    async def _load_from_arrow_via_local_infile(self, table: str, columns: "list[str]", payload: bytes) -> None:
+        """Write and upload a LOCAL INFILE payload off the event loop with cancel-safe cleanup."""
+        infile_dir = _resolve_local_infile_dir(self.driver_features, self.connection)
+        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, payload, infile_dir))
+        pending_cancellation: asyncio.CancelledError | None = None
+        while not writer.done():
+            try:
+                await asyncio.shield(writer)
+            except asyncio.CancelledError as exc:
+                pending_cancellation = exc
+            except BaseException:
+                break
+        try:
+            tmp_name = writer.result()
+        except BaseException:
+            if pending_cancellation is not None:
+                raise pending_cancellation
+            raise
+        load_error: BaseException | None = None
+        if pending_cancellation is None:
+            try:
+                load_sql = build_load_data_statement(table, columns)
+                exc_handler = self.handle_database_exceptions()
+                await self._run_with_exception_handler(
+                    exc_handler, self._execute_cursor_statement_unprepared, load_sql, (tmp_name,)
+                )
+                self._check_pending_exception(exc_handler)
+            except BaseException as exc:
+                load_error = exc
+        cleanup = asyncio.create_task(asyncio.to_thread(_unlink_local_infile_tempfile, tmp_name))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                pending_cancellation = exc
+        cleanup.result()
+        if pending_cancellation is not None:
+            raise pending_cancellation
+        if load_error is not None:
+            raise load_error
+
     def _connection_in_transaction(self) -> bool:
         """Report whether the connector has an open transaction."""
         return bool(self.connection.in_transaction)
+
+
+def _resolve_local_infile_dir(driver_features: "Mapping[str, Any]", connection: Any) -> "str | None":
+    """Resolve the allowed LOCAL INFILE temp directory from driver features or connection metadata."""
+    configured = driver_features.get("_local_infile_in_path")
+    if isinstance(configured, str) and configured:
+        return configured
+    conn_path = getattr(connection, "_allow_local_infile_in_path", None)
+    if isinstance(conn_path, str) and conn_path:
+        return conn_path
+    return None
+
+
+def _write_local_infile_tempfile(payload: bytes, directory: "str | None") -> str:
+    """Write a LOCAL INFILE payload into ``directory`` or the default temp directory."""
+    fd, tmp_name = tempfile.mkstemp(suffix=".tsv", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(payload)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return tmp_name
+
+
+def _unlink_local_infile_tempfile(tmp_name: str) -> None:
+    """Remove a temporary LOCAL INFILE payload file if it exists."""
+    Path(tmp_name).unlink(missing_ok=True)
 
 
 register_driver_profile("mysql-connector", driver_profile)

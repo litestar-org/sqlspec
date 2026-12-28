@@ -209,7 +209,7 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: PydrdaSyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
         self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", True))
         self._autocommit = autocommit
         self._in_transaction = False
@@ -674,7 +674,7 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: PydrdaAsyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
         self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", True))
         self._autocommit = autocommit
         self._in_transaction = False

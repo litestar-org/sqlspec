@@ -14,6 +14,8 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlspec.driver._pool import _TaskConnectionHolder
+
 __all__ = ("Pg8000ConnectionPool",)
 
 logger = get_logger(POOL_LOGGER_NAME)
@@ -147,10 +149,9 @@ class Pg8000ConnectionPool(SyncTaskConnectionPool):
             self._on_connection_create(connection)
 
     def _reset_connection(self, connection: Pg8000Connection) -> bool:
-        """Reset server session state via DISCARD ALL and re-initialize the connection."""
+        """Reset server session state via DISCARD ALL and restore the configured autocommit mode."""
         if not hasattr(connection, "autocommit"):
             return False
-        original_autocommit = bool(connection.autocommit)
         try:
             connection.autocommit = True
             cursor = connection.cursor()
@@ -161,9 +162,26 @@ class Pg8000ConnectionPool(SyncTaskConnectionPool):
                     cursor.close()
         finally:
             with contextlib.suppress(Exception):
-                connection.autocommit = original_autocommit
+                connection.autocommit = self._autocommit
         self._initialize_connection(connection)
         return True
+
+    def _rollback_on_checkin(self, connection: Pg8000Connection, holder: "_TaskConnectionHolder") -> None:
+        """Roll back pending work and restore the configured autocommit mode on outermost checkin."""
+        super()._rollback_on_checkin(connection, holder)
+        if (
+            holder.depth == 0
+            and holder.connection is connection
+            and hasattr(connection, "autocommit")
+            and bool(connection.autocommit) != self._autocommit
+        ):
+            try:
+                connection.autocommit = self._autocommit
+            except AttributeError:
+                pass
+            except BaseException:
+                self._close_holder_connection(holder)
+                raise
 
     def _is_connection_alive(self, connection: Pg8000Connection) -> bool:
         if _is_connection_closed(connection):

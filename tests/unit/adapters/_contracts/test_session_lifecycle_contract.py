@@ -1000,6 +1000,13 @@ class _SyncFakeStreamDriver:
     def rollback(self) -> None:
         self.calls.append(f"{self.connection.label}:rollback")
 
+    def _begin_follower_read_transaction(self) -> bool:
+        self.connection.in_transaction = True
+        return True
+
+    def _wants_follower_read(self, statement: Any) -> bool:
+        return True
+
 
 class _StubUnderlying:
     column_types: Any = None
@@ -1106,10 +1113,11 @@ async def test_stream_transaction_ownership_across_postgres_and_cockroach() -> N
         assert calls.count(expected) == 2
 
     calls.clear()
-    crdb_sync_driver = _SyncFakeStreamDriver(_FakeStreamConnection("A", calls, in_transaction=True), calls)
+    crdb_sync_driver = _SyncFakeStreamDriver(_FakeStreamConnection("A", calls), calls)
     crdb_sync_src = CockroachPsycopgSyncStreamSource(
-        cast("Any", crdb_sync_driver), cast("Any", _StubUnderlying()), True
+        cast("Any", crdb_sync_driver), cast("Any", "select 1"), cast("Any", _StubUnderlying())
     )
+    crdb_sync_src.start()
     _swap_stream_owner(crdb_sync_driver, calls)
     crdb_sync_src.close()
     assert _foreign_calls(calls) == []
@@ -1128,8 +1136,12 @@ async def test_stream_transaction_ownership_across_postgres_and_cockroach() -> N
     for err in (False, True):
         expected = "A:rollback" if err else "A:commit"
         calls.clear()
-        crdb_sync = _SyncFakeStreamDriver(_FakeStreamConnection("A", calls, in_transaction=True), calls)
-        CockroachPsycopgSyncStreamSource(cast("Any", crdb_sync), cast("Any", _StubUnderlying()), True).close(error=err)
+        crdb_sync = _SyncFakeStreamDriver(_FakeStreamConnection("A", calls), calls)
+        crdb_sync_src = CockroachPsycopgSyncStreamSource(
+            cast("Any", crdb_sync), cast("Any", "select 1"), cast("Any", _StubUnderlying())
+        )
+        crdb_sync_src.start()
+        crdb_sync_src.close(error=err)
         assert calls == [expected]
         for source_type in (CockroachPsycopgAsyncStreamSource, CockroachAsyncpgStreamSource):
             calls.clear()

@@ -402,3 +402,111 @@ def test_cockroach_psycopg_declared_json_coercer_wraps_values(
     wrapped = coercer(value, declared_type)
     assert type(wrapped).__name__ == expected_wrapper
     assert wrapped.obj == value
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_name"),
+    [
+        (pg_errors.InvalidPassword("bad password"), "PermissionDeniedError"),
+        (pg_errors.DiskFull("disk full"), "OperationalError"),
+        (pg_errors.OutOfMemory("out of memory"), "OperationalError"),
+        (pg_errors.TransactionRollback("rollback"), "TransactionError"),
+        (pg_errors.IoError("io error"), "OperationalError"),
+        (pg_errors.AdminShutdown("shutdown"), "ConnectionTimeoutError"),
+    ],
+)
+def test_cockroach_psycopg_create_mapped_exception_classifies_sqlstate_first(
+    error: BaseException, expected_name: str
+) -> None:
+    """CockroachDB psycopg maps OperationalError subclasses by SQLSTATE before the broad fallback."""
+    import psycopg
+
+    from sqlspec.exceptions import DatabaseConnectionError
+
+    mapped = create_mapped_exception(error)
+    assert type(mapped).__name__ == expected_name
+    assert mapped.__cause__ is error
+
+    bare_operational = psycopg.OperationalError("connection lost")
+    assert isinstance(create_mapped_exception(bare_operational), DatabaseConnectionError)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("method", ["execute_many", "execute_script", "load_from_arrow", "load_from_records"])
+async def test_cockroach_psycopg_read_only_session_blocks_write_paths(is_async: bool, method: str) -> None:
+    """read_only_session rejects batch, script, Arrow, and record writes across sync and async drivers."""
+    conn: Any = SimpleNamespace(
+        autocommit=True,
+        info=SimpleNamespace(transaction_status=pq.TransactionStatus.IDLE),
+        cursor=MagicMock(),
+        execute=AsyncMock() if is_async else MagicMock(),
+    )
+    driver_cls = CockroachPsycopgAsyncDriver if is_async else CockroachPsycopgSyncDriver
+    driver: Any = driver_cls(
+        conn, statement_config=build_statement_config(), driver_features={"read_only_session": True}
+    )
+    assert driver._execute_many_hit_executor is None
+
+    with pytest.raises(ReadOnlyTransactionError):
+        if method == "execute_many":
+            call = driver.execute_many("INSERT INTO items (id) VALUES ($1)", [(1,)])
+        elif method == "execute_script":
+            call = driver.execute_script("DELETE FROM items;")
+        elif method == "load_from_arrow":
+            call = driver.load_from_arrow("items", object())
+        else:
+            call = driver.load_from_records("items", [{"id": 1}])
+        if inspect.isawaitable(call):
+            await call
+
+    conn.cursor.return_value.execute.assert_not_called()
+    conn.cursor.return_value.executemany.assert_not_called()
+
+
+def test_cockroach_psycopg_sync_select_stream_defers_follower_read_transaction() -> None:
+    """dispatch_select_stream waits until start() before opening a follower-read transaction."""
+    from sqlspec.core import SQL
+
+    conn: Any = MagicMock()
+    conn.autocommit = True
+    conn.info = SimpleNamespace(transaction_status=pq.TransactionStatus.IDLE)
+    tx_ctx = MagicMock()
+    tx_ctx.__enter__.return_value = tx_ctx
+    conn.transaction.return_value = tx_ctx
+    cursor = MagicMock()
+    cursor.description = [SimpleNamespace(name="id", type_code=23)]
+    conn.cursor.return_value = cursor
+
+    driver = CockroachPsycopgSyncDriver(
+        conn, statement_config=build_statement_config(), driver_features={"enable_follower_reads": True}
+    )
+    stmt = SQL("SELECT id FROM items", statement_config=driver.statement_config)
+    stmt.compile()
+
+    stream = driver.dispatch_select_stream(stmt, 10)
+    assert stream is not None
+    assert driver._transaction_active is False
+    conn.execute.assert_not_called()
+
+    stream._source.start()
+    conn.execute.assert_called_once()
+    assert "AS OF SYSTEM TIME" in conn.execute.call_args.args[0]
+    stream._source.close()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (pg_errors.UndefinedTable("missing"), True),
+        (SimpleNamespace(sqlstate="42P01"), True),
+        (ValueError("unrelated"), False),
+    ],
+)
+def test_cockroach_psycopg_litestar_store_missing_table_error(is_async: bool, exc: Any, expected: bool) -> None:
+    """CockroachPsycopgAsyncStore and CockroachPsycopgSyncStore detect missing-table errors."""
+    from sqlspec.adapters.cockroach_psycopg.litestar.store import CockroachPsycopgAsyncStore, CockroachPsycopgSyncStore
+
+    store_cls = CockroachPsycopgAsyncStore if is_async else CockroachPsycopgSyncStore
+    store = object.__new__(store_cls)
+    assert store._is_missing_table_error(exc) is expected

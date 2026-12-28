@@ -249,21 +249,30 @@ def test_progress_handler_interval_must_be_positive() -> None:
         AiosqliteConfig(driver_features={"progress_handler": lambda: None, "progress_handler_interval": 0})
 
 
-def test_runtime_keys_removed_from_driver_features() -> None:
+def test_runtime_keys_preserved_in_driver_features_and_derive_pool() -> None:
+    """Runtime feature keys stay in driver_features so derived pools and replicas inherit them."""
     config = AiosqliteConfig(
         driver_features={
             "custom_functions": [{"name": "double", "narg": 1, "func": lambda value: value}],
+            "authorizer_callback": lambda *_args: 0,
             "row_factory": "tuple",
             "pragmas": {"foreign_keys": True},
             "extensions": ["/tmp/ext.so"],
         }
     )
 
-    assert "custom_functions" not in config.driver_features
-    assert "row_factory" not in config.driver_features
-    assert "pragmas" not in config.driver_features
-    assert "extensions" not in config.driver_features
+    assert "custom_functions" in config.driver_features
+    assert "authorizer_callback" in config.driver_features
+    assert "row_factory" in config.driver_features
+    assert "pragmas" in config.driver_features
+    assert "extensions" in config.driver_features
     assert config.driver_features["enable_custom_adapters"] is False
+
+    cloned = config.derive_pool()
+    assert cloned.driver_features["authorizer_callback"] is config.driver_features["authorizer_callback"]
+    assert cloned.driver_features["pragmas"] == {"foreign_keys": True}
+    assert cloned._runtime_setup is not None
+    assert cloned._runtime_setup["pragmas"] == [("foreign_keys", "1")]
 
 
 async def test_create_connection_consumes_no_pool_slot(tmp_path: Path) -> None:

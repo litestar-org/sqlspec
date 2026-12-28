@@ -1080,7 +1080,11 @@ class AiosqliteConnectionPool:
             connection = self._queue.get_nowait()
             if connection.idle_since is not None:
                 idle_time = _now() - connection.idle_since
-                if idle_time <= self._health_check_interval and connection.is_healthy:
+                if (
+                    idle_time <= self._health_check_interval
+                    and idle_time <= self._idle_timeout
+                    and connection.is_healthy
+                ):
                     connection.idle_since = None
                     return connection
             claim_error: BaseException | None = None
@@ -1129,6 +1133,24 @@ async def _reset_session_state(
         busy_timeout: Whether the pool applies its busy-timeout optimization.
         runtime_pragmas: Configured ``(name, value)`` PRAGMA pairs applied after the baseline.
     """
+    raw_conn = getattr(connection, "_conn", None)
+    conn_dict = getattr(connection, "__dict__", None)
+    has_override = isinstance(conn_dict, dict) and ("execute" in conn_dict or "row_factory" in conn_dict)
+    if (
+        isinstance(raw_conn, sqlite3.Connection)
+        and callable(getattr(connection, "_execute", None))
+        and not has_override
+    ):
+        await run_on_worker_thread(
+            connection,
+            _reset_session_state_on_worker,
+            raw_conn,
+            query_only=query_only,
+            foreign_keys=foreign_keys,
+            busy_timeout=busy_timeout,
+            runtime_pragmas=runtime_pragmas,
+        )
+        return
     original_factory = connection.row_factory
     connection.row_factory = None
     try:
@@ -1176,6 +1198,57 @@ async def _reset_session_state(
 async def _execute(connection: "AiosqliteConnection", statement: str) -> None:
     cursor = await connection.execute(statement)
     await cursor.close()
+
+
+def _execute_on_worker(raw_connection: Any, statement: str) -> None:
+    cursor = raw_connection.execute(statement)
+    if cursor is not None:
+        with suppress(Exception):
+            cursor.close()
+
+
+def _reset_session_state_on_worker(
+    raw_connection: Any, *, query_only: bool, foreign_keys: bool, busy_timeout: bool, runtime_pragmas: Any
+) -> None:
+    """Reset session state directly on the worker thread in a single dispatch hop."""
+    original_factory = raw_connection.row_factory
+    raw_connection.row_factory = None
+    try:
+        database_cursor = raw_connection.execute("PRAGMA database_list")
+        try:
+            databases = database_cursor.fetchall()
+        finally:
+            with suppress(Exception):
+                database_cursor.close()
+        for _, name, _file in databases:
+            if name not in {"main", "temp"}:
+                _execute_on_worker(raw_connection, f"DETACH DATABASE {_quote_identifier(name)}")
+        temp_cursor = raw_connection.execute(
+            "SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'"
+        )
+        try:
+            temp_objects = temp_cursor.fetchall()
+        finally:
+            with suppress(Exception):
+                temp_cursor.close()
+        for object_type in _TEMP_OBJECT_DROP_ORDER:
+            for found_type, name in temp_objects:
+                if found_type == object_type:
+                    _execute_on_worker(
+                        raw_connection, f"DROP {object_type.upper()} IF EXISTS temp.{_quote_identifier(name)}"
+                    )
+        for pragma_name, pragma_value in _SESSION_BASELINE_PRAGMAS:
+            _execute_on_worker(raw_connection, f"PRAGMA {pragma_name} = {pragma_value}")
+        if busy_timeout:
+            _execute_on_worker(raw_connection, f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT}")
+        if query_only:
+            _execute_on_worker(raw_connection, "PRAGMA query_only = ON")
+        if foreign_keys:
+            _execute_on_worker(raw_connection, "PRAGMA foreign_keys = ON")
+        for pragma_name, pragma_value in runtime_pragmas:
+            _execute_on_worker(raw_connection, f"PRAGMA {pragma_name} = {pragma_value}")
+    finally:
+        raw_connection.row_factory = original_factory
 
 
 def _quote_identifier(name: str) -> str:

@@ -634,3 +634,82 @@ def test_sync_and_async_channel_reject_mismatched_config_mode() -> None:
             AsyncEventChannel(cast("Any", sync_cfg))
     finally:
         sync_cfg.close_pool()
+
+
+async def test_async_channel_shutdown_runs_backend_shutdown_when_listener_stop_raises(tmp_path: Path) -> None:
+    """AsyncEventChannel.shutdown calls backend shutdown and ends its span even if stopping a listener raises."""
+    config = AiosqliteConfig(connection_config={"database": str(tmp_path / "shutdown_err.db")})
+    try:
+        channel = AsyncEventChannel(config)
+        span_mgr = _RecordingSpanManager()
+        channel._runtime.span_manager = span_mgr
+        backend_closed = False
+
+        class _FailingStopListener:
+            id = "l-1"
+
+            async def stop(self) -> None:
+                msg = "listener stop failed"
+                raise RuntimeError(msg)
+
+        class _TrackingBackend:
+            backend_name = "custom"
+            supports_async = True
+
+            async def shutdown(self) -> None:
+                nonlocal backend_closed
+                backend_closed = True
+
+        channel._listeners["l-1"] = cast("Any", _FailingStopListener())
+        channel._backend = cast("Any", _TrackingBackend())
+
+        with pytest.raises(RuntimeError, match="listener stop failed"):
+            await channel.shutdown()
+
+        assert backend_closed is True
+        assert len(span_mgr.started) == 1
+        assert len(span_mgr.ended) == 1
+        assert isinstance(span_mgr.ended[0][1], RuntimeError)
+    finally:
+        await config.close_pool()
+
+
+async def test_event_spans_end_on_cancelled_error(tmp_path: Path) -> None:
+    """CancelledError ends active spans across listener, async iterator, and shutdown paths."""
+    config = AiosqliteConfig(connection_config={"database": str(tmp_path / "cancel_spans.db")})
+    try:
+        channel = AsyncEventChannel(config)
+        span_mgr = _RecordingSpanManager()
+        channel._runtime.span_manager = span_mgr
+
+        class _CancellingBackend:
+            backend_name = "custom"
+            supports_async = True
+
+            async def dequeue(self, _channel: str, _poll_interval: float) -> EventMessage | None:
+                raise asyncio.CancelledError()
+
+            async def shutdown(self) -> None:
+                raise asyncio.CancelledError()
+
+        channel._backend = cast("Any", _CancellingBackend())
+
+        async_it = _AsyncEventIterator(
+            backend=cast("Any", channel._backend),
+            runtime=channel._runtime,
+            backend_name="custom",
+            adapter_name="aiosqlite",
+            channel="orders",
+            poll_interval=0.01,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await anext(async_it)
+        with pytest.raises(asyncio.CancelledError):
+            await channel._run_listener("l-cancel", "orders", _noop_event_handler, asyncio.Event(), 0.01, False)
+        with pytest.raises(asyncio.CancelledError):
+            await channel.shutdown()
+
+        assert len(span_mgr.started) == 3
+        assert len(span_mgr.ended) == 3
+    finally:
+        await config.close_pool()

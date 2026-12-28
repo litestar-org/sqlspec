@@ -1570,7 +1570,7 @@ def test_fsspec_local_listing_preserves_in_root_symlink_and_omits_root(tmp_path:
 
     assert store.list_objects_sync() == ["dir/a.json", "link.json", "top.json"]
     assert store.list_objects_sync(withdirs=True) == ["dir", "dir/a.json", "link.json", "top.json"]
-    assert store.glob_sync("**") == ["dir", "dir/a.json", "link.json", "top.json"]
+    assert store.glob_sync("**") == ["dir/a.json", "link.json", "top.json"]
     assert store.glob_sync("*.json") == ["link.json", "top.json"]
     assert store.read_text_sync("link.json") == "top"
     assert store.read_text_sync("dir/a.json") == "ok"
@@ -1822,3 +1822,52 @@ async def test_fsspec_delete_many_treats_glob_keys_literally_and_guards_local_ta
         await _call_store(local_store, "delete_many", use_async, ["keep.txt", "a"])
     assert (tmp_path / "keep.txt").exists()
     assert (tmp_path / "a" / "f.txt").exists()
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("scheme", ["file", "local", "LOCAL"])
+def test_fsspec_local_scheme_parity_for_mkdir_resolve_and_kwargs(tmp_path: Path, scheme: str) -> None:
+    """file://, local://, and uppercase LOCAL:// share resolve_uri, mkdir, and write kwarg validation."""
+    store = FSSpecBackend(f"{scheme}://{tmp_path}")
+    assert store.protocol in {"file", "local"}
+    assert store.resolve_uri("nested/a.txt") == str((tmp_path / "nested" / "a.txt").resolve())
+
+    store.write_bytes_sync("nested/a.txt", b"hello")
+    store.copy_sync("nested/a.txt", "copy_dir/sub/a.txt")
+    store.move_sync("copy_dir/sub/a.txt", "move_dir/sub/a.txt")
+    assert store.read_bytes_sync("move_dir/sub/a.txt") == b"hello"
+
+    with pytest.raises(TypeError, match="Unsupported write keyword argument"):
+        store.write_bytes_sync("bad.txt", b"x", bogus_option=True)
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+@pytest.mark.parametrize("root_path", ["", ".", "./.", "/./.", "file:///", "file:///."])
+def test_fsspec_remote_rejects_normalized_root_delete(tmp_path: Path, root_path: str) -> None:
+    """FSSpecBackend refuses recursive deletion of normalized remote root paths."""
+    store = FSSpecBackend("memory", base_path=f"/root_guard_{tmp_path.name}")
+    store.write_bytes_sync("keep.txt", b"keep")
+
+    with pytest.raises(StorageOperationFailedError, match="storage root"):
+        store.delete_sync(root_path, recursive=True)
+
+    assert store.read_bytes_sync("keep.txt") == b"keep"
+
+
+@pytest.mark.skipif(not FSSPEC_INSTALLED, reason="fsspec missing")
+def test_fsspec_glob_filters_remote_directories_without_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FSSpecBackend.glob_sync filters directories when a filesystem does not accept detail=True."""
+
+    class _NoDetailFS:
+        protocol = "s3"
+        root_marker = ""
+
+        def glob(self, _pattern: str, **_kwargs: Any) -> list[str]:
+            return ["bucket/dir", "bucket/dir/", "bucket/dir/a.parquet"]
+
+        def isdir(self, path: str) -> bool:
+            return path.rstrip("/") == "bucket/dir"
+
+    monkeypatch.setattr(fsspec_module, "filesystem", lambda _proto, **_kwargs: _NoDetailFS())
+    store = FSSpecBackend("s3://bucket")
+    assert store.glob_sync("**") == ["dir/a.parquet"]

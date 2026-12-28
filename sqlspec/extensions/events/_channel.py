@@ -460,8 +460,8 @@ class SyncEventChannel:
             listener.stop_event.set()
         try:
             self._backend.shutdown()
-        except Exception as error:
-            _end_event_span(self._runtime, span, error=error)
+        except BaseException as error:
+            _end_event_span(self._runtime, span, error=error if isinstance(error, Exception) else None)
             raise
         finally:
             deadline = started_at + _LISTENER_SHUTDOWN_TIMEOUT
@@ -514,6 +514,9 @@ class SyncEventChannel:
                     if not stop_event.is_set() and poll_interval > 0:
                         stop_event.wait(poll_interval)
                     continue
+                except BaseException:
+                    _end_event_span(self._runtime, span)
+                    raise
                 if event is None:
                     _end_event_span(self._runtime, span, result="empty")
                     continue
@@ -781,17 +784,45 @@ class AsyncEventChannel:
         with self._listeners_lock:
             listeners = list(self._listeners.values())
             self._listeners.clear()
+        shutdown_error: BaseException | None = None
+        span_ended = False
         try:
-            await asyncio.gather(*(listener.stop() for listener in listeners))
-            await self._backend.shutdown()
-        except Exception as error:
-            _end_event_span(self._runtime, span, error=error)
+            try:
+                results = await asyncio.gather(*(listener.stop() for listener in listeners), return_exceptions=True)
+                for item in results:
+                    if isinstance(item, BaseException) and (
+                        shutdown_error is None
+                        or (isinstance(shutdown_error, Exception) and not isinstance(item, Exception))
+                    ):
+                        shutdown_error = item
+            except BaseException as error:
+                shutdown_error = error
+            finally:
+                try:
+                    await self._backend.shutdown()
+                except BaseException as backend_error:
+                    if shutdown_error is None or (
+                        isinstance(shutdown_error, Exception) and not isinstance(backend_error, Exception)
+                    ):
+                        shutdown_error = backend_error
+            if shutdown_error is None:
+                self._runtime.increment_metric("events.listener.stop", len(listeners))
+                _end_event_span(self._runtime, span, result="shutdown")
+                span_ended = True
+                self._runtime.increment_metric("events.shutdown")
+        except BaseException as error:
+            if not span_ended:
+                _end_event_span(self._runtime, span, error=error if isinstance(error, Exception) else None)
+                span_ended = True
             raise
         finally:
             self._runtime.record_metric("events.shutdown.duration_ms", (perf_counter() - started_at) * 1000)
-        self._runtime.increment_metric("events.listener.stop", len(listeners))
-        _end_event_span(self._runtime, span, result="shutdown")
-        self._runtime.increment_metric("events.shutdown")
+        if shutdown_error is not None:
+            if not span_ended:
+                _end_event_span(
+                    self._runtime, span, error=shutdown_error if isinstance(shutdown_error, Exception) else None
+                )
+            raise shutdown_error
 
     async def _run_listener(
         self,
@@ -814,6 +845,9 @@ class AsyncEventChannel:
                     event = await self._backend.dequeue(channel, poll_interval)
                 except Exception as error:
                     dequeue_error = error
+                except BaseException:
+                    _end_event_span(self._runtime, span)
+                    raise
                 if dequeue_error is not None:
                     _end_event_span(self._runtime, span, error=dequeue_error)
                     self._runtime.increment_metric("events.dequeue.error")
@@ -1135,6 +1169,9 @@ class _SyncEventIterator:
             except Exception as error:
                 _end_event_span(self._runtime, span, error=error)
                 raise
+            except BaseException:
+                _end_event_span(self._runtime, span)
+                raise
             if event is None:
                 _end_event_span(self._runtime, span, result="empty")
                 continue
@@ -1203,6 +1240,9 @@ class _AsyncEventIterator:
                 continue
             except Exception as error:
                 _end_event_span(self._runtime, span, error=error)
+                raise
+            except BaseException:
+                _end_event_span(self._runtime, span)
                 raise
             if event is None:
                 _end_event_span(self._runtime, span, result="empty")

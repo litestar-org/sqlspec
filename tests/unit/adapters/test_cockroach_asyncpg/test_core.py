@@ -347,3 +347,44 @@ async def test_cockroach_asyncpg_select_to_storage_sanitizes_telemetry_but_binds
 
     assert execute_native.call_args.args[1] == [raw_uri]
     assert job.telemetry["destination"] == "s3://bucket/prefix"
+
+
+@pytest.mark.parametrize("method", ["execute_many", "execute_script", "load_from_arrow", "load_from_records"])
+async def test_cockroach_asyncpg_read_only_session_blocks_write_paths(method: str) -> None:
+    """read_only_session rejects batch, script, Arrow, and record writes before touching the connection."""
+    conn: Any = SimpleNamespace(
+        is_in_transaction=lambda: False, execute=AsyncMock(), executemany=AsyncMock(), fetch=AsyncMock()
+    )
+    driver = CockroachAsyncpgDriver(
+        conn, statement_config=default_statement_config, driver_features={"read_only_session": True}
+    )
+    assert driver._execute_many_hit_executor is None
+
+    with pytest.raises(ReadOnlyTransactionError):
+        if method == "execute_many":
+            await driver.execute_many("INSERT INTO items (id) VALUES ($1)", [(1,)])
+        elif method == "execute_script":
+            await driver.execute_script("DELETE FROM items;")
+        elif method == "load_from_arrow":
+            await driver.load_from_arrow("items", object())
+        else:
+            await driver.load_from_records("items", [{"id": 1}])
+
+    conn.execute.assert_not_awaited()
+    conn.executemany.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (asyncpg.exceptions.UndefinedTableError("missing"), True),
+        (SimpleNamespace(sqlstate="42P01"), True),
+        (ValueError("unrelated"), False),
+    ],
+)
+def test_cockroach_asyncpg_litestar_store_missing_table_error(exc: Any, expected: bool) -> None:
+    """CockroachAsyncpgStore recognizes UndefinedTableError and SQLSTATE 42P01."""
+    from sqlspec.adapters.cockroach_asyncpg.litestar.store import CockroachAsyncpgStore
+
+    store = object.__new__(CockroachAsyncpgStore)
+    assert store._is_missing_table_error(exc) is expected

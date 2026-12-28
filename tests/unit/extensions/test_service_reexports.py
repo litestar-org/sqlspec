@@ -386,6 +386,7 @@ def test_events_queue_retention_zero_deletes_immediately_on_ack() -> None:
     driver.select_one_or_none.return_value = {
         "event_id": "evt-1",
         "channel": "alerts",
+        "status": "leased",
         "attempts": 1,
         "lease_expires_at": leased_until,
     }

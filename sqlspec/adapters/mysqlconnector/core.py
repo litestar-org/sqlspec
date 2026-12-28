@@ -189,6 +189,7 @@ class MysqlConnectorSyncStreamSource:
         "_parameters",
         "_row_plan",
         "_sql",
+        "_statement_config",
         "column_types",
     )
 
@@ -200,6 +201,7 @@ class MysqlConnectorSyncStreamSource:
         chunk_size: int,
         json_type_codes: "set[int]",
         cursor_options: "dict[str, Any] | None" = None,
+        statement_config: "StatementConfig | None" = None,
     ) -> None:
         self._driver = driver
         self._sql = sql
@@ -210,6 +212,7 @@ class MysqlConnectorSyncStreamSource:
         self._cursor_options = dict(cursor_options or {})
         self._cursor_options["buffered"] = False
         self._row_plan: tuple[list[str], list[int] | None] | None = None
+        self._statement_config = statement_config
         self.column_types: dict[str, str] | None = None
         deserializer = getattr(driver, "_json_deserializer", None)
         if deserializer is None and hasattr(driver, "driver_features") and isinstance(driver.driver_features, dict):
@@ -249,9 +252,8 @@ class MysqlConnectorSyncStreamSource:
         try:
             cursor = self._driver.connection.cursor(**self._cursor_options)
             self._cursor = cursor
-            exec_sql, exec_params = prepare_execution_statement(
-                self._sql, self._parameters, self._driver.statement_config.parameter_validator
-            )
+            validator = (self._statement_config or self._driver.statement_config).parameter_validator
+            exec_sql, exec_params = prepare_execution_statement(self._sql, self._parameters, validator)
             cursor.execute(exec_sql, exec_params)
             self._row_plan = resolve_row_plan(self._cursor.description, self._json_type_codes)
             self.column_types = _resolve_column_types(self._cursor.description)
@@ -273,6 +275,7 @@ class MysqlConnectorAsyncStreamSource:
         "_parameters",
         "_row_plan",
         "_sql",
+        "_statement_config",
         "column_types",
     )
 
@@ -284,6 +287,7 @@ class MysqlConnectorAsyncStreamSource:
         chunk_size: int,
         json_type_codes: "set[int]",
         cursor_options: "dict[str, Any] | None" = None,
+        statement_config: "StatementConfig | None" = None,
     ) -> None:
         self._driver = driver
         self._sql = sql
@@ -294,6 +298,7 @@ class MysqlConnectorAsyncStreamSource:
         self._cursor_options = dict(cursor_options or {})
         self._cursor_options["buffered"] = False
         self._row_plan: tuple[list[str], list[int] | None] | None = None
+        self._statement_config = statement_config
         self.column_types: dict[str, str] | None = None
         deserializer = getattr(driver, "_json_deserializer", None)
         if deserializer is None and hasattr(driver, "driver_features") and isinstance(driver.driver_features, dict):
@@ -338,9 +343,8 @@ class MysqlConnectorAsyncStreamSource:
         try:
             cursor = await self._driver.connection.cursor(**self._cursor_options)
             self._cursor = cursor
-            exec_sql, exec_params = prepare_execution_statement(
-                self._sql, self._parameters, self._driver.statement_config.parameter_validator
-            )
+            validator = (self._statement_config or self._driver.statement_config).parameter_validator
+            exec_sql, exec_params = prepare_execution_statement(self._sql, self._parameters, validator)
             await cursor.execute(exec_sql, exec_params)
             self._row_plan = resolve_row_plan(self._cursor.description, self._json_type_codes)
             self.column_types = _resolve_column_types(self._cursor.description)
@@ -697,8 +701,9 @@ def execute_cache_hit(
                 )
                 return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
             fetched_data = cursor.fetchall()
+            description = cursor.description or None
             rows, column_names, _row_format = collect_rows(
-                fetched_data, resolve_row_plan(cursor.description or None, json_type_codes), deserializer, logger=logger
+                fetched_data, resolve_row_plan(description, json_type_codes), deserializer, logger=logger
             )
             return SQLResult.create_cached_select(
                 sql,
@@ -710,6 +715,7 @@ def execute_cache_hit(
                 column_names,
                 len(rows),
                 resolve_row_format(rows),
+                column_types=_resolve_column_types(description),
             )
         finally:
             raw_connection = getattr(connection, "_cnx", None) or connection
@@ -770,11 +776,9 @@ async def execute_cache_hit_async(
                 result = DMLResult(cached.operation_type, affected_rows, last_inserted_id)
             else:
                 fetched_data = await cursor.fetchall()
+                description = cursor.description or None
                 rows, column_names, _row_format = collect_rows(
-                    fetched_data,
-                    resolve_row_plan(cursor.description or None, json_type_codes),
-                    deserializer,
-                    logger=logger,
+                    fetched_data, resolve_row_plan(description, json_type_codes), deserializer, logger=logger
                 )
                 result = SQLResult.create_cached_select(
                     sql,
@@ -786,6 +790,7 @@ async def execute_cache_hit_async(
                     column_names,
                     len(rows),
                     resolve_row_format(rows),
+                    column_types=_resolve_column_types(description),
                 )
         except BaseException as cleanup_trigger:
             error = cleanup_trigger
@@ -1043,15 +1048,6 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     """Map MySQL driver exceptions to SQLSpec errors."""
     _ = logger
     type_name = type(error).__name__
-    if type_name == "PoolError" or "PoolError" in str(type(error)):
-        exc: SQLSpecError = ConnectionTimeoutError(str(error))
-        exc.__cause__ = error
-        return exc
-    if type_name == "InterfaceError" or getattr(error, "errno", None) == -1:
-        exc = DatabaseConnectionError(str(error))
-        exc.__cause__ = error
-        return exc
-
     error_code = getattr(error, "errno", None)
     if error_code is None and isinstance(error, Exception) and error.args:
         value = error.args[0]
@@ -1121,6 +1117,10 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     if sqlstate_prefix == "22" or type(error).__name__ == "DataError":
         dispatch = _MYSQL_SQLSTATE_PREFIX_DISPATCH["22"]
         return _create_mysql_error(error, sqlstate, error_code, dispatch[0], dispatch[1])
+    if type_name == "PoolError" or "PoolError" in str(type(error)):
+        return _create_mysql_error(error, sqlstate, error_code, ConnectionTimeoutError, "connection pool error")
+    if type_name == "InterfaceError" or error_code == -1:
+        return _create_mysql_error(error, sqlstate, error_code, DatabaseConnectionError, "interface error")
     if type_name == "OperationalError":
         return _create_mysql_error(error, sqlstate, error_code, OperationalError, "operational error")
 

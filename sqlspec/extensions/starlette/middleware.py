@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import sys
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -33,7 +34,7 @@ from sqlspec.utils.tenant import TenantContext, TenantContextPayload, TenantRequ
 from sqlspec.utils.type_guards import has_name
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator, Sequence
+    from collections.abc import AsyncGenerator, Generator, Iterator, Sequence
 
     from starlette.requests import Request
     from starlette.responses import Response
@@ -59,40 +60,6 @@ _ASGI_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
 _CORRELATION_HEADER_BYTES: Final[bytes] = b"x-correlation-id"
 _CORRELATION_HEADER_LEN: Final[int] = len(_CORRELATION_HEADER_BYTES)
 _REQUEST_LEASE_KEY: Final[str] = "_sqlspec_request_lease"
-
-
-def _scope_state_dict(scope: "Scope") -> dict[str, Any]:
-    """Return the mutable backing dictionary for an ASGI scope's Starlette state."""
-    raw_state = scope.get("state")
-    if raw_state is None:
-        state_data: dict[str, Any] = {}
-        scope["state"] = state_data
-        return state_data
-    if isinstance(raw_state, dict):
-        return raw_state
-    try:
-        return cast("dict[str, Any]", object.__getattribute__(raw_state, "_state"))
-    except AttributeError:
-        return cast("dict[str, Any]", raw_state.__dict__)
-
-
-def _request_state_dict(state: Any) -> dict[str, Any]:
-    """Return the underlying dictionary for a Starlette ``request.state`` instance."""
-    try:
-        return cast("dict[str, Any]", object.__getattribute__(state, "_state"))
-    except AttributeError:
-        return cast("dict[str, Any]", state.__dict__)
-
-
-def _ensure_request_holder(state_data: dict[str, Any]) -> "_RequestResourceHolder | None":
-    """Lazily instantiate the per-request resource holder when transaction middleware is active."""
-    if _REQUEST_LEASE_KEY not in state_data:
-        return None
-    holder = cast("_RequestResourceHolder | None", state_data[_REQUEST_LEASE_KEY])
-    if holder is None:
-        holder = _RequestResourceHolder()
-        state_data[_REQUEST_LEASE_KEY] = holder
-    return holder
 
 
 class SQLSpecTransactionMiddleware:
@@ -202,35 +169,69 @@ class SQLSpecTransactionMiddleware:
                 for state in self.config_states:
                     if self._has_active_transaction(scope_state, state):
                         try:
-                            await self._finalize(
-                                scope_state, state, response_complete and state.should_commit(status_code)
+                            should_commit = (
+                                finalize_error is None and response_complete and state.should_commit(status_code)
                             )
+                            await self._finalize(scope_state, state, should_commit)
                         except BaseException as exc:
-                            if finalize_error is None:
+                            if finalize_error is None or (
+                                isinstance(finalize_error, Exception) and not isinstance(exc, Exception)
+                            ):
                                 finalize_error = exc
                 if finalize_error is not None:
                     request_error = finalize_error
                     raise finalize_error
             finally:
                 holder = cast("_RequestResourceHolder | None", scope_state.pop(_REQUEST_LEASE_KEY, None))
-                for state, resource_keys in self._state_entries:
-                    scope_state.pop(state.response_completion_key, None)
-                    if holder is not None:
-                        deferred = scope_state.pop(state.deferred_session_key, None)
-                        if deferred is not None:
-                            await self._close_deferred_session(deferred, error=request_error is not None)
-                        for resource_key, deferred_key in resource_keys:
-                            scope_state.pop(resource_key, None)
-                            deferred_resource = scope_state.pop(deferred_key, None)
-                            if deferred_resource is not None:
-                                await self._close_deferred_session(deferred_resource, error=request_error is not None)
+                state_cleanup_error = await self._cleanup_request_state(
+                    scope_state, has_holder=holder is not None, has_error=request_error is not None
+                )
+                if state_cleanup_error is not None:
+                    if request_error is None:
+                        active_error = state_cleanup_error
+                    elif isinstance(request_error, Exception) and not isinstance(state_cleanup_error, Exception):
+                        active_error = state_cleanup_error
+                        raise state_cleanup_error
         except BaseException as exc:
             active_error = exc
 
         if holder is not None and holder.has_resources:
-            await holder.aclose(active_error)
+            await shield_cleanup(holder.aclose(active_error))
         elif active_error is not None:
             raise active_error
+
+    async def _cleanup_request_state(
+        self, scope_state: dict[str, Any], *, has_holder: bool, has_error: bool
+    ) -> BaseException | None:
+        cleanup_error: BaseException | None = None
+        for state, resource_keys in self._state_entries:
+            scope_state.pop(state.response_completion_key, None)
+            if not has_holder:
+                continue
+            deferred = scope_state.get(state.deferred_session_key)
+            if deferred is not None:
+                try:
+                    await self._close_deferred_session(deferred, error=has_error)
+                except BaseException as exc:
+                    cleanup_error = self._select_cleanup_error(cleanup_error, exc)
+                finally:
+                    scope_state.pop(state.deferred_session_key, None)
+            for resource_key, deferred_key in resource_keys:
+                deferred_resource = scope_state.get(deferred_key)
+                if deferred_resource is not None:
+                    try:
+                        await self._close_deferred_session(deferred_resource, error=has_error)
+                    except BaseException as exc:
+                        cleanup_error = self._select_cleanup_error(cleanup_error, exc)
+                scope_state.pop(resource_key, None)
+                scope_state.pop(deferred_key, None)
+        return cleanup_error
+
+    @staticmethod
+    def _select_cleanup_error(current: BaseException | None, candidate: BaseException) -> BaseException:
+        if current is None or (isinstance(current, Exception) and not isinstance(candidate, Exception)):
+            return candidate
+        return current
 
     async def _finalize(self, scope_state: dict[str, Any], state: "SQLSpecConfigState", commit: bool) -> None:
         should_commit = commit and state.commit_mode != "manual"
@@ -432,10 +433,7 @@ class SQLCommenterMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        attrs = {"route": scope.get("path", ""), "framework": self._framework}
-        endpoint = scope.get("endpoint")
-        if has_name(endpoint):
-            attrs["action"] = endpoint.__name__
+        attrs = _DynamicSQLCommenterAttrs(scope, scope.get("path", ""), self._framework)
         previous = SQLCommenterContext.get()
         SQLCommenterContext.set(attrs)
         try:
@@ -453,11 +451,7 @@ class SQLCommenterMiddleware:
         Returns:
             HTTP response.
         """
-        attrs: dict[str, str] = {"route": request.url.path, "framework": self._framework}
-        endpoint = request.scope.get("endpoint")
-        if has_name(endpoint):
-            attrs["action"] = endpoint.__name__
-
+        attrs = _DynamicSQLCommenterAttrs(request.scope, request.url.path, self._framework)
         previous = SQLCommenterContext.get()
         SQLCommenterContext.set(attrs)
         try:
@@ -758,7 +752,7 @@ class _DeferredConnectionSlot:
 
             async def _exit_sync_cm(exc_type: Any, exc: Any, tb: Any) -> bool:
                 try:
-                    await self._clear_published_connection()
+                    await self._clear_published_connection(error=exc is not None)
                 except BaseException:
                     with TenantContext.bind(captured_payload):
                         cm.__exit__(exc_type, exc, tb)
@@ -774,7 +768,7 @@ class _DeferredConnectionSlot:
 
             async def _close_sync_conn(_exc_type: Any, _exc: Any, _tb: Any) -> bool:
                 try:
-                    await self._clear_published_connection()
+                    await self._clear_published_connection(error=_exc is not None)
                 finally:
                     with TenantContext.bind(captured_payload):
                         connection.close()
@@ -789,13 +783,14 @@ class _DeferredConnectionSlot:
             self._lock = asyncio.Lock()
         return self._lock
 
-    async def _clear_published_connection(self) -> None:
+    async def _clear_published_connection(self, *, error: bool | None = None) -> None:
         request = self.request
         config_state = self.config_state
         session = get_state_value(request.state, config_state.session_instance_key, None)
         stream_owner = (
             session if session is not None else get_state_value(request.state, config_state.deferred_session_key, None)
         )
+        has_error = sys.exc_info()[1] is not None if error is None else error
         try:
             try:
                 if session is not None:
@@ -807,7 +802,6 @@ class _DeferredConnectionSlot:
                     if stream_owner is not None:
                         close_streams = getattr(stream_owner, "_close_open_streams", None)
                         if close_streams is not None:
-                            has_error = sys.exc_info()[1] is not None
                             if config_state.is_async or isinstance(stream_owner, DeferredAsyncSession):
                                 await close_streams(error=has_error)
                             else:
@@ -1011,3 +1005,76 @@ async def _finalize_request_transaction(
             result = callback()
             if inspect.isawaitable(result):
                 await result
+
+
+class _DynamicSQLCommenterAttrs(Mapping[str, str]):
+    """Mapping view that resolves ``scope['endpoint']`` dynamically after routing completes."""
+
+    __slots__ = ("_framework", "_route", "_scope")
+
+    def __init__(self, scope: "Scope", route: str, framework: str) -> None:
+        self._scope = scope
+        self._route = route
+        self._framework = framework
+
+    def __getitem__(self, key: str) -> str:
+        return self._snapshot()[key]
+
+    def __iter__(self) -> "Iterator[str]":
+        return iter(self._snapshot())
+
+    def __len__(self) -> int:
+        return len(self._snapshot())
+
+    def keys(self) -> Any:
+        return self._snapshot().keys()
+
+    def items(self) -> Any:
+        return self._snapshot().items()
+
+    def values(self) -> Any:
+        return self._snapshot().values()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._snapshot().get(key, default)
+
+    def _snapshot(self) -> dict[str, str]:
+        attrs: dict[str, str] = {"route": self._route, "framework": self._framework}
+        endpoint = self._scope.get("endpoint")
+        if has_name(endpoint):
+            attrs["action"] = endpoint.__name__
+        return attrs
+
+
+def _scope_state_dict(scope: "Scope") -> dict[str, Any]:
+    """Return the mutable backing dictionary for an ASGI scope's Starlette state."""
+    raw_state = scope.get("state")
+    if raw_state is None:
+        state_data: dict[str, Any] = {}
+        scope["state"] = state_data
+        return state_data
+    if isinstance(raw_state, dict):
+        return raw_state
+    try:
+        return cast("dict[str, Any]", object.__getattribute__(raw_state, "_state"))
+    except AttributeError:
+        return cast("dict[str, Any]", raw_state.__dict__)
+
+
+def _request_state_dict(state: Any) -> dict[str, Any]:
+    """Return the underlying dictionary for a Starlette ``request.state`` instance."""
+    try:
+        return cast("dict[str, Any]", object.__getattribute__(state, "_state"))
+    except AttributeError:
+        return cast("dict[str, Any]", state.__dict__)
+
+
+def _ensure_request_holder(state_data: dict[str, Any]) -> "_RequestResourceHolder | None":
+    """Lazily instantiate the per-request resource holder when transaction middleware is active."""
+    if _REQUEST_LEASE_KEY not in state_data:
+        return None
+    holder = cast("_RequestResourceHolder | None", state_data[_REQUEST_LEASE_KEY])
+    if holder is None:
+        holder = _RequestResourceHolder()
+        state_data[_REQUEST_LEASE_KEY] = holder
+    return holder

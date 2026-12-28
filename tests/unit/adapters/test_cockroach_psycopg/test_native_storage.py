@@ -258,6 +258,26 @@ def test_native_psycopg_percent_literals_remain_literal() -> None:
     assert values == ["s3://bucket/in"]
 
 
+@pytest.mark.parametrize(
+    ("query", "params", "expected_fragment"),
+    [
+        ("SELECT * FROM users WHERE name LIKE '%smith%' AND id = %s", [1], "LIKE '%%smith%%' AND id = %s"),
+        ("SELECT '%%foo', id FROM users WHERE id = %s", [1], "SELECT '%%foo', id FROM users WHERE id = %s"),
+        ("SELECT * FROM users WHERE name LIKE '%(a)s' AND id = %s", [1], "LIKE '%%(a)s' AND id = %s"),
+        ("SELECT '%%foo' AS label", [], "SELECT '%%foo' AS label"),
+    ],
+)
+def test_native_psycopg_export_escapes_percent_without_corrupting_literals(
+    query: str, params: "list[Any]", expected_fragment: str
+) -> None:
+    """Token-aware percent escaping preserves placeholders, escapes '%smith%', and never quadruples '%%foo'."""
+    from sqlspec.adapters.cockroach_psycopg.core import build_native_export
+
+    command, bound = build_native_export(query, params, "s3://bucket/out", "parquet", {})
+    assert expected_fragment in command
+    assert bound == ["s3://bucket/out", *params]
+
+
 async def test_native_export_resolves_real_remote_and_local_aliases(
     native_driver: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:

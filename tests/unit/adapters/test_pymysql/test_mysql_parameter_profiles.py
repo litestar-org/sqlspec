@@ -104,3 +104,26 @@ def test_escape_literal_percent_escapes_literals_with_named_parameters(adapter: 
     result = core.escape_literal_percent("select %(a)s, 'x%'", {"a": 1, "b": 2}, validator)
 
     assert result == "select %(a)s, 'x%%'"
+
+
+@pytest.mark.parametrize("adapter", ["aiomysql", "asyncmy", "pymysql"])
+def test_has_unescaped_percent_fast_path_and_batch_safety(adapter: str) -> None:
+    core = import_module(f"sqlspec.adapters.{adapter}.core")
+    validator = core.default_statement_config.parameter_validator
+
+    class _SpyValidator:
+        def extract_parameters(self, *_args: object, **_kwargs: object) -> object:
+            msg = "must use fast path"
+            raise AssertionError(msg)
+
+    spy = _SpyValidator()
+    assert core._has_unescaped_percent("SELECT * FROM t WHERE id = %s AND s = %s", (1, "x"), spy) is False
+    assert (
+        core._has_unescaped_percent("INSERT INTO t (a, b) VALUES (%s, %s)", [(1, 2), (3, 4)], spy, is_many=True)
+        is False
+    )
+
+    assert (
+        core._has_unescaped_percent("INSERT INTO t (a, b) VALUES ('%s', %s)", [(1,), (2,)], validator, is_many=True)
+        is True
+    )

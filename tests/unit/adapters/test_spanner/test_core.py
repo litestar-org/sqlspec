@@ -710,3 +710,20 @@ def test_coerce_params_for_spanner_preserves_json_passthrough_values(value: Any)
     coerced = coerce_params_for_spanner({"arg": TypedParameter(value, type(value), "JSON")})
     assert coerced is not None
     assert coerced["arg"] is value
+
+
+def test_build_param_type_signature_separates_arrays_and_semantic_names() -> None:
+    """Array element shapes and TypedParameter semantic_name values do not collide."""
+    empty = build_param_type_signature({"v": []})
+    strings = build_param_type_signature({"v": ["a"]})
+    ints = build_param_type_signature({"v": [1]})
+    bools = build_param_type_signature({"v": [True]})
+    json_seq = build_param_type_signature({"v": [{"a": 1}]})
+    leading_null_int = build_param_type_signature({"v": [None, 1]})
+    float32 = build_param_type_signature({"v": TypedParameter(1.5, float, "FLOAT32")})
+    plain_float = build_param_type_signature({"v": TypedParameter(1.5, float, None)})
+    vector = build_param_type_signature({"v": TypedParameter([1.0], list, "VECTOR")})
+    plain_list = build_param_type_signature({"v": [1.0]})
+
+    assert len({empty, strings, ints, bools, json_seq, float32, plain_float, vector, plain_list}) == 9
+    assert leading_null_int == ints

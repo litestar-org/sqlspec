@@ -305,6 +305,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         "_encoder_cls",
         "_encoder_local",
         "_msgspec_enc_hook",
+        "_stdlib_fallback_instance",
         "_supports_decimal_format",
         "_use_decode_lines",
         "_use_encode_lines",
@@ -315,6 +316,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         from msgspec.json import Decoder, Encoder
 
         self._enc_hook: JSONTypeEncoder = self._merge_type_encoders(type_encoders)
+        self._stdlib_fallback_instance: StandardLibSerializer | None = None
         raw_cls = getattr(msgspec, "Raw", None)
         self._msgspec_enc_hook: Callable[[Any], Any] = (
             _MsgspecEncHook(self._enc_hook, raw_cls) if raw_cls is not None else self._enc_hook
@@ -353,7 +355,7 @@ class MsgspecSerializer(BaseJSONSerializer):
         else:
             return encoded if as_bytes else encoded.decode("utf-8")
         self._log_encode_fallback(fallback_exc)
-        return self._stdlib_fallback().encode(data, as_bytes=as_bytes)
+        return self._get_stdlib_fallback().encode(data, as_bytes=as_bytes)
 
     def encode_jsonl(self, rows: "Iterable[Any]") -> bytes:
         """Encode rows into newline-delimited UTF-8 JSON bytes using ``encode_lines`` or ``encode_into``."""
@@ -400,7 +402,7 @@ class MsgspecSerializer(BaseJSONSerializer):
                                 should_log = True
                         if should_log:
                             self._log_encode_fallback(row_exc)
-                encoded = self._stdlib_fallback().encode(row, as_bytes=True)
+                encoded = self._get_stdlib_fallback().encode(row, as_bytes=True)
                 buffer.extend(encoded if isinstance(encoded, bytes) else encoded.encode("utf-8"))
             buffer.append(_NEWLINE_BYTE)
         return bytes(buffer)
@@ -423,6 +425,15 @@ class MsgspecSerializer(BaseJSONSerializer):
         if self._use_decode_lines:
             return self._decoder.decode_lines(data)
         return super().decode_jsonl(data)
+
+    def _get_stdlib_fallback(self) -> "StandardLibSerializer":
+        if self._enc_hook is _DEFAULT_ENC_HOOK:
+            return self._stdlib_fallback()
+        fallback = self._stdlib_fallback_instance
+        if fallback is None:
+            fallback = StandardLibSerializer._from_hook(self._enc_hook)
+            self._stdlib_fallback_instance = fallback
+        return fallback
 
     def _build_encoder(self) -> Any:
         if self._supports_decimal_format:
@@ -553,8 +564,12 @@ class StandardLibSerializer(BaseJSONSerializer):
 
     __slots__ = ("_enc_hook",)
 
-    def __init__(self, type_encoders: "TypeEncodersMap | None" = None) -> None:
-        self._enc_hook: JSONTypeEncoder = self._merge_type_encoders(type_encoders)
+    def __init__(
+        self, type_encoders: "TypeEncodersMap | None" = None, *, _enc_hook: "JSONTypeEncoder | None" = None
+    ) -> None:
+        self._enc_hook: JSONTypeEncoder = (
+            _enc_hook if _enc_hook is not None else self._merge_type_encoders(type_encoders)
+        )
 
     def encode(self, data: Any, *, as_bytes: bool = False) -> "str | bytes":
         encoded = json.dumps(data, default=self._enc_hook, ensure_ascii=False)
@@ -568,6 +583,10 @@ class StandardLibSerializer(BaseJSONSerializer):
                 return json.loads(data.tobytes().decode("utf-8"))
             return json.loads(data.decode("utf-8"))
         return json.loads(data)
+
+    @classmethod
+    def _from_hook(cls, enc_hook: JSONTypeEncoder) -> "StandardLibSerializer":
+        return cls(_enc_hook=enc_hook)
 
 
 def get_default_serializer() -> JSONSerializer:

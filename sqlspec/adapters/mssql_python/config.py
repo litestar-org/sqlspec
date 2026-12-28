@@ -183,11 +183,12 @@ class MssqlPythonDriverFeatures(TypedDict):
 class MssqlPythonConnectionContext(SyncPoolConnectionContext):
     """Context manager for mssql-python sync connections."""
 
-    __slots__ = ("_conn",)
+    __slots__ = ("_conn", "_pool")
 
     def __init__(self, config: "MssqlPythonConfig") -> None:
         super().__init__(config)
         self._conn: MssqlPythonConnection | None = None
+        self._pool: Any = None
 
     def __enter__(self) -> "MssqlPythonConnection":
         try:
@@ -198,6 +199,7 @@ class MssqlPythonConnectionContext(SyncPoolConnectionContext):
         except Exception as exc:
             _raise_mapped_connection_error(exc)
             raise
+        self._pool = pool
         self._conn = conn
         return cast("MssqlPythonConnection", conn)
 
@@ -207,21 +209,25 @@ class MssqlPythonConnectionContext(SyncPoolConnectionContext):
         if self._tenant_lease is not None:
             self._tenant_lease.release(exc_type=exc_type, exc_val=exc_val, exc_tb=exc_tb)
             return None
-        if self._conn is not None:
+        conn, self._conn = self._conn, None
+        pool, self._pool = self._pool, None
+        if conn is not None:
             if exc_type is not None:
                 with contextlib.suppress(Exception):
-                    self._conn.rollback()
-            self._config.provide_pool().release(self._conn)
-            self._conn = None
+                    conn.rollback()
+            target_pool = pool if pool is not None else self._config.connection_instance
+            if target_pool is not None:
+                target_pool.release(conn)
         return None
 
 
 class _MssqlPythonSyncSessionConnectionHandler(SyncPoolSessionFactory):
-    __slots__ = ("_conn",)
+    __slots__ = ("_conn", "_pool")
 
     def __init__(self, config: "MssqlPythonConfig") -> None:
         super().__init__(config)
         self._conn: MssqlPythonConnection | None = None
+        self._pool: Any = None
 
     def acquire_connection(self) -> "MssqlPythonConnection":
         try:
@@ -232,6 +238,7 @@ class _MssqlPythonSyncSessionConnectionHandler(SyncPoolSessionFactory):
         except Exception as exc:
             _raise_mapped_connection_error(exc)
             raise
+        self._pool = pool
         self._conn = conn
         return cast("MssqlPythonConnection", conn)
 
@@ -239,10 +246,13 @@ class _MssqlPythonSyncSessionConnectionHandler(SyncPoolSessionFactory):
         if self._tenant_lease is not None:
             self._tenant_lease.release(_conn, **kwargs)
             return
-        if self._conn is None:
+        conn, self._conn = self._conn, None
+        pool, self._pool = self._pool, None
+        if conn is None:
             return
-        self._config.provide_pool().release(self._conn)
-        self._conn = None
+        target_pool = pool if pool is not None else self._config.connection_instance
+        if target_pool is not None:
+            target_pool.release(conn)
 
 
 class _LazyMssqlPythonMigrationTracker:

@@ -1,5 +1,6 @@
 """Tests for SQLCommenter framework middleware."""
 
+from collections.abc import Mapping
 from unittest.mock import AsyncMock, MagicMock
 
 from sqlspec.core.sqlcommenter import SQLCommenterContext
@@ -10,7 +11,7 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 async def test_starlette_middleware_sets_context() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
-    captured_attrs: dict[str, str] | None = None
+    captured_attrs: Mapping[str, str] | None = None
 
     async def capture_next(request: object) -> MagicMock:
         nonlocal captured_attrs
@@ -78,7 +79,7 @@ async def test_starlette_middleware_restores_previous_context() -> None:
 async def test_starlette_middleware_extracts_endpoint() -> None:
     from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
 
-    captured_attrs: dict[str, str] | None = None
+    captured_attrs: Mapping[str, str] | None = None
 
     async def capture_next(request: object) -> MagicMock:
         nonlocal captured_attrs
@@ -104,7 +105,7 @@ async def test_starlette_middleware_extracts_endpoint() -> None:
 async def test_litestar_middleware_sets_context() -> None:
     from sqlspec.extensions.litestar.plugin import SQLCommenterMiddleware
 
-    captured_attrs: dict[str, str] | None = None
+    captured_attrs: Mapping[str, str] | None = None
 
     async def mock_app(scope: dict, receive: object, send: object) -> None:
         nonlocal captured_attrs

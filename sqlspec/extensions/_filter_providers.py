@@ -327,6 +327,20 @@ def make_hashable(value: Any) -> HashableType:
         hashable_items = [make_hashable(item) for item in value]
         filtered_items = [item for item in hashable_items if item is not None]
         return tuple(sorted(filtered_items, key=str))
+    if isinstance(value, ChoiceField):
+        choices = value.choices
+        if isclass(choices) and issubclass(choices, Enum):
+            choices_key: HashableType = (
+                "__enum__",
+                choices.__module__,
+                choices.__qualname__,
+                tuple((member.name, make_hashable(member.value)) for member in choices),
+            )
+        else:
+            choices_key = make_hashable(choices)
+        return ("__choice_field__", value.name, choices_key)
+    if isinstance(value, tuple):
+        return tuple(make_hashable(item) for item in value)
     if isinstance(value, dt.timedelta):
         return ("__timedelta__", value.days, value.seconds, value.microseconds)
     if isinstance(value, (str, bytes, int, float, bool, type(None))):
@@ -334,13 +348,16 @@ def make_hashable(value: Any) -> HashableType:
     return str(value)
 
 
-def resolve_filter_cache_key(config: FilterConfig) -> tuple[int, str | None]:
+def resolve_filter_cache_key(
+    config: FilterConfig, dep_defaults: DependencyDefaults | None = None
+) -> tuple[int, str | None]:
     """Compute the dependency cache key and resolved env cursor secret for ``config``."""
     needs_env_secret = config.get("pagination_type") == "cursor" and config.get("pagination_cursor_secret") is None
     env_secret = resolve_env_pagination_cursor_secret() if needs_env_secret else None
+    defaults_key = _dep_defaults_cache_key(dep_defaults)
     if needs_env_secret:
-        return hash((make_hashable(config), env_secret)), env_secret
-    return hash(make_hashable(config)), env_secret
+        return hash((make_hashable(config), defaults_key, env_secret)), env_secret
+    return hash((make_hashable(config), defaults_key)), env_secret
 
 
 def empty_filter_list() -> list[FilterTypes]:
@@ -708,3 +725,25 @@ async def resolve_cursor_settings(
     )
     derived_secret = derive_route_cursor_key(resolved_secret, route_identity + tenant_identity)
     return derived_secret, resolved_ttl, resolved_encrypted
+
+
+def _dep_defaults_cache_key(dep_defaults: DependencyDefaults | None) -> HashableType:
+    """Serialize dependency default settings into a stable hashable tuple."""
+    if dep_defaults is None:
+        return None
+    return tuple(
+        (attr, make_hashable(getattr(dep_defaults, attr)))
+        for attr in (
+            "ID_FILTER_DEPENDENCY_KEY",
+            "CREATED_FILTER_DEPENDENCY_KEY",
+            "UPDATED_FILTER_DEPENDENCY_KEY",
+            "LIMIT_OFFSET_FILTER_DEPENDENCY_KEY",
+            "ORDER_BY_FILTER_DEPENDENCY_KEY",
+            "SEARCH_FILTER_DEPENDENCY_KEY",
+            "CURSOR_FILTER_DEPENDENCY_KEY",
+            "FILTERS_DEPENDENCY_KEY",
+            "DEFAULT_PAGINATION_SIZE",
+            "DEFAULT_PAGINATION_MAX_SIZE",
+        )
+        if hasattr(dep_defaults, attr)
+    )

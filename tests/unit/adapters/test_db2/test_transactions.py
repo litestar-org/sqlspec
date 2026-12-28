@@ -3,7 +3,7 @@
 Driver and session-context behaviors run in both driver modes through ``db2_mode``.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -297,7 +297,9 @@ async def test_transaction_session_releases_connection_when_begin_fails(
         async with db2_mode.enter(context):
             pytest.fail("the session body must not run")
 
-    assert released == [(connection, SQLSpecError)]
+    assert len(released) == 1
+    assert released[0][0] is connection
+    assert issubclass(cast("type[BaseException]", released[0][1]), SQLSpecError)
 
 
 async def test_restoring_autocommit_wraps_vendor_errors(
@@ -382,3 +384,51 @@ async def test_release_open_work_closes_handle_on_rollback_failure(
 
     assert connection.closed is True
     assert connection.conn_handler is None
+
+
+async def test_db2_async_rollback_clears_transaction_active_on_non_db2_error(
+    fake_ibm_db: FakeModules, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Db2AsyncDriver.rollback clears _transaction_active even when a non-Db2Error is raised."""
+    from sqlspec.adapters.db2.driver import Db2AsyncDriver
+
+    connection = _registered_connection(fake_ibm_db)
+
+    async def set_autocommit(_is_on: bool) -> None:
+        return None
+
+    async def failing_rollback() -> None:
+        raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(connection, "set_autocommit", set_autocommit)
+    monkeypatch.setattr(connection, "rollback", failing_rollback)
+    driver = Db2AsyncDriver(connection)
+    await driver.begin()
+
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        await driver.rollback()
+    assert driver._transaction_active is False
+
+
+async def test_db2_rollback_does_not_mask_rollback_error_when_restore_autocommit_fails(
+    fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Primary rollback error propagates even when restoring autocommit also fails."""
+    from sqlspec.exceptions import DatabaseConnectionError
+
+    connection = _registered_connection(fake_ibm_db)
+    driver = db2_mode.driver(connection)
+    await db2_mode.call(driver.begin)
+
+    def failing_rollback() -> None:
+        raise FakeDb2OperationalError("SQL30081N  rollback communication error")
+
+    def failing_set_autocommit(_is_on: bool) -> None:
+        raise FakeDb2OperationalError("SQL30081N  restore autocommit failed")
+
+    monkeypatch.setattr(connection, "rollback", failing_rollback)
+    monkeypatch.setattr(connection, "set_autocommit", failing_set_autocommit)
+    with pytest.raises(DatabaseConnectionError, match="Failed to rollback Db2 transaction"):
+        await db2_mode.call(driver.rollback)
+    assert driver._transaction_active is False
+    assert driver._restore_autocommit is False

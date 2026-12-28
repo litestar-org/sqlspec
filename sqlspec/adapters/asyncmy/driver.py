@@ -22,6 +22,7 @@ from sqlspec.adapters.asyncmy._typing import (
 )
 from sqlspec.adapters.asyncmy.core import (
     AsyncmyStreamSource,
+    _has_unescaped_percent,
     _resolve_column_types,
     build_gtid_wait_query,
     build_insert_statement,
@@ -200,7 +201,7 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
             )
 
         affected_rows = resolve_rowcount(cursor)
-        last_id = normalize_lastrowid(cursor)
+        last_id = normalize_lastrowid(cursor) if statement.operation_type == "INSERT" and affected_rows > 0 else None
         return self.create_execution_result(cursor, rowcount_override=affected_rows, last_inserted_id=last_id)
 
     async def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
@@ -378,7 +379,7 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
             if use_infile:
                 await self._load_from_arrow_via_local_infile(table, columns, records)
             else:
-                insert_sql = build_insert_statement(table, columns)
+                insert_sql = build_insert_statement(table, columns, escape_percent=True)
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                     if needs_preparation
@@ -410,11 +411,7 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         wire_sql = self._format_wire_sql(cached.compiled_sql)
-        if (
-            "%" in wire_sql
-            and escape_literal_percent(wire_sql, params or (None,), self.statement_config.parameter_validator)
-            != wire_sql
-        ):
+        if _has_unescaped_percent(wire_sql, params, self.statement_config.parameter_validator):
             statement = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )

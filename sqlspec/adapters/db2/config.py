@@ -38,6 +38,7 @@ from sqlspec.driver import (
     SyncPoolConnectionContext,
     SyncPoolSessionFactory,
 )
+from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
 
 if TYPE_CHECKING:
@@ -528,13 +529,46 @@ def _build_db2_replica_overrides(
     """Normalize standby endpoint shorthand into independent clone options."""
     result: dict[str, Any] = {}
     if isinstance(spec_input, bool):
+        if not spec_input:
+            msg = "Db2 replica specification cannot be False"
+            raise ImproperConfigurationError(msg)
         options: dict[str, Any] = {}
     elif isinstance(spec_input, str):
         if "://" in spec_input or "=" in spec_input:
             options = {"dsn": spec_input}
+        elif spec_input.startswith("["):
+            end_bracket = spec_input.find("]")
+            if end_bracket == -1:
+                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                raise ImproperConfigurationError(msg)
+            host = spec_input[1:end_bracket]
+            remainder = spec_input[end_bracket + 1 :]
+            if not host:
+                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                raise ImproperConfigurationError(msg)
+            if not remainder:
+                options = {"hostname": host}
+            elif remainder.startswith(":"):
+                try:
+                    port = int(remainder[1:])
+                except ValueError as exc:
+                    msg = f"Invalid Db2 replica port in endpoint: {spec_input!r}"
+                    raise ImproperConfigurationError(msg) from exc
+                options = {"hostname": host, "port": port}
+            else:
+                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                raise ImproperConfigurationError(msg)
         else:
-            host, separator, port = spec_input.rpartition(":")
-            options = {"hostname": host, "port": int(port)} if separator else {"hostname": spec_input}
+            host, separator, port_text = spec_input.rpartition(":")
+            if separator and ":" not in host:
+                try:
+                    port = int(port_text)
+                except ValueError as exc:
+                    msg = f"Invalid Db2 replica port in endpoint: {spec_input!r}"
+                    raise ImproperConfigurationError(msg) from exc
+                options = {"hostname": host, "port": port}
+            else:
+                options = {"hostname": spec_input}
     else:
         result = dict(spec_input)
         options = dict(result.pop("connection_config_overrides", {}))

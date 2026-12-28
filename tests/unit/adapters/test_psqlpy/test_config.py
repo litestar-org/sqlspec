@@ -409,6 +409,106 @@ async def test_psqlpy_sync_on_connection_create_callback() -> None:
     assert hook_called is True
 
 
+async def test_psqlpy_ensure_connection_serializes_extension_probe_and_uses_weakset() -> None:
+    """Concurrent extension probes run once under lock and weakrefable connections are tracked via WeakSet."""
+    import asyncio
+    import gc
+    import weakref
+
+    class _WeakConnection:
+        def __init__(self) -> None:
+            self.queries = 0
+
+        async def fetch(self, _sql: str, _params: Any) -> Any:
+            self.queries += 1
+            await asyncio.sleep(0.01)
+            return SimpleNamespace(result=lambda: [{"extname": "vector"}])
+
+    hook_calls = 0
+
+    async def on_create(_conn: Any) -> None:
+        nonlocal hook_calls
+        hook_calls += 1
+
+    config = PsqlpyConfig(
+        driver_features={
+            "enable_pgvector": True,
+            "enable_paradedb": False,
+            "enable_pg_textsearch": False,
+            "on_connection_create": on_create,
+        }
+    )
+    conn_a = _WeakConnection()
+    conn_b = _WeakConnection()
+    await asyncio.gather(
+        config._ensure_connection(cast("PsqlpyConnection", conn_a)),  # pyright: ignore[reportPrivateUsage]
+        config._ensure_connection(cast("PsqlpyConnection", conn_b)),  # pyright: ignore[reportPrivateUsage]
+    )
+    assert conn_a.queries + conn_b.queries == 1
+    assert hook_calls == 2
+
+    conn_ref = weakref.ref(conn_a)
+    del conn_a
+    gc.collect()
+    assert conn_ref() is None
+    assert len(config._initialized_connections) == 1  # pyright: ignore[reportPrivateUsage]
+
+
+def test_psqlpy_event_queue_store_allows_listener_queue_capacity() -> None:
+    """PsqlpyEventQueueStore accepts listener_queue_capacity in extension_config_options."""
+    from sqlspec.adapters.psqlpy.events.store import PsqlpyEventQueueStore
+
+    assert "listener_queue_capacity" in PsqlpyEventQueueStore.extension_config_options
+    config = PsqlpyConfig(
+        connection_config={"dsn": "postgresql://localhost:5432/test"},
+        extension_config={"events": {"listener_queue_capacity": 64}},
+    )
+    store = PsqlpyEventQueueStore(config)
+    assert store.settings["listener_queue_capacity"] == 64
+
+
+def test_psqlpy_derive_direct_config_strips_runtime_keys_and_preserves_tenant_key() -> None:
+    """derive_direct_config strips internal runtime keys and preserves _tenant_key."""
+    pooled = PsqlpyConfig(
+        connection_config={"dsn": "postgresql://pooler:6432/test"},
+        driver_features=cast(
+            "Any",
+            {
+                "pooler_mode": "transaction",
+                "direct_dsn": "postgresql://direct:5432/test",
+                "_statement_cache_holder": object(),
+                "active_extensions": {"vector"},
+                "storage_capabilities": {"arrow_import_enabled": True},
+            },
+        ),
+    )
+    pooled_storage = {"sentinel": True}
+    pooled.driver_features["storage_capabilities"] = cast("Any", pooled_storage)
+    direct = pooled.derive_direct_config()
+    assert direct.driver_features["_statement_cache_holder"] is not pooled.driver_features["_statement_cache_holder"]
+    assert "active_extensions" not in direct.driver_features
+    assert direct.driver_features["storage_capabilities"] is not pooled_storage
+    assert "sentinel" not in cast("dict[str, Any]", direct.driver_features["storage_capabilities"])
+    assert direct._tenant_key is pooled._tenant_key
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (psqlpy_exceptions.Error('relation "sessions" does not exist'), True),
+        (psqlpy_exceptions.Error("UndefinedTable: sessions"), True),
+        (psqlpy_exceptions.Error('column "id" does not exist'), False),
+        (ValueError('relation "sessions" does not exist'), False),
+    ],
+)
+def test_psqlpy_litestar_store_missing_table_error(exc: BaseException, expected: bool) -> None:
+    """PsqlpyStore detects missing-table PsqlpyError instances without matching unrelated errors."""
+    from sqlspec.adapters.psqlpy.litestar.store import PsqlpyStore
+
+    store = object.__new__(PsqlpyStore)
+    assert store._is_missing_table_error(exc) is expected
+
+
 class _RecordingAsyncContext:
     def __init__(self) -> None:
         self.recorded_exit_args: tuple[object, object, object] | None = None

@@ -1260,3 +1260,38 @@ def test_interpreted_arrow_table_and_schema_helpers() -> None:
     assert isinstance(empty, pa.RecordBatch)
     assert empty.num_rows == 0
     assert empty.schema == positional.schema
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow missing")
+def test_deferred_close_iterator_and_rename_reader_close_underlying_reader() -> None:
+    """_DeferredCloseBatchIterator._finalize() and rename_record_batch_reader_columns close the source reader."""
+    import pyarrow as pa
+
+    from sqlspec.utils.arrow_helpers import _DeferredCloseBatchIterator, rename_record_batch_reader_columns
+
+    events: list[str] = []
+
+    class _FakeReader:
+        schema = pa.schema([("a", pa.int64())])
+
+        def read_next_batch(self) -> Any:
+            return pa.record_batch({"a": [1]})
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> Any:
+            return pa.record_batch({"a": [1]})
+
+        def close(self) -> None:
+            events.append("reader_closed")
+
+    it = _DeferredCloseBatchIterator(_FakeReader(), lambda: events.append("callback"))
+    it.close()
+    assert events == ["reader_closed", "callback"]
+
+    events.clear()
+    renamed = rename_record_batch_reader_columns(_FakeReader(), ["b"])
+    assert renamed.schema.names == ["b"]
+    renamed.close()
+    assert events == ["reader_closed"]

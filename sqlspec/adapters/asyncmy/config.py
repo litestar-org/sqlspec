@@ -653,6 +653,14 @@ async def _disable_multi_statements(connection: Any) -> None:
         await packet
 
 
+def _is_connection_closed(connection: Any) -> bool:
+    """Return whether an asyncmy connection reports itself as closed."""
+    connected = getattr(connection, "connected", None)
+    if isinstance(connected, bool):
+        return not connected
+    return bool(getattr(connection, "closed", False))
+
+
 async def _reset_session(config: Any, connection: Any) -> None:
     """Reset server session state on a released connection, closing it when the reset cannot complete.
 
@@ -660,7 +668,7 @@ async def _reset_session(config: Any, connection: Any) -> None:
     initialization. Without a command path, or when the reset fails, the connection is closed
     so the pool opens a fresh one.
     """
-    if getattr(connection, "closed", False):
+    if _is_connection_closed(connection):
         return
     execute_command = getattr(connection, "_execute_command", None)
     read_ok_packet = getattr(connection, "_read_ok_packet", None)
@@ -684,7 +692,7 @@ async def _reset_session(config: Any, connection: Any) -> None:
 
 async def _rollback_before_release(connection: Any) -> None:
     """Roll back open work before pool release and close the connection when rollback fails."""
-    if getattr(connection, "closed", False) or _is_autocommit_enabled(connection):
+    if _is_connection_closed(connection) or _is_autocommit_enabled(connection):
         return
     try:
         await connection.rollback()

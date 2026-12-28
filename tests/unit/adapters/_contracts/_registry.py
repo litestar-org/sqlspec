@@ -866,7 +866,6 @@ ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         has_pool=True,
         has_cache_hit_executor=True,
         has_migrations=True,
-        maps_generic_exceptions=True,
         pool_adapter_name="sqlanywhere",
     ),
     AdapterSpec(
@@ -920,7 +919,6 @@ ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         has_pool=True,
         has_cache_hit_executor=True,
         has_migrations=True,
-        maps_generic_exceptions=True,
         pool_adapter_name="sybase",
     ),
     AdapterSpec(

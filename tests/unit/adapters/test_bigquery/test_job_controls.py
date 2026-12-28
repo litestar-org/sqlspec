@@ -358,3 +358,46 @@ def test_select_to_storage_uses_existing_export_surface_and_job_controls(tmp_pat
     assert connection.query_calls[0][0] == "SELECT 1 AS id"
     assert connection.query_calls[0][1]["timeout"] == driver._job_request_timeout()
     assert connection.query_job.result_calls[0]["timeout"] == driver._job_result_timeout
+
+
+@pytest.mark.parametrize(
+    ("records", "columns", "stage_table", "conflict_keys"),
+    [
+        pytest.param([{"id": 1, "name": "a"}], None, True, None, id="mapping-stage"),
+        pytest.param([(1, "a")], ["id", "name"], False, ["id"], id="positional-upsert"),
+    ],
+)
+def test_load_from_records_staged_routes_through_load_from_arrow(
+    records: Any, columns: list[str] | None, stage_table: bool, conflict_keys: Any
+) -> None:
+    """Staged load_from_records validates rows and loads the coerced Arrow table through load_from_arrow."""
+    pa = pytest.importorskip("pyarrow")
+    captured: list[tuple[str, Any, dict[str, Any]]] = []
+    connection = _RecordingConnection()
+
+    class _RecordingStagedDriver(BigQueryDriver):
+        def load_from_arrow(self, table: str, source: Any, **kwargs: Any) -> Any:
+            arrow_table = self._coerce_arrow_table(source)
+            captured.append((table, arrow_table, kwargs))
+            return self._storage_job({
+                "destination": table,
+                "rows_processed": arrow_table.num_rows,
+                "format": "parquet",
+            })
+
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            return None
+
+    driver = _RecordingStagedDriver(cast(Any, connection), driver_features={"storage_capabilities": CAPABILITIES})
+
+    job = driver.load_from_records(
+        "dataset.target", records, columns=columns, stage_table=stage_table, conflict_keys=conflict_keys
+    )
+
+    assert len(captured) == 1
+    _stage_name, arrow_source, kwargs = captured[0]
+    assert isinstance(arrow_source, pa.Table)
+    assert arrow_source.to_pylist() == [{"id": 1, "name": "a"}]
+    assert "partitioner" in kwargs
+    assert "telemetry" in kwargs
+    assert job.telemetry["destination"] == "dataset.target"

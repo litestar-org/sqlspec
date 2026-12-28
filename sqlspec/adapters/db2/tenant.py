@@ -169,7 +169,8 @@ class Db2AsyncGlobalVariableStrategy(_Db2GlobalVariables):
             try:
                 await cursor.close()
             except BaseException as exc:
-                assign_error = exc
+                if assign_error is None:
+                    assign_error = exc
         if assign_error is not None:
             if isinstance(assign_error, Exception):
                 msg = "Db2 tenant global variables could not be set"
@@ -200,7 +201,8 @@ class Db2AsyncGlobalVariableStrategy(_Db2GlobalVariables):
             try:
                 await cursor.close()
             except BaseException as exc:
-                restore_error = exc
+                if restore_error is None:
+                    restore_error = exc
         if restore_error is not None:
             if isinstance(restore_error, Exception):
                 msg = "Db2 tenant global variables could not be restored"

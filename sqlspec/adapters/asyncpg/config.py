@@ -115,6 +115,11 @@ _CONNECTOR_EXCLUDED_CONNECT_KWARGS: Final[frozenset[str]] = frozenset({
     "ssl",
     "user",
 })
+_RUNTIME_FEATURE_KEYS: Final[frozenset[str]] = frozenset({
+    "_statement_cache_holder",
+    "active_extensions",
+    "storage_capabilities",
+})
 _ASYNCPG_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "dsn",
     "conninfo",
@@ -650,12 +655,16 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                 for key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS:
                     conn_cfg.pop(key, None)
             conn_cfg.update(normalized_direct)
-        features: dict[str, Any] = dict(self.driver_features)
+        features: dict[str, Any] = {
+            key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS
+        }
         features["pooler_mode"] = "session"
         features["direct_dsn"] = None
+        features["enable_cloud_sql"] = False
+        features["enable_alloydb"] = False
         if self._user_connection_hook is not None:
             features["on_connection_create"] = self._user_connection_hook
-        return type(self)(
+        derived = type(self)(
             connection_config=cast("AsyncpgPoolConfig", conn_cfg),
             connection_instance=None,
             migration_config=dict(self.migration_config),
@@ -665,6 +674,8 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             extension_config=cast("ExtensionConfigs", dict(self.extension_config)),
             observability_config=self.observability_config,
         )
+        derived._tenant_key = self._tenant_key
+        return derived
 
     def _default_runtime_statement_config(self) -> "StatementConfig":
         return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)

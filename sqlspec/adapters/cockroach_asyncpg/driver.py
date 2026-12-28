@@ -3,7 +3,7 @@
 import asyncio
 import sys
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -38,13 +38,13 @@ from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import has_sqlstate
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from sqlglot.dialects.dialect import DialectType
 
     from sqlspec.adapters.cockroach_asyncpg._typing import CockroachAsyncpgConnection
     from sqlspec.core.cache import CachedQuery
-    from sqlspec.core.result._base import SQLResult
+    from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import StatementConfig
     from sqlspec.driver._common import ExecutionResult
     from sqlspec.driver._stream import AsyncRowSource
@@ -149,6 +149,7 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
         self._cache_hit_executor = (
             execute_cache_hit if cache_hit_hooks_unchanged(type(self), CockroachAsyncpgDriver) else None
         )
+        self._execute_many_hit_executor = None
         self._cache_hit_state = self.driver_features
 
     @property
@@ -229,9 +230,7 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
         transactions use the inherited path. CSV needs explicit skip (0 for no
         header); nullif is never inferred. Native failures are never replayed.
         """
-        if self.driver_features.get("read_only_session"):
-            msg = "A read-only CockroachDB session cannot execute a modifying or unsafe statement"
-            raise ReadOnlyTransactionError(msg)
+        self._require_writable_session()
         options = self.driver_features.get("native_storage_csv_options", {})
         resolved = None
         if (
@@ -269,6 +268,116 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
             arrow_schema=kwargs.get("arrow_schema"),
             type_casts=kwargs.get("type_casts"),
         )
+
+    async def load_from_arrow(
+        self,
+        table: str,
+        source: "ArrowResult | Any",
+        *,
+        partitioner: "dict[str, object] | None" = None,
+        overwrite: bool = False,
+        telemetry: "StorageTelemetry | None" = None,
+        stage_table: "bool | str | None" = None,
+        conflict_keys: "Sequence[str] | None" = None,
+        on_conflict: Literal["update", "nothing"] = "update",
+        exclude_update_columns: "Sequence[str] | None" = None,
+        drop_stage_table: bool = True,
+        drop_indexes: bool = False,
+        concurrent_indexes: bool = False,
+        type_casts: "Mapping[str, str] | None" = None,
+    ) -> "StorageBridgeJob":
+        """Load Arrow data into CockroachDB unless the session is read-only."""
+        self._require_writable_session()
+        return await super().load_from_arrow(
+            table,
+            source,
+            partitioner=partitioner,
+            overwrite=overwrite,
+            telemetry=telemetry,
+            stage_table=stage_table,
+            conflict_keys=conflict_keys,
+            on_conflict=on_conflict,
+            exclude_update_columns=exclude_update_columns,
+            drop_stage_table=drop_stage_table,
+            drop_indexes=drop_indexes,
+            concurrent_indexes=concurrent_indexes,
+            type_casts=type_casts,
+        )
+
+    async def load_from_records(
+        self,
+        table: str,
+        records: "Sequence[Mapping[str, Any]] | Sequence[Sequence[Any]]",
+        *,
+        columns: "list[str] | None" = None,
+        overwrite: bool = False,
+        stage_table: "bool | str | None" = None,
+        conflict_keys: "Sequence[str] | None" = None,
+        on_conflict: Literal["update", "nothing"] = "update",
+        exclude_update_columns: "Sequence[str] | None" = None,
+        drop_stage_table: bool = True,
+        drop_indexes: bool = False,
+        concurrent_indexes: bool = False,
+        type_casts: "Mapping[str, str] | None" = None,
+    ) -> "StorageBridgeJob":
+        """Load records into CockroachDB unless the session is read-only."""
+        self._require_writable_session()
+        return await super().load_from_records(
+            table,
+            records,
+            columns=columns,
+            overwrite=overwrite,
+            stage_table=stage_table,
+            conflict_keys=conflict_keys,
+            on_conflict=on_conflict,
+            exclude_update_columns=exclude_update_columns,
+            drop_stage_table=drop_stage_table,
+            drop_indexes=drop_indexes,
+            concurrent_indexes=concurrent_indexes,
+            type_casts=type_casts,
+        )
+
+    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> "ExecutionResult":
+        """Execute batch statements with read-only and follower-read guards."""
+        auto_started = await self._begin_follower_read_transaction() if self._wants_follower_read(statement) else False
+        exec_error: BaseException | None = None
+        result: ExecutionResult | None = None
+        try:
+            result = await super().dispatch_execute_many(cursor, statement)
+        except BaseException as exc:
+            exec_error = exc
+        if exec_error is not None:
+            if auto_started and self._connection_in_transaction():
+                with suppress(Exception):
+                    await self.rollback()
+            raise exec_error
+        if auto_started and self._connection_in_transaction():
+            await self.commit()
+        if result is None:
+            msg = "CockroachDB dispatch_execute_many completed without returning a result"
+            raise RuntimeError(msg)
+        return result
+
+    async def dispatch_execute_script(self, cursor: Any, statement: SQL) -> "ExecutionResult":
+        """Execute SQL scripts with read-only and follower-read guards."""
+        auto_started = await self._begin_follower_read_transaction() if self._wants_follower_read(statement) else False
+        exec_error: BaseException | None = None
+        result: ExecutionResult | None = None
+        try:
+            result = await super().dispatch_execute_script(cursor, statement)
+        except BaseException as exc:
+            exec_error = exc
+        if exec_error is not None:
+            if auto_started and self._connection_in_transaction():
+                with suppress(Exception):
+                    await self.rollback()
+            raise exec_error
+        if auto_started and self._connection_in_transaction():
+            await self.commit()
+        if result is None:
+            msg = "CockroachDB dispatch_execute_script completed without returning a result"
+            raise RuntimeError(msg)
+        return result
 
     async def dispatch_special_handling(self, cursor: Any, statement: SQL) -> "SQLResult | None":
         self._wants_follower_read(statement)
@@ -362,12 +471,16 @@ class CockroachAsyncpgDriver(AsyncpgDriver):
     def handle_database_exceptions(self) -> "CockroachAsyncpgExceptionHandler":
         return CockroachAsyncpgExceptionHandler()
 
+    def _require_writable_session(self) -> None:
+        if self.driver_features.get("read_only_session"):
+            msg = "A read-only CockroachDB session cannot execute a modifying or unsafe statement"
+            raise ReadOnlyTransactionError(msg)
+
     def _wants_follower_read(self, statement: "SQL") -> bool:
         """Return True when a statement may run under a follower-read transaction."""
         safe = statement.is_read_only()
-        if self.driver_features.get("read_only_session") and not safe:
-            msg = "A read-only CockroachDB session cannot execute a modifying or unsafe statement"
-            raise ReadOnlyTransactionError(msg)
+        if not safe:
+            self._require_writable_session()
         return safe
 
     async def _execute_cache_hit(

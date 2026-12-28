@@ -602,7 +602,7 @@ def validate_staging_volume_path(path: str) -> str:
 
     Requires a string starting with ``"/Volumes/"`` containing at least three path
     segments (``/Volumes/<catalog>/<schema>/<volume>``) and rejects single quotes,
-    NUL bytes, ``".."``, and whitespace or control characters.
+    backslashes, NUL bytes, ``".."``, and whitespace or control characters.
 
     Args:
         path: Raw Unity Catalog Volumes staging path.
@@ -619,6 +619,7 @@ def validate_staging_volume_path(path: str) -> str:
     if (
         "\x00" in path
         or "'" in path
+        or "\\" in path
         or ".." in path
         or any(char.isspace() or ord(char) < _ASCII_SPACE or ord(char) == _ASCII_DEL for char in path)
     ):
@@ -706,10 +707,10 @@ def build_put_volume_sql(local_source: str, volume_file_path: str) -> str:
         volume_file_path: Target file path inside a Unity Catalog Volume.
 
     Returns:
-        SQL ``PUT`` statement with single quotes escaped.
+        SQL ``PUT`` statement with Spark SQL string literal escapes applied.
     """
-    escaped_source = local_source.replace("'", "''")
-    escaped_volume = volume_file_path.replace("'", "''")
+    escaped_source = _escape_spark_sql_string(local_source)
+    escaped_volume = _escape_spark_sql_string(volume_file_path)
     return f"PUT '{escaped_source}' INTO '{escaped_volume}' OVERWRITE"
 
 
@@ -721,9 +722,9 @@ def build_copy_into_volume_sql(table: str, volume_file_path: str) -> str:
         volume_file_path: Source Parquet file path inside a Unity Catalog Volume.
 
     Returns:
-        SQL ``COPY INTO`` statement with single quotes in the volume path escaped.
+        SQL ``COPY INTO`` statement with Spark SQL string literal escapes applied.
     """
-    escaped_volume = volume_file_path.replace("'", "''")
+    escaped_volume = _escape_spark_sql_string(volume_file_path)
     return f"COPY INTO {table} FROM '{escaped_volume}' FILEFORMAT = PARQUET"
 
 
@@ -734,9 +735,9 @@ def build_remove_volume_sql(volume_file_path: str) -> str:
         volume_file_path: Staged file path inside a Unity Catalog Volume.
 
     Returns:
-        SQL ``REMOVE`` statement with single quotes escaped.
+        SQL ``REMOVE`` statement with Spark SQL string literal escapes applied.
     """
-    escaped_volume = volume_file_path.replace("'", "''")
+    escaped_volume = _escape_spark_sql_string(volume_file_path)
     return f"REMOVE '{escaped_volume}'"
 
 
@@ -1444,6 +1445,11 @@ def _resolve_decimal_precision_scale(cleaned_type: str, precision: int | None, s
     )
     resolved_scale = 0 if raw_scale is None else max(0, min(resolved_precision, int(raw_scale)))
     return resolved_precision, resolved_scale
+
+
+def _escape_spark_sql_string(value: str) -> str:
+    """Escape backslashes and single quotes for Spark SQL single-quoted string literals."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
 driver_profile = build_profile()

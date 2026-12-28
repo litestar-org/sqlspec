@@ -134,3 +134,16 @@ def test_load_from_arrow_needs_preparation_bypasses_local_infile() -> None:
 
     assert conn._cursor.execute_calls == []
     assert len(conn._cursor.executemany_calls) == 1
+
+
+def test_load_from_arrow_executemany_fallback_escapes_percent_identifiers() -> None:
+    """The executemany fallback path escapes literal percent characters in table and column names."""
+    conn = _FakeConnection()
+    driver = _make_driver(conn, enable_local_infile=False)
+
+    driver.load_from_arrow("pct%orders", pa.table({"discount%rate": [1, 2]}))
+
+    insert_sql, rows = conn._cursor.executemany_calls[0]
+    assert "`pct%%orders`" in insert_sql
+    assert "`discount%%rate`" in insert_sql
+    assert rows == [(1,), (2,)]

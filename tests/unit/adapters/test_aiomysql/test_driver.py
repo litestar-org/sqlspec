@@ -336,3 +336,60 @@ async def test_aiomysql_does_not_map_type_error_raised_outside_the_client() -> N
             raise TypeError("list object expected; got tuple")
 
     assert handler.pending_exception is None
+
+
+@pytest.mark.parametrize(
+    ("sql_text", "rowcount", "lastrowid", "expected_id"),
+    [
+        ("INSERT INTO t (a) VALUES (1)", 1, 7, 7),
+        ("INSERT INTO t (a) VALUES (1)", 0, 7, None),
+        ("UPDATE t SET a = 2", 1, 0, None),
+        ("DELETE FROM t WHERE id = 1", 1, 9, None),
+    ],
+)
+async def test_aiomysql_dispatch_execute_last_inserted_id_matches_cache_hit(
+    sql_text: str, rowcount: int, lastrowid: int, expected_id: int | None
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlspec import SQL
+
+    cursor = MagicMock(description=None, rowcount=rowcount, lastrowid=lastrowid)
+    cursor.execute = AsyncMock()
+    driver = AiomysqlDriver(connection=MagicMock())
+    result = await driver.dispatch_execute(cursor, SQL(sql_text, statement_config=driver.statement_config))
+    assert result.last_inserted_id == expected_id
+
+
+async def test_aiomysql_execute_cache_hit_preserves_column_types() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlspec.adapters.aiomysql.core import execute_cache_hit
+    from sqlspec.core import OperationProfile, ParameterProfile, ProcessedState
+    from sqlspec.core.cache import CachedQuery
+
+    cursor = MagicMock(description=[("id", 3, None, None, None, None, True)], rowcount=1)
+    cursor.execute = AsyncMock()
+    cursor.fetchall = AsyncMock(return_value=[(1,)])
+    cursor.close = AsyncMock()
+    conn = MagicMock()
+    conn.cursor = AsyncMock(return_value=cursor)
+    driver = AiomysqlDriver(connection=cast("Any", conn))
+    cached = CachedQuery(
+        compiled_sql="SELECT id FROM t",
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts={},
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+        param_count=0,
+        processed_state=ProcessedState(
+            compiled_sql="SELECT id FROM t", execution_parameters=[], operation_type="SELECT"
+        ),
+    )
+    result = await execute_cache_hit(
+        conn, "SELECT id FROM t", (), cached, driver.statement_config, driver._cache_hit_state
+    )
+    assert result is not None
+    assert result.get_metadata("column_types") == {"id": "int64"}

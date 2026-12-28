@@ -1303,3 +1303,214 @@ async def test_starlette_concurrent_checkouts_and_requests_release_connections()
     assert total_checkouts == 3
     assert total_releases == 3
     assert active_connections == 0
+
+
+async def test_starlette_multi_config_commit_failure_rolls_back_remaining_configs() -> None:
+    """When one config's commit fails in Starlette middleware, remaining configs roll back."""
+    events: list[str] = []
+
+    class _Conn:
+        def __init__(self, name: str, *, fail_commit: bool = False) -> None:
+            self._name = name
+            self._fail_commit = fail_commit
+
+        async def commit(self) -> None:
+            events.append(f"commit:{self._name}")
+            if self._fail_commit:
+                msg = f"commit failed:{self._name}"
+                raise RuntimeError(msg)
+
+        async def rollback(self) -> None:
+            events.append(f"rollback:{self._name}")
+
+    first = AiosqliteConfig(
+        bind_key="first",
+        connection_config={"database": ":memory:"},
+        extension_config={"starlette": {"session_key": "s1", "connection_key": "c1", "pool_key": "p1"}},
+    )
+    second = AiosqliteConfig(
+        bind_key="second",
+        connection_config={"database": ":memory:"},
+        extension_config={"starlette": {"session_key": "s2", "connection_key": "c2", "pool_key": "p2"}},
+    )
+    state1 = SQLSpecConfigState(
+        config=first,
+        connection_key="c1",
+        pool_key="p1",
+        session_key="s1",
+        commit_mode="autocommit",
+        extra_commit_statuses=None,
+        extra_rollback_statuses=None,
+        disable_di=False,
+    )
+    state2 = SQLSpecConfigState(
+        config=second,
+        connection_key="c2",
+        pool_key="p2",
+        session_key="s2",
+        commit_mode="autocommit",
+        extra_commit_statuses=None,
+        extra_rollback_statuses=None,
+        disable_di=False,
+    )
+
+    async def app(scope: Any, _receive: Any, send: Any) -> None:
+        scope["state"]["c1"] = _Conn("first", fail_commit=True)
+        scope["state"]["c2"] = _Conn("second")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    middleware = SQLSpecTransactionMiddleware(app, [state1, state2])
+
+    async def receive() -> "Message":
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message: "Message") -> None:
+        return None
+
+    with pytest.raises(RuntimeError, match="commit failed:first"):
+        await middleware({"type": "http", "state": {}}, receive, send)
+
+    assert events == ["commit:first", "rollback:first", "rollback:second"]
+
+
+async def test_starlette_cleanup_closes_deferred_streams_before_pop_and_isolates_errors() -> None:
+    """_cleanup_request_state closes deferred streams before popping resource_key and isolates failures."""
+    events: list[str] = []
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    state1 = SQLSpecConfigState(
+        config=config,
+        connection_key="c1",
+        pool_key="p1",
+        session_key="s1",
+        commit_mode="autocommit",
+        extra_commit_statuses=None,
+        extra_rollback_statuses=None,
+        disable_di=False,
+        replica_connection_key="rc1",
+        replica_session_key="rs1",
+        replica_pool_key="rp1",
+    )
+    state2 = SQLSpecConfigState(
+        config=config,
+        connection_key="c2",
+        pool_key="p2",
+        session_key="s2",
+        commit_mode="autocommit",
+        extra_commit_statuses=None,
+        extra_rollback_statuses=None,
+        disable_di=False,
+        replica_connection_key="rc2",
+        replica_session_key="rs2",
+        replica_pool_key="rp2",
+    )
+
+    class _DeferredStub:
+        def __init__(self, scope_state: dict[str, Any], key: str, *, fail: bool = False) -> None:
+            self._scope_state = scope_state
+            self._key = key
+            self._fail = fail
+
+        async def _close_open_streams(self, *, error: bool) -> None:
+            _ = error
+            present = self._key in self._scope_state
+            events.append(f"close:{self._key}:present={present}")
+            if self._fail:
+                msg = f"boom:{self._key}"
+                raise RuntimeError(msg)
+
+        def _mark_closed(self) -> None:
+            events.append(f"mark:{self._key}")
+
+    async def noop_app(_scope: Any, _receive: Any, _send: Any) -> None:
+        return None
+
+    middleware = SQLSpecTransactionMiddleware(noop_app, [state1, state2])
+    scope_state: dict[str, Any] = {"rs1": object(), "rs1_deferred": None, "rs2": object(), "rs2_deferred": None}
+    scope_state["rs1_deferred"] = _DeferredStub(scope_state, "rs1", fail=True)
+    scope_state["rs2_deferred"] = _DeferredStub(scope_state, "rs2")
+
+    err = await middleware._cleanup_request_state(scope_state, has_holder=True, has_error=False)
+    assert isinstance(err, RuntimeError)
+    assert str(err) == "boom:rs1"
+    assert events == ["close:rs1:present=True", "mark:rs1", "close:rs2:present=True", "mark:rs2"]
+    assert scope_state == {}
+
+
+def test_starlette_sqlcommenter_resolves_endpoint_dynamically_after_routing() -> None:
+    """SQLCommenterMiddleware exposes endpoint action after Starlette routing populates scope['endpoint']."""
+    from sqlspec.core.sqlcommenter import SQLCommenterContext
+    from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
+
+    seen: list[dict[str, str]] = []
+
+    async def view(_request: Request) -> JSONResponse:
+        ctx = SQLCommenterContext.get()
+        seen.append(dict(ctx) if ctx is not None else {})
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/items", view)])
+    app.add_middleware(SQLCommenterMiddleware, framework="starlette")
+
+    with TestClient(app) as client:
+        assert client.get("/items").status_code == 200
+
+    assert seen == [{"route": "/items", "framework": "starlette", "action": "view"}]
+
+
+def test_starlette_sqlcommenter_context_accepts_non_dict_mapping() -> None:
+    """SQLCommenterContext accepts read-only Mapping values such as MappingProxyType."""
+    from types import MappingProxyType
+
+    from sqlspec.core.sqlcommenter import SQLCommenterContext
+    from sqlspec.extensions.starlette.middleware import SQLCommenterMiddleware
+
+    outer = MappingProxyType({"framework": "outer", "route": "/outer"})
+    captured: list[dict[str, str]] = []
+
+    async def view(_request: Request) -> JSONResponse:
+        ctx = SQLCommenterContext.get()
+        captured.append(dict(ctx) if ctx is not None else {})
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/items", view)])
+    app.add_middleware(SQLCommenterMiddleware, framework="starlette")
+
+    with SQLCommenterContext.scope(outer):
+        with TestClient(app) as client:
+            assert client.get("/items").status_code == 200
+        assert SQLCommenterContext.get() is outer
+
+    assert captured == [{"route": "/items", "framework": "starlette", "action": "view"}]
+
+
+async def test_starlette_transaction_middleware_cancelled_cleanup_supersedes_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CancelledError from _cleanup_request_state supersedes an ordinary Exception from the request body."""
+    from sqlspec.extensions.starlette.middleware import SQLSpecTransactionMiddleware
+
+    async def failing_app(_scope: Any, _receive: Any, _send: Any) -> None:
+        msg = "body boom"
+        raise ValueError(msg)
+
+    async def noop_send(_message: Any) -> None:
+        return None
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    middleware = SQLSpecTransactionMiddleware(failing_app, [])
+
+    async def cancelled_cleanup(
+        _self: Any, _scope_state: dict[str, Any], *, has_holder: bool, has_error: bool
+    ) -> BaseException:
+        assert not has_holder
+        assert has_error
+        return asyncio.CancelledError("cleanup cancelled")
+
+    monkeypatch.setattr(SQLSpecTransactionMiddleware, "_cleanup_request_state", cancelled_cleanup)
+    scope: dict[str, Any] = {"type": "http", "state": {}}
+
+    with pytest.raises(asyncio.CancelledError, match="cleanup cancelled"):
+        await middleware._run_request(cast("Any", scope), noop_receive, noop_send)

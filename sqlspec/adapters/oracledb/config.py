@@ -377,13 +377,14 @@ class OracleDriverFeatures(TypedDict):
 class OracleSyncConnectionContext(SyncPoolConnectionContext):
     """Own one sync checkout and physically discard unverified sessions."""
 
-    __slots__ = ("_acquire_options", "_conn", "_desired_tag", "_initial_priority")
+    __slots__ = ("_acquire_options", "_conn", "_desired_tag", "_initial_priority", "_pool")
 
     def __init__(
         self, config: "OracleSyncConfig", tenant_lease: Any = None, acquire_options: OracleAcquireOptions | None = None
     ) -> None:
         super().__init__(config, tenant_lease)
         self._conn: Any = None
+        self._pool: Any = None
         self._desired_tag: str | None = None
         self._initial_priority: Any = None
         self._acquire_options = acquire_options or OracleAcquireOptions()
@@ -397,12 +398,14 @@ class OracleSyncConnectionContext(SyncPoolConnectionContext):
             except oracledb.Error as exc:
                 raise create_mapped_exception(exc) from exc
         pool = self._config.provide_pool()
+        self._pool = pool
         hook = self._config.driver_features.get("session_context_hook")
         try:
             conn = pool.acquire(
                 **self._config._build_pool_acquire_kwargs(self._acquire_options, pool=pool, session_hook=hook)
             )
         except oracledb.Error as exc:
+            self._pool = None
             raise create_mapped_exception(exc) from exc
         self._conn = conn
         try:
@@ -415,6 +418,7 @@ class OracleSyncConnectionContext(SyncPoolConnectionContext):
                 )
         except BaseException as exc:
             self._conn = None
+            self._pool = None
             try:
                 forget_oracle_session_state(conn)
                 pool.drop(conn)
@@ -428,9 +432,11 @@ class OracleSyncConnectionContext(SyncPoolConnectionContext):
             self._tenant_lease.release(_conn, **kwargs)
             return
         conn, self._conn = self._conn, None
+        pool, self._pool = self._pool, None
         if conn is None:
             return
-        pool = self._config.connection_instance
+        if pool is None:
+            pool = self._config.connection_instance
         body_error = kwargs.get("exc_val")
         try:
             if kwargs.get("exc_type") is not None or getattr(conn, "autocommit", None) is False:
@@ -450,7 +456,8 @@ class OracleSyncConnectionContext(SyncPoolConnectionContext):
                     exc.add_note(f"Oracle rollback failed: {rollback_error}")
             try:
                 forget_oracle_session_state(conn)
-                pool.drop(conn)
+                if pool is not None:
+                    pool.drop(conn)
             except BaseException as drop_error:
                 exc.add_note(f"Oracle connection disposal failed: {drop_error}")
             _oracle_cleanup_error(body_error, exc)
@@ -459,11 +466,13 @@ class OracleSyncConnectionContext(SyncPoolConnectionContext):
             {"tag": self._desired_tag} if self._desired_tag is not None and getattr(conn, "thin", None) is False else {}
         )
         try:
-            pool.release(conn, **release_kwargs)
+            if pool is not None:
+                pool.release(conn, **release_kwargs)
         except BaseException as exc:
             try:
                 forget_oracle_session_state(conn)
-                pool.drop(conn)
+                if pool is not None:
+                    pool.drop(conn)
             except BaseException as drop_error:
                 exc.add_note(f"Oracle connection disposal failed: {drop_error}")
             _oracle_cleanup_error(body_error, exc)
@@ -504,7 +513,9 @@ class _OracleSyncSessionConnectionHandler(SyncPoolSessionFactory):
                 cleanup_error = exc
         if cleanup_error is not None:
             self._ctx._conn = None
-            pool = self._config.connection_instance
+            pool, self._ctx._pool = self._ctx._pool, None
+            if pool is None:
+                pool = self._config.connection_instance
             if self._tenant_lease is not None:
                 if self._tenant_lease._pool is not None:
                     pool = self._tenant_lease._pool

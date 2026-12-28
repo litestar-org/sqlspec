@@ -815,3 +815,104 @@ def test_manual_release_respects_idle_task_limit(limit: int) -> None:
         asyncio.run(run())
     finally:
         pool.close()
+
+
+def test_reset_session_on_release_runs_on_exception_exit_for_memory_pool() -> None:
+    """Committed temp tables created before an exception are dropped before the next in-memory checkout."""
+    pool = DuckDBConnectionPool({"database": ":memory:"}, reset_session_on_release=True)
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            with pool.get_connection() as connection:
+                connection.execute("CREATE TEMP TABLE leaked_temp (id INTEGER)")
+                raise RuntimeError("boom")
+        with pool.get_connection() as connection:
+            rows = connection.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name = 'leaked_temp'"
+            ).fetchall()
+            assert rows == []
+    finally:
+        pool.close()
+
+
+def test_new_connection_cleans_up_connection_and_profile_on_setup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Post-open setup failures close the DuckDB connection and unlink its profile file."""
+    created_profiles: list[Path] = []
+    closed_connections: list[object] = []
+
+    class _FailingListFilesystemsConn:
+        def execute(self, sql: str, parameters: Any = None) -> "_FailingListFilesystemsConn":
+            _ = (sql, parameters)
+            return self
+
+        def list_filesystems(self) -> list[str]:
+            msg = "filesystem probe failed"
+            raise RuntimeError(msg)
+
+        def close(self) -> None:
+            closed_connections.append(self)
+
+    from sqlspec.adapters.duckdb import pool as duckdb_pool_module
+
+    original_create = duckdb_pool_module.create_duckdb_profile_path
+
+    def _capture_profile() -> Path:
+        path = original_create()
+        created_profiles.append(path)
+        return path
+
+    monkeypatch.setattr(duckdb_pool_module.duckdb, "connect", lambda **_: _FailingListFilesystemsConn())
+    monkeypatch.setattr(duckdb_pool_module, "create_duckdb_profile_path", _capture_profile)
+    pool = DuckDBConnectionPool({"database": ":memory:"}, enable_statement_profiling=True)
+
+    with pytest.raises(RuntimeError, match="filesystem probe failed"):
+        pool.new_connection(record_thread_state=True)
+
+    assert len(closed_connections) == 1
+    assert len(created_profiles) == 1
+    assert not created_profiles[0].exists()
+    assert pool._profile_paths == {}
+
+
+def test_size_prunes_dead_thread_entries_and_close_clears_baselines() -> None:
+    """Dead worker thread connections are pruned on size() and close() clears _baseline_databases."""
+    pool = DuckDBConnectionPool({"database": ":memory:"}, reset_session_on_release=True)
+    try:
+
+        def _worker() -> None:
+            with pool.get_connection() as connection:
+                connection.execute("SELECT 1")
+
+        worker = threading.Thread(target=_worker)
+        worker.start()
+        worker.join(timeout=10)
+        assert pool.size() == 0
+        assert pool._thread_connections == {}
+
+        with pool.get_connection() as main_conn:
+            main_conn.execute("SELECT 1")
+        assert pool._baseline_databases
+    finally:
+        pool.close()
+    assert pool._baseline_databases == {}
+
+
+def test_recycle_error_clears_stale_connection_from_thread_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If creating a replacement connection fails during recycle, the closed connection is not retained."""
+    from sqlspec.adapters.duckdb import pool as duckdb_pool_module
+
+    pool = DuckDBConnectionPool({"database": ":memory:"}, pool_recycle_seconds=1)
+    try:
+        conn = pool._get_thread_connection()
+        pool._thread_local.created_at = 0.0
+
+        def _fail_connect(**_kwargs: Any) -> Any:
+            msg = "replacement failed"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(duckdb_pool_module.duckdb, "connect", _fail_connect)
+        with pytest.raises(RuntimeError, match="replacement failed"):
+            pool._get_thread_connection()
+        assert "connection" not in pool._thread_local.__dict__
+        assert conn not in pool._connection_registry
+    finally:
+        pool.close()

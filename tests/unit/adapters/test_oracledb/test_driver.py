@@ -867,3 +867,125 @@ async def test_oracle_txeventq_apply_deq_options_rejects_raw_wildcards(is_async:
             hub._queues[pattern] = queue
             with pytest.raises(EventChannelError, match="Invalid events channel name"):
                 hub.dequeue(pattern, 0.5)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_oracle_migration_schema_helpers_map_errors_and_guard_none_row(is_async: bool) -> None:
+    """Oracle migration schema helpers guard empty fetchone rows and map DatabaseError."""
+    import oracledb
+
+    from sqlspec.exceptions import DatabaseConnectionError
+
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.__aenter__ = AsyncMock(return_value=cursor)
+    cursor.__aexit__ = AsyncMock(return_value=None)
+    if is_async:
+        cursor.execute = AsyncMock()
+        cursor.fetchone = AsyncMock(return_value=None)
+    else:
+        cursor.execute = MagicMock()
+        cursor.fetchone = MagicMock(return_value=None)
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+    driver: Any = OracleAsyncDriver(conn) if is_async else OracleSyncDriver(conn)
+
+    if is_async:
+        await driver.set_migration_session_schema("app")
+    else:
+        driver.set_migration_session_schema("app")
+    assert driver._migration_schema_restore is None
+
+    err = oracledb.DatabaseError("ORA-03113: end-of-file on communication channel")
+    if is_async:
+        cursor.execute = AsyncMock(side_effect=err)
+        with pytest.raises(DatabaseConnectionError):
+            await driver.has_schema("app")
+    else:
+        cursor.execute = MagicMock(side_effect=err)
+        with pytest.raises(DatabaseConnectionError):
+            driver.has_schema("app")
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_oracle_execute_arrow_dataframe_forwards_caller_arrow_schema(is_async: bool) -> None:
+    """Explicit caller arrow_schema overrides driver_features['arrow_requested_schema']."""
+    default_schema = object()
+    caller_schema = object()
+    captured: dict[str, Any] = {}
+
+    async def _fetch_df_all_async(**kwargs: Any) -> str:
+        captured.update(kwargs)
+        return "ok"
+
+    def _fetch_df_all_sync(**kwargs: Any) -> str:
+        captured.update(kwargs)
+        return "ok"
+
+    conn = MagicMock()
+    del conn.execute_df
+    conn.fetch_df_all = _fetch_df_all_async if is_async else _fetch_df_all_sync
+    driver: Any = (
+        OracleAsyncDriver(conn, driver_features={"arrow_requested_schema": default_schema})
+        if is_async
+        else OracleSyncDriver(conn, driver_features={"arrow_requested_schema": default_schema})
+    )
+    if is_async:
+        await driver._execute_arrow_dataframe("SELECT 1", [], None, caller_schema)
+    else:
+        driver._execute_arrow_dataframe("SELECT 1", [], None, caller_schema)
+    assert captured["requested_schema"] is caller_schema
+
+
+def test_oracle_session_state_finalizer_skips_non_weakrefable_id_registration() -> None:
+    """Non-weakrefable connections are not recorded in _REGISTERED_SESSION_CLEANUP_IDS."""
+    from sqlspec.adapters.oracledb import core as oracle_core
+
+    class _NoWeakrefConn:
+        __slots__ = ("current_schema",)
+
+        def __init__(self) -> None:
+            self.current_schema = "APP"
+
+    conn = _NoWeakrefConn()
+    conn_id = id(conn)
+    oracle_core._REGISTERED_SESSION_CLEANUP_IDS.discard(conn_id)
+    oracle_core._INITIAL_SCHEMA_BY_CONN_ID.pop(conn_id, None)
+    try:
+        oracle_core.prepare_session_checkout_with_probe(conn, {"current_schema": "TENANT"})
+        assert conn_id not in oracle_core._REGISTERED_SESSION_CLEANUP_IDS
+        assert oracle_core._INITIAL_SCHEMA_BY_CONN_ID[conn_id] == "APP"
+    finally:
+        oracle_core._forget_session_state_by_id(conn_id)
+
+
+def _build_wallet_zip(case: str, max_entries: int, max_bytes: int) -> bytes:
+    """Build a synthetic wallet archive for limit verification."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if case == "too-many-entries":
+            zf.writestr("tnsnames.ora", "alias = x")
+            zf.writestr("ewallet.pem", "pem")
+            for idx in range(max_entries):
+                zf.writestr(f"extra_{idx}.txt", "x")
+        else:
+            zf.writestr("tnsnames.ora", b"a" * (max_bytes + 1))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("case", ["too-many-entries", "too-many-bytes"])
+def test_oracle_extract_wallet_bytes_into_enforces_limits(tmp_path: Path, case: str) -> None:
+    """_extract_wallet_bytes_into rejects archives exceeding entry count or uncompressed byte limits."""
+    from sqlspec.adapters.oracledb.core import (
+        _MAX_WALLET_ARCHIVE_BYTES,
+        _MAX_WALLET_ARCHIVE_ENTRIES,
+        _extract_wallet_bytes_into,
+    )
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    payload = _build_wallet_zip(case, _MAX_WALLET_ARCHIVE_ENTRIES, _MAX_WALLET_ARCHIVE_BYTES)
+    with pytest.raises(ImproperConfigurationError):
+        _extract_wallet_bytes_into(payload, tmp_path, tmp_path.resolve(), wallet_password=None)

@@ -2662,3 +2662,22 @@ async def test_oracle_pool_checkout_tolerates_unsupported_transaction_priority(
         assert pool.drop.call_count == 1
     finally:
         oracle_core_module.forget_oracle_session_state(pool)
+
+
+def test_oracle_sync_connection_context_releases_captured_pool_after_close() -> None:
+    """OracleSyncConnectionContext releases its connection to the captured pool even after close_pool()."""
+    from sqlspec.adapters.oracledb.config import OracleSyncConnectionContext
+
+    pool = MagicMock()
+    conn = MagicMock()
+    conn.autocommit = True
+    conn.thin = True
+    pool.acquire.return_value = conn
+    config = OracleSyncConfig(connection_instance=pool)
+
+    ctx = OracleSyncConnectionContext(config)
+    ctx.acquire_connection()
+    config.connection_instance = None
+    ctx.release_connection()
+
+    pool.release.assert_called_once_with(conn)

@@ -22,13 +22,18 @@ class PsqlpyEventsConfig(EventsConfig):
     autovacuum_analyze_scale_factor: NotRequired[float]
     """PostgreSQL queue analyze threshold fraction; omitted to use the server default."""
 
+    listener_queue_capacity: NotRequired[int]
+    """Maximum buffered notifications per native listener; omitted for an unbounded queue."""
+
 
 class PsqlpyEventQueueStore(PostgresEventQueueStoreBase[PsqlpyConfig]):
     """Provide PostgreSQL column mappings for the queue table."""
 
     __slots__ = ()
     extension_config_options = (
-        PostgresEventQueueStoreBase.extension_config_options | PostgresEventQueueStoreBase.postgres_storage_options
+        PostgresEventQueueStoreBase.extension_config_options
+        | PostgresEventQueueStoreBase.postgres_storage_options
+        | frozenset({"listener_queue_capacity"})
     )
 
     def _table_clause(self) -> str:

@@ -25,11 +25,14 @@ from sqlspec.storage._paths import (
     _GLOB_MAGIC,
     check_local_delete_target,
     ensure_path_within_root,
+    extract_uri_scheme,
     is_file_destination,
     parse_file_uri_path,
     reject_parent_traversal,
+    reject_remote_root_delete,
     resolve_storage_path,
     strip_storage_base_paths,
+    validate_tree_symlinks,
 )
 from sqlspec.storage._utils import import_fsspec, import_pyarrow_parquet, log_storage_event
 from sqlspec.storage.backends.base import AsyncArrowBatchIterator, AsyncThreadedBytesIterator
@@ -59,7 +62,7 @@ __all__ = ("FSSpecBackend",)
 _FsspecStrategy: TypeAlias = Literal["local", "commit", "block", "staged"]
 
 _OBJECT_STORE_PROTOCOLS: Final[frozenset[str]] = frozenset({"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss"})
-_FSSPEC_VALIDATED_PROTOCOLS: Final[frozenset[str]] = frozenset({"file", "memory"})
+_FSSPEC_VALIDATED_PROTOCOLS: Final[frozenset[str]] = frozenset({"file", "local", "memory"})
 _FSSPEC_BASIC_OPEN_OPTIONS: Final[frozenset[str]] = frozenset({
     "autocommit",
     "block_size",
@@ -101,7 +104,7 @@ class FSSpecBackend:
         explicit_base_path = kwargs.pop("base_path", "")
 
         if "://" in uri:
-            self.protocol = uri.split("://", maxsplit=1)[0]
+            self.protocol = uri.split("://", maxsplit=1)[0].lower()
             self._fs_uri = uri
 
             if self.protocol in _OBJECT_STORE_PROTOCOLS:
@@ -124,8 +127,8 @@ class FSSpecBackend:
                         uri_base_path = f"{uri_base_path.rstrip('/')}/{explicit_base_path.lstrip('/')}"
                     explicit_base_path = uri_base_path
         else:
-            self.protocol = uri
-            self._fs_uri = f"{uri}://"
+            self.protocol = uri.lower()
+            self._fs_uri = f"{self.protocol}://"
 
         if self.protocol in _LOCAL_PROTOCOLS:
             resolved_base = Path(explicit_base_path).resolve() if explicit_base_path else Path.cwd().resolve()
@@ -229,7 +232,7 @@ class FSSpecBackend:
             for other filesystems. The target does not need to exist.
         """
         resolved_path = self._resolve_path(path)
-        if self.protocol == "file":
+        if self.protocol in _LOCAL_PROTOCOLS:
             return str(Path(resolved_path).resolve())
         return str(self.fs.unstrip_protocol(resolved_path))
 
@@ -262,7 +265,7 @@ class FSSpecBackend:
         open_mode, options = _resolve_fsspec_write_options(self.protocol, overwrite, kwargs)
         resolved_path = self._resolve_path(path)
 
-        if self.protocol == "file":
+        if self.protocol in _LOCAL_PROTOCOLS:
             parent_dir = str(Path(resolved_path).parent)
             if parent_dir and not self.fs.exists(parent_dir):
                 self.fs.makedirs(parent_dir, exist_ok=True)
@@ -326,14 +329,16 @@ class FSSpecBackend:
             StorageOperationFailedError: On the ``file`` protocol, if ``path`` is the store root or a
                 directory and ``recursive`` is False.
         """
-        resolved_path = self._resolve_path(path)
         is_local = self.protocol in _LOCAL_PROTOCOLS
+        resolved_path = self._resolve_path(path, follow_leaf_symlink=not is_local)
         if is_local:
             check_local_delete_target(resolved_path, self.base_path, recursive=recursive)
+        elif recursive:
+            reject_remote_root_delete(resolved_path, self.base_path)
         delete_fn = (
             partial(_delete_fsspec_tree, self.fs, resolved_path, kwargs, is_local, missing_ok)
             if recursive
-            else partial(_delete_fsspec_single, self.fs, resolved_path, kwargs, missing_ok)
+            else partial(_delete_fsspec_single, self.fs, resolved_path, kwargs, missing_ok, is_local)
         )
         execute_sync_storage_operation(delete_fn, backend=self.backend_type, operation="delete", path=resolved_path)
         log_storage_event(
@@ -357,10 +362,10 @@ class FSSpecBackend:
             FileNotFoundInStorageError: If ``missing_ok`` is False and a key does not exist.
             StorageOperationFailedError: If deleting a local root or directory, or on backend errors.
         """
-        resolved_paths = [self._resolve_path(path) for path in paths]
+        is_local = self.protocol in _LOCAL_PROTOCOLS
+        resolved_paths = [self._resolve_path(path, follow_leaf_symlink=not is_local) for path in paths]
         if not resolved_paths:
             return
-        is_local = self.protocol in _LOCAL_PROTOCOLS
         if is_local:
             for resolved_path in resolved_paths:
                 check_local_delete_target(resolved_path, self.base_path, recursive=False)
@@ -378,13 +383,20 @@ class FSSpecBackend:
 
     def copy_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy an object synchronously."""
+        is_local = self.protocol in _LOCAL_PROTOCOLS
         source_path = self._resolve_path(source)
         dest_path = self._resolve_path(destination)
+
+        def _do_copy() -> None:
+            if is_local:
+                src_obj = Path(source_path)
+                if src_obj.is_dir():
+                    validate_tree_symlinks(src_obj, self.base_path)
+                Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+            _copy_fsspec_object(self.fs, source_path, dest_path, kwargs)
+
         execute_sync_storage_operation(
-            partial(_copy_fsspec_object, self.fs, source_path, dest_path, kwargs),
-            backend=self.backend_type,
-            operation="copy",
-            path=f"{source_path}->{dest_path}",
+            _do_copy, backend=self.backend_type, operation="copy", path=f"{source_path}->{dest_path}"
         )
         log_storage_event(
             "storage.write",
@@ -397,13 +409,21 @@ class FSSpecBackend:
 
     def move_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Move an object synchronously."""
-        source_path = self._resolve_path(source)
-        dest_path = self._resolve_path(destination)
+        is_local = self.protocol in _LOCAL_PROTOCOLS
+        source_path = self._resolve_path(source, follow_leaf_symlink=not is_local)
+        dest_path = self._resolve_path(destination, follow_leaf_symlink=not is_local)
+
+        def _do_move() -> None:
+            if is_local:
+                dst_obj = Path(dest_path)
+                dst_obj.parent.mkdir(parents=True, exist_ok=True)
+                if dst_obj.is_symlink():
+                    Path(source_path).replace(dest_path)
+                    return
+            _move_fsspec_object(self.fs, source_path, dest_path, kwargs, is_local)
+
         execute_sync_storage_operation(
-            partial(_move_fsspec_object, self.fs, source_path, dest_path, kwargs, self.protocol in _LOCAL_PROTOCOLS),
-            backend=self.backend_type,
-            operation="move",
-            path=f"{source_path}->{dest_path}",
+            _do_move, backend=self.backend_type, operation="move", path=f"{source_path}->{dest_path}"
         )
         log_storage_event(
             "storage.write",
@@ -539,7 +559,7 @@ class FSSpecBackend:
             return []
         resolved_pattern = resolve_storage_path(pattern, self.base_path, self.protocol, strip_file_scheme=False)
         raw_results = execute_sync_storage_operation(
-            partial(self.fs.glob, resolved_pattern, **kwargs),
+            partial(_glob_fsspec_objects, self.fs, resolved_pattern, self.protocol in _LOCAL_PROTOCOLS, kwargs),
             backend=self.backend_type,
             operation="glob",
             path=resolved_pattern,
@@ -840,13 +860,13 @@ class FSSpecBackend:
             path=resolved_path,
         )
 
-    def _resolve_path(self, path: str | Path) -> str:
+    def _resolve_path(self, path: str | Path, *, follow_leaf_symlink: bool = True) -> str:
         if self.protocol in _LOCAL_PROTOCOLS:
             reject_parent_traversal(path)
             target = str(path)
-            if target.startswith("file://"):
+            if extract_uri_scheme(target) in _LOCAL_PROTOCOLS:
                 target = parse_file_uri_path(target)
-            rel = ensure_path_within_root(target, self.base_path)
+            rel = ensure_path_within_root(target, self.base_path, follow_leaf_symlink=follow_leaf_symlink)
             return self.base_path if not rel else f"{self.base_path}/{rel}"
         return resolve_storage_path(path, self.base_path, self.protocol, strip_file_scheme=False)
 
@@ -896,9 +916,44 @@ def _delete_fsspec_object(fs: Any, path: str, options: "dict[str, Any]") -> None
     fs.rm(path, recursive=False, **options)
 
 
-def _delete_fsspec_single(fs: Any, path: str, options: "dict[str, Any]", missing_ok: bool) -> None:
-    """Delete one object literally, suppressing missing-object errors when ``missing_ok`` is True."""
+def _glob_fsspec_objects(fs: Any, pattern: str, is_local: bool, options: "dict[str, Any]") -> "list[str]":
+    """Run ``fs.glob`` and filter out directories across local and remote filesystems."""
+    if is_local:
+        raw = fs.glob(pattern, **options)
+        if isinstance(raw, dict):
+            return [
+                name
+                for name, info in raw.items()
+                if (not isinstance(info, dict) or info.get("type") != "directory") and Path(name).is_file()
+            ]
+        return [name for name in raw if Path(name).is_file()]
+    if "detail" in options:
+        raw = fs.glob(pattern, **options)
+    else:
+        try:
+            raw = fs.glob(pattern, detail=True, **options)
+        except TypeError:
+            raw = fs.glob(pattern, **options)
+    if isinstance(raw, dict):
+        return [
+            name
+            for name, info in raw.items()
+            if (not isinstance(info, dict) or info.get("type") != "directory") and not str(name).endswith("/")
+        ]
+    isdir_fn = getattr(fs, "isdir", None)
+    if callable(isdir_fn):
+        return [name for name in raw if not str(name).endswith("/") and not isdir_fn(name)]
+    return [name for name in raw if not str(name).endswith("/")]
+
+
+def _delete_fsspec_single(
+    fs: Any, path: str, options: "dict[str, Any]", missing_ok: bool, is_local: bool = False
+) -> None:
+    """Delete one object literally, unlinking local symlinks directly and suppressing missing errors when requested."""
     try:
+        if is_local and Path(path).is_symlink():
+            Path(path).unlink(missing_ok=missing_ok)
+            return
         _delete_fsspec_object(fs, path, options)
     except Exception as exc:
         if missing_ok and is_missing_error(exc):
@@ -951,6 +1006,9 @@ def _delete_fsspec_tree(
         FileNotFoundError: If nothing exists at ``path`` and ``missing_ok`` is False.
     """
     if literal_rm or _GLOB_MAGIC.search(path) is None:
+        if literal_rm and Path(path).is_symlink():
+            Path(path).unlink(missing_ok=missing_ok)
+            return
         try:
             fs.rm(path, recursive=True, **options)
         except Exception as exc:
@@ -972,8 +1030,21 @@ def _delete_fsspec_many(
 ) -> None:
     """Delete multiple resolved keys, using batch ``fs.rm`` with per-key fallback on missing errors."""
     if literal_rm:
-        batch_paths = resolved_paths
+        batch_paths: list[str] = []
+        symlink_paths: list[str] = []
         literal_paths: list[str] = []
+        for path in resolved_paths:
+            if Path(path).is_symlink():
+                symlink_paths.append(path)
+            else:
+                batch_paths.append(path)
+        for link_path in symlink_paths:
+            execute_sync_storage_operation(
+                partial(Path(link_path).unlink, missing_ok=missing_ok),
+                backend=backend_type,
+                operation="delete_many",
+                path=link_path,
+            )
     else:
         batch_paths = []
         literal_paths = []
@@ -986,7 +1057,7 @@ def _delete_fsspec_many(
     if len(batch_paths) == 1:
         single_path = batch_paths[0]
         execute_sync_storage_operation(
-            partial(_delete_fsspec_single, fs, single_path, options, missing_ok),
+            partial(_delete_fsspec_single, fs, single_path, options, missing_ok, literal_rm),
             backend=backend_type,
             operation="delete_many",
             path=single_path,
@@ -998,7 +1069,7 @@ def _delete_fsspec_many(
             if missing_ok and is_missing_error(exc):
                 for key in batch_paths:
                     execute_sync_storage_operation(
-                        partial(_delete_fsspec_single, fs, key, options, True),
+                        partial(_delete_fsspec_single, fs, key, options, True, literal_rm),
                         backend=backend_type,
                         operation="delete_many",
                         path=key,
@@ -1008,7 +1079,7 @@ def _delete_fsspec_many(
 
     for key in literal_paths:
         execute_sync_storage_operation(
-            partial(_delete_fsspec_single, fs, key, options, missing_ok),
+            partial(_delete_fsspec_single, fs, key, options, missing_ok, literal_rm),
             backend=backend_type,
             operation="delete_many",
             path=key,

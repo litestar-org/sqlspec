@@ -360,9 +360,11 @@ class CockroachAsyncpgConfig(
             config.pop(key, None)
         connect = config.pop("connect", None)
         connection = await connect() if connect is not None else await asyncpg_connect(**config)
-        init = self.connection_config.get("init", self._init_connection)
+        user_init = self.connection_config.get("init")
         try:
-            await init(connection)
+            await self._init_connection(connection)
+            if user_init is not None and user_init != self._init_connection:
+                await user_init(connection)
         except BaseException:
             with suppress(Exception):
                 await connection.close()
@@ -450,9 +452,6 @@ class CockroachAsyncpgConfig(
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     def provide_replica_session(
         self,
         *args: Any,
@@ -521,6 +520,9 @@ class CockroachAsyncpgConfig(
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         return EventRuntimeHints(poll_interval=0.5, select_for_update=True, skip_locked=True)
 
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
+
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -574,9 +576,22 @@ class CockroachAsyncpgConfig(
                 else:
                     await session.rollback()
 
+    def _build_chained_init(
+        self, user_init: "Callable[[CockroachAsyncpgConnection], Awaitable[None]]"
+    ) -> "Callable[[CockroachAsyncpgConnection], Awaitable[None]]":
+        async def _chained_init(connection: "CockroachAsyncpgConnection") -> None:
+            await self._init_connection(connection)
+            await user_init(connection)
+
+        return _chained_init
+
     async def _create_pool(self) -> "CockroachAsyncpgPool":
         config = build_connection_config(self.connection_config)
-        config.setdefault("init", self._init_connection)
+        user_init = config.pop("init", None)
+        if user_init is not None and user_init != self._init_connection:
+            config["init"] = self._build_chained_init(user_init)
+        else:
+            config["init"] = self._init_connection
         if self.driver_features.get("reset_session_on_release", False):
             config["reset"] = self._build_session_reset(config.pop("reset", None))
         try:

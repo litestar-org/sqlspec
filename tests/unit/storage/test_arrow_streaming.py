@@ -673,3 +673,88 @@ def test_iter_streamed_arrow_batches_ipc_stream_yields_before_draining_all_chunk
     rest = list(batches)
     assert yielded_tail is True
     assert [v for b in rest for v in b.column(0).to_pylist()] == [3, 4, 5, 6]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow missing")
+def test_chunked_byte_stream_and_csv_reader_close_on_early_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_ChunkedByteStream.close() and CSV streaming close underlying readers and iterators."""
+    from sqlspec.storage import _arrow_stream
+
+    closed_iter: list[bool] = []
+
+    def _csv_chunks() -> Iterator[bytes]:
+        try:
+            yield b"id,name\n1,a\n"
+            yield b"2,b\n"
+        finally:
+            closed_iter.append(True)
+
+    gen = _csv_chunks()
+    first = next(gen)
+    stream = _arrow_stream._ChunkedByteStream(first, gen)
+    stream.close()
+    assert closed_iter == [True]
+
+    closed_iter.clear()
+    reader_closed: list[bool] = []
+    import pyarrow.csv as pa_csv
+
+    real_open_csv = pa_csv.open_csv
+
+    def _tracking_open_csv(source: Any, **kw: Any) -> Any:
+        real_reader = real_open_csv(source, **kw)
+
+        class _Proxy:
+            def __iter__(self) -> Iterator[Any]:
+                return iter(real_reader)
+
+            def close(self) -> None:
+                reader_closed.append(True)
+                close_fn = getattr(real_reader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        return _Proxy()
+
+    monkeypatch.setattr(pa_csv, "open_csv", _tracking_open_csv)
+    batches = iter_streamed_arrow_batches(_csv_chunks(), file_format="csv", batch_size=1)
+    assert next(batches).num_rows == 1
+    getattr(batches, "close")()
+    assert reader_closed == [True]
+    assert closed_iter == [True]
+
+
+async def test_async_arrow_batch_iterator_serializes_aclose_behind_in_flight_next() -> None:
+    """AsyncArrowBatchIterator.aclose() waits for an active _sync_next step before closing."""
+    import asyncio
+    import threading
+
+    from sqlspec.storage.backends.base import AsyncArrowBatchIterator
+
+    entered_next = threading.Event()
+    release_next = threading.Event()
+    events: list[str] = []
+
+    def _blocking_gen() -> Iterator[Any]:
+        try:
+            entered_next.set()
+            release_next.wait(timeout=2.0)
+            events.append("next_done")
+            yield "batch-1"
+            yield "batch-2"
+        finally:
+            events.append("closed")
+
+    iterator = AsyncArrowBatchIterator(_blocking_gen())
+    next_task = asyncio.create_task(iterator.__anext__())
+    await asyncio.to_thread(entered_next.wait, 2.0)
+
+    close_task = asyncio.create_task(iterator.aclose())
+    await asyncio.sleep(0.05)
+    assert "closed" not in events
+    release_next.set()
+
+    first_item: Any = await next_task
+    assert first_item == "batch-1"
+    await close_task
+    assert events == ["next_done", "closed"]

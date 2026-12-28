@@ -85,6 +85,9 @@ def claim_verified(row: dict[str, Any] | None, leased_until: datetime) -> bool:
     """
     if row is None:
         return False
+    status = row.get("status")
+    if status is not None and status != "leased":
+        return False
     lease_value = row.get("lease_expires_at")
     if lease_value is None:
         return False
