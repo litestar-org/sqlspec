@@ -1,5 +1,6 @@
 """Shared Spanner data dictionary implementations for sync and async drivers."""
 
+import datetime as dt
 import re
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
@@ -83,6 +84,12 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
     def __init__(self, mode: str = "googlesql") -> None:
         super().__init__()
         self.mode = _normalize_spanner_metadata_mode(mode)
+
+    def resolve_schema(self, schema: "str | None") -> "str | None":
+        """Resolve the schema name, defaulting PostgreSQL-dialect Spanner to ``public``."""
+        if schema is None and self.mode == "postgresql":
+            return "public"
+        return super().resolve_schema(schema)
 
     def get_query(self, domain: str, operation: str, *, mode: "str | None" = None) -> SQL:
         """Return an exact domain query for this dialect."""
@@ -228,8 +235,8 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="sequences")
         rows = driver.select(
             self.get_query("sequences", "by_schema", mode=self.mode),
-            schema_name=schema_name,
-            sequence_name=sequence_name,
+            schema_name=_typed_str(schema_name),
+            sequence_name=_typed_str(sequence_name),
         )
         return self._build_domain_result("sequences", rows)
 
@@ -241,8 +248,8 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="change_streams")
         rows = driver.select(
             self.get_query("change_streams", "list", mode=self.mode),
-            schema_name=schema_name,
-            change_stream_name=stream_name,
+            schema_name=_typed_str(schema_name),
+            change_stream_name=_typed_str(stream_name),
         )
         return self._build_domain_result("change_streams", rows)
 
@@ -269,9 +276,9 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         query_name = (
             "table_sizes" if metadata_request.domain in {"table_statistics", "table_sizes"} else "query_stats_top"
         )
-        parameters: dict[str, Any] = {"interval_end_after": interval_end_after, "limit": limit}
+        parameters: dict[str, Any] = {"interval_end_after": _typed_timestamp(interval_end_after), "limit": limit}
         if query_name == "table_sizes":
-            parameters["table_name"] = metadata_request.table
+            parameters["table_name"] = _typed_str(metadata_request.table)
         rows = driver.select(self.get_query("system", query_name, mode=self.mode), **parameters)
         return SystemMetadataResult.from_rows(
             metadata_request,
@@ -324,6 +331,12 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
     def __init__(self, mode: str = "googlesql") -> None:
         super().__init__()
         self.mode = _normalize_spanner_metadata_mode(mode)
+
+    def resolve_schema(self, schema: "str | None") -> "str | None":
+        """Resolve the schema name, defaulting PostgreSQL-dialect Spanner to ``public``."""
+        if schema is None and self.mode == "postgresql":
+            return "public"
+        return super().resolve_schema(schema)
 
     def get_query(self, domain: str, operation: str, *, mode: "str | None" = None) -> SQL:
         """Return an exact domain query for this dialect."""
@@ -469,8 +482,8 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="sequences")
         rows = await driver.select(
             self.get_query("sequences", "by_schema", mode=self.mode),
-            schema_name=schema_name,
-            sequence_name=sequence_name,
+            schema_name=_typed_str(schema_name),
+            sequence_name=_typed_str(sequence_name),
         )
         return self._build_domain_result("sequences", rows)
 
@@ -482,8 +495,8 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="change_streams")
         rows = await driver.select(
             self.get_query("change_streams", "list", mode=self.mode),
-            schema_name=schema_name,
-            change_stream_name=stream_name,
+            schema_name=_typed_str(schema_name),
+            change_stream_name=_typed_str(stream_name),
         )
         return self._build_domain_result("change_streams", rows)
 
@@ -510,9 +523,9 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         query_name = (
             "table_sizes" if metadata_request.domain in {"table_statistics", "table_sizes"} else "query_stats_top"
         )
-        parameters: dict[str, Any] = {"interval_end_after": interval_end_after, "limit": limit}
+        parameters: dict[str, Any] = {"interval_end_after": _typed_timestamp(interval_end_after), "limit": limit}
         if query_name == "table_sizes":
-            parameters["table_name"] = metadata_request.table
+            parameters["table_name"] = _typed_str(metadata_request.table)
         rows = await driver.select(self.get_query("system", query_name, mode=self.mode), **parameters)
         return SystemMetadataResult.from_rows(
             metadata_request,
@@ -559,6 +572,12 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
 def _typed_str(val: "str | None") -> "str | TypedParameter":
     if val is None:
         return TypedParameter(None, str)
+    return val
+
+
+def _typed_timestamp(val: Any) -> Any:
+    if val is None:
+        return TypedParameter(None, dt.datetime)
     return val
 
 

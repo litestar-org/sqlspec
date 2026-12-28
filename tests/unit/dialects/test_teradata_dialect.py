@@ -14,7 +14,7 @@ from sqlspec.dialects.teradata._generators import teradata_dispatch
         ("SELECT id FROM users LIMIT 5", "SELECT TOP 5 id FROM users"),
         (
             "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 20",
-            "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30",
+            "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30 ORDER BY id",
         ),
         ("SELECT id FROM users OFFSET 2", "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY 1) >= 3"),
         ("SELECT CAST(x AS BOOLEAN)", "SELECT CAST(x AS BYTEINT)"),
@@ -36,7 +36,7 @@ def test_teradata_pagination_preserves_ast() -> None:
     assert node == original
     assert (
         rendered
-        == "SELECT * FROM (SELECT DISTINCT id FROM users) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 11 AND 15"
+        == "SELECT * FROM (SELECT DISTINCT id FROM users) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 11 AND 15 ORDER BY id"
     )
 
 
@@ -107,28 +107,31 @@ def test_teradata_native_byte_types() -> None:
         ("SELECT id FROM a ORDER BY id FETCH FIRST 5 ROWS WITH TIES", "SELECT TOP 5 WITH TIES id FROM a ORDER BY id"),
         (
             "SELECT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 50 PERCENT ROWS ONLY",
-            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 3 AND 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0)",
+            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 3 AND 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0) ORDER BY id",
         ),
         (
             "SELECT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 5 ROWS WITH TIES",
-            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 7",
+            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 7 ORDER BY id",
         ),
         (
             "SELECT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 50 PERCENT ROWS WITH TIES",
-            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0)",
+            "SELECT id FROM a QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0) ORDER BY id",
         ),
-        ("SELECT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 0 ROWS WITH TIES", "SELECT id FROM a QUALIFY 1 = 0"),
+        (
+            "SELECT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 0 ROWS WITH TIES",
+            "SELECT id FROM a QUALIFY 1 = 0 ORDER BY id",
+        ),
         (
             "SELECT id FROM a ORDER BY id OFFSET :off ROWS FETCH FIRST :lim ROWS WITH TIES",
-            "SELECT id FROM a QUALIFY :lim > 0 AND ROW_NUMBER() OVER (ORDER BY id) >= :off + 1 AND RANK() OVER (ORDER BY id) <= :off + :lim",
+            "SELECT id FROM a QUALIFY :lim > 0 AND ROW_NUMBER() OVER (ORDER BY id) >= :off + 1 AND RANK() OVER (ORDER BY id) <= :off + :lim ORDER BY id",
         ),
         (
             "SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY id OFFSET 2 ROWS FETCH FIRST 5 ROWS WITH TIES",
-            "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 7",
+            "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) >= 3 AND RANK() OVER (ORDER BY id) <= 7 ORDER BY id",
         ),
         (
             "SELECT DISTINCT id FROM a ORDER BY id OFFSET 2 ROWS FETCH FIRST 50 PERCENT ROWS ONLY",
-            "SELECT * FROM (SELECT DISTINCT id FROM a) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 3 AND 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0)",
+            "SELECT * FROM (SELECT DISTINCT id FROM a) AS _sqlspec_paged QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 3 AND 2 + CEIL(CAST(COUNT(*) OVER () * 50 AS DOUBLE PRECISION) / 100.0) ORDER BY id",
         ),
     ],
 )
@@ -154,7 +157,7 @@ def test_teradata_stock_dialect_isolation() -> None:
     assert transpile("SELECT CAST(x AS BOOLEAN)", write=Vantage)[0] == "SELECT CAST(x AS BYTEINT)"
     assert (
         transpile("SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 20", write=Vantage)[0]
-        == "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30"
+        == "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30 ORDER BY id"
     )
 
     assert TeradataGenerator.TRANSFORMS == transforms_before
@@ -226,7 +229,7 @@ def test_teradata_plain_queries_skip_ast_copy(source: str, expected: str, monkey
         ("SELECT id FROM a FETCH FIRST 2 ROWS ONLY", "SELECT TOP 2 id FROM a"),
         (
             "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 20",
-            "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30",
+            "SELECT id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY id) BETWEEN 21 AND 30 ORDER BY id",
         ),
         (
             "SELECT id FROM a UNION ALL SELECT id FROM b LIMIT 2",

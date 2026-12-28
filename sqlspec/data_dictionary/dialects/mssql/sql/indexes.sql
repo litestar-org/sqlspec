@@ -12,31 +12,33 @@ SELECT
     i.filter_definition,
     ds.name AS data_space_name,
     ps.name AS partition_scheme_name,
-    STUFF((
-        SELECT ',' + c2.name
-        FROM sys.index_columns AS ic2
-        INNER JOIN sys.columns AS c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id
-        WHERE ic2.object_id = i.object_id
-          AND ic2.index_id = i.index_id
-          AND ic2.is_included_column = 0
-        ORDER BY ic2.key_ordinal
-        FOR XML PATH(''), TYPE
-    ).value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS columns,
-    STUFF((
-        SELECT ',' + c3.name
-        FROM sys.index_columns AS ic3
-        INNER JOIN sys.columns AS c3 ON ic3.object_id = c3.object_id AND ic3.column_id = c3.column_id
-        WHERE ic3.object_id = i.object_id
-          AND ic3.index_id = i.index_id
-          AND ic3.is_included_column = 1
-        ORDER BY ic3.index_column_id
-        FOR XML PATH(''), TYPE
-    ).value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS included_columns
+    STUFF(key_cols.xml_value.value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS columns,
+    STUFF(included_cols.xml_value.value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS included_columns
 FROM sys.indexes AS i
 INNER JOIN sys.tables AS t ON i.object_id = t.object_id
 INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
 LEFT JOIN sys.data_spaces AS ds ON i.data_space_id = ds.data_space_id
 LEFT JOIN sys.partition_schemes AS ps ON ds.data_space_id = ps.data_space_id
+OUTER APPLY (
+    SELECT ',' + c2.name
+    FROM sys.index_columns AS ic2
+    INNER JOIN sys.columns AS c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id
+    WHERE ic2.object_id = i.object_id
+      AND ic2.index_id = i.index_id
+      AND ic2.is_included_column = 0
+    ORDER BY ic2.key_ordinal
+    FOR XML PATH(''), TYPE
+) AS key_cols(xml_value)
+OUTER APPLY (
+    SELECT ',' + c3.name
+    FROM sys.index_columns AS ic3
+    INNER JOIN sys.columns AS c3 ON ic3.object_id = c3.object_id AND ic3.column_id = c3.column_id
+    WHERE ic3.object_id = i.object_id
+      AND ic3.index_id = i.index_id
+      AND ic3.is_included_column = 1
+    ORDER BY ic3.index_column_id
+    FOR XML PATH(''), TYPE
+) AS included_cols(xml_value)
 WHERE (:schema_name IS NULL OR s.name = :schema_name)
   AND t.is_ms_shipped = 0
   AND i.name IS NOT NULL
@@ -56,31 +58,33 @@ SELECT
     i.filter_definition,
     ds.name AS data_space_name,
     ps.name AS partition_scheme_name,
-    STUFF((
-        SELECT ',' + c2.name
-        FROM sys.index_columns AS ic2
-        INNER JOIN sys.columns AS c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id
-        WHERE ic2.object_id = i.object_id
-          AND ic2.index_id = i.index_id
-          AND ic2.is_included_column = 0
-        ORDER BY ic2.key_ordinal
-        FOR XML PATH(''), TYPE
-    ).value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS columns,
-    STUFF((
-        SELECT ',' + c3.name
-        FROM sys.index_columns AS ic3
-        INNER JOIN sys.columns AS c3 ON ic3.object_id = c3.object_id AND ic3.column_id = c3.column_id
-        WHERE ic3.object_id = i.object_id
-          AND ic3.index_id = i.index_id
-          AND ic3.is_included_column = 1
-        ORDER BY ic3.index_column_id
-        FOR XML PATH(''), TYPE
-    ).value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS included_columns
+    STUFF(key_cols.xml_value.value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS columns,
+    STUFF(included_cols.xml_value.value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS included_columns
 FROM sys.indexes AS i
 INNER JOIN sys.tables AS t ON i.object_id = t.object_id
 INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
 LEFT JOIN sys.data_spaces AS ds ON i.data_space_id = ds.data_space_id
 LEFT JOIN sys.partition_schemes AS ps ON ds.data_space_id = ps.data_space_id
+OUTER APPLY (
+    SELECT ',' + c2.name
+    FROM sys.index_columns AS ic2
+    INNER JOIN sys.columns AS c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id
+    WHERE ic2.object_id = i.object_id
+      AND ic2.index_id = i.index_id
+      AND ic2.is_included_column = 0
+    ORDER BY ic2.key_ordinal
+    FOR XML PATH(''), TYPE
+) AS key_cols(xml_value)
+OUTER APPLY (
+    SELECT ',' + c3.name
+    FROM sys.index_columns AS ic3
+    INNER JOIN sys.columns AS c3 ON ic3.object_id = c3.object_id AND ic3.column_id = c3.column_id
+    WHERE ic3.object_id = i.object_id
+      AND ic3.index_id = i.index_id
+      AND ic3.is_included_column = 1
+    ORDER BY ic3.index_column_id
+    FOR XML PATH(''), TYPE
+) AS included_cols(xml_value)
 WHERE s.name = :schema_name
   AND t.name = :table_name
   AND t.is_ms_shipped = 0

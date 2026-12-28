@@ -111,7 +111,7 @@ class Case(ExpressionWrapper):
     def expression(self) -> exp.Case:
         return exp.Case(ifs=self.conditions, default=self.default)
 
-    def when(self, condition: str | exp.Expr, result: Any) -> "Case":
+    def when(self, condition: "str | exp.Expr | ColumnExpression | SQL", result: Any) -> "Case":
         condition_expr = parse_condition_expression(condition)
         result_expr = to_expression(result)
         self.conditions.append(exp.If(this=condition_expr, true=result_expr))
@@ -588,7 +588,7 @@ class WhereClauseMixin:
     def where_between(self, column: str | exp.Column, low: Any, high: Any) -> Self:
         return self._attach_where_expr(self._build_between_condition(column, low, high))
 
-    def where_like(self, column: str | exp.Column, pattern: str, escape: str | None = None) -> Self:
+    def where_like(self, column: str | exp.Column, pattern: Any, escape: str | None = None) -> Self:
         if (
             escape is None
             and type(pattern) is str
@@ -657,7 +657,7 @@ class WhereClauseMixin:
     def or_where_between(self, column: str | exp.Column, low: Any, high: Any) -> Self:
         return self._combine_with_or(self._build_between_condition(column, low, high))
 
-    def or_where_like(self, column: str | exp.Column, pattern: str, escape: str | None = None) -> Self:
+    def or_where_like(self, column: str | exp.Column, pattern: Any, escape: str | None = None) -> Self:
         return self._combine_with_or(self._build_like_condition(column, pattern, escape))
 
     def or_where_not_like(self, column: str | exp.Column, pattern: str) -> Self:
@@ -1024,7 +1024,13 @@ class WhereClauseMixin:
                 positional_params = [
                     info
                     for info in param_info
-                    if info.style in {ParameterStyle.NUMERIC, ParameterStyle.POSITIONAL_COLON, ParameterStyle.QMARK}
+                    if info.style
+                    in {
+                        ParameterStyle.NUMERIC,
+                        ParameterStyle.POSITIONAL_COLON,
+                        ParameterStyle.POSITIONAL_PYFORMAT,
+                        ParameterStyle.QMARK,
+                    }
                 ]
 
                 if len(values) != len(positional_params):
@@ -1067,7 +1073,9 @@ class WhereClauseMixin:
             return builder._parameterize_expression(merged_expr)
         if isinstance(condition, SQL):
             return _normalize_condition_expression(
-                extract_sql_object_expression(condition, builder=self, parse_sql=parse_condition_expression)
+                extract_sql_object_expression(
+                    condition, builder=self, parse_sql=lambda sql_text: parse_condition_expression(sql_text, builder)
+                )
             )
 
         msg = f"Unsupported condition type: {type(condition).__name__}"
@@ -1078,7 +1086,7 @@ class WhereClauseMixin:
         column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
         return self._handle_between_operator(column_expr, (low, high), column_name)
 
-    def _build_like_condition(self, column: str | exp.Column, pattern: str, escape: str | None) -> exp.Expr:
+    def _build_like_condition(self, column: str | exp.Column, pattern: Any, escape: str | None) -> exp.Expr:
         builder = cast("QueryBuilder", self)
         column_expr = (
             column
@@ -1086,13 +1094,16 @@ class WhereClauseMixin:
             else parse_column_expression(column, builder, dialect=builder.dialect, allow_alias=False)
         )
         column_name = column_expr.name if isinstance(column_expr, exp.Column) else extract_column_name(column)
-        param_name = builder._bind_unique_parameter(pattern, column_name)
-        placeholder = exp.Placeholder(this=param_name)
+        resolved = resolve_value_expression(pattern, self, column_name)
+        operand: exp.Expr
+        if resolved is not None:
+            operand = resolved
+        else:
+            param_name = builder._bind_unique_parameter(pattern, column_name)
+            operand = exp.Placeholder(this=param_name)
         if escape is not None:
-            return exp.Escape(
-                this=exp.Like(this=column_expr, expression=placeholder), expression=exp.convert(str(escape))
-            )
-        return column_expr.like(placeholder)
+            return exp.Escape(this=exp.Like(this=column_expr, expression=operand), expression=exp.convert(str(escape)))
+        return column_expr.like(operand)
 
     def _build_is_null_condition(self, column: str | exp.Column) -> exp.Expr:
         column_expr = self._parse_predicate_column(column)
@@ -1135,7 +1146,10 @@ class WhereClauseMixin:
 class HavingClauseMixin:
     __slots__ = ()
 
-    def having(self, condition: str | exp.Expr | exp.Condition | tuple[str, Any] | tuple[str, str, Any]) -> Self:
+    def having(
+        self,
+        condition: "str | exp.Expr | exp.Condition | tuple[str, Any] | tuple[str, str, Any] | ColumnExpression | SQL",
+    ) -> Self:
         builder = cast("QueryBuilder", self)
         current_expr = builder.get_expression()
         if current_expr is None or not isinstance(current_expr, exp.Select):
@@ -1191,7 +1205,7 @@ class PivotClauseMixin:
         if alias:
             pivot_node.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
 
-        from_clause = current_expr.args.get("from")
+        from_clause = current_expr.args.get("from_")
         if from_clause and isinstance(from_clause, exp.From):
             table = from_clause.this
             if isinstance(table, exp.Table):
@@ -1228,7 +1242,7 @@ class UnpivotClauseMixin:
             if isinstance(column, exp.Expr):
                 unpivot_columns.append(column)
             elif isinstance(column, str):
-                unpivot_columns.append(exp.column(column, copy=False))
+                unpivot_columns.append(extract_expression(column))
             else:
                 unpivot_columns.append(exp.column(str(column), copy=False))
 
@@ -1238,7 +1252,7 @@ class UnpivotClauseMixin:
         if alias:
             unpivot_node.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
 
-        from_clause = current_expr.args.get("from")
+        from_clause = current_expr.args.get("from_")
         if from_clause and isinstance(from_clause, exp.From):
             table = from_clause.this
             if isinstance(table, exp.Table):
@@ -1310,6 +1324,9 @@ class SetOperationMixin:
         if rename_map:
             right_expr = builder._update_placeholders(right_expr, rename_map)
 
+        left_with = left_expr.args.pop("with_", None)
+        right_with = right_expr.args.pop("with_", None)
+
         combined: exp.Expr
         if operator == "union":
             combined = exp.union(left_expr, right_expr, distinct=distinct, copy=False)
@@ -1324,10 +1341,25 @@ class SetOperationMixin:
         new_builder = builder._spawn_like_self()
         new_builder.set_expression(combined)
         new_builder.set_parameters(merged_parameters)
+
+        _merge_set_operation_ctes(new_builder, builder, left_with, other_builder, right_with)
+        if isinstance(new_builder, Select):
+            merged_hints: list[dict[str, object]] = []
+            for source_builder in (builder, other_builder):
+                if isinstance(source_builder, Select):
+                    for hint_entry in source_builder._hints:
+                        if hint_entry not in merged_hints:
+                            merged_hints.append(dict(hint_entry))
+            new_builder._hints = merged_hints
         return cast("Self", new_builder)
 
 
-TABLE_HINT_PATTERN: Final[str] = r"\b{}\b(\s+AS\s+\w+)?"
+TABLE_HINT_PATTERN: Final[str] = (
+    r"(\b(?:FROM|JOIN)\s+)"
+    r"((?:(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$#]*)\.)*"
+    r"(?:\"{0}\"|`{0}`|\[{0}\]|\b{0}\b))"
+    r"(\s+(?:AS\s+)?(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$#]*))?"
+)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -1478,7 +1510,7 @@ class Select(
     def _prepare_expression_for_build(self, dialect: "DialectType" = None, *, copy: bool = True) -> exp.Expr:
         target_dialect = _normalize_dialect(dialect or self.dialect)
         base_expr = super()._prepare_expression_for_build(dialect=dialect, copy=True if self._hints else copy)
-        if isinstance(base_expr, exp.Select) and self._hints:
+        if self._hints:
             statement_hints = [
                 h["hint"]
                 for h in self._hints
@@ -1488,7 +1520,13 @@ class Select(
                 )
             ]
             if statement_hints:
-                base_expr.set("hint", exp.Hint(expressions=[_hint_expression(hint) for hint in statement_hints]))
+                target_select: exp.Expr = base_expr
+                while isinstance(target_select, exp.SetOperation):
+                    target_select = target_select.this
+                if isinstance(target_select, exp.Select):
+                    target_select.set(
+                        "hint", exp.Hint(expressions=[_hint_expression(hint) for hint in statement_hints])
+                    )
         return base_expr
 
     def _postprocess_built_sql(self, sql_string: str, dialect: "DialectType" = None) -> str:
@@ -1625,8 +1663,36 @@ class _TableHintReplacer:
         self._table = table
 
     def __call__(self, match: "re.Match[str]") -> str:
-        alias_part = match.group(1) or ""
-        return f"/*+ {self._hint} */ {self._table}{alias_part}"
+        return f"{match.group(1)}/*+ {self._hint} */ {match.group(2)}{match.group(3) or ''}"
+
+
+def _merge_set_operation_ctes(
+    target_builder: QueryBuilder,
+    left_builder: QueryBuilder,
+    left_with: exp.Expr | None,
+    right_builder: QueryBuilder,
+    right_with: exp.Expr | None,
+) -> None:
+    """Attach operand CTEs and recursive flags onto a combined set-operation builder."""
+    for source_builder, with_node in ((left_builder, left_with), (right_builder, right_with)):
+        if not isinstance(with_node, exp.With):
+            continue
+        with_recursive = bool(with_node.args.get("recursive"))
+        for cte in with_node.expressions:
+            alias = target_builder._resolve_cte_alias(cte)
+            source_cte = source_builder._with_ctes.get(alias)
+            is_recursive = with_recursive or bool(source_cte is not None and source_cte.meta.get("recursive"))
+            if alias in target_builder._with_ctes:
+                existing = target_builder._with_ctes[alias]
+                if existing != cte:
+                    msg = f"CTE '{alias}' conflicts across set operation operands."
+                    raise SQLBuilderError(msg)
+                if is_recursive:
+                    existing.meta["recursive"] = True
+                continue
+            cte_copy = cte.copy()
+            cte_copy.meta["recursive"] = is_recursive
+            target_builder._with_ctes[alias] = cte_copy
 
 
 def _expr_like_exp(col: "exp.Expr", operand: "exp.Expr") -> "exp.Expr":

@@ -60,5 +60,6 @@ SELECT
 FROM information_schema.tables AS catalog_table
 LEFT JOIN dependency_levels ON dependency_levels.table_name = catalog_table.table_name
 WHERE catalog_table.table_schema = COALESCE(:schema_name, DATABASE())
+  AND catalog_table.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED')
   AND (:table_name IS NULL OR catalog_table.table_name = :table_name)
 ORDER BY dependency_level, catalog_table.table_name;

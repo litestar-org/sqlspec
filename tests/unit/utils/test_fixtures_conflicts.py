@@ -568,13 +568,11 @@ def test_sequence_resync_statements_cross_dialect() -> None:
     assert stmts_duckdb[0][1] == {
         "sequence_schema": "main",
         "sequence_name": "users_id_seq",
-        "quoted_seq": "main.users_id_seq",
+        "quoted_seq": '"main"."users_id_seq"',
     }
 
-    stmts_tsql = fixture_module._sequence_resync_statements("users", [col_ident], dialect_name="tsql", family="tsql")
-    assert len(stmts_tsql) == 1
-    assert stmts_tsql[0][0] == "DBCC CHECKIDENT ('[users]', RESEED)"
-    assert stmts_tsql[0][1] == {}
+    assert "database_name = current_database()" in stmts_duckdb[0][0]
+    assert fixture_module._sequence_resync_statements("users", [col_ident], dialect_name="tsql", family="tsql") == []
 
     stmts_sqlite = fixture_module._sequence_resync_statements(
         "users", [col_seq], dialect_name="sqlite", family="sqlite"
@@ -582,6 +580,14 @@ def test_sequence_resync_statements_cross_dialect() -> None:
     assert len(stmts_sqlite) == 1
     assert "UPDATE sqlite_sequence SET seq" in stmts_sqlite[0][0]
     assert stmts_sqlite[0][1] == {"table_name": "users"}
+
+    stmts_sqlite_attached = fixture_module._sequence_resync_statements(
+        "aux.users", [col_seq], dialect_name="sqlite", family="sqlite"
+    )
+    assert len(stmts_sqlite_attached) == 1
+    assert 'UPDATE "aux".sqlite_sequence SET seq' in stmts_sqlite_attached[0][0]
+    assert '"aux".sqlite_sequence.name = :table_name' in stmts_sqlite_attached[0][0]
+    assert stmts_sqlite_attached[0][1] == {"table_name": "users"}
 
 
 def test_resync_table_sequences_dynamic_db2_and_mysql() -> None:
@@ -612,9 +618,20 @@ def test_resync_table_sequences_dynamic_db2_and_mysql() -> None:
 
     mock_mysql = MagicMock()
     mock_mysql.select_value.return_value = 100
-    fixture_module._resync_table_sequences_sync(mock_mysql, "mysql", "mysql", "users", [col_pk])
+    fixture_module._resync_table_sequences_sync(mock_mysql, "mysql", "mysql", "users", [col_ident])
     mock_mysql.select_value.assert_called_with("SELECT coalesce(max(`id`), 0) + 1 FROM `users`")
     mock_mysql.execute.assert_called_with("ALTER TABLE `users` AUTO_INCREMENT = 100")
+
+    mock_mysql_non_ident = MagicMock()
+    fixture_module._resync_table_sequences_sync(mock_mysql_non_ident, "mysql", "mysql", "users", [col_pk])
+    mock_mysql_non_ident.select_value.assert_not_called()
+    mock_mysql_non_ident.execute.assert_not_called()
+
+    mock_tsql = MagicMock()
+    mock_tsql.select_value.return_value = 42
+    fixture_module._resync_table_sequences_sync(mock_tsql, "tsql", "mssql", "dbo.users", [col_ident])
+    mock_tsql.select_value.assert_called_with("SELECT coalesce(max([id]), 0) FROM [dbo].[users]")
+    mock_tsql.execute.assert_called_with("DBCC CHECKIDENT ('[dbo].[users]', RESEED, 42)")
 
     col_uuid_pk = fixture_module._TableColumn(
         name="id",
@@ -644,3 +661,177 @@ def test_resync_table_sequences_dynamic_db2_and_mysql() -> None:
     assert len(stmts_pg) == 1
     assert "pg_get_serial_sequence(:table_name, :column_name)" in stmts_pg[0][0]
     assert stmts_pg[0][1] == {"table_name": '"users"', "column_name": "id"}
+
+
+@pytest.mark.parametrize("dialect", ("snowflake", "bigquery"))
+def test_multi_key_merge_preserves_pk_skip_when_is_primary_absent(dialect: str) -> None:
+    """Multi-key MERGE skips the first conflict key set when catalog rows omit is_primary."""
+    cols = [
+        fixture_module._TableColumn(
+            name="id",
+            data_type="integer",
+            is_primary=False,
+            is_identity=False,
+            identity_always=False,
+            sequence_name=None,
+            is_generated=False,
+        ),
+        fixture_module._TableColumn(
+            name="code",
+            data_type="varchar",
+            is_primary=False,
+            is_identity=False,
+            identity_always=False,
+            sequence_name=None,
+            is_generated=False,
+        ),
+        fixture_module._TableColumn(
+            name="name",
+            data_type="varchar",
+            is_primary=False,
+            is_identity=False,
+            identity_always=False,
+            sequence_name=None,
+            is_generated=False,
+        ),
+    ]
+    updatable = fixture_module._FixtureStatementBuilder(dialect, dialect)._updatable_columns(
+        ["id", "code", "name"], (("id",), ("code",)), cols
+    )
+    assert "id" not in updatable
+    assert "name" in updatable
+
+
+def test_resync_escapes_single_quotes_and_braces_in_identifiers() -> None:
+    """Sequence resync escapes single quotes in MSSQL literals and leaves braces untouched."""
+    col = fixture_module._TableColumn(
+        name="id",
+        data_type="integer",
+        is_primary=True,
+        is_identity=True,
+        identity_always=False,
+        sequence_name=None,
+        is_generated=False,
+    )
+    tsql_steps = fixture_module._plan_sequence_resync_steps("o'hare", [col], dialect_name="mssql", family="tsql")
+    assert tsql_steps[0].statement == f"DBCC CHECKIDENT ('[o''hare]', RESEED, {fixture_module._NEXT_VAL_PLACEHOLDER})"
+
+    mock_driver = MagicMock()
+    mock_driver.select_value.return_value = 9
+    fixture_module._resync_table_sequences_sync(mock_driver, "tsql", "mssql", "tbl{x}", [col])
+    mock_driver.execute.assert_called_once_with("DBCC CHECKIDENT ('[tbl{x}]', RESEED, 9)")
+
+
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_load_table_fixtures_detects_mariadb_for_vector_columns(tmp_path: Path, is_async: bool) -> None:
+    """MySQL adapter drivers connected to MariaDB emit VEC_FromText for vector columns."""
+    from unittest.mock import AsyncMock
+
+    from sqlspec.data_dictionary import MetadataCapabilityProfile
+    from sqlspec.utils.fixtures import load_table_fixtures_async, load_table_fixtures_sync
+
+    fixture_file = tmp_path / "docs.json"
+    fixture_file.write_text('[{"id": 1, "vec": [0.1, 0.2]}]', encoding="utf-8")
+    columns = [
+        {"column_name": "id", "data_type": "int", "is_primary": True},
+        {"column_name": "vec", "data_type": "vector", "is_primary": False},
+    ]
+    profile = MetadataCapabilityProfile("mariadb", adapter="fake", capabilities=())
+    driver = MagicMock()
+    driver.statement_config.dialect = "mysql"
+    driver.data_dictionary.dialect = "mysql"
+    if is_async:
+        driver.data_dictionary.get_columns = AsyncMock(return_value=columns)
+        driver.data_dictionary.get_metadata_capabilities = AsyncMock(return_value=profile)
+        driver.execute_many = AsyncMock()
+        await load_table_fixtures_async(driver, tmp_path)
+    else:
+        driver.data_dictionary.get_columns.return_value = columns
+        driver.data_dictionary.get_metadata_capabilities.return_value = profile
+        load_table_fixtures_sync(driver, tmp_path)
+
+    rendered_sql = driver.execute_many.call_args.args[0]
+    assert "VEC_FROMTEXT" in rendered_sql.upper()
+    assert "STRING_TO_VECTOR" not in rendered_sql.upper()
+
+
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_export_table_fixtures_uses_effective_dialect_name(tmp_path: Path, is_async: bool) -> None:
+    """export_table_fixtures uses data_dictionary.dialect when refining wire-compatible drivers."""
+    from unittest.mock import AsyncMock
+
+    from sqlspec.utils.fixtures import export_table_fixtures_async, export_table_fixtures_sync
+
+    driver = MagicMock()
+    driver.statement_config.dialect = None
+    driver.data_dictionary.dialect = "mariadb"
+    columns = [{"column_name": "id", "data_type": "int", "is_primary": True}]
+    if is_async:
+        driver.data_dictionary.get_columns = AsyncMock(return_value=columns)
+        driver.select = AsyncMock(return_value=[])
+        await export_table_fixtures_async(driver, tmp_path, ["items"], compress=False)
+    else:
+        driver.data_dictionary.get_columns.return_value = columns
+        driver.select.return_value = []
+        export_table_fixtures_sync(driver, tmp_path, ["items"], compress=False)
+
+    assert "SELECT * FROM `items`" in driver.select.call_args.args[0]
+
+
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_resync_skips_schema_qualified_missing_sqlite_sequence(is_async: bool) -> None:
+    """Missing schema-qualified sqlite_sequence tables are skipped without raising."""
+    from unittest.mock import AsyncMock
+
+    col = fixture_module._TableColumn(
+        name="id",
+        data_type="integer",
+        is_primary=True,
+        is_identity=True,
+        identity_always=False,
+        sequence_name=None,
+        is_generated=False,
+    )
+    driver = MagicMock()
+    err = RuntimeError("no such table: aux.sqlite_sequence")
+    if is_async:
+        driver.execute = AsyncMock(side_effect=err)
+        await fixture_module._resync_table_sequences_async(driver, "sqlite", "sqlite", "aux.users", [col])
+    else:
+        driver.execute.side_effect = err
+        fixture_module._resync_table_sequences_sync(driver, "sqlite", "sqlite", "aux.users", [col])
+    driver.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_load_table_fixtures_empty_first_shard_still_detects_mariadb(tmp_path: Path, is_async: bool) -> None:
+    """An empty first fixture shard must not pin insert_dialect to mysql before inspecting later shards."""
+    from unittest.mock import AsyncMock
+
+    from sqlspec.data_dictionary import MetadataCapabilityProfile
+    from sqlspec.utils.fixtures import load_table_fixtures_async, load_table_fixtures_sync
+
+    (tmp_path / "docs.0001.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "docs.0002.json").write_text('[{"id": 1, "vec": [0.1, 0.2]}]', encoding="utf-8")
+    columns = [
+        {"column_name": "id", "data_type": "int", "is_primary": True},
+        {"column_name": "vec", "data_type": "vector", "is_primary": False},
+    ]
+    profile = MetadataCapabilityProfile("mariadb", adapter="fake", capabilities=())
+    driver = MagicMock()
+    driver.statement_config.dialect = "mysql"
+    driver.data_dictionary.dialect = "mysql"
+    if is_async:
+        driver.data_dictionary.get_columns = AsyncMock(return_value=columns)
+        driver.data_dictionary.get_metadata_capabilities = AsyncMock(return_value=profile)
+        driver.execute_many = AsyncMock()
+        loaded = await load_table_fixtures_async(driver, tmp_path)
+    else:
+        driver.data_dictionary.get_columns.return_value = columns
+        driver.data_dictionary.get_metadata_capabilities.return_value = profile
+        loaded = load_table_fixtures_sync(driver, tmp_path)
+
+    assert loaded == {"docs": 1}
+    rendered_sql = driver.execute_many.call_args.args[0]
+    assert "VEC_FROMTEXT" in rendered_sql.upper()
+    assert "STRING_TO_VECTOR" not in rendered_sql.upper()

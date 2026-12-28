@@ -8,5 +8,6 @@ SELECT
     labels
 FROM duckdb_types()
 WHERE NOT internal
+  AND database_name = current_database()
   AND schema_name = COALESCE(:schema_name, current_schema())
 ORDER BY type_name;

@@ -991,7 +991,12 @@ class QueryBuilder:
             del node.meta[SUBQUERY_PARAMETERS_META_KEY]
             param_mapping = self._merge_parameter_dict(parameters)
             if param_mapping:
-                self._update_placeholders(node, param_mapping)
+                updated = self._update_placeholders(node, param_mapping)
+                if updated is not node:
+                    if node is merged:
+                        merged = updated
+                    else:
+                        node.replace(updated)
         return merged
 
     def _merge_parameter_dict(self, parameters: "Mapping[str, Any]") -> dict[str, str]:
@@ -1090,6 +1095,17 @@ class QueryBuilder:
             return None
         return _freeze_cache_value(self.schema)
 
+    def _cte_cache_key(self, dialect: str | None) -> tuple[Any, ...]:
+        """Hash attached CTEs structurally without copying their AST trees."""
+        return tuple(
+            (
+                alias,
+                bool(cte.meta.get("recursive")),
+                _expression_cache_fingerprint(cte, parameter_signature=(), dialect=dialect, schema=None, settings=None),
+            )
+            for alias, cte in self._with_ctes.items()
+        )
+
     def _cache_key(
         self, config: "StatementConfig | None" = None, *, dialect_override: "DialectType | None" = None
     ) -> str | tuple[Any, ...]:
@@ -1123,7 +1139,6 @@ class QueryBuilder:
                 self.simplify_expressions,
             )
 
-        final_expression = self._prepare_expression_for_build(dialect=effective_override, copy=False)
         settings: dict[str, Any] = {
             "enable_optimization": self.enable_optimization,
             "optimize_joins": self.optimize_joins,
@@ -1131,6 +1146,25 @@ class QueryBuilder:
             "simplify_expressions": self.simplify_expressions,
         }
         raw_dialect = _resolve_dialect(effective_override, self.dialect)
+        if self._with_ctes:
+            base_expr = self._materialize_for_build()
+            if base_expr is not None:
+                if (
+                    isinstance(raw_dialect, str)
+                    and raw_dialect.lower() == "mariadb"
+                    and (base_expr.find(exp.Lock) or any(cte.find(exp.Lock) for cte in self._with_ctes.values()))
+                ):
+                    settings["source_dialect"] = "mariadb"
+                fingerprint = _expression_cache_fingerprint(
+                    base_expr,
+                    parameter_signature=tuple(self._parameters),
+                    dialect=dialect,
+                    schema=self.schema,
+                    settings=settings,
+                )
+                return ("builder", fingerprint, extra_state, self._cte_cache_key(dialect))
+
+        final_expression = self._prepare_expression_for_build(dialect=effective_override, copy=False)
         if isinstance(raw_dialect, str) and raw_dialect.lower() == "mariadb" and final_expression.find(exp.Lock):
             settings["source_dialect"] = "mariadb"
         fingerprint = _expression_cache_fingerprint(
@@ -1452,7 +1486,8 @@ class QueryBuilder:
         rendered_sql = cache_entry.rendered_sql
         if rendered_sql is None:
             dialect_str = str(cache_entry.dialect) if cache_entry.dialect else None
-            rendered_sql = cache_entry.expression.sql(dialect=dialect_str, copy=True)
+            identify = self._should_identify(cache_entry.dialect)
+            rendered_sql = cache_entry.expression.sql(dialect=dialect_str, identify=identify, copy=True)
             cache_entry.rendered_sql = rendered_sql
 
         attach_shared_expr = not cache_entry.has_postprocessing
@@ -1839,6 +1874,10 @@ class _PlaceholderReplacer:
     def __call__(self, node: exp.Expr) -> exp.Expr:
         if isinstance(node, exp.Placeholder) and str(node.this) in self._param_mapping:
             return exp.Placeholder(this=self._param_mapping[str(node.this)])
+        if isinstance(node, exp.Parameter):
+            param_name = node.this.name if isinstance(node.this, exp.Expr) else str(node.this)
+            if param_name in self._param_mapping:
+                return exp.Parameter(this=exp.Var(this=self._param_mapping[param_name]))
         return node
 
 

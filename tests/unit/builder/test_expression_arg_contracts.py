@@ -12,7 +12,7 @@ import pytest
 from sqlglot import exp
 
 from sqlspec import sql
-from sqlspec.builder import Column
+from sqlspec.builder import Column, Update
 from sqlspec.builder._ddl import ColumnDefinition, build_column_expression
 from sqlspec.exceptions import SQLBuilderError
 
@@ -111,12 +111,12 @@ def test_builder_expressions_satisfy_required_sqlglot_arguments() -> None:
 
 def test_materialized_view_with_data_renders_postgres_clause() -> None:
     expression = sql.create_materialized_view("mv").as_select("SELECT 1").with_data()._create_base_expression()
-    assert expression.sql(dialect="postgres") == "CREATE MATERIALIZED_VIEW mv AS SELECT 1 WITH DATA"
+    assert expression.sql(dialect="postgres") == "CREATE MATERIALIZED VIEW mv AS SELECT 1 WITH DATA"
 
 
 def test_materialized_view_no_data_renders_postgres_clause() -> None:
     expression = sql.create_materialized_view("mv").as_select("SELECT 1").no_data()._create_base_expression()
-    assert expression.sql(dialect="postgres") == "CREATE MATERIALIZED_VIEW mv AS SELECT 1 WITH NO DATA"
+    assert expression.sql(dialect="postgres") == "CREATE MATERIALIZED VIEW mv AS SELECT 1 WITH NO DATA"
 
 
 @pytest.mark.parametrize(
@@ -188,3 +188,34 @@ def test_sql_func_and_var_reject_empty_names(bad_name: str) -> None:
         sql.func(bad_name, 1)
     with pytest.raises(SQLBuilderError, match="Variable name"):
         sql.var(bad_name)
+
+
+@pytest.mark.parametrize(
+    "col_name",
+    [
+        pytest.param("order", id="reserved-keyword"),
+        pytest.param("MixedCase", id="mixed-case"),
+        pytest.param("id; DROP TABLE t--", id="punctuation"),
+    ],
+)
+def test_column_quotes_reserved_mixed_case_and_punctuation_names(col_name: str) -> None:
+    """Column quotes reserved, mixed-case, and punctuation-bearing identifiers in build and to_statement."""
+    query = sql.select(sql.c(col_name)).from_("t")
+    assert f'"{col_name}"' in query.build(dialect="postgres").sql
+    assert f'"{col_name}"' in query.to_statement().sql
+    assert Column("x").alias(col_name).sql(dialect="postgres") == f'x AS "{col_name}"'
+    assert Column("x").alias("total").sql(dialect="postgres") == "x AS total"
+
+
+def test_update_to_statement_matches_build_quoting_when_optimization_disabled() -> None:
+    """to_statement() applies identifier quoting consistently with build() for reserved column names."""
+    builder = Update(enable_optimization=False).table("t").set("order", 1)
+    assert builder.build().sql == 'UPDATE "t" SET "order" = :order'
+    assert builder.to_statement().sql == 'UPDATE "t" SET "order" = :order'
+
+
+def test_column_empty_in_and_not_in_render_constant_predicates() -> None:
+    """Column.in_([]) renders 1 = 0 and Column.not_in([]) / not_in_([]) render 1 = 1."""
+    assert sql.c.status.in_([]).expression.sql(dialect="postgres") == "1 = 0"
+    assert sql.c.status.not_in([]).expression.sql(dialect="postgres") == "1 = 1"
+    assert sql.c.status.not_in_([]).expression.sql(dialect="postgres") == "1 = 1"

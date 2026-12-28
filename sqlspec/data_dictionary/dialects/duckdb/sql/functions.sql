@@ -14,5 +14,6 @@ SELECT
     comment,
     tags
 FROM duckdb_functions()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
 ORDER BY function_type, function_name;

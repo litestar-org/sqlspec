@@ -54,12 +54,16 @@ def test_group_by_preserves_string_and_raw_expression_columns() -> None:
 
 @pytest.mark.parametrize(
     ("column", "expected"),
-    [("a", '"t"."a"'), ("schema.col", '"t"."schema.col"'), ('"Quoted Name"', '"t"."""Quoted Name"""')],
+    [
+        ("a", 'SELECT * FROM "t" AS "t" GROUP BY "t"."a"'),
+        ("schema.col", 'SELECT * FROM "t" GROUP BY "schema"."col"'),
+        ('"Quoted Name"', 'SELECT * FROM "t" AS "t" GROUP BY "t"."""Quoted Name"""'),
+    ],
 )
 def test_group_by_preserves_literal_column_identifiers(column: str, expected: str) -> None:
-    """String group_by inputs are treated as literal column names."""
+    """String group_by inputs split dotted identifiers and preserve quoted literal column names."""
     query = sql.select("*").from_("t").group_by(column)
-    assert " ".join(query.to_sql().split()) == f'SELECT * FROM "t" AS "t" GROUP BY {expected}'
+    assert " ".join(query.to_sql().split()) == expected
 
 
 def test_rollup_and_grouping_sets_split_qualified_dotted_columns() -> None:

@@ -5,7 +5,7 @@ import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from click.testing import CliRunner, Result
@@ -874,3 +874,34 @@ def test_cli_verify_against_ref_offline(tmp_path: Path) -> None:
     parsed = from_json(failed.stdout)
     assert parsed[0]["valid"] is False
     assert parsed[0]["checksum_mismatches"][0]["version"] == "0001"
+
+
+def test_init_deduplicates_shared_directories_and_wraps_sqlspec_error(tmp_path: Path) -> None:
+    """init initializes a shared migration directory once and wraps SQLSpecError as ClickException."""
+    shared_dir = tmp_path / "shared_migrations"
+    cfg_a = SqliteConfig(
+        bind_key="a", connection_config={"database": ":memory:"}, migration_config={"script_location": str(shared_dir)}
+    )
+    cfg_b = SqliteConfig(
+        bind_key="b", connection_config={"database": ":memory:"}, migration_config={"script_location": str(shared_dir)}
+    )
+    mock_cmds = MagicMock()
+    with (
+        patch("sqlspec.cli.resolve_config_sync", return_value=[cfg_a, cfg_b]),
+        patch("sqlspec.migrations.commands.create_migration_commands", return_value=mock_cmds),
+    ):
+        result = CliRunner().invoke(add_migration_commands(), ["--config", "test.config", "init", "--no-prompt"])
+
+    assert result.exit_code == 0, result.output
+    mock_cmds.init.assert_called_once_with(directory=str(shared_dir), package=True)
+
+    failing_cmds = MagicMock()
+    failing_cmds.init.side_effect = MigrationError("cannot create dir")
+    with (
+        patch("sqlspec.cli.resolve_config_sync", return_value=[cfg_a]),
+        patch("sqlspec.migrations.commands.create_migration_commands", return_value=failing_cmds),
+    ):
+        fail_result = CliRunner().invoke(add_migration_commands(), ["--config", "test.config", "init", "--no-prompt"])
+
+    assert fail_result.exit_code == 1
+    assert "cannot create dir" in fail_result.output

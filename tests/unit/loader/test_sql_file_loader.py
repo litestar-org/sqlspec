@@ -1372,3 +1372,63 @@ def test_loader_does_not_clear_correlation_context(tmp_path: Path) -> None:
         assert CorrelationContext.get() == "outer"
     finally:
         CorrelationContext.clear()
+
+
+def test_file_cache_key_includes_encoding_and_strict_annotations() -> None:
+    """_file_cache_key varies with encoding and strict_parameter_annotations."""
+    path = "/path/to/file.sql"
+    default_loader = SQLFileLoader()
+    latin1_loader = SQLFileLoader(encoding="latin-1")
+    strict_loader = SQLFileLoader(strict_parameter_annotations=True)
+
+    assert default_loader._file_cache_key(path) != latin1_loader._file_cache_key(path)
+    assert default_loader._file_cache_key(path) != strict_loader._file_cache_key(path)
+    assert latin1_loader._file_cache_key(path) != strict_loader._file_cache_key(path)
+
+
+def test_register_file_entries_leaves_loader_clean_on_collision(tmp_path: Path) -> None:
+    """A cross-file collision leaves earlier queries and files from the failing file unregistered."""
+    first = tmp_path / "first.sql"
+    second = tmp_path / "second.sql"
+    first.write_text("-- name: shared_query\nSELECT 1;\n", encoding="utf-8")
+    second.write_text(
+        "-- name: unique_before_collision\nSELECT 2;\n\n-- name: shared_query\nSELECT 3;\n", encoding="utf-8"
+    )
+
+    loader = SQLFileLoader()
+    loader.load_sql(first)
+    with pytest.raises(SQLFileParseError, match="shared_query"):
+        loader.load_sql(second)
+
+    assert not loader.has_query("unique_before_collision")
+    assert str(second) not in loader._files
+
+    second.write_text(
+        "-- name: unique_before_collision\nSELECT 2;\n\n-- name: renamed_query\nSELECT 3;\n", encoding="utf-8"
+    )
+    loader.load_sql(second)
+    assert loader.has_query("unique_before_collision")
+    assert loader.has_query("renamed_query")
+
+
+def test_dollar_quote_tag_with_digits_preserves_embedded_name_comment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dollar-quote tags containing ASCII digits such as $v2$ keep embedded -- name: comments inert."""
+    sql_text = (
+        "-- name: create_fn\n"
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $v2$\n"
+        "BEGIN\n"
+        "-- name: not_a_query\n"
+        "PERFORM 1;\n"
+        "END;\n"
+        "$v2$;\n"
+    )
+    native_comments = loader_module._scan_sql_comments_native(sql_text)
+    monkeypatch.setattr(loader_module, "_USE_NATIVE_SCAN", False)
+    regex_comments = loader_module._scan_sql_comments(sql_text)
+    assert native_comments == regex_comments
+
+    loader = SQLFileLoader()
+    loader.add_named_sql("fn_body", sql_text)
+    assert loader.list_queries() == ["fn_body"]
+    statements, _ = loader._parse_statements(sql_text, "fn.sql", False)
+    assert list(statements) == ["create_fn"]

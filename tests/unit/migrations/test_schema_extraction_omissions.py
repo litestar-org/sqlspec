@@ -12,6 +12,7 @@ from sqlspec.core import SQLResult
 from sqlspec.data_dictionary import MetadataResult
 from sqlspec.driver import SyncDriverAdapterBase
 from sqlspec.exceptions import MigrationError, SQLSpecError, SquashValidationError
+from sqlspec.migrations.base import _ensure_schema_extraction_safe_async, _ensure_schema_extraction_safe_sync
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
@@ -194,3 +195,41 @@ def test_schema_squash_refuses_vpd(tmp_path: Path) -> None:
 
     with pytest.raises(SquashValidationError, match=r"APP\.ORDERS"):
         squasher._extract_schema_ddl_from_context()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("dialect", "raw_schema", "expected_param"),
+    [("oracle", "app", "APP"), ("postgres", "PUBLIC", "public"), ("mssql", "dbo", "dbo")],
+    ids=["oracle-uppercase", "postgres-lowercase", "mssql-scoped"],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_schema_extraction_normalizes_and_scopes_schema_parameter(
+    dialect: str, raw_schema: str, expected_param: str, is_async: bool
+) -> None:
+    """Schema extraction checks normalize explicit schema names and scope SQL Server policies by schema."""
+    captured: list[tuple[str, dict[str, Any] | None]] = []
+    driver = MagicMock()
+    driver.dialect = dialect
+    driver.data_dictionary.resolve_schema.return_value = expected_param
+    if is_async:
+
+        async def _exec_async(stmt: Any, params: dict[str, Any] | None = None) -> SQLResult:
+            captured.append((str(stmt), params))
+            return SQLResult()
+
+        driver.execute = _exec_async
+        await _ensure_schema_extraction_safe_async(driver, schema=raw_schema)
+    else:
+
+        def _exec_sync(stmt: Any, params: dict[str, Any] | None = None) -> SQLResult:
+            captured.append((str(stmt), params))
+            return SQLResult()
+
+        driver.execute = _exec_sync
+        _ensure_schema_extraction_safe_sync(driver, schema=raw_schema)
+
+    driver.data_dictionary.resolve_schema.assert_called_once_with(raw_schema)
+    assert captured
+    assert captured[0][1] == {"schema_name": expected_param}
+    if dialect == "mssql":
+        assert ":schema_name" in captured[0][0]

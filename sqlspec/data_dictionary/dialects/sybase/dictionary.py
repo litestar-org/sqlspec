@@ -24,7 +24,6 @@ from sqlspec.data_dictionary.dialects.sybase.config import (
     build_sybase_metadata_capability_profile,
     extract_sybase_version_value,
     list_sybase_available_features,
-    merge_sybase_table_lists,
     resolve_sybase_feature_flag,
 )
 from sqlspec.driver import SyncDataDictionaryBase
@@ -165,11 +164,10 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
         return list_sybase_available_features()
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
-        """Get tables sorted by dependency order with catalog fallback."""
+        """Get base tables sorted by dependency order from a single table catalog query."""
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-
-        ordered_rows = cast(
+        rows = cast(
             "list[TableMetadata]",
             driver.select(
                 self.get_query("tables", "by_schema"),
@@ -178,16 +176,6 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
                 schema_type=TableMetadata,
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "all_by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-        rows = merge_sybase_table_lists(ordered_rows, all_rows)
         table_rows = {
             ObjectIdentity(
                 row["table_name"],

@@ -38,6 +38,7 @@ __all__ = (
 logger = get_logger(__name__)
 
 _MIN_MODULE_NAME_LENGTH = 2
+_MIN_LS_TREE_META_FIELDS = 2
 
 ExtensionMigrationMode = Literal["versioned", "reconcile"]
 DEFAULT_EXTENSION_MIGRATION_MODE: Final[ExtensionMigrationMode] = "reconcile"
@@ -431,7 +432,7 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
         )
         raise MigrationError(msg)
 
-    ls_cmd = ["git", "-C", str(repo_root), "ls-tree", "-z", "--name-only", resolved_commit]
+    ls_cmd = ["git", "-C", str(repo_root), "ls-tree", "-z", resolved_commit]
     if rel_dir and rel_dir != ".":
         ls_cmd.extend(["--", f"{rel_dir}/"])
     try:
@@ -443,11 +444,19 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
         raise with_cause(MigrationError(msg), exc) from exc
 
     if ls_result.returncode != 0:
-        return []
+        detail = ls_result.stderr.strip() or f"git ls-tree exited with status {ls_result.returncode}"
+        msg = f"Failed to list files at git ref '{cleaned_ref}': {detail}"
+        raise MigrationError(msg)
 
     files: list[tuple[str, str]] = []
-    for entry in ls_result.stdout.split("\0"):
-        if not entry:
+    for raw_entry in ls_result.stdout.split("\0"):
+        if not raw_entry:
+            continue
+        meta, sep, entry = raw_entry.partition("\t")
+        if not sep or not entry:
+            continue
+        parts = meta.split()
+        if len(parts) < _MIN_LS_TREE_META_FIELDS or parts[1] != "blob" or parts[0] == "120000":
             continue
         name = entry.rsplit("/", 1)[-1]
         if name.startswith(".") or name == "__init__.py" or not name.endswith((".sql", ".py")):
@@ -463,7 +472,12 @@ def read_git_ref_migration_files(migrations_path: Path, git_ref: str) -> "list[t
             msg = f"Failed to read '{entry}' at git ref '{cleaned_ref}': {exc}"
             raise with_cause(MigrationError(msg), exc) from exc
         if show_result.returncode != 0:
-            continue
+            detail = (
+                show_result.stderr.decode("utf-8", errors="replace").strip()
+                or f"git show exited with status {show_result.returncode}"
+            )
+            msg = f"Failed to read '{entry}' at git ref '{cleaned_ref}': {detail}"
+            raise MigrationError(msg)
         try:
             content = show_result.stdout.decode("utf-8")
         except UnicodeDecodeError as exc:

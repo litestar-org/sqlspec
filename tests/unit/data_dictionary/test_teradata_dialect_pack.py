@@ -143,3 +143,11 @@ def test_teradata_feature_gating_and_capabilities() -> None:
     profile = build_teradata_metadata_capability_profile("TeradataDataDictionary", ("tables", "policies"))
     assert profile.get("tables").support == MetadataSupport.SUPPORTED
     assert profile.get("policies").support == MetadataSupport.UNSUPPORTED
+
+
+@pytest.mark.parametrize("query_name", ("by_schema", "by_table"))
+def test_teradata_columns_deduplicates_unique_single_cols(query_name: str) -> None:
+    """Teradata unique_single_cols CTE uses SELECT DISTINCT to prevent duplicate column rows."""
+    query_text = DataDictionaryLoader().get_domain_query_text("teradata", "columns", query_name) or ""
+
+    assert "unique_single_cols AS (SELECT DISTINCT " in query_text

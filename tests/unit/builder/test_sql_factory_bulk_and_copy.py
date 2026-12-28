@@ -4,6 +4,7 @@ import inspect
 import subprocess
 import sys
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any, cast
 
 import pytest
@@ -27,6 +28,7 @@ from sqlspec.builder._expression_wrappers import (
     StringExpression,
 )
 from sqlspec.builder._join import create_join_builder
+from sqlspec.core import SQL
 from sqlspec.exceptions import SQLBuilderError
 
 
@@ -639,3 +641,97 @@ def test_factory_explain_signature_preserves_sql_builder_protocol() -> None:
     """SQLFactory.explain retains SQLBuilderProtocol in its public statement annotation."""
     annotation = inspect.signature(SQLFactory.explain).parameters["statement"].annotation
     assert "SQLBuilderProtocol" in str(annotation)
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "cockroachdb", "mariadb", "mssql"])
+def test_factory_copy_and_select_normalize_dialect_aliases(dialect: str) -> None:
+    """COPY helpers and sql.select accept common SQL dialect aliases."""
+    copy_from_stmt = sql.copy_from("app.users", "/tmp/users.csv", dialect=dialect)
+    assert "app.users" in copy_from_stmt.sql
+    copy_to_stmt = sql.copy_to("app.users", "/tmp/out.csv", dialect=dialect)
+    assert "app.users" in copy_to_stmt.sql
+    copy_stmt = sql.copy("app.users", source="/tmp/in.csv", dialect=dialect)
+    assert "app.users" in copy_stmt.sql
+    select_stmt = sql.select("SELECT 1", dialect=dialect).build()
+    assert "1" in select_stmt.sql
+
+
+def test_copy_option_numeric_formatting_and_validation() -> None:
+    """COPY options format ints, finite floats, and finite Decimals canonically and reject bad values."""
+
+    class CustomInt(int):
+        def __repr__(self) -> str:
+            return "1; DROP TABLE t"
+
+    class CustomFloat(float):
+        def __repr__(self) -> str:
+            return "1.0; DROP TABLE t"
+
+    stmt = sql.copy_from(
+        "app.users",
+        "/tmp/in.csv",
+        options={"count": CustomInt(7), "ratio": CustomFloat(1.5), "weight": Decimal("2.25")},
+    )
+    assert "COUNT 7" in stmt.sql
+    assert "RATIO 1.5" in stmt.sql
+    assert "WEIGHT 2.25" in stmt.sql
+    assert "DROP" not in stmt.sql
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        pytest.param(float("nan"), id="float-nan"),
+        pytest.param(float("inf"), id="float-inf"),
+        pytest.param(float("-inf"), id="float-neg-inf"),
+        pytest.param(Decimal("NaN"), id="decimal-nan"),
+        pytest.param(Decimal("sNaN"), id="decimal-snan"),
+        pytest.param(Decimal("Infinity"), id="decimal-inf"),
+        pytest.param("abc\x00def", id="string-nul"),
+        pytest.param(["ok", "bad\x00val"], id="list-nul"),
+    ],
+)
+def test_copy_option_rejects_non_finite_numbers_and_nul_strings(bad_value: Any) -> None:
+    """COPY options reject non-finite numeric values and NUL bytes in strings."""
+    with pytest.raises(SQLBuilderError):
+        sql.copy_from("users", "/tmp/in.csv", options={"opt": bad_value})
+
+
+def test_factory_func_forwards_sql_bind_values_without_collision() -> None:
+    """sql.func preserves named parameters from SQL arguments and disambiguates collisions."""
+    query = sql.select(sql.func("coalesce", SQL(":x", {"x": 1}), SQL(":x", {"x": 2})).as_("val")).from_("t")
+    built = query.build(dialect="postgres")
+    assert built.parameters == {"x": 1, "x_1": 2}
+    assert "COALESCE(%(x)s, %(x_1)s)" in built.sql
+
+
+@pytest.mark.parametrize(
+    ("expr_factory", "expected_fragment"),
+    [
+        pytest.param(lambda: sql.sum("u.amount"), "SUM(u.amount)", id="sum"),
+        pytest.param(lambda: sql.avg("u.amount"), "AVG(u.amount)", id="avg"),
+        pytest.param(lambda: sql.min("u.amount"), "MIN(u.amount)", id="min"),
+        pytest.param(lambda: sql.max("u.amount"), "MAX(u.amount)", id="max"),
+        pytest.param(lambda: sql.count("u.id"), "COUNT(u.id)", id="count"),
+        pytest.param(lambda: sql.upper("u.name"), "UPPER(u.name)", id="upper"),
+        pytest.param(lambda: sql.lower("u.name"), "LOWER(u.name)", id="lower"),
+        pytest.param(lambda: sql.length("u.name"), "LENGTH(u.name)", id="length"),
+        pytest.param(lambda: sql.round("u.amount", 2), "ROUND(u.amount, 2)", id="round"),
+        pytest.param(lambda: sql.cast("u.val", "INT"), "CAST(u.val AS INT)", id="cast"),
+        pytest.param(lambda: sql.nvl("u.val", 0), "COALESCE(u.val, 0)", id="nvl"),
+        pytest.param(lambda: sql.nvl2("u.val", 1, 0), "CASE WHEN NOT u.val IS NULL THEN 1 ELSE 0 END", id="nvl2"),
+        pytest.param(
+            lambda: sql.decode("u.status", "a", 1, 0), "CASE WHEN u.status = 'a' THEN 1 ELSE 0 END", id="decode"
+        ),
+        pytest.param(lambda: sql.lag("u.val", order_by="u.id"), "LAG(u.val, 1) OVER (ORDER BY u.id)", id="lag"),
+        pytest.param(lambda: sql.lead("u.val", order_by="u.id"), "LEAD(u.val, 1) OVER (ORDER BY u.id)", id="lead"),
+        pytest.param(lambda: sql.count_over("u.id"), "COUNT(u.id) OVER ()", id="count-over"),
+        pytest.param(lambda: sql.sum_over("u.amount"), "SUM(u.amount) OVER ()", id="sum-over"),
+        pytest.param(lambda: sql.avg_over("u.amount"), "AVG(u.amount) OVER ()", id="avg-over"),
+        pytest.param(lambda: sql.min_over("u.amount"), "MIN(u.amount) OVER ()", id="min-over"),
+        pytest.param(lambda: sql.max_over("u.amount"), "MAX(u.amount) OVER ()", id="max-over"),
+    ],
+)
+def test_factory_functions_parse_dotted_column_names(expr_factory: Callable[[], Any], expected_fragment: str) -> None:
+    """SQL factory aggregates, scalar functions, and windows split dotted column strings."""
+    assert expr_factory().expression.sql(dialect="postgres") == expected_fragment

@@ -52,16 +52,26 @@ WITH dependency_tree AS (
       AND (:schema_name IS NULL OR child_schema.name = :schema_name)
       AND child_table.is_ms_shipped = 0
       AND CHARINDEX(CONCAT('|', child_table.object_id, '|'), dependency_tree.path) = 0
+),
+dependency_levels AS (
+    SELECT
+        object_id,
+        MAX(level) AS level
+    FROM dependency_tree
+    GROUP BY object_id
 )
 SELECT
-    schema_name,
-    table_name,
+    s.name AS schema_name,
+    t.name AS table_name,
     'BASE TABLE' AS table_type,
     DB_NAME() AS table_catalog,
-    MAX(level) AS level
-FROM dependency_tree
-GROUP BY schema_name, table_name
-ORDER BY level, schema_name, table_name;
+    COALESCE(dl.level, 0) AS level
+FROM sys.tables AS t
+INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id
+LEFT JOIN dependency_levels AS dl ON dl.object_id = t.object_id
+WHERE (:schema_name IS NULL OR s.name = :schema_name)
+  AND t.is_ms_shipped = 0
+ORDER BY COALESCE(dl.level, 0), s.name, t.name;
 
 -- name: details_by_table
 -- dialect: mssql

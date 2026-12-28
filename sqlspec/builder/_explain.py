@@ -301,7 +301,7 @@ class Explain:
     various options that are translated to dialect-specific syntax.
     """
 
-    __slots__ = ("_dialect", "_options", "_parameters", "_source_config", "_statement_sql")
+    __slots__ = ("_dialect", "_options", "_parameters", "_positional_parameters", "_source_config", "_statement_sql")
 
     def __init__(
         self,
@@ -319,6 +319,7 @@ class Explain:
         self._dialect = dialect
         self._options = options if options is not None else ExplainOptions()
         self._parameters: dict[str, Any] = {}
+        self._positional_parameters: list[Any] = []
         self._source_config: StatementConfig | None = None
 
         self._statement_sql = self._resolve_statement_sql(statement)
@@ -543,6 +544,10 @@ class Explain:
             if statement_config is None:
                 return SQL(statement, self._parameters)
             return SQL(statement, self._parameters, statement_config=statement_config)
+        if self._positional_parameters:
+            if statement_config is None:
+                return SQL(statement, *self._positional_parameters)
+            return SQL(statement, *self._positional_parameters, statement_config=statement_config)
         if statement_config is None:
             return SQL(statement)
         return SQL(statement, statement_config=statement_config)
@@ -572,6 +577,8 @@ class Explain:
             return statement
 
         if isinstance(statement, SQL):
+            if statement.positional_parameters:
+                self._positional_parameters.extend(statement.positional_parameters)
             self._parameters.update(statement.named_parameters)
             self._source_config = statement.statement_config
             return statement.raw_sql

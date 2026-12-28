@@ -62,6 +62,11 @@ _SIMPLE_IDENTIFIER_RE: Final["re.Pattern[str]"] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$"
 )
 _QUOTED_NAME_PATTERN: Final[str] = r'"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]'
+_COLUMN_PART_PATTERN: Final[str] = rf"(?:{_QUOTED_NAME_PATTERN}|[A-Za-z_][A-Za-z0-9_$]*)"
+_COLUMN_PART_RE: Final["re.Pattern[str]"] = re.compile(_COLUMN_PART_PATTERN)
+_QUALIFIED_COLUMN_RE: Final["re.Pattern[str]"] = re.compile(
+    rf"^{_COLUMN_PART_PATTERN}(?:\.{_COLUMN_PART_PATTERN}){{1,2}}$"
+)
 _TABLE_NAME_PART_PATTERN: Final[str] = rf"(?:{_QUOTED_NAME_PATTERN}|[\w$#]+(?:-[\w$#]+)*)"
 _ALIAS_PATTERN: Final[str] = rf"(?:{_QUOTED_NAME_PATTERN}|[\w$]+)"
 _TABLE_NAME_PART_RE: Final["re.Pattern[str]"] = re.compile(_TABLE_NAME_PART_PATTERN)
@@ -177,7 +182,7 @@ _FORBIDDEN_SCALAR_AST_NODES: Final[tuple[type[exp.Expr], ...]] = (
 )
 
 
-def extract_column_name(column: str | exp.Column) -> str:
+def extract_column_name(column: str | exp.Column, *, dialect: "DialectType | None" = None) -> str:
     """Extract column name from column expression for parameter naming.
 
     Non-column expressions such as ``COUNT(*)`` or ``SUM(o.amount)`` become
@@ -185,6 +190,7 @@ def extract_column_name(column: str | exp.Column) -> str:
 
     Args:
         column: Column expression (string or SQLGlot Column)
+        dialect: Optional SQL dialect for parsing string expressions
 
     Returns:
         Column name as string for use as parameter name
@@ -204,7 +210,7 @@ def extract_column_name(column: str | exp.Column) -> str:
                         break
                 if not is_keyword:
                     return parts[-1]
-        col_expr: exp.Expr | None = exp.maybe_parse(column)
+        col_expr: exp.Expr | None = exp.maybe_parse(column, dialect=_normalize_dialect(dialect))
         if isinstance(col_expr, exp.Column):
             return col_expr.name
         return _NON_IDENTIFIER_PATTERN.sub("_", column).strip("_").lower() or "column"
@@ -450,7 +456,10 @@ def parse_order_expression(order_input: str | exp.Expr, *, dialect: "DialectType
     return parse_column_expression(order_value, dialect=resolved_dialect, allow_alias=False)
 
 
-def parse_condition_expression(condition_input: str | exp.Expr | tuple[str, Any], builder: "Any" = None) -> exp.Expr:
+def parse_condition_expression(
+    condition_input: str | exp.Expr | tuple[str, Any] | Column | FunctionColumn | ColumnExpression | SQL,
+    builder: "Any" = None,
+) -> exp.Expr:
     """Parse a condition that might be complex SQL.
 
     Handles cases like:
@@ -477,14 +486,39 @@ def parse_condition_expression(condition_input: str | exp.Expr | tuple[str, Any]
             raise SQLBuilderError(msg)
         return condition_input
 
+    if isinstance(condition_input, (Column, FunctionColumn, ColumnExpression)):
+        col_condition = condition_input.sqlglot_expression.copy()
+        if isinstance(col_condition, _FORBIDDEN_STATEMENT_NODES) or (
+            col_condition.find(*_FORBIDDEN_STATEMENT_NODES) is not None
+        ):
+            msg = f"Invalid condition expression: {condition_input!r}"
+            raise SQLBuilderError(msg)
+        return col_condition
+
+    if isinstance(condition_input, SQL):
+        extracted_condition = extract_sql_object_expression(
+            condition_input, builder=builder, parse_sql=lambda sql_text: parse_condition_expression(sql_text, builder)
+        )
+        if isinstance(extracted_condition, _FORBIDDEN_STATEMENT_NODES) or (
+            extracted_condition.find(*_FORBIDDEN_STATEMENT_NODES) is not None
+        ):
+            msg = f"Invalid condition expression: {condition_input!r}"
+            raise SQLBuilderError(msg)
+        if builder is None and condition_input.named_parameters:
+            from sqlspec.builder._base import register_subquery_fragment
+
+            return register_subquery_fragment(extracted_condition, condition_input.named_parameters)
+        return extracted_condition
+
     tuple_condition_parts: Final[int] = 2
     if isinstance(condition_input, tuple) and len(condition_input) == tuple_condition_parts:
         column, value = condition_input
-        column_expr = parse_column_expression(column, builder, allow_alias=False)
+        builder_dialect = getattr(builder, "dialect", None) if builder is not None else None
+        column_expr = parse_column_expression(column, builder, dialect=builder_dialect, allow_alias=False)
         if value is None:
             return exp.Is(this=column_expr, expression=exp.null())
         if builder and has_parameter_builder(builder):
-            column_name = extract_column_name(column)
+            column_name = extract_column_name(column, dialect=builder_dialect)
             param_name = builder.generate_unique_parameter_name(column_name)  # pyright: ignore[reportAttributeAccessIssue]
             _, param_name = builder.add_parameter(value, name=param_name)
             return exp.EQ(this=column_expr, expression=exp.Placeholder(this=param_name))
@@ -533,7 +567,16 @@ def extract_sql_object_expression(
 
     param_mapping = _merge_sql_parameters(value, builder)
     sql_text = value.raw_sql
-    expr = parse_sql(sql_text) if parse_sql is not None else (exp.maybe_parse(sql_text) or exp.convert(str(sql_text)))
+    resolved_dialect = (
+        _normalize_dialect(getattr(builder, "dialect", None))
+        if builder is not None
+        else _normalize_dialect(value.dialect)
+    )
+    expr = (
+        parse_sql(sql_text)
+        if parse_sql is not None
+        else (exp.maybe_parse(sql_text, dialect=resolved_dialect) or exp.convert(str(sql_text)))
+    )
     if param_mapping and builder is not None and hasattr(builder, "_update_placeholders"):
         expr = builder._update_placeholders(expr, param_mapping)
     return expr
@@ -587,9 +630,19 @@ def extract_expression(value: Any) -> exp.Expr:
         Raw SQLGlot expression.
     """
     if isinstance(value, str):
-        if not value.strip() or "\x00" in value:
+        stripped = value.strip()
+        if not stripped or "\x00" in value:
             msg = f"Invalid column expression: {value!r}"
             raise SQLBuilderError(msg)
+        if _is_simple_identifier(stripped):
+            return _simple_column_expression(stripped)
+        if "." in stripped and _QUALIFIED_COLUMN_RE.fullmatch(stripped) is not None:
+            parts = _COLUMN_PART_RE.findall(stripped)
+            identifiers = [_identifier_from_text(part) for part in parts]
+            if len(identifiers) == QUALIFIED_IDENTIFIER_PARTS:
+                return exp.Column(this=identifiers[1], table=identifiers[0])
+            if len(identifiers) == _MAX_DIRECT_TABLE_PARTS:
+                return exp.Column(this=identifiers[2], table=identifiers[1], db=identifiers[0])
         return exp.column(value, copy=False)
     if isinstance(value, (Column, FunctionColumn, ColumnExpression)):
         return value.sqlglot_expression

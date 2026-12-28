@@ -300,7 +300,6 @@ def test_sybase_catalog_tables_follow_foreign_keys_without_per_table_queries(
         "a_grandchild",
         "d_cycle",
         "e_cycle",
-        "a_view",
     ]
     assert {row["table_name"]: row["dependency_level"] for row in tables} == {
         "z_parent": 0,
@@ -310,11 +309,10 @@ def test_sybase_catalog_tables_follow_foreign_keys_without_per_table_queries(
         "d_cycle": 0,
         "e_cycle": 0,
         "f_external": 0,
-        "a_view": 0,
         "g_remote": 0,
     }
     assert all(row["level"] == row["dependency_level"] for row in tables)
-    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 3
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 2
     foreign_keys = driver.data_dictionary.get_foreign_keys(driver, table="b_child", schema="dbo")
     assert [(key.table_name, key.referenced_table) for key in foreign_keys] == [
         ("b_child", "z_parent"),
@@ -333,7 +331,7 @@ def test_sybase_catalog_empty_schema(sybase_catalog_driver: "tuple[SybaseDriver,
     assert driver.data_dictionary.get_columns(driver, schema="dbo") == []
     assert driver.data_dictionary.get_constraints(driver, schema="dbo").items == ()
     assert driver.data_dictionary.get_views(driver, schema="dbo").items == ()
-    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 5
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 4
 
 
 def test_sybase_and_sqlanywhere_dialect_configs_registered() -> None:
@@ -528,3 +526,33 @@ def test_build_index_metadata_groups_rows_by_index(
     assert [list(item) for item in result] == [
         ["schema_name", "table_name", "index_name", "columns", "is_unique", "is_primary"]
     ] * 3
+
+
+def test_sqlanywhere_tables_recursive_cte_tracks_visited_path() -> None:
+    """SQL Anywhere tables dependency CTE guards against cycles via a visited-table path."""
+    query_text = DataDictionaryLoader().get_domain_query_text("sqlanywhere", "tables", "by_schema") or ""
+
+    assert "CAST('|' || CAST(t.table_id AS VARCHAR(20)) || '|' AS VARCHAR(4000)) AS path" in query_text
+    assert "parent.path NOT LIKE '%|' || CAST(child.table_id AS VARCHAR(20)) || '|%'" in query_text
+
+
+@pytest.mark.parametrize("dialect", ("db2", "teradata", "sqlanywhere", "sybase"))
+def test_single_query_get_tables_avoids_all_by_schema_round_trip(dialect: str) -> None:
+    """Db2, Teradata, SQL Anywhere, and Sybase get_tables execute only tables/by_schema for table discovery."""
+    from unittest.mock import MagicMock
+
+    dictionary_classes = {
+        "db2": ("sqlspec.data_dictionary.dialects.db2.dictionary", "Db2SyncDataDictionary"),
+        "teradata": ("sqlspec.data_dictionary.dialects.teradata.dictionary", "TeradataSyncDataDictionary"),
+        "sqlanywhere": ("sqlspec.data_dictionary.dialects.sqlanywhere.dictionary", "SqlanywhereSyncDataDictionary"),
+        "sybase": ("sqlspec.data_dictionary.dialects.sybase.dictionary", "SybaseSyncDataDictionary"),
+    }
+    import importlib
+
+    module_path, class_name = dictionary_classes[dialect]
+    dictionary = getattr(importlib.import_module(module_path), class_name)()
+    driver = MagicMock()
+    driver.select.return_value = []
+
+    assert dictionary.get_tables(driver, schema="APP") == []
+    assert driver.select.call_count == 1

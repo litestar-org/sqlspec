@@ -142,3 +142,9 @@ def test_sybase_fetch_pagination_preservation() -> None:
     fetch_expr = parse_one("SELECT id FROM users ORDER BY id OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY", read="tsql")
     rendered = fetch_expr.sql("sybase")
     assert rendered == "SELECT id FROM users ORDER BY id ROWS LIMIT 10 OFFSET 5"
+
+
+def test_sybase_utc_timestamp_renders_getutcdate() -> None:
+    """Verify UtcTimestamp and MySQL UTC_TIMESTAMP render GETUTCDATE() rather than local GETDATE()."""
+    assert exp.UtcTimestamp().sql("sybase") == "GETUTCDATE()"
+    assert transpile("SELECT UTC_TIMESTAMP()", read="mysql", write="sybase")[0] == "SELECT GETUTCDATE()"

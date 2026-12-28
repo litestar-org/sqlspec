@@ -1,5 +1,6 @@
 """Tests for CLI migration commands functionality."""
 
+import re
 import sys
 import uuid
 from collections.abc import Iterator
@@ -870,9 +871,9 @@ def test_squash_invalid_version_range(version_range: str) -> None:
         )
 
     assert result.exit_code == 1
-    assert f"Invalid VERSION_RANGE format: '{version_range}'. Use START:END, START..END, or START-END" in " ".join(
-        result.output.split()
-    )
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    normalized = " ".join(plain.replace("│", " ").split())
+    assert f"Invalid VERSION_RANGE format: '{version_range}'. Use START:END, START..END, or START-END" in normalized
     create_commands.assert_not_called()
 
 

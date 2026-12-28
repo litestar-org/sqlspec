@@ -206,6 +206,8 @@ def _page_query(expression: exp.Query, *, copy: bool = True) -> exp.Select:
         offset.expression, count, window_order, is_percent=is_percent, with_ties=with_ties
     )
     result.set("qualify", exp.Qualify(this=condition))
+    if order is not None:
+        result.set("order", order.copy())
     return result
 
 

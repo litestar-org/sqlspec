@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -963,3 +964,159 @@ def test_same_version_squash_reconciliation_uses_context_dialect(tmp_path: Path)
     assert plan.applied_versions == ("0001",)
     assert verification["valid"] is True
     assert generic_verification["partial_squash_errors"]
+
+
+def test_apply_squash_refuses_external_source_files_outside_backup(tmp_path: Path) -> None:
+    """apply_squash refuses to delete source files outside migrations_path backup coverage."""
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "ext_demo_0001_init.sql"
+    ext_file.write_text("-- name: migrate-ext_demo_0001-up\nCREATE TABLE ext_t (id INT);\n", encoding="utf-8")
+
+    runner = SyncMigrationRunner(migrations_dir)
+    squasher = MigrationSquasher(migrations_dir, runner)
+    plan = SquashPlan(
+        source_migrations=[("ext_demo_0001", ext_file)],
+        target_version="ext_demo_0001",
+        target_path=migrations_dir / "ext_demo_0001_release.sql",
+        description="release",
+        source_versions=["ext_demo_0001"],
+    )
+
+    with pytest.raises(SquashValidationError, match="outside backup directory"):
+        squasher.apply_squash([plan])
+
+    assert ext_file.exists()
+    assert not plan.target_path.exists()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_replace_with_squash_rolls_back_delete_on_insert_failure(
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """replace_with_squash wraps DELETE and INSERT in one explicit transaction so failures leave rows intact."""
+    db_path = tmp_path / f"squash_atomic_{is_async}.db"
+    if is_async:
+        cfg_async = AiosqliteConfig(connection_config={"database": str(db_path)})
+        tracker_async = AsyncMigrationTracker()
+        try:
+            async with cfg_async.provide_session() as driver:
+                await tracker_async.ensure_tracking_table(driver)
+                await tracker_async.record_migration(driver, "0001", "first", 1, "a" * 64)
+                await tracker_async.record_migration(driver, "0002", "second", 1, "b" * 64)
+                orig_execute = type(driver).execute
+
+                async def _fail_insert_async(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    if "INSERT INTO" in str(stmt).upper():
+                        raise RuntimeError("insert boom")
+                    return await orig_execute(self, stmt, *args, **kwargs)
+
+                monkeypatch.setattr(type(driver), "execute", _fail_insert_async)
+                with pytest.raises(RuntimeError, match="insert boom"):
+                    await tracker_async.replace_with_squash(driver, "0001", ["0001", "0002"], "release", "c" * 64)
+                monkeypatch.setattr(type(driver), "execute", orig_execute)
+                rows = await tracker_async.get_applied_migrations(driver)
+        finally:
+            await cfg_async.close_pool()
+    else:
+        cfg_sync = SqliteConfig(connection_config={"database": str(db_path)})
+        tracker_sync = SyncMigrationTracker()
+        try:
+            with cfg_sync.provide_session() as sync_driver:
+                tracker_sync.ensure_tracking_table(sync_driver)
+                tracker_sync.record_migration(sync_driver, "0001", "first", 1, "a" * 64)
+                tracker_sync.record_migration(sync_driver, "0002", "second", 1, "b" * 64)
+                orig_execute_sync = type(sync_driver).execute
+
+                def _fail_insert_sync(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    if "INSERT INTO" in str(stmt).upper():
+                        raise RuntimeError("insert boom")
+                    return orig_execute_sync(self, stmt, *args, **kwargs)
+
+                monkeypatch.setattr(type(sync_driver), "execute", _fail_insert_sync)
+                with pytest.raises(RuntimeError, match="insert boom"):
+                    tracker_sync.replace_with_squash(sync_driver, "0001", ["0001", "0002"], "release", "c" * 64)
+                monkeypatch.setattr(type(sync_driver), "execute", orig_execute_sync)
+                rows = tracker_sync.get_applied_migrations(sync_driver)
+        finally:
+            cfg_sync.close_pool()
+
+    assert [row["version_num"] for row in rows] == ["0001", "0002"]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_replace_with_squash_rolls_back_implicit_transaction_on_failure(
+    tmp_path: Path, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """replace_with_squash rolls back implicit DB-API transactions opened before the call when INSERT fails."""
+    db_path = tmp_path / f"squash_implicit_{is_async}.db"
+    if is_async:
+        cfg_async = AiosqliteConfig(connection_config={"database": str(db_path)})
+        tracker_async = AsyncMigrationTracker()
+        try:
+            async with cfg_async.provide_session() as driver:
+                await tracker_async.ensure_tracking_table(driver)
+                await tracker_async.record_migration(driver, "0001", "first", 1, "a" * 64)
+                await tracker_async.record_migration(driver, "0002", "second", 1, "b" * 64)
+                monkeypatch.setattr(type(driver), "_connection_in_transaction_async", AsyncMock(return_value=True))
+                orig_rollback_async = type(driver).rollback
+                rollback_calls_async = 0
+
+                async def _spy_rollback_async(self: Any) -> None:
+                    nonlocal rollback_calls_async
+                    rollback_calls_async += 1
+                    await orig_rollback_async(self)
+
+                monkeypatch.setattr(type(driver), "rollback", _spy_rollback_async)
+                orig_execute = type(driver).execute
+
+                async def _fail_insert_async(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    if "INSERT INTO" in str(stmt).upper():
+                        raise RuntimeError("implicit insert boom")
+                    return await orig_execute(self, stmt, *args, **kwargs)
+
+                monkeypatch.setattr(type(driver), "execute", _fail_insert_async)
+                with pytest.raises(RuntimeError, match="implicit insert boom"):
+                    await tracker_async.replace_with_squash(driver, "0001", ["0001", "0002"], "release", "c" * 64)
+                assert rollback_calls_async == 1
+                monkeypatch.setattr(type(driver), "execute", orig_execute)
+                rows = await tracker_async.get_applied_migrations(driver)
+        finally:
+            await cfg_async.close_pool()
+    else:
+        cfg_sync = SqliteConfig(connection_config={"database": str(db_path)})
+        tracker_sync = SyncMigrationTracker()
+        try:
+            with cfg_sync.provide_session() as sync_driver:
+                tracker_sync.ensure_tracking_table(sync_driver)
+                tracker_sync.record_migration(sync_driver, "0001", "first", 1, "a" * 64)
+                tracker_sync.record_migration(sync_driver, "0002", "second", 1, "b" * 64)
+                monkeypatch.setattr(type(sync_driver), "_connection_in_transaction", lambda _self: True)
+                orig_rollback = type(sync_driver).rollback
+                rollback_calls = 0
+
+                def _spy_rollback(self: Any) -> None:
+                    nonlocal rollback_calls
+                    rollback_calls += 1
+                    orig_rollback(self)
+
+                monkeypatch.setattr(type(sync_driver), "rollback", _spy_rollback)
+                orig_execute_sync = type(sync_driver).execute
+
+                def _fail_insert_sync(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    if "INSERT INTO" in str(stmt).upper():
+                        raise RuntimeError("implicit insert boom")
+                    return orig_execute_sync(self, stmt, *args, **kwargs)
+
+                monkeypatch.setattr(type(sync_driver), "execute", _fail_insert_sync)
+                with pytest.raises(RuntimeError, match="implicit insert boom"):
+                    tracker_sync.replace_with_squash(sync_driver, "0001", ["0001", "0002"], "release", "c" * 64)
+                assert rollback_calls == 1
+                monkeypatch.setattr(type(sync_driver), "execute", orig_execute_sync)
+                rows = tracker_sync.get_applied_migrations(sync_driver)
+        finally:
+            cfg_sync.close_pool()
+
+    assert [row["version_num"] for row in rows] == ["0001", "0002"]

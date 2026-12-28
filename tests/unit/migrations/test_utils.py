@@ -16,12 +16,14 @@ from unittest.mock import Mock, patch
 import pytest
 
 from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.templates import TemplateValidationError
 from sqlspec.migrations.utils import (
     _get_git_config,
     _get_system_username,
     create_migration_file,
     get_author,
+    read_git_ref_migration_files,
     resolve_tracker_schema,
 )
 from sqlspec.utils.text import quote_identifier
@@ -427,3 +429,47 @@ def test_get_author_invalid_callable_path() -> None:
 def test_get_author_invalid_mode() -> None:
     with pytest.raises(TemplateValidationError):
         get_author({"mode": "unknown"})
+
+
+def test_read_git_ref_migration_files_filters_non_blob_and_fails_closed(tmp_path: Path) -> None:
+    """read_git_ref_migration_files ignores symlinks/trees and raises MigrationError on git failures."""
+    repo = tmp_path / "repo"
+    migrations_dir = repo / "migrations"
+    migrations_dir.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True, capture_output=True)
+    (migrations_dir / "0001_init.sql").write_text("-- name: migrate-0001-up\nSELECT 1;\n", encoding="utf-8")
+    (migrations_dir / "0002_link.sql").symlink_to("0001_init.sql")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
+
+    loaded = read_git_ref_migration_files(migrations_dir, "main")
+    assert [path for path, _ in loaded] == ["migrations/0001_init.sql"]
+
+    def _fail_ls_tree(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "ls-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, "", "corrupt tree")
+        if "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, str(repo) + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "abc123\n", "")
+
+    with patch("subprocess.run", side_effect=_fail_ls_tree):
+        with pytest.raises(MigrationError, match="corrupt tree"):
+            read_git_ref_migration_files(migrations_dir, "main")
+
+    def _fail_show(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "show" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"missing blob")
+        if "ls-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "100644 blob abc\tmigrations/0001_init.sql\0", "")
+        if "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, str(repo) + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "abc123\n", "")
+
+    with patch("subprocess.run", side_effect=_fail_show):
+        with pytest.raises(MigrationError, match="missing blob"):
+            read_git_ref_migration_files(migrations_dir, "main")

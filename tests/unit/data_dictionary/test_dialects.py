@@ -590,3 +590,61 @@ def test_adapter_dictionary_exports(adapter_name: str, expected_all: tuple[str, 
 
     assert adapter_module.__all__ == expected_all
     assert all(hasattr(adapter_module, export_name) for export_name in expected_all)
+
+
+@pytest.mark.parametrize(
+    ("cls_name", "is_async"), [("OracleSyncDataDictionary", False), ("OracleAsyncDataDictionary", True)]
+)
+async def test_oracle_get_columns_binds_null_table_name_for_schema_scope(cls_name: str, is_async: bool) -> None:
+    """Oracle get_columns(table=None) binds table_name=None for the by_schema catalog query."""
+    from unittest.mock import AsyncMock, Mock
+
+    oracle_module = importlib.import_module("sqlspec.data_dictionary.dialects.oracle.dictionary")
+    dictionary = getattr(oracle_module, cls_name)()
+    driver = Mock(select=AsyncMock(return_value=[]) if is_async else Mock(return_value=[]))
+
+    pending = dictionary.get_columns(driver, table=None, schema="HR")
+    result = await pending if is_async else pending
+
+    assert result == []
+    call_kwargs = driver.select.call_args.kwargs
+    assert call_kwargs["schema_name"] == "HR"
+    assert "table_name" in call_kwargs
+    assert call_kwargs["table_name"] is None
+
+
+@pytest.mark.parametrize(
+    ("domain", "query_name", "required_fragments", "forbidden_fragments"),
+    [
+        (
+            "grants",
+            "by_schema",
+            ("table_schema AS schema_name", "WHERE table_schema = COALESCE(:schema_name, USER)"),
+            ("owner AS schema_name", "WHERE owner ="),
+        ),
+        ("indexes", "by_schema", ("AS is_unique", "AS is_primary", "all_constraints c"), ()),
+        (
+            "foreign_keys",
+            "by_schema",
+            ("c.delete_rule AS on_delete", "ORDER BY c.owner, c.table_name, c.constraint_name, cc.position"),
+            (),
+        ),
+        (
+            "foreign_keys",
+            "by_table",
+            ("c.delete_rule AS on_delete", "ORDER BY c.owner, c.table_name, c.constraint_name, cc.position"),
+            (),
+        ),
+    ],
+)
+def test_oracle_catalog_sql_contracts(
+    domain: str, query_name: str, required_fragments: tuple[str, ...], forbidden_fragments: tuple[str, ...]
+) -> None:
+    """Oracle grants, indexes, and foreign_keys catalog queries project valid columns and deterministic order."""
+    from sqlspec.data_dictionary import DataDictionaryLoader
+
+    sql_text = DataDictionaryLoader().get_domain_query_text("oracle", domain, query_name) or ""
+
+    assert sql_text
+    assert all(fragment in sql_text for fragment in required_fragments)
+    assert all(fragment not in sql_text for fragment in forbidden_fragments)

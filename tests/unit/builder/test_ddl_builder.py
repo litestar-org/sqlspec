@@ -477,3 +477,66 @@ def test_create_sequence_coerces_integer_strings() -> None:
     assert "START WITH 10" in stmt.sql
     assert "INCREMENT BY 2" in stmt.sql
     assert "CACHE 5" in stmt.sql
+
+
+def test_alter_table_drop_column_and_constraint_omit_forced_if_exists() -> None:
+    """AlterTable.drop_column and drop_constraint do not emit forced IF EXISTS clauses."""
+    col_sql = AlterTable("users", dialect="postgres").drop_column("email").build().sql
+    assert " ".join(col_sql.split()) == 'ALTER TABLE "users" DROP COLUMN "email"'
+    assert "IF EXISTS" not in col_sql
+
+    constraint_sql = AlterTable("users", dialect="postgres").drop_constraint("fk_users").build().sql
+    assert " ".join(constraint_sql.split()) == 'ALTER TABLE "users" DROP CONSTRAINT "fk_users"'
+    assert "IF EXISTS" not in constraint_sql
+
+
+def test_create_schema_authorization_and_tablespace_emit_outside_with() -> None:
+    """AUTHORIZATION and TABLESPACE clauses render outside WITH (...) on PostgreSQL."""
+    schema_sql = sql.create_schema("analytics", dialect="postgres").authorization("alice").build().sql
+    assert schema_sql == 'CREATE SCHEMA "analytics" AUTHORIZATION "alice"'
+    assert "WITH (" not in schema_sql
+
+    table_sql = CreateTable("events", dialect="postgres").column("id", "INT").tablespace("fast_ts").build().sql
+    assert 'TABLESPACE "fast_ts"' in table_sql
+    assert "WITH (" not in table_sql
+
+    mv_sql = (
+        sql
+        .create_materialized_view("mv_events", dialect="postgres")
+        .as_select("SELECT 1")
+        .tablespace("fast_ts")
+        .storage_parameter("fillfactor", 70)
+        .build()
+        .sql
+    )
+    assert "CREATE MATERIALIZED VIEW" in mv_sql
+    assert 'TABLESPACE "fast_ts"' in mv_sql
+    assert "fillfactor='70'" in mv_sql
+    assert 'TABLESPACE="fast_ts"' not in mv_sql
+
+
+@pytest.mark.parametrize(
+    ("builder_factory", "expected"),
+    [
+        pytest.param(lambda: sql.drop_table("t", dialect="postgres").restrict(), 'DROP TABLE "t" RESTRICT', id="table"),
+        pytest.param(lambda: sql.drop_view("v", dialect="postgres").restrict(), 'DROP VIEW "v" RESTRICT', id="view"),
+        pytest.param(
+            lambda: sql.drop_schema("s", dialect="postgres").restrict(), 'DROP SCHEMA "s" RESTRICT', id="schema"
+        ),
+    ],
+)
+def test_drop_builders_honor_restrict(builder_factory: Any, expected: str) -> None:
+    """Single-object DROP builders emit RESTRICT when restrict() is called."""
+    assert builder_factory().build().sql == expected
+
+
+def test_create_sequence_spangres_emits_spanner_options_and_rejects_unsupported() -> None:
+    """CreateSequence on spangres emits OPTIONS syntax and rejects unsupported sequence options."""
+    seq_sql = CreateSequence("seq_items", dialect="spangres").start_with(7).build().sql
+    assert (
+        seq_sql
+        == "CREATE SEQUENCE \"seq_items\" OPTIONS (sequence_kind = 'bit_reversed_positive', start_with_counter = 7)"
+    )
+
+    with pytest.raises(SQLBuilderError, match="INCREMENT BY"):
+        CreateSequence("seq_items", dialect="spangres").increment_by(2).build()

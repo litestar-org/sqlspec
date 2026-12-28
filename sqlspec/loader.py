@@ -72,7 +72,7 @@ SLOT_DIRECTIVE_PATTERN = re.compile(
 
 SLOT_COMMENT_PATTERN = re.compile(r"--\s*slot\s*:", re.IGNORECASE)
 
-SQL_LEXEME_PATTERN = re.compile(r"'|\"|--|/\*|\$[A-Za-z_]*\$")
+SQL_LEXEME_PATTERN = re.compile(r"'|\"|--|/\*|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 _CANONICAL_QUERY_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\A[a-z0-9]+(?:_[a-z0-9]+)*(?:\.[a-z0-9]+(?:_[a-z0-9]+)*)*\Z"
 )
@@ -87,6 +87,8 @@ _ORD_A_UPPER: Final[i64] = 65
 _ORD_Z_UPPER: Final[i64] = 90
 _ORD_A_LOWER: Final[i64] = 97
 _ORD_Z_LOWER: Final[i64] = 122
+_ORD_0: Final[i64] = 48
+_ORD_9: Final[i64] = 57
 _ORD_UNDERSCORE: Final[i64] = 95
 
 SLOT_MARKER_PATTERN = re.compile(r"/\*\s*slot\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*/")
@@ -765,7 +767,7 @@ class SQLFileLoader:
         raise SQLStatementNotFoundError(name=name, normalized_name=normalized_name, query_count=len(self._queries))
 
     def _file_cache_key(self, path: str | Path) -> str:
-        """Generate cache key for a file path.
+        """Generate cache key for a file path including encoding and annotation mode.
 
         Args:
             path: File path to generate key for.
@@ -774,7 +776,8 @@ class SQLFileLoader:
             Cache key string for the file.
         """
         path_str = str(path)
-        return f"file:{hashlib.sha256(path_str.encode()).hexdigest()}"
+        key_material = f"{path_str}\0{self.encoding}\0{int(self.strict_parameter_annotations)}"
+        return f"file:{hashlib.sha256(key_material.encode()).hexdigest()}"
 
     @staticmethod
     def _compute_checksum(content: str) -> str:
@@ -1347,6 +1350,8 @@ class SQLFileLoader:
     ) -> None:
         """Register a file's statements and fragments under their namespaced names.
 
+        Validates every query and fragment name for cross-file collisions before mutating
+        any loader registry so a failing load leaves loader state untouched and retryable.
         Registering any fragment invalidates include-resolved statement text.
 
         Args:
@@ -1359,8 +1364,7 @@ class SQLFileLoader:
         Raises:
             SQLFileParseError: If a query or fragment name is already registered from another file.
         """
-        self._files[path_str] = sql_file
-        self._file_namespaces.setdefault(path_str, set()).add(namespace)
+        resolved_queries: list[tuple[str, NamedStatement]] = []
         for name, statement in statements.items():
             namespaced_name = f"{namespace}.{name}" if namespace else name
             if namespaced_name in self._queries:
@@ -1372,10 +1376,9 @@ class SQLFileLoader:
                         ValueError(f"Query name '{namespaced_name}' already exists in file: {existing_query_file}"),
                         line=statement.start_line + 1,
                     )
-            self._queries[namespaced_name] = statement
-            self._query_to_file[namespaced_name] = path_str
-        if not fragments:
-            return
+            resolved_queries.append((namespaced_name, statement))
+
+        resolved_fragments: list[tuple[str, SQLFragment]] = []
         for name, fragment in fragments.items():
             namespaced_name = f"{namespace}.{name}" if namespace else name
             existing_file = self._fragment_to_file.get(namespaced_name)
@@ -1386,6 +1389,16 @@ class SQLFileLoader:
                     ValueError(f"Fragment name '{namespaced_name}' already exists in file: {existing_file}"),
                     line=fragment.start_line + 1,
                 )
+            resolved_fragments.append((namespaced_name, fragment))
+
+        self._files[path_str] = sql_file
+        self._file_namespaces.setdefault(path_str, set()).add(namespace)
+        for namespaced_name, statement in resolved_queries:
+            self._queries[namespaced_name] = statement
+            self._query_to_file[namespaced_name] = path_str
+        if not resolved_fragments:
+            return
+        for namespaced_name, fragment in resolved_fragments:
             self._fragments[namespaced_name] = fragment
             self._fragment_to_file[namespaced_name] = path_str
         self._invalidate_resolved()
@@ -1959,16 +1972,25 @@ def _scan_sql_comments_native(text: str) -> "list[tuple[int, int, bool]]":
             pos = _skip_doubled_quote_native(text, pos, length, '"', _ORD_DOUBLE_QUOTE)
         elif code == _ORD_DOLLAR:
             tag_idx: i64 = pos + 1
-            while tag_idx < length:
-                tc: i64 = ord(text[tag_idx])
+            if tag_idx < length:
+                first_tc: i64 = ord(text[tag_idx])
                 if (
-                    (_ORD_A_UPPER <= tc <= _ORD_Z_UPPER)
-                    or (_ORD_A_LOWER <= tc <= _ORD_Z_LOWER)
-                    or tc == _ORD_UNDERSCORE
+                    (_ORD_A_UPPER <= first_tc <= _ORD_Z_UPPER)
+                    or (_ORD_A_LOWER <= first_tc <= _ORD_Z_LOWER)
+                    or first_tc == _ORD_UNDERSCORE
                 ):
                     tag_idx += 1
-                    continue
-                break
+                    while tag_idx < length:
+                        tc: i64 = ord(text[tag_idx])
+                        if (
+                            (_ORD_A_UPPER <= tc <= _ORD_Z_UPPER)
+                            or (_ORD_A_LOWER <= tc <= _ORD_Z_LOWER)
+                            or (_ORD_0 <= tc <= _ORD_9)
+                            or tc == _ORD_UNDERSCORE
+                        ):
+                            tag_idx += 1
+                            continue
+                        break
             if tag_idx < length and ord(text[tag_idx]) == _ORD_DOLLAR:
                 tag = text[pos : tag_idx + 1]
                 close: i64 = text.find(tag, tag_idx + 1)

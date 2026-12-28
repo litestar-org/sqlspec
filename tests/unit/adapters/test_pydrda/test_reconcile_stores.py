@@ -275,7 +275,6 @@ async def test_pydrda_litestar_reconcile_repairs_missing_session_index(pydrda_mo
     table_rows = [("DB2INST1", "LITESTAR_SESSION", "BASE TABLE")]
     cursors = [
         pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
-        pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=_session_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         pydrda_mode.make_cursor(rows=[], description=db2_description(*_INDEX_COLUMNS)),
         pydrda_mode.make_cursor(),
@@ -300,7 +299,6 @@ async def test_pydrda_litestar_reconcile_skips_present_uppercase_index(pydrda_mo
     table_rows = [("DB2INST1", "LITESTAR_SESSION", "BASE TABLE")]
     index_rows = [("DB2INST1", "LITESTAR_SESSION", "IX_LITESTAR_SESSION_EXP", "EXPIRES_AT", 1, 0, 0)]
     cursors = [
-        pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=_session_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         pydrda_mode.make_cursor(rows=index_rows, description=db2_description(*_INDEX_COLUMNS)),
@@ -335,7 +333,6 @@ async def test_pydrda_events_reconcile_repairs_missing_index_and_skips_when_pres
     """Events reconcile repairs the Db2 queue index once when absent and skips DDL when present."""
     table_rows = [("DB2INST1", "SQLSPEC_EVENT_QUEUE", "BASE TABLE")]
     cursors = [
-        pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=_event_column_rows(), description=db2_description(*_COLUMN_COLUMNS)),
         pydrda_mode.make_cursor(rows=index_rows, description=db2_description(*_INDEX_COLUMNS)),
@@ -375,7 +372,6 @@ async def test_pydrda_adk_reconcile_entrypoint_repairs_session_and_memory_indexe
         ("DB2INST1", "ADK_MEMORY", "IDX_ADK_MEMORY_SESSION", "SESSION_ID", 1, 0, 0),
     ]
     cursors = [
-        pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         pydrda_mode.make_cursor(rows=table_rows, description=db2_description(*_TABLE_COLUMNS)),
         *(
             pydrda_mode.make_cursor(rows=_adk_table_columns(name), description=db2_description(*_COLUMN_COLUMNS))

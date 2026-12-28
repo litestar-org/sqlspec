@@ -1,62 +1,74 @@
 -- name: by_table
 -- dialect: cockroachdb
 SELECT
-    tc.constraint_name::text AS constraint_name,
-    kcu.column_name::text AS column_name,
-    pk_kcu.table_name::text AS referenced_table,
-    pk_kcu.column_name::text AS referenced_column,
-    tc.table_name::text AS table_name,
-    tc.table_schema::text AS table_schema,
-    pk_kcu.table_schema::text AS referenced_schema,
-    pk_kcu.table_schema::text AS referenced_table_schema,
-    rc.delete_rule::text AS on_delete,
-    rc.update_rule::text AS on_update
-FROM information_schema.table_constraints tc
-JOIN information_schema.key_column_usage kcu
-  ON tc.constraint_catalog = kcu.constraint_catalog
-  AND tc.constraint_schema = kcu.constraint_schema
-  AND tc.constraint_name = kcu.constraint_name
-JOIN information_schema.referential_constraints rc
-  ON tc.constraint_catalog = rc.constraint_catalog
-  AND tc.constraint_schema = rc.constraint_schema
-  AND tc.constraint_name = rc.constraint_name
-JOIN information_schema.key_column_usage pk_kcu
-  ON rc.unique_constraint_catalog = pk_kcu.constraint_catalog
-  AND rc.unique_constraint_schema = pk_kcu.constraint_schema
-  AND rc.unique_constraint_name = pk_kcu.constraint_name
-  AND COALESCE(kcu.position_in_unique_constraint, kcu.ordinal_position) = pk_kcu.ordinal_position
-WHERE tc.constraint_type = 'FOREIGN KEY'
-  AND tc.table_schema = :schema_name
-  AND tc.table_name = :table_name
-ORDER BY tc.constraint_name, kcu.ordinal_position;
+    con.conname::text AS constraint_name,
+    att.attname::text AS column_name,
+    ref.relname::text AS referenced_table,
+    ref_att.attname::text AS referenced_column,
+    c.relname::text AS table_name,
+    n.nspname::text AS table_schema,
+    ref_ns.nspname::text AS referenced_schema,
+    ref_ns.nspname::text AS referenced_table_schema,
+    CASE con.confdeltype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+    END AS on_delete,
+    CASE con.confupdtype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+    END AS on_update
+FROM pg_catalog.pg_constraint AS con
+JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_class AS ref ON ref.oid = con.confrelid
+JOIN pg_catalog.pg_namespace AS ref_ns ON ref_ns.oid = ref.relnamespace
+CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS keys(attnum, ord)
+JOIN pg_catalog.pg_attribute AS att ON att.attrelid = c.oid AND att.attnum = keys.attnum
+JOIN pg_catalog.pg_attribute AS ref_att ON ref_att.attrelid = ref.oid AND ref_att.attnum = con.confkey[keys.ord]
+WHERE con.contype = 'f'
+  AND n.nspname = :schema_name
+  AND c.relname = :table_name
+ORDER BY con.conname, keys.ord;
 
 -- name: by_schema
 -- dialect: cockroachdb
 SELECT
-    tc.constraint_name::text AS constraint_name,
-    kcu.column_name::text AS column_name,
-    pk_kcu.table_name::text AS referenced_table,
-    pk_kcu.column_name::text AS referenced_column,
-    tc.table_name::text AS table_name,
-    tc.table_schema::text AS table_schema,
-    pk_kcu.table_schema::text AS referenced_schema,
-    pk_kcu.table_schema::text AS referenced_table_schema,
-    rc.delete_rule::text AS on_delete,
-    rc.update_rule::text AS on_update
-FROM information_schema.table_constraints tc
-JOIN information_schema.key_column_usage kcu
-  ON tc.constraint_catalog = kcu.constraint_catalog
-  AND tc.constraint_schema = kcu.constraint_schema
-  AND tc.constraint_name = kcu.constraint_name
-JOIN information_schema.referential_constraints rc
-  ON tc.constraint_catalog = rc.constraint_catalog
-  AND tc.constraint_schema = rc.constraint_schema
-  AND tc.constraint_name = rc.constraint_name
-JOIN information_schema.key_column_usage pk_kcu
-  ON rc.unique_constraint_catalog = pk_kcu.constraint_catalog
-  AND rc.unique_constraint_schema = pk_kcu.constraint_schema
-  AND rc.unique_constraint_name = pk_kcu.constraint_name
-  AND COALESCE(kcu.position_in_unique_constraint, kcu.ordinal_position) = pk_kcu.ordinal_position
-WHERE tc.constraint_type = 'FOREIGN KEY'
-  AND tc.table_schema = :schema_name
-ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position;
+    con.conname::text AS constraint_name,
+    att.attname::text AS column_name,
+    ref.relname::text AS referenced_table,
+    ref_att.attname::text AS referenced_column,
+    c.relname::text AS table_name,
+    n.nspname::text AS table_schema,
+    ref_ns.nspname::text AS referenced_schema,
+    ref_ns.nspname::text AS referenced_table_schema,
+    CASE con.confdeltype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+    END AS on_delete,
+    CASE con.confupdtype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+    END AS on_update
+FROM pg_catalog.pg_constraint AS con
+JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_class AS ref ON ref.oid = con.confrelid
+JOIN pg_catalog.pg_namespace AS ref_ns ON ref_ns.oid = ref.relnamespace
+CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS keys(attnum, ord)
+JOIN pg_catalog.pg_attribute AS att ON att.attrelid = c.oid AND att.attnum = keys.attnum
+JOIN pg_catalog.pg_attribute AS ref_att ON ref_att.attrelid = ref.oid AND ref_att.attnum = con.confkey[keys.ord]
+WHERE con.contype = 'f'
+  AND n.nspname = :schema_name
+ORDER BY c.relname, con.conname, keys.ord;

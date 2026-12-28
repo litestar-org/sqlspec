@@ -1008,3 +1008,36 @@ def test_parse_condition_expression_caches_and_isolates_template_copies(
         assert third is not second
         assert third.sql(dialect=dialect) == expected_sql
         assert "corrupted_col" not in third.sql(dialect=dialect)
+
+
+@pytest.mark.parametrize(
+    ("column_text", "expected_sql"),
+    [
+        pytest.param("u.name", "u.name", id="two-part-unquoted"),
+        pytest.param("s.u.name", "s.u.name", id="three-part-unquoted"),
+        pytest.param('"u"."name"', '"u"."name"', id="two-part-double-quoted"),
+        pytest.param("`u`.`name`", '"u"."name"', id="two-part-backtick-quoted"),
+        pytest.param("[u].[name]", '"u"."name"', id="two-part-bracket-quoted"),
+        pytest.param("name", "name", id="single-unquoted"),
+    ],
+)
+def test_extract_expression_parses_qualified_dotted_columns(column_text: str, expected_sql: str) -> None:
+    """extract_expression parses dotted column strings as qualified Column nodes."""
+    expr = parsing_utils.extract_expression(column_text)
+    assert isinstance(expr, exp.Column)
+    assert expr.sql(dialect="postgres") == expected_sql
+
+
+def test_parse_condition_expression_handles_column_expr_and_sql() -> None:
+    """parse_condition_expression accepts ColumnExpression and SQL objects."""
+    col_cond = parse_condition_expression(sql.c.age > 18)
+    assert col_cond.sql(dialect="postgres") == "age > 18"
+
+    standalone_sql_cond = parse_condition_expression(SQL("a > :n", {"n": 5}))
+    assert standalone_sql_cond.sql(dialect="postgres") == "a > %(n)s"
+    assert standalone_sql_cond.meta_get("sqlspec_subquery_parameters") == {"n": 5}
+
+    builder = sql.select("*", dialect="postgres").from_("t")
+    bound_sql_cond = parse_condition_expression(SQL("tags @> :tag", {"tag": "x"}), builder=builder)
+    assert bound_sql_cond.sql(dialect="postgres") == "tags @> %(tag)s"
+    assert builder.parameters == {"tag": "x"}

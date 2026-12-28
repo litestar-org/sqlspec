@@ -16,7 +16,9 @@ SELECT
     grant_row.is_grantable AS is_grantable
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) AS acl
+CROSS JOIN LATERAL pg_catalog.aclexplode(
+    COALESCE(c.relacl, pg_catalog.acldefault(CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END, c.relowner))
+) AS acl
 LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid = acl.grantee
 CROSS JOIN LATERAL (
     SELECT
@@ -25,5 +27,6 @@ CROSS JOIN LATERAL (
         acl.is_grantable
 ) AS grant_row
 WHERE n.nspname = :schema_name
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
   AND (:object_name::text IS NULL OR c.relname = :object_name)
 ORDER BY n.nspname, c.relname, grant_row.grantee, grant_row.privilege_type;

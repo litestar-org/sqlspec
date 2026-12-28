@@ -4,11 +4,13 @@ Provides Column objects that support Python operators for building
 SQL conditions with parameter binding.
 """
 
+import re
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime
-from typing import Any, cast, final
+from typing import Any, Final, cast, final
 
 from sqlglot import exp
+from sqlglot.tokens import Tokenizer
 
 from sqlspec.builder._vector_distance import VectorDistance, validate_vector_elements
 from sqlspec.core._ordering import NullsPlacement, ordered
@@ -16,6 +18,8 @@ from sqlspec.core._ordering import NullsPlacement, ordered
 __all__ = ("Column", "ColumnExpression", "ColumnNamespace", "FunctionColumn")
 
 _QUALIFIED_COLUMN_PARTS = 2
+_PLAIN_IDENTIFIER_RE: Final["re.Pattern[str]"] = re.compile(r"^[a-z_][a-z0-9_]*$")
+_SQL_KEYWORDS: Final[frozenset[str]] = frozenset(Tokenizer.KEYWORDS) | frozenset({"CHECK", "GROUP", "ORDER"})
 
 
 class ColumnExpression:
@@ -148,15 +152,20 @@ class _ScalarExpressionMixin:
     def in_(self, values: Iterable[Any]) -> ColumnExpression:
         """SQL IN clause."""
         converted_values = [self._convert_value(v) for v in values]
+        if not converted_values:
+            return ColumnExpression(exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(0)))
         return ColumnExpression(exp.In(this=self._expression, expressions=converted_values))
 
     def not_in(self, values: Iterable[Any]) -> ColumnExpression:
         """SQL NOT IN clause."""
-        return ~self.in_(values)
+        converted_values = [self._convert_value(v) for v in values]
+        if not converted_values:
+            return ColumnExpression(exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(1)))
+        return ColumnExpression(exp.Not(this=exp.In(this=self._expression, expressions=converted_values)))
 
     def not_in_(self, values: Iterable[Any]) -> ColumnExpression:
         """SQL NOT IN clause."""
-        return ~self.in_(values)
+        return self.not_in(values)
 
     def not_like(self, pattern: str, escape: str | None = None) -> ColumnExpression:
         """SQL NOT LIKE pattern matching."""
@@ -203,7 +212,9 @@ class _ScalarExpressionMixin:
 
     def alias(self, alias_name: str) -> exp.Expr:
         """Create an aliased column expression."""
-        return exp.Alias(this=self._expression, alias=alias_name)
+        return exp.Alias(
+            this=self._expression, alias=exp.to_identifier(alias_name, quoted=_needs_identifier_quoting(alias_name))
+        )
 
     def asc(self, nulls: "NullsPlacement | None" = None) -> exp.Ordered:
         """Create a ASC ordering expression.
@@ -246,9 +257,12 @@ class Column(_ScalarExpressionMixin):
         self.table = table
 
         if table:
-            self._expression = exp.Column(this=exp.Identifier(this=name), table=exp.Identifier(this=table))
+            self._expression = exp.Column(
+                this=exp.to_identifier(name, quoted=_needs_identifier_quoting(name)),
+                table=exp.to_identifier(table, quoted=_needs_identifier_quoting(table)),
+            )
         else:
-            self._expression = exp.Column(this=exp.Identifier(this=name))
+            self._expression = exp.Column(this=exp.to_identifier(name, quoted=_needs_identifier_quoting(name)))
 
     def __repr__(self) -> str:
         if self.table:
@@ -465,6 +479,11 @@ class ColumnNamespace:
             if len(parts) == _QUALIFIED_COLUMN_PARTS and parts[0] and parts[1]:
                 return Column(parts[1], parts[0])
         return Column(name)
+
+
+def _needs_identifier_quoting(name: str) -> bool:
+    """Return whether an identifier requires quoting due to case, punctuation, or keyword status."""
+    return _PLAIN_IDENTIFIER_RE.fullmatch(name) is None or name.upper() in _SQL_KEYWORDS
 
 
 def _wrap_operand(expression: exp.Expr, lower_precedence: type[exp.Expr]) -> exp.Expr:

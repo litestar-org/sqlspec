@@ -967,7 +967,11 @@ def _catalog_column_is_nullable(row: Any) -> "bool | None":
 
 
 def _type_token(value: Any) -> "str | None":
-    """Normalize a DDL or catalog type string into a canonical family lookup token."""
+    """Normalize a DDL or catalog type string into a canonical family lookup token.
+
+    Removes balanced inline parenthesized modifiers (such as ``TIMESTAMP(6) WITH TIME ZONE``)
+    and ``unsigned`` tokens (such as ``INT UNSIGNED``) before collapsing whitespace.
+    """
     if value is None:
         return None
     normalized = " ".join(str(value).strip().lower().split())
@@ -975,21 +979,20 @@ def _type_token(value: Any) -> "str | None":
         return None
     if normalized.startswith("array<"):
         return "array"
-    if normalized.endswith(")"):
-        depth = 0
-        open_idx = -1
-        for idx in range(len(normalized) - 1, -1, -1):
-            char = normalized[idx]
-            if char == ")":
-                depth += 1
-            elif char == "(":
+    chars: list[str] = []
+    depth = 0
+    for char in normalized:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth > 0:
                 depth -= 1
-                if depth == 0:
-                    open_idx = idx
-                    break
-        if open_idx > 0:
-            normalized = " ".join(normalized[:open_idx].split())
-    return normalized or None
+            else:
+                chars.append(char)
+        elif depth == 0:
+            chars.append(char)
+    parts = [part for part in "".join(chars).split() if part != "unsigned"]
+    return " ".join(parts) or None
 
 
 def _type_families_compatible(target_family: str, catalog_family: str) -> bool:

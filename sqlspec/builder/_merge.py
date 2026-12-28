@@ -283,11 +283,11 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         json_value = data if is_list else [data[0]]
         _, json_param_name = cast("QueryBuilder", self).create_placeholder(json_value, "json_data")
 
-        sample_values: dict[str, Any] = {}
+        column_values: dict[str, list[Any]] = {column: [] for column in columns}
         for record in data:
             for column, value in record.items():
-                if value is not None and column not in sample_values:
-                    sample_values[column] = value
+                if value is not None:
+                    column_values[column].append(value)
 
         alias_name = alias or "src"
         recordset_alias = f"{alias_name}_data"
@@ -305,9 +305,9 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 this=exp.to_identifier(recordset_alias),
                 columns=[
                     exp.ColumnDef(
-                        this=exp.to_identifier(column),
+                        this=exp.to_identifier(column, quoted=self._needs_column_quoting(column)),
                         kind=exp.DataType.build(
-                            self._infer_postgres_type(sample_values.get(column)), dialect="postgres"
+                            self._infer_postgres_column_type(column_values[column]), dialect="postgres"
                         ),
                     )
                     for column in columns
@@ -316,12 +316,17 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         )
 
         parsed = exp.Select(
-            expressions=[exp.column(column, copy=False) for column in columns], from_=exp.From(this=recordset_table)
+            expressions=[
+                exp.Column(this=exp.to_identifier(column, quoted=self._needs_column_quoting(column)))
+                for column in columns
+            ],
+            from_=exp.From(this=recordset_table),
         )
         return exp.Subquery(
             this=parsed,
             alias=exp.TableAlias(
-                this=exp.to_identifier(alias_name), columns=[exp.to_identifier(col) for col in columns]
+                this=exp.to_identifier(alias_name),
+                columns=[exp.to_identifier(col, quoted=self._needs_column_quoting(col)) for col in columns],
             ),
         )
 
@@ -394,10 +399,63 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         """
         if value is None:
             return "NUMERIC"
+        if isinstance(value, datetime):
+            return "TIMESTAMPTZ" if value.tzinfo is not None else "TIMESTAMP"
         resolved_type = _POSTGRES_TYPE_DISPATCHER.get(value)
         if resolved_type is not None:
             return resolved_type
         return "TEXT"
+
+    def _infer_postgres_column_type(self, values: Sequence[Any]) -> str:
+        """Infer a single widened PostgreSQL column type across all non-null row values."""
+        if not values:
+            return "NUMERIC"
+        if any(isinstance(value, (dict, list)) for value in values):
+            return "JSONB" if all(isinstance(value, (dict, list)) for value in values) else "TEXT"
+        if all(isinstance(value, bool) for value in values):
+            return "BOOLEAN"
+        if all(isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) for value in values):
+            if any(isinstance(value, float) for value in values):
+                return "DOUBLE PRECISION"
+            if any(isinstance(value, Decimal) for value in values):
+                return "NUMERIC"
+            return "INTEGER"
+        if all(isinstance(value, datetime) for value in values):
+            return "TIMESTAMPTZ" if any(value.tzinfo is not None for value in values) else "TIMESTAMP"
+        if all(isinstance(value, date) for value in values):
+            datetimes = [value for value in values if isinstance(value, datetime)]
+            if datetimes:
+                return "TIMESTAMPTZ" if any(value.tzinfo is not None for value in datetimes) else "TIMESTAMP"
+            return "DATE"
+        return "TEXT"
+
+    def _infer_db2_column_type(self, values: Sequence[Any]) -> str:
+        """Infer a single widened Db2 column type across all non-null row values."""
+        if not values:
+            return _DB2_DEFAULT_TYPE
+        if any(isinstance(value, (dict, list)) for value in values):
+            return "CLOB"
+        if all(isinstance(value, bool) for value in values):
+            return "BOOLEAN"
+        if all(isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) for value in values):
+            if any(isinstance(value, Decimal) for value in values):
+                return "DECFLOAT(34)"
+            if any(isinstance(value, float) for value in values):
+                return "DOUBLE"
+            return "BIGINT"
+        if all(isinstance(value, date) for value in values):
+            if any(isinstance(value, datetime) for value in values):
+                return "TIMESTAMP"
+            return "DATE"
+        if all(isinstance(value, time) for value in values):
+            return "TIME"
+        if all(isinstance(value, UUID) for value in values):
+            return "VARCHAR(36)"
+        if all(isinstance(value, bytes) for value in values):
+            return f"VARBINARY({_DB2_VARCHAR_MAX_LENGTH})"
+        if any(isinstance(value, str) and len(value) > _DB2_VARCHAR_MAX_LENGTH for value in values):
+            return "CLOB"
+        return _DB2_DEFAULT_TYPE
 
     def _infer_oracle_type(self, value: "Any") -> str:
         """Infer Oracle column type for JSON_TABLE projection using UTF-8 byte length."""
@@ -539,18 +597,13 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
             parenthesized query.
         """
         builder = cast("QueryBuilder", self)
-        sample_values: dict[str, Any] = {}
+        column_values: dict[str, list[Any]] = {column: [] for column in columns}
         for record in data:
             for column, value in record.items():
-                if value is None:
-                    continue
-                existing = sample_values.get(column)
-                if existing is None or (
-                    isinstance(existing, str) and isinstance(value, str) and len(value) > len(existing)
-                ):
-                    sample_values[column] = value
+                if value is not None:
+                    column_values[column].append(value)
         column_types = {
-            column: exp.DataType.build(self._infer_db2_type(sample_values.get(column)), dialect="db2")
+            column: exp.DataType.build(self._infer_db2_column_type(column_values[column]), dialect="db2")
             for column in columns
         }
 
@@ -617,6 +670,11 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 else exp.Union(this=source_expr, expression=select_expr, distinct=False)
             )
         return exp.paren(cast("exp.Expr", source_expr), copy=False)
+
+    @staticmethod
+    def _needs_column_quoting(column: str) -> bool:
+        """Return whether a column identifier contains uppercase or non-identifier characters."""
+        return any(ch.isupper() for ch in column) or not column.isidentifier()
 
     @staticmethod
     def _format_oracle_json_path(column: str) -> str:

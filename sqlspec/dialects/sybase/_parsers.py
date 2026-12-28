@@ -26,6 +26,8 @@ _QUOTED_TOKEN_TYPES: Final[frozenset[TokenType]] = frozenset({
 _CHARINDEX_MIN_ARGS: Final[int] = 2
 _CHARINDEX_MAX_ARGS: Final[int] = 3
 _TOP_START_AT_SPAN: Final[int] = 5
+_TOP_START_AT_MARKER: Final[str] = "SQLSPEC_SA_TOP_START_AT"
+_TOP_START_AT_MARKER_ARGS: Final[int] = 2
 
 
 def normalize_sybase_tokens(tokens: "list[Token]") -> "list[Token]":
@@ -132,16 +134,11 @@ def _normalize_sqlanywhere_multiword_tokens(tokens: "list[Token]") -> "list[Toke
                 and tokens[index + 1].text.upper() == "UTC"
                 and tokens[index + 2].text.upper() in {"TIMESTAMP", "CURRENT_TIMESTAMP"}
             ):
-                result.append(
-                    Token(
-                        TokenType.CURRENT_TIMESTAMP,
-                        "CURRENT_TIMESTAMP",
-                        token.line,
-                        token.col,
-                        token.start,
-                        tokens[index + 2].end,
-                    )
-                )
+                result.extend([
+                    Token(TokenType.VAR, "GETUTCDATE", token.line, token.col, token.start, tokens[index + 2].end),
+                    Token(TokenType.L_PAREN, "(", token.line, token.col, tokens[index + 2].end, tokens[index + 2].end),
+                    Token(TokenType.R_PAREN, ")", token.line, token.col, tokens[index + 2].end, tokens[index + 2].end),
+                ])
                 index += 3
                 continue
         result.append(token)
@@ -170,6 +167,29 @@ def _rewrite_top_start_at_statement(statement: "list[Token]") -> "list[Token]":
         or at_word_tok.text.upper() != "AT"
     ):
         return statement
+    body = statement[header_index + _TOP_START_AT_SPAN :]
+    insert_idx = len(body)
+    for idx in range(len(body) - 1, -1, -1):
+        if body[idx].token_type == TokenType.FOR and idx + 1 < len(body):
+            next_text = body[idx + 1].text.upper()
+            if next_text in {"UPDATE", "READ"}:
+                insert_idx = idx
+                break
+    header_has_qmark = TokenType.PLACEHOLDER in {limit_tok.token_type, start_val_tok.token_type}
+    body_has_qmark = any(tok.token_type == TokenType.PLACEHOLDER for tok in body[:insert_idx])
+    if header_has_qmark and body_has_qmark:
+        marker_tokens = [
+            Token(TokenType.VAR, _TOP_START_AT_MARKER, top_tok.line, top_tok.col, top_tok.start, top_tok.end),
+            Token(TokenType.L_PAREN, "(", top_tok.line, top_tok.col, top_tok.end, top_tok.end),
+            limit_tok,
+            Token(
+                TokenType.COMMA, ",", start_val_tok.line, start_val_tok.col, start_val_tok.start, start_val_tok.start
+            ),
+            start_val_tok,
+            Token(TokenType.R_PAREN, ")", start_val_tok.line, start_val_tok.col, start_val_tok.end, start_val_tok.end),
+            Token(TokenType.COMMA, ",", start_val_tok.line, start_val_tok.col, start_val_tok.end, start_val_tok.end),
+        ]
+        return [*statement[:header_index], *marker_tokens, *body]
     if start_val_tok.token_type == TokenType.NUMBER and start_val_tok.text.isdigit():
         offset_str = str(max(int(start_val_tok.text) - 1, 0))
         offset_tokens = [
@@ -192,7 +212,6 @@ def _rewrite_top_start_at_statement(statement: "list[Token]") -> "list[Token]":
             Token(TokenType.NUMBER, "1", start_val_tok.line, start_val_tok.col, start_val_tok.end, start_val_tok.end),
             Token(TokenType.R_PAREN, ")", start_val_tok.line, start_val_tok.col, start_val_tok.end, start_val_tok.end),
         ]
-    body = statement[header_index + _TOP_START_AT_SPAN :]
     last = statement[-1]
     tail = [
         Token(TokenType.LIMIT, "LIMIT", last.line, last.col, last.end, last.end),
@@ -200,17 +219,27 @@ def _rewrite_top_start_at_statement(statement: "list[Token]") -> "list[Token]":
         Token(TokenType.OFFSET, "OFFSET", last.line, last.col, last.end, last.end),
         *offset_tokens,
     ]
-    insert_idx = len(body)
-    for idx in range(len(body) - 1, -1, -1):
-        if body[idx].token_type == TokenType.FOR and idx + 1 < len(body):
-            next_text = body[idx + 1].text.upper()
-            if next_text in {"UPDATE", "READ"}:
-                insert_idx = idx
-                break
     return [*statement[:header_index], *body[:insert_idx], *tail, *body[insert_idx:]]
 
 
 def _canonical_sybase_node(node: exp.Expr) -> exp.Expr:
+    if (
+        isinstance(node, exp.Select)
+        and node.expressions
+        and isinstance(node.expressions[0], exp.Anonymous)
+        and str(node.expressions[0].this).upper() == _TOP_START_AT_MARKER
+        and len(node.expressions[0].expressions) == _TOP_START_AT_MARKER_ARGS
+    ):
+        limit_expr, start_expr = node.expressions[0].expressions
+        if isinstance(start_expr, exp.Literal) and start_expr.is_int:
+            offset_expr: exp.Expr = exp.Literal.number(max(int(str(start_expr.this)) - 1, 0))
+        else:
+            offset_expr = exp.Paren(this=exp.Sub(this=start_expr, expression=exp.Literal.number(1)))
+        node.set("expressions", list(node.expressions[1:]))
+        node.set("limit", exp.Limit(expression=limit_expr))
+        node.set("offset", exp.Offset(expression=offset_expr))
+        node.set("sqlspec_sa_top_start_at", True)
+        return node
     if isinstance(node, exp.Anonymous):
         func_name = str(node.this).upper()
         if func_name == "CHAR_LENGTH" and len(node.expressions) == 1:

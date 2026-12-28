@@ -7,7 +7,8 @@ SELECT
     rcc.column_name AS referenced_column_name,
     c.constraint_name,
     c.owner AS table_schema,
-    r.owner AS referenced_table_schema
+    r.owner AS referenced_table_schema,
+    c.delete_rule AS on_delete
 FROM all_constraints c
 JOIN all_cons_columns cc
   ON c.owner = cc.owner
@@ -23,7 +24,8 @@ JOIN all_cons_columns rcc
   AND cc.position = rcc.position
 WHERE c.constraint_type = 'R'
   AND c.owner = COALESCE(:schema_name, USER)
-  AND (:table_name IS NULL OR c.table_name = :table_name);
+  AND (:table_name IS NULL OR c.table_name = :table_name)
+ORDER BY c.owner, c.table_name, c.constraint_name, cc.position;
 
 -- name: by_schema
 -- dialect: oracle
@@ -34,7 +36,8 @@ SELECT
     rcc.column_name AS referenced_column_name,
     c.constraint_name,
     c.owner AS table_schema,
-    r.owner AS referenced_table_schema
+    r.owner AS referenced_table_schema,
+    c.delete_rule AS on_delete
 FROM all_constraints c
 JOIN all_cons_columns cc
   ON c.owner = cc.owner
@@ -49,4 +52,5 @@ JOIN all_cons_columns rcc
   AND r.constraint_name = rcc.constraint_name
   AND cc.position = rcc.position
 WHERE c.constraint_type = 'R'
-  AND c.owner = COALESCE(:schema_name, USER);
+  AND c.owner = COALESCE(:schema_name, USER)
+ORDER BY c.owner, c.table_name, c.constraint_name, cc.position;

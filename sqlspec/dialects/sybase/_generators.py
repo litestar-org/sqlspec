@@ -1,5 +1,6 @@
 """Sybase ASE and SAP SQL Anywhere render handlers layered onto per-instance sqlglot generator dispatch tables."""
 
+import re
 from collections.abc import Callable
 from typing import Any, Final, cast
 
@@ -123,6 +124,7 @@ SQLANYWHERE_DEFAULT_TYPE_LENGTHS: Final[dict[exp.DType, str]] = {
 }
 
 _BOOLEAN_TYPES: Final[frozenset[exp.DType]] = frozenset({exp.DType.BOOLEAN, exp.DType.BIT})
+_SELECT_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(SELECT(?:\s+(?:DISTINCT|ALL))?\s+)", re.IGNORECASE)
 
 
 def sybase_select_sql(gen: "generator.Generator", expression: exp.Select) -> str:
@@ -184,8 +186,10 @@ def sybase_autoincrement_sql(gen: "generator.Generator", expression: exp.AutoInc
     return "IDENTITY"
 
 
-def sybase_current_timestamp_sql(gen: "generator.Generator", expression: exp.CurrentTimestamp) -> str:
-    """Render CurrentTimestamp as GETDATE() or GETUTCDATE() when UTC is specified."""
+def sybase_current_timestamp_sql(
+    gen: "generator.Generator", expression: exp.CurrentTimestamp | exp.UtcTimestamp
+) -> str:
+    """Render CurrentTimestamp or UtcTimestamp as GETDATE() or GETUTCDATE() when UTC is specified."""
     _ = gen
     zone = expression.args.get("zone")
     if isinstance(expression, exp.UtcTimestamp) or (zone is not None and "utc" in str(zone).lower()):
@@ -201,8 +205,25 @@ def sybase_returning_sql(gen: "generator.Generator", expression: exp.Returning) 
 
 
 def sqlanywhere_select_sql(gen: "generator.Generator", expression: exp.Select) -> str:
-    """Render a SAP SQL Anywhere SELECT with copy-on-write trailing LIMIT/OFFSET pagination."""
+    """Render a SAP SQL Anywhere SELECT with copy-on-write pagination preserving placeholder order."""
+    preserve_header = bool(expression.args.get("sqlspec_sa_top_start_at"))
     detached, limit_node, offset_node = clone_with_detached_pagination(expression)
+    if preserve_header:
+        if detached is expression:
+            detached = expression.copy()
+        detached.set("sqlspec_sa_top_start_at", None)
+        with_clause = detached.args.pop("with_", None)
+        base_sql = generator.Generator.select_sql(gen, cast("exp.Select", detached))
+        if limit_node is not None and offset_node is not None:
+            limit_sql = gen.sql(limit_node, "expression")
+            start_sql = _render_start_at_expression(gen, offset_node)
+            base_sql = _SELECT_PREFIX_RE.sub(
+                lambda match: f"{match.group(1)}TOP {limit_sql} START AT {start_sql} ", base_sql, count=1
+            )
+        if with_clause is not None:
+            with_sql = gen.with_sql(with_clause)
+            return f"{with_sql} {base_sql}" if with_sql else base_sql
+        return base_sql
     base_sql = generator.Generator.select_sql(gen, cast("exp.Select", detached))
     tail = _render_pagination_tail(gen, limit_node, offset_node, "")
     return f"{base_sql} {tail}" if tail else base_sql
@@ -243,8 +264,10 @@ def sqlanywhere_drop_sql(gen: "generator.Generator", expression: exp.Drop) -> st
     return generator.Generator.drop_sql(gen, expression)
 
 
-def sqlanywhere_current_timestamp_sql(gen: "generator.Generator", expression: exp.CurrentTimestamp) -> str:
-    """Render CurrentTimestamp as CURRENT TIMESTAMP or CURRENT UTC TIMESTAMP when UTC is specified."""
+def sqlanywhere_current_timestamp_sql(
+    gen: "generator.Generator", expression: exp.CurrentTimestamp | exp.UtcTimestamp
+) -> str:
+    """Render CurrentTimestamp or UtcTimestamp as CURRENT TIMESTAMP or CURRENT UTC TIMESTAMP."""
     _ = gen
     zone = expression.args.get("zone")
     if isinstance(expression, exp.UtcTimestamp) or (zone is not None and "utc" in str(zone).lower()):
@@ -283,6 +306,7 @@ SYBASE_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
     exp.GeneratedAsIdentityColumnConstraint: sybase_generated_identity_sql,
     exp.AutoIncrementColumnConstraint: sybase_autoincrement_sql,
     exp.CurrentTimestamp: sybase_current_timestamp_sql,
+    exp.UtcTimestamp: sybase_current_timestamp_sql,
     exp.Returning: sybase_returning_sql,
     exp.Length: render_char_length,
     exp.StrPosition: render_charindex,
@@ -301,6 +325,7 @@ SQLANYWHERE_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] =
     exp.GeneratedAsIdentityColumnConstraint: sqlanywhere_generated_identity_sql,
     exp.AutoIncrementColumnConstraint: sqlanywhere_autoincrement_sql,
     exp.CurrentTimestamp: sqlanywhere_current_timestamp_sql,
+    exp.UtcTimestamp: sqlanywhere_current_timestamp_sql,
     exp.Length: render_char_length,
     exp.StrPosition: render_charindex,
     exp.ILike: render_ilike,
@@ -349,6 +374,21 @@ def _is_explicitly_nullable_columndef(parent: exp.Expr | None) -> bool:
         if isinstance(kind, exp.NotNullColumnConstraint) and bool(kind.args.get("allow_null")):
             return True
     return False
+
+
+def _render_start_at_expression(gen: "generator.Generator", offset_node: exp.Offset) -> str:
+    offset_expr = offset_node.expression
+    if isinstance(offset_expr, exp.Literal) and offset_expr.is_int:
+        return str(int(str(offset_expr.this)) + 1)
+    if (
+        isinstance(offset_expr, exp.Paren)
+        and isinstance(offset_expr.this, exp.Sub)
+        and isinstance(offset_expr.this.expression, exp.Literal)
+        and offset_expr.this.expression.is_int
+        and str(offset_expr.this.expression.this) == "1"
+    ):
+        return str(gen.sql(offset_expr.this.this))
+    return f"({gen.sql(offset_expr)} + 1)"
 
 
 def _render_pagination_tail(

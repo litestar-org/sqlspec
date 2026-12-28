@@ -50,42 +50,9 @@ __all__ = (
 
 logger = get_logger("sqlspec.migrations.runner")
 
-_SCHEMA_DIRECTIVE_PATTERN = re.compile(r"^--\s*schema:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
+_TRANSACTIONAL_HEADER_PATTERN = re.compile(r"^transactional:\s*(true|false)\s*$", re.IGNORECASE)
+_SCHEMA_HEADER_PATTERN = re.compile(r"^schema:\s*(\S+)\s*$", re.IGNORECASE)
 _SCHEMA_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-
-
-def _driver_in_transaction_sync(driver: Any) -> bool:
-    """Return whether a synchronous driver holds an explicit or implicit open transaction.
-
-    Args:
-        driver: Synchronous driver adapter.
-
-    Returns:
-        True when the driver reports an open transaction.
-    """
-    try:
-        if driver._connection_in_transaction():
-            return True
-    except NotImplementedError:
-        pass
-    return bool(driver._has_implicit_transaction())
-
-
-async def _driver_in_transaction_async(driver: Any) -> bool:
-    """Return whether an asynchronous driver holds an open transaction.
-
-    Args:
-        driver: Asynchronous driver adapter.
-
-    Returns:
-        True when the awaited probe or the synchronous state reports an open transaction.
-    """
-    if await driver._connection_in_transaction_async():
-        return True
-    try:
-        return bool(driver._connection_in_transaction())
-    except NotImplementedError:
-        return False
 
 
 class BaseMigrationRunner:
@@ -556,21 +523,15 @@ class BaseMigrationRunner:
         if not description:
             description = file_path.stem.split("_", 1)[1] if "_" in file_path.stem else ""
 
-        transactional_match = re.search(
-            r"^--\s*transactional:\s*(true|false)\s*$", content, re.MULTILINE | re.IGNORECASE
-        )
-        transactional = None
-        if transactional_match:
-            transactional = transactional_match.group(1).lower() == "true"
-
-        schema_match = _SCHEMA_DIRECTIVE_PATTERN.search(content)
-        schema = None
-        if schema_match:
-            candidate_schema = schema_match.group(1)
-            if not _SCHEMA_IDENTIFIER_PATTERN.fullmatch(candidate_schema):
-                msg = f"Invalid schema directive '{candidate_schema}' in migration {file_path.name}"
-                raise MigrationError(msg)
-            schema = candidate_schema
+        transactional: bool | None = None
+        schema: str | None = None
+        if file_path.suffix == ".sql":
+            transactional, candidate_schema = _extract_sql_header_directives(content)
+            if candidate_schema is not None:
+                if not _SCHEMA_IDENTIFIER_PATTERN.fullmatch(candidate_schema):
+                    msg = f"Invalid schema directive '{candidate_schema}' in migration {file_path.name}"
+                    raise MigrationError(msg)
+                schema = candidate_schema
 
         replaces = extract_replaces_versions(content, file_path.suffix)
 
@@ -1268,6 +1229,7 @@ class SyncMigrationRunner(BaseMigrationRunner):
                 start_time=start_time,
             )
         except Exception as exc:
+            self.clear_caches()
             self._finish_migration_span_error(span, driver, migration, operation, event, start_time, exc)
             raise
 
@@ -1290,6 +1252,13 @@ class SyncMigrationRunner(BaseMigrationRunner):
             msg = f"Migration schema '{directive_schema}' does not exist"
             raise MigrationError(msg)
         uses_step_savepoints = id(driver) in self._step_savepoint_drivers
+        explicit_non_transactional = (
+            uses_step_savepoints and not use_transaction and migration.get("transactional") is False
+        )
+        if explicit_non_transactional:
+            return self._execute_non_transactional_under_sqlite_lock(
+                driver, sql_list, default_schema=default_schema, on_success=on_success, start_time=start_time
+            )
         if use_transaction or uses_step_savepoints:
             step_savepoint = "sqlspec_migration_step"
             if uses_step_savepoints:
@@ -1359,6 +1328,70 @@ class SyncMigrationRunner(BaseMigrationRunner):
             raise
         if default_schema and not schema_reset:
             driver.reset_migration_session_schema()
+        return execution_time
+
+    def _execute_non_transactional_under_sqlite_lock(
+        self,
+        driver: "SyncDriverAdapterBase",
+        sql_list: list[str],
+        *,
+        default_schema: "str | None",
+        on_success: "Callable[[int], None] | None",
+        start_time: float,
+    ) -> int:
+        """Commit and re-acquire SQLite ``BEGIN IMMEDIATE`` around an explicit non-transactional step."""
+        self._clear_step_savepoint_state(driver)
+        if _driver_in_transaction_sync(driver):
+            driver.commit()
+        schema_reset = False
+        execution_time = 0
+        step_error: BaseException | None = None
+        try:
+            if default_schema:
+                driver.set_migration_non_transactional_schema(default_schema)
+            for sql_statement in sql_list:
+                if sql_statement.strip():
+                    driver.execute_script(sql_statement)
+            execution_time = int((time.perf_counter() - start_time) * 1000)
+            if on_success:
+                if default_schema:
+                    driver.reset_migration_session_schema()
+                    schema_reset = True
+                on_success(execution_time)
+            if _driver_in_transaction_sync(driver):
+                driver.commit()
+        except BaseException as exc:
+            step_error = exc
+        finally:
+            if step_error is not None:
+                in_tx = False
+                in_tx_checked = False
+                try:
+                    in_tx = _driver_in_transaction_sync(driver)
+                    in_tx_checked = True
+                except Exception as check_exc:
+                    log_with_context(
+                        logger,
+                        logging.WARNING,
+                        "migration.recovery.failed",
+                        step="check_transaction",
+                        error=str(check_exc),
+                    )
+                if not in_tx_checked or (in_tx and not self._attempt_recovery(driver.rollback, "rollback")):
+                    self._unrecovered_step_drivers.add(id(driver))
+                if default_schema and not schema_reset:
+                    self._attempt_recovery(driver.reset_migration_session_schema, "reset_schema")
+            elif default_schema and not schema_reset:
+                driver.reset_migration_session_schema()
+            try:
+                if not _driver_in_transaction_sync(driver):
+                    driver.execute("BEGIN IMMEDIATE")
+            except Exception as reacquire_exc:
+                if step_error is None:
+                    raise
+                logger.warning("Failed to re-acquire SQLite migration lock after error: %s", reacquire_exc)
+        if step_error is not None:
+            raise step_error
         return execution_time
 
     def _recover_failed_savepoint(
@@ -1753,6 +1786,7 @@ class AsyncMigrationRunner(BaseMigrationRunner):
                 start_time=start_time,
             )
         except Exception as exc:
+            self.clear_caches()
             self._finish_migration_span_error(span, driver, migration, operation, event, start_time, exc)
             raise
 
@@ -1775,6 +1809,13 @@ class AsyncMigrationRunner(BaseMigrationRunner):
             msg = f"Migration schema '{directive_schema}' does not exist"
             raise MigrationError(msg)
         uses_step_savepoints = id(driver) in self._step_savepoint_drivers
+        explicit_non_transactional = (
+            uses_step_savepoints and not use_transaction and migration.get("transactional") is False
+        )
+        if explicit_non_transactional:
+            return await self._execute_non_transactional_under_sqlite_lock(
+                driver, sql_list, default_schema=default_schema, on_success=on_success, start_time=start_time
+            )
         if use_transaction or uses_step_savepoints:
             step_savepoint = "sqlspec_migration_step"
             if uses_step_savepoints:
@@ -1848,6 +1889,70 @@ class AsyncMigrationRunner(BaseMigrationRunner):
             raise script_error
         if default_schema and not schema_reset:
             await driver.reset_migration_session_schema()
+        return execution_time
+
+    async def _execute_non_transactional_under_sqlite_lock(
+        self,
+        driver: "AsyncDriverAdapterBase",
+        sql_list: list[str],
+        *,
+        default_schema: "str | None",
+        on_success: "Callable[[int], Awaitable[None]] | None",
+        start_time: float,
+    ) -> int:
+        """Commit and re-acquire SQLite ``BEGIN IMMEDIATE`` around an explicit non-transactional step."""
+        self._clear_step_savepoint_state(driver)
+        if await _driver_in_transaction_async(driver):
+            await driver.commit()
+        schema_reset = False
+        execution_time = 0
+        step_error: BaseException | None = None
+        try:
+            if default_schema:
+                await driver.set_migration_non_transactional_schema(default_schema)
+            for sql_statement in sql_list:
+                if sql_statement.strip():
+                    await driver.execute_script(sql_statement)
+            execution_time = int((time.perf_counter() - start_time) * 1000)
+            if on_success:
+                if default_schema:
+                    await driver.reset_migration_session_schema()
+                    schema_reset = True
+                await on_success(execution_time)
+            if await _driver_in_transaction_async(driver):
+                await driver.commit()
+        except BaseException as exc:
+            step_error = exc
+        finally:
+            if step_error is not None:
+                in_tx = False
+                in_tx_checked = False
+                try:
+                    in_tx = await _driver_in_transaction_async(driver)
+                    in_tx_checked = True
+                except Exception as check_exc:
+                    log_with_context(
+                        logger,
+                        logging.WARNING,
+                        "migration.recovery.failed",
+                        step="check_transaction",
+                        error=str(check_exc),
+                    )
+                if not in_tx_checked or (in_tx and not await self._attempt_recovery(driver.rollback, "rollback")):
+                    self._unrecovered_step_drivers.add(id(driver))
+                if default_schema and not schema_reset:
+                    await self._attempt_recovery(driver.reset_migration_session_schema, "reset_schema")
+            elif default_schema and not schema_reset:
+                await driver.reset_migration_session_schema()
+            try:
+                if not await _driver_in_transaction_async(driver):
+                    await driver.execute("BEGIN IMMEDIATE")
+            except Exception as reacquire_exc:
+                if step_error is None:
+                    raise
+                logger.warning("Failed to re-acquire SQLite migration lock after error: %s", reacquire_exc)
+        if step_error is not None:
+            raise step_error
         return execution_time
 
     async def _recover_failed_savepoint(
@@ -2021,6 +2126,58 @@ def extract_replaces_versions(content: str, suffix: str) -> list[str]:
     if suffix == ".py":
         return _python_replaces_versions(content)
     return _header_replaces_versions(_sql_header_lines(content))
+
+
+def _driver_in_transaction_sync(driver: Any) -> bool:
+    """Return whether a synchronous driver holds an explicit or implicit open transaction.
+
+    Args:
+        driver: Synchronous driver adapter.
+
+    Returns:
+        True when the driver reports an open transaction.
+    """
+    try:
+        if driver._connection_in_transaction():
+            return True
+    except NotImplementedError:
+        pass
+    return bool(driver._has_implicit_transaction())
+
+
+async def _driver_in_transaction_async(driver: Any) -> bool:
+    """Return whether an asynchronous driver holds an open transaction.
+
+    Args:
+        driver: Asynchronous driver adapter.
+
+    Returns:
+        True when the awaited probe or the synchronous state reports an open transaction.
+    """
+    if await driver._connection_in_transaction_async():
+        return True
+    try:
+        return bool(driver._connection_in_transaction())
+    except NotImplementedError:
+        return False
+
+
+def _extract_sql_header_directives(content: str) -> "tuple[bool | None, str | None]":
+    """Extract ``-- transactional:`` and ``-- schema:`` directives from leading SQL header comments."""
+    transactional: bool | None = None
+    schema: str | None = None
+    for comment in _sql_header_lines(content):
+        if transactional is None:
+            tx_match = _TRANSACTIONAL_HEADER_PATTERN.match(comment)
+            if tx_match is not None:
+                transactional = tx_match.group(1).lower() == "true"
+        if schema is None:
+            schema_match = _SCHEMA_HEADER_PATTERN.match(comment)
+            if schema_match is not None:
+                schema = schema_match.group(1)
+        if transactional is not None and schema is not None:
+            break
+    return transactional, schema
 
 
 def _split_header_lines(text: str) -> list[str]:

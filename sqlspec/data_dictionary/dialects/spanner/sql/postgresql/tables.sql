@@ -6,7 +6,8 @@ SELECT
     table_name,
     table_type
 FROM information_schema.tables
-WHERE (:schema_name::text IS NULL OR table_schema = :schema_name)
+WHERE table_type = 'BASE TABLE'
+  AND (:schema_name::text IS NULL OR table_schema = :schema_name)
 ORDER BY table_schema, table_name;
 
 -- name: by_table
@@ -17,6 +18,7 @@ SELECT
     table_name,
     table_type
 FROM information_schema.tables
-WHERE (:schema_name::text IS NULL OR table_schema = :schema_name)
+WHERE table_type = 'BASE TABLE'
+  AND (:schema_name::text IS NULL OR table_schema = :schema_name)
   AND (:table_name::text IS NULL OR table_name = :table_name)
 ORDER BY table_schema, table_name;

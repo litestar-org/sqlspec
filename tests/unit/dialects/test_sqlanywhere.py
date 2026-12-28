@@ -114,3 +114,35 @@ def test_sqlanywhere_fetch_pagination_preservation() -> None:
     fetch_expr = parse_one("SELECT id FROM users ORDER BY id OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY", read="tsql")
     rendered = fetch_expr.sql("sqlanywhere")
     assert rendered == "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 5"
+
+
+def test_sqlanywhere_utc_timestamp_roundtrips_and_transpiles() -> None:
+    """Verify UtcTimestamp and CURRENT UTC TIMESTAMP retain UTC semantics."""
+    assert exp.UtcTimestamp().sql("sqlanywhere") == "CURRENT UTC TIMESTAMP"
+    assert (
+        transpile("SELECT CURRENT UTC TIMESTAMP", read="sqlanywhere", write="sqlanywhere")[0]
+        == "SELECT CURRENT UTC TIMESTAMP"
+    )
+    assert transpile("SELECT CURRENT UTC TIMESTAMP", read="sqlanywhere", write="sybase")[0] == "SELECT GETUTCDATE()"
+
+
+def test_sqlanywhere_top_start_at_preserves_anonymous_qmark_order() -> None:
+    """Verify anonymous ? parameter order is preserved when rewriting TOP ... START AT ... with WHERE ?."""
+    sql_text = "SELECT TOP ? START AT ? id FROM users WHERE active = ?"
+    parsed = parse_one(sql_text, dialect="sqlanywhere")
+    assert parsed.sql(dialect="sqlanywhere") == sql_text
+
+    distinct_sql = "SELECT DISTINCT TOP ? START AT 5 id FROM users WHERE active = ?"
+    distinct_parsed = parse_one(distinct_sql, dialect="sqlanywhere")
+    assert distinct_parsed.sql(dialect="sqlanywhere") == distinct_sql
+
+    cte_base = parse_one("SELECT TOP ? START AT ? id FROM c WHERE id = ?", dialect="sqlanywhere")
+    assert isinstance(cte_base, exp.Select)
+    cte_parsed = cte_base.with_("c", as_="SELECT 1 AS id")
+    assert cte_parsed.sql(dialect="sqlanywhere") == (
+        "WITH c AS (SELECT 1 AS id) SELECT TOP ? START AT ? id FROM c WHERE id = ?"
+    )
+
+    backslash_parsed = parse_one("SELECT TOP ? START AT ? id FROM users WHERE active = ?", dialect="sqlanywhere")
+    backslash_parsed.set("limit", exp.Limit(expression=exp.Literal.string(r"\1")))
+    assert backslash_parsed.sql(dialect="sqlanywhere") == (r"SELECT TOP '\1' START AT ? id FROM users WHERE active = ?")

@@ -38,8 +38,6 @@ class _FakeMssqlSyncDriver:
         if kwargs.get("table_name") == "app":
             return [{"column_name": "id"}]
         if len(self.select_calls) == 1:
-            return [{"schema_name": "dbo", "table_name": "parent"}]
-        if len(self.select_calls) == 2:
             return [{"schema_name": "dbo", "table_name": "parent"}, {"schema_name": "dbo", "table_name": "orphan"}]
         return []
 
@@ -169,8 +167,8 @@ def test_mssql_family_data_dictionary_version_schema_and_metadata_domains(
 
     tables = dd.get_tables(cast("Any", driver))
     assert tables == [{"schema_name": "dbo", "table_name": "parent"}, {"schema_name": "dbo", "table_name": "orphan"}]
+    assert len(driver.select_calls) == 1
     assert driver.select_calls[0][1]["schema_name"] == "dbo"
-    assert driver.select_calls[1][1]["schema_name"] == "dbo"
 
     col_driver = _FakeMssqlSyncDriver()
     assert dd.get_columns(cast("Any", col_driver), table="app", schema="custom") == [{"column_name": "id"}]

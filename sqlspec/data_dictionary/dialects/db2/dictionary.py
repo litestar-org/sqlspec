@@ -20,7 +20,6 @@ from sqlspec.data_dictionary.dialects.db2.config import (
     build_db2_metadata_capability_profile,
     extract_db2_version_value,
     list_db2_available_features,
-    merge_db2_table_lists,
     resolve_db2_feature_flag,
 )
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
@@ -208,11 +207,10 @@ class Db2SyncDataDictionary(SyncDataDictionaryBase):
         return list_db2_available_features()
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
-        """Get tables sorted by dependency order with catalog fallback."""
+        """Get tables sorted by dependency order from a single catalog query."""
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-
-        ordered_rows = cast(
+        return cast(
             "list[TableMetadata]",
             driver.select(
                 self.get_query("tables", "by_schema"),
@@ -221,16 +219,6 @@ class Db2SyncDataDictionary(SyncDataDictionaryBase):
                 schema_type=TableMetadata,
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "all_by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-        return merge_db2_table_lists(ordered_rows, all_rows)
 
     def get_columns(
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
@@ -366,11 +354,10 @@ class Db2AsyncDataDictionary(AsyncDataDictionaryBase):
         return list_db2_available_features()
 
     async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
-        """Get tables sorted by dependency order with catalog fallback."""
+        """Get tables sorted by dependency order from a single catalog query."""
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-
-        ordered_rows = cast(
+        return cast(
             "list[TableMetadata]",
             await driver.select(
                 self.get_query("tables", "by_schema"),
@@ -379,16 +366,6 @@ class Db2AsyncDataDictionary(AsyncDataDictionaryBase):
                 schema_type=TableMetadata,
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            await driver.select(
-                self.get_query("tables", "all_by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-        return merge_db2_table_lists(ordered_rows, all_rows)
 
     async def get_columns(
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None

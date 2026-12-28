@@ -8,7 +8,8 @@ WITH table_ddl AS (
         regexp_replace(sql, '("([^"]|"")*")|''([^'']|'''')*''', '\1', 'g') AS ddl_quoted,
         regexp_replace(sql, '"([^"]|"")*"|''([^'']|'''')*''', '', 'g') AS ddl_unquoted
     FROM duckdb_tables()
-    WHERE schema_name = COALESCE(:schema_name, current_schema())
+    WHERE database_name = current_database()
+      AND schema_name = COALESCE(:schema_name, current_schema())
 ),
 pk_constraints AS (
     SELECT
@@ -17,7 +18,8 @@ pk_constraints AS (
         table_name,
         unnest(constraint_column_names) AS column_name
     FROM duckdb_constraints()
-    WHERE constraint_type = 'PRIMARY KEY'
+    WHERE database_name = current_database()
+      AND constraint_type = 'PRIMARY KEY'
       AND schema_name = COALESCE(:schema_name, current_schema())
 )
 SELECT
@@ -68,7 +70,8 @@ LEFT JOIN pk_constraints AS pk
     AND pk.schema_name = c.schema_name
     AND pk.table_name = c.table_name
     AND pk.column_name = c.column_name
-WHERE c.schema_name = COALESCE(:schema_name, current_schema())
+WHERE c.database_name = current_database()
+  AND c.schema_name = COALESCE(:schema_name, current_schema())
   AND NOT c.internal
 ORDER BY c.table_name, c.column_index;
 
@@ -82,7 +85,8 @@ WITH table_ddl AS (
         regexp_replace(sql, '("([^"]|"")*")|''([^'']|'''')*''', '\1', 'g') AS ddl_quoted,
         regexp_replace(sql, '"([^"]|"")*"|''([^'']|'''')*''', '', 'g') AS ddl_unquoted
     FROM duckdb_tables()
-    WHERE schema_name = COALESCE(:schema_name, current_schema())
+    WHERE database_name = current_database()
+      AND schema_name = COALESCE(:schema_name, current_schema())
       AND table_name = :table_name
 ),
 pk_constraints AS (
@@ -92,7 +96,8 @@ pk_constraints AS (
         table_name,
         unnest(constraint_column_names) AS column_name
     FROM duckdb_constraints()
-    WHERE constraint_type = 'PRIMARY KEY'
+    WHERE database_name = current_database()
+      AND constraint_type = 'PRIMARY KEY'
       AND schema_name = COALESCE(:schema_name, current_schema())
       AND table_name = :table_name
 )
@@ -144,7 +149,8 @@ LEFT JOIN pk_constraints AS pk
     AND pk.schema_name = c.schema_name
     AND pk.table_name = c.table_name
     AND pk.column_name = c.column_name
-WHERE c.schema_name = COALESCE(:schema_name, current_schema())
+WHERE c.database_name = current_database()
+  AND c.schema_name = COALESCE(:schema_name, current_schema())
   AND c.table_name = :table_name
   AND NOT c.internal
 ORDER BY c.column_index;

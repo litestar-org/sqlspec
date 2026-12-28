@@ -1,5 +1,7 @@
 """Unit tests for MERGE builder functionality."""
 
+import datetime as dt
+from decimal import Decimal
 from typing import Any, cast
 
 import pytest
@@ -1393,3 +1395,54 @@ def test_merge_extra_cache_key_state_distinguishes_quoted_target(
         assert 'MERGE INTO "Products"' in stmt.sql
     else:
         assert "MERGE INTO products" in stmt.sql
+
+
+def test_merge_postgres_jsonb_to_recordset_aware_ts_quoting_and_widening() -> None:
+    """Postgres MERGE dict sources map aware datetimes to TIMESTAMPTZ, quote mixed-case names, and widen types."""
+    rows = [
+        {
+            "id": 1,
+            "CamelCase": 1,
+            "exactVal": 2,
+            "awareTs": dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+            "naiveTs": dt.datetime(2026, 1, 1),
+            "mixedTs": dt.datetime(2026, 1, 1),
+        },
+        {
+            "id": 2,
+            "CamelCase": 2.5,
+            "exactVal": Decimal("3.5"),
+            "awareTs": dt.datetime(2026, 1, 2, tzinfo=dt.UTC),
+            "naiveTs": dt.datetime(2026, 1, 2),
+            "mixedTs": dt.datetime(2026, 1, 2, tzinfo=dt.UTC),
+        },
+    ]
+    builder = (
+        Merge(dialect="postgres", enable_optimization=False)
+        .into("t")
+        .using(rows, alias="s")
+        .on("t.id = s.id")
+        .when_matched_then_update({"CamelCase": sql.raw('s."CamelCase"')})
+    )
+    rendered = builder.get_expression().sql(dialect="postgres")  # type: ignore[union-attr]
+    assert '"CamelCase" DOUBLE PRECISION' in rendered
+    assert '"exactVal" DECIMAL' in rendered
+    assert '"awareTs" TIMESTAMPTZ' in rendered
+    assert '"naiveTs" TIMESTAMP' in rendered
+    assert '"mixedTs" TIMESTAMPTZ' in rendered
+
+
+def test_merge_db2_dict_rows_widen_numeric_types_across_rows() -> None:
+    """Db2 MERGE dict sources widen inferred column types across all rows."""
+    rows = [{"id": 1, "ratio": 1, "amount": 2}, {"id": 2, "ratio": 2.5, "amount": Decimal("3.5")}]
+    built = (
+        sql
+        .merge("t", dialect="db2")
+        .using(rows, alias="s")
+        .on("t.id = s.id")
+        .when_matched_then_update({"ratio": sql.raw("s.ratio")})
+        .build(dialect="db2")
+    )
+    flat = " ".join(built.sql.split())
+    assert "AS DOUBLE)" in flat
+    assert "AS DECFLOAT(34))" in flat

@@ -16,7 +16,7 @@ Introspects `information_schema` (`TABLES`, `COLUMNS`, `STATISTICS`, `KEY_COLUMN
 | **Default Schema** | `None` |
 | **Version Pattern** | `(\d+)\.(\d+)\.(\d+)` |
 | **DDL Strategy** | Native `SHOW CREATE` + `information_schema` synthesis |
-| **Catalog `.sql` Files** | `18` files (27 named queries) |
+| **Catalog `.sql` Files** | `18` files (28 named queries) |
 
 ### Capabilities & Type Mappings
 
@@ -57,7 +57,7 @@ Introspects `information_schema` (`TABLES`, `COLUMNS`, `STATISTICS`, `KEY_COLUMN
 
 ## Catalog SQL Queries
 
-The `mysql` dialect pack defines 27 named queries across `18` domain `.sql` files loaded via `DataDictionaryLoader` (`sqlspec/data_dictionary/dialects/mysql/`):
+The `mysql` dialect pack defines 28 named queries across `18` domain `.sql` files loaded via `DataDictionaryLoader` (`sqlspec/data_dictionary/dialects/mysql/`):
 
 | Domain Pack | Source File | Named Queries | Bind Parameters |
 | --- | --- | --- | --- |
@@ -67,7 +67,7 @@ The `mysql` dialect pack defines 27 named queries across `18` domain `.sql` file
 | `ddl.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/ddl.sql` | `event_by_name`, `function_by_name`, `procedure_by_name`, `table_by_name`, `trigger_by_name`, `view_by_name` (6 named queries) | *none* |
 | `events.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/events.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `foreign_keys.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/foreign_keys.sql` | `by_table`, `by_schema` (2 named queries) | `:schema_name`, `:table_name` |
-| `indexes.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/indexes.sql` | `by_schema`, `by_table` (2 named queries) | `:schema_name`, `:table_name` |
+| `indexes.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/indexes.sql` | `by_schema`, `by_schema_legacy`, `by_table` (3 named queries) | `:schema_name`, `:table_name` |
 | `objects.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/objects.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `partitions.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/partitions.sql` | `by_schema` (1 named query) | `:schema_name` |
 | `plugins.sql` | `sqlspec/data_dictionary/dialects/mysql/sql/plugins.sql` | `list` (1 named query) | *none* |

@@ -424,3 +424,163 @@ def test_spanner_type_mappings_include_float32_and_tokenlist() -> None:
     assert cfg.get_optimal_type("float32") == "FLOAT32"
     assert cfg.get_optimal_type("tokenlist") == "TOKENLIST"
     assert isinstance(exp.DataType.build("FLOAT32", dialect="spanner"), exp.DataType)
+
+
+@pytest.mark.parametrize(
+    ("dictionary_type", "mode", "expected"),
+    [
+        (SpannerSyncDataDictionary, "postgresql", "public"),
+        (SpannerSyncDataDictionary, "googlesql", ""),
+        (SpannerAsyncDataDictionary, "postgresql", "public"),
+        (SpannerAsyncDataDictionary, "googlesql", ""),
+    ],
+)
+def test_spanner_resolve_schema_defaults_by_mode(dictionary_type: type[Any], mode: str, expected: str) -> None:
+    """PostgreSQL-dialect Spanner defaults None schema to public while GoogleSQL stays empty."""
+    assert dictionary_type(mode=mode).resolve_schema(None) == expected
+
+
+@pytest.mark.parametrize(
+    ("dictionary_type", "is_async"), [(SpannerSyncDataDictionary, False), (SpannerAsyncDataDictionary, True)]
+)
+async def test_spanner_nullable_binds_use_typed_parameters(dictionary_type: type[Any], is_async: bool) -> None:
+    """Spanner sequences, change streams, and system metadata wrap nullable binds in TypedParameter."""
+    import datetime as dt
+
+    from sqlspec.core import TypedParameter
+    from sqlspec.data_dictionary import SystemMetadataRequest
+
+    driver = Mock(select=AsyncMock(return_value=[]) if is_async else Mock(return_value=[]))
+    dictionary = dictionary_type()
+
+    pending_seq = dictionary.get_sequences(driver, schema=None, sequence_name=None)
+    if is_async:
+        await pending_seq
+    seq_kwargs = driver.select.call_args.kwargs
+    assert isinstance(seq_kwargs["sequence_name"], TypedParameter)
+    assert seq_kwargs["sequence_name"].original_type is str
+
+    pending_cs = dictionary.get_change_streams(driver, schema=None, stream_name=None)
+    if is_async:
+        await pending_cs
+    cs_kwargs = driver.select.call_args.kwargs
+    assert isinstance(cs_kwargs["change_stream_name"], TypedParameter)
+    assert cs_kwargs["change_stream_name"].original_type is str
+
+    pending_sys = dictionary.get_system_metadata(
+        driver, SystemMetadataRequest("table_sizes", include_system=True, table=None)
+    )
+    if is_async:
+        await pending_sys
+    sys_kwargs = driver.select.call_args.kwargs
+    assert isinstance(sys_kwargs["interval_end_after"], TypedParameter)
+    assert sys_kwargs["interval_end_after"].original_type is dt.datetime
+    assert isinstance(sys_kwargs["table_name"], TypedParameter)
+    assert sys_kwargs["table_name"].original_type is str
+
+
+@pytest.mark.parametrize(
+    ("dialect", "domain", "query_name", "mode", "required_fragments", "forbidden_fragments"),
+    [
+        (
+            "spanner",
+            "indexes",
+            "by_schema",
+            None,
+            ("index_type = 'PRIMARY_KEY'", "ordinal_position IS NOT NULL", "IGNORE NULLS"),
+            ("is_primary_key",),
+        ),
+        (
+            "spanner",
+            "indexes",
+            "by_schema",
+            "googlesql",
+            ("INDEX_TYPE = 'PRIMARY_KEY' AS is_primary", "ic.ORDINAL_POSITION IS NOT NULL", "IGNORE NULLS"),
+            (),
+        ),
+        (
+            "spanner",
+            "indexes",
+            "by_schema",
+            "postgresql",
+            (
+                "index_type = 'PRIMARY_KEY' AS is_primary",
+                "ic.ordinal_position IS NOT NULL",
+                "FILTER (WHERE ic.column_name IS NOT NULL)",
+                "ARRAY[]::text[]",
+            ),
+            (),
+        ),
+        (
+            "spanner",
+            "indexes",
+            "by_table",
+            "postgresql",
+            (
+                "index_type = 'PRIMARY_KEY' AS is_primary",
+                "ic.ordinal_position IS NOT NULL",
+                "FILTER (WHERE ic.column_name IS NOT NULL)",
+                "ARRAY[]::text[]",
+            ),
+            (),
+        ),
+        ("spanner", "tables", "by_schema", "googlesql", ("TABLE_TYPE = 'BASE TABLE'",), ()),
+        ("spanner", "tables", "by_table", "googlesql", ("TABLE_TYPE = 'BASE TABLE'",), ()),
+        ("spanner", "tables", "by_schema", "postgresql", ("table_type = 'BASE TABLE'",), ()),
+        ("spanner", "tables", "by_table", "postgresql", ("table_type = 'BASE TABLE'",), ()),
+        (
+            "bigquery",
+            "indexes",
+            "search_by_dataset",
+            None,
+            ("si.index_schema AS schema_name", "IGNORE NULLS"),
+            ("si.index_catalog AS schema_name",),
+        ),
+        (
+            "bigquery",
+            "indexes",
+            "vector_by_dataset",
+            None,
+            ("vi.index_schema AS schema_name", "IGNORE NULLS"),
+            ("vi.index_catalog AS schema_name",),
+        ),
+        (
+            "bigquery",
+            "foreign_keys",
+            "by_schema",
+            None,
+            (
+                "kcu.constraint_catalog = rc.constraint_catalog",
+                "kcu.constraint_schema = rc.constraint_schema",
+                "ORDER BY",
+            ),
+            (),
+        ),
+        (
+            "bigquery",
+            "foreign_keys",
+            "by_table",
+            None,
+            (
+                "rc.unique_constraint_catalog = pk_kcu.constraint_catalog",
+                "rc.unique_constraint_schema = pk_kcu.constraint_schema",
+                "ORDER BY",
+            ),
+            (),
+        ),
+    ],
+)
+def test_spanner_and_bigquery_catalog_sql_contracts(
+    dialect: str,
+    domain: str,
+    query_name: str,
+    mode: str | None,
+    required_fragments: tuple[str, ...],
+    forbidden_fragments: tuple[str, ...],
+) -> None:
+    """Spanner and BigQuery catalog SQL filter base tables, storing columns, nulls, and join keys."""
+    query_text = get_data_dictionary_loader().get_domain_query_text(dialect, domain, query_name, mode=mode) or ""
+
+    assert query_text
+    assert all(fragment in query_text for fragment in required_fragments)
+    assert all(fragment not in query_text for fragment in forbidden_fragments)

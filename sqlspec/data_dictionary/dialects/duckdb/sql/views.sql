@@ -10,6 +10,7 @@ SELECT
     temporary,
     sql AS native_sql
 FROM duckdb_views()
-WHERE schema_name = COALESCE(:schema_name, current_schema())
+WHERE database_name = current_database()
+  AND schema_name = COALESCE(:schema_name, current_schema())
   AND NOT internal
 ORDER BY view_name;

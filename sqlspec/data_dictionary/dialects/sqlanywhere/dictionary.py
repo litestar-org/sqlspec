@@ -20,7 +20,6 @@ from sqlspec.data_dictionary.dialects.sqlanywhere.config import (
     build_sqlanywhere_metadata_capability_profile,
     extract_sqlanywhere_version_value,
     list_sqlanywhere_available_features,
-    merge_sqlanywhere_table_lists,
     resolve_sqlanywhere_feature_flag,
 )
 from sqlspec.driver import SyncDataDictionaryBase
@@ -168,10 +167,10 @@ class SqlanywhereSyncDataDictionary(SyncDataDictionaryBase):
         return list_sqlanywhere_available_features()
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> "list[TableMetadata]":
-        """Return tables in topological dependency order for a SQL Anywhere schema."""
+        """Return tables in topological dependency order from a single SQL Anywhere catalog query."""
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        ordered_rows = cast(
+        return cast(
             "list[TableMetadata]",
             driver.select(
                 self.get_query("tables", "by_schema"),
@@ -180,16 +179,6 @@ class SqlanywhereSyncDataDictionary(SyncDataDictionaryBase):
                 schema_type=TableMetadata,
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "all_by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-        return merge_sqlanywhere_table_lists(ordered_rows, all_rows)
 
     def get_columns(
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None

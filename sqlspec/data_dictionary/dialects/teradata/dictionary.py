@@ -19,7 +19,6 @@ from sqlspec.data_dictionary.dialects.teradata.config import (
     build_teradata_metadata_capability_profile,
     extract_teradata_version_value,
     list_teradata_available_features,
-    merge_teradata_table_lists,
     resolve_teradata_feature_flag,
 )
 from sqlspec.driver import SyncDataDictionaryBase
@@ -160,10 +159,10 @@ class TeradataSyncDataDictionary(SyncDataDictionaryBase):
         return list_teradata_available_features()
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> "list[TableMetadata]":
-        """Return tables in topological dependency order for a Teradata schema."""
+        """Return tables in topological dependency order from a single Teradata catalog query."""
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        ordered_rows = cast(
+        return cast(
             "list[TableMetadata]",
             driver.select(
                 self.get_query("tables", "by_schema"),
@@ -172,16 +171,6 @@ class TeradataSyncDataDictionary(SyncDataDictionaryBase):
                 schema_type=TableMetadata,
             ),
         )
-        all_rows = cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "all_by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-        return merge_teradata_table_lists(ordered_rows, all_rows)
 
     def get_columns(
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
