@@ -22,6 +22,7 @@ from sqlspec.adapters.cockroach_psycopg._typing import cockroach_psycopg_module 
 from sqlspec.core.parameters._declared import register_param_wrapper
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
+from sqlspec.core.parameters._validator import ParameterValidator
 from sqlspec.core.type_converter import build_json_list_converter, build_json_tuple_converter, build_uuid_coercions
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -93,7 +94,7 @@ _DEFAULT_MAX_DELAY_MS: Final[float] = 5000.0
 _DEFAULT_ENABLE_LOGGING: Final[bool] = True
 _MAX_CAUSE_CHAIN_DEPTH: Final[int] = 16
 _SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
-_LITERAL_PERCENT_PATTERN: Final[re.Pattern[str]] = re.compile(r"%(?!s)")
+_EXPORT_PARAMETER_VALIDATOR: Final[ParameterValidator] = ParameterValidator()
 _EXCEPTION_MAPPING: Final[dict[type[Any], tuple[str, type[SQLSpecError], str]]] = {}
 _EXCEPTION_MAPPING_CACHE: Final[dict[type[Any], tuple[str, type[SQLSpecError], str]]] = {}
 _STALENESS_LITERAL: Final[re.Pattern[str]] = re.compile(r"'[^'\\;]+'")
@@ -349,10 +350,8 @@ def build_native_export(
 ) -> "tuple[str, list[Any]]":
     """Wrap compiled query SQL without embedding destination or CSV values."""
     format_sql = {"csv": "CSV", "parquet": "PARQUET"}[file_format]
-    if not parameters:
-        query = query.replace("%", "%%")
-    elif "%" in query:
-        query = _LITERAL_PERCENT_PATTERN.sub("%%", query)
+    if "%" in query:
+        query = _escape_export_percent(query, has_parameters=bool(parameters))
     values: list[Any] = [uri]
     command = "EXPORT INTO " + format_sql + " " + "%s"
     if file_format == "csv" and "nullas" in options:
@@ -532,11 +531,9 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         return mapped
 
     error_type = type(error)
-    mapped_error = _EXCEPTION_MAPPING.get(error_type)
-    if mapped_error is None:
-        mapped_error = _resolve_exception_mapping(error_type)
-    if mapped_error is not None:
-        mapped_error_code, error_class, description = mapped_error
+    exact_match = _EXCEPTION_MAPPING.get(error_type) if error_type is not psycopg.OperationalError else None
+    if exact_match is not None:
+        mapped_error_code, error_class, description = exact_match
         sqlstate_val = getattr(error, "sqlstate", None)
         sqlstate_code = str(sqlstate_val) if sqlstate_val else mapped_error_code
         if sqlstate_code == "57014":
@@ -566,7 +563,42 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         if exc_class:
             return _create_postgres_error(error, error_code, exc_class, "database error")
 
+    fallback_error = _EXCEPTION_MAPPING.get(error_type)
+    if fallback_error is None:
+        fallback_error = _resolve_exception_mapping(error_type)
+    if fallback_error is not None:
+        mapped_error_code, error_class, description = fallback_error
+        sqlstate_code = error_code or mapped_error_code
+        return _create_postgres_error(error, sqlstate_code, error_class, description)
+
     return _create_postgres_error(error, error_code, SQLSpecError, "database error")
+
+
+def _escape_export_percent(sql: str, *, has_parameters: bool) -> str:
+    """Escape literal percent signs outside parameter placeholders without doubling ``%%``."""
+    keep: set[int] = (
+        {info.position for info in _EXPORT_PARAMETER_VALIDATOR.extract_parameters(sql, dialect="postgres")}
+        if has_parameters
+        else set()
+    )
+    segments: list[str] = []
+    copied = 0
+    index = sql.find("%")
+    while index != -1:
+        if sql.startswith("%%", index):
+            index += 2
+        elif index in keep:
+            index += 1
+        else:
+            segments.append(sql[copied:index])
+            segments.append("%%")
+            index += 1
+            copied = index
+        index = sql.find("%", index)
+    if not segments:
+        return sql
+    segments.append(sql[copied:])
+    return "".join(segments)
 
 
 def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:

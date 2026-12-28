@@ -349,3 +349,16 @@ async def test_local_infile_native_handoff_and_hook_restoration(
     else:
         assert "_read_query_result" not in connection.__dict__
     original_reader.assert_not_called()
+
+
+async def test_load_from_arrow_executemany_fallback_escapes_percent_identifiers() -> None:
+    """The executemany fallback path escapes literal percent characters in table and column names."""
+    conn = _FakeConnection()
+    driver = _make_driver(conn)
+
+    await driver.load_from_arrow("pct%orders", pa.table({"discount%rate": [1, 2]}))
+
+    insert_sql, rows = conn._cursor.executemany_calls[0]
+    assert "`pct%%orders`" in insert_sql
+    assert "`discount%%rate`" in insert_sql
+    assert rows == [(1,), (2,)]

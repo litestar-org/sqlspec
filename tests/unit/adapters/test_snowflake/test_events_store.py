@@ -200,7 +200,7 @@ def test_events_dequeue_hydrates_both_variant_wire_shapes(
 
 
 @pytest.mark.parametrize("select_for_update", [False, True])
-@pytest.mark.parametrize("affected_count", [0, 1])
+@pytest.mark.parametrize("affected_count", [-1, 1])
 def test_event_channel_consumes_uppercase_snowflake_rows(
     monkeypatch: pytest.MonkeyPatch, select_for_update: bool, affected_count: int
 ) -> None:
@@ -216,6 +216,7 @@ def test_event_channel_consumes_uppercase_snowflake_rows(
         "CHANNEL": "jobs",
         "PAYLOAD_JSON": '{"task":"sync"}',
         "METADATA_JSON": '{"trace":"abc"}',
+        "STATUS": "pending",
         "ATTEMPTS": 0,
         "AVAILABLE_AT": now,
         "LEASE_EXPIRES_AT": None,
@@ -227,6 +228,7 @@ def test_event_channel_consumes_uppercase_snowflake_rows(
         result = MagicMock()
         result.rows_affected = affected_count
         if statement.sql.startswith("UPDATE"):
+            row["STATUS"] = statement.named_parameters.get("status", "leased")
             row["LEASE_EXPIRES_AT"] = statement.named_parameters.get("lease_expires_at")
         return result
 

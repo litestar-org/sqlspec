@@ -219,7 +219,7 @@ async def test_block_cancellation_propagates_after_exit(driver_type: Any, site: 
     assert task.cancelled()
     exit_errors = getattr(connection, f"{context_name}_context").exit_errors
     assert [type(error) for error in exit_errors] == [asyncio.CancelledError]
-    assert connection.events == [event for event in failure_events if event != "rollback"]
+    assert connection.events == failure_events
 
 
 @pytest.mark.parametrize("driver_type", _DRIVER_TYPES)

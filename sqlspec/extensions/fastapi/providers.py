@@ -160,7 +160,7 @@ def provide_filters(
     if not has_filter_config(config):
         return empty_filter_list
 
-    cache_key, env_secret = resolve_filter_cache_key(config)
+    cache_key, env_secret = resolve_filter_cache_key(config, dep_defaults)
     cached_dep = dep_cache.get_dependencies(cache_key)
     if cached_dep is not None:
         return cached_dep

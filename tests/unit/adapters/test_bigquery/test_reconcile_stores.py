@@ -94,3 +94,24 @@ def test_bigquery_litestar_reconcile_refuses_not_null_and_defaulted_columns() ->
     with pytest.raises(MigrationError, match="created_at") as created_exc:
         litestar_reconcile(MigrationContext(config=config, dialect="bigquery", driver=missing_default_driver))
     assert 'migration_mode="versioned"' in str(created_exc.value)
+
+
+def test_bigquery_store_cache_misses_use_select_one_or_none() -> None:
+    """BigQueryStore lookup methods return miss values without raising NotFoundError."""
+    from sqlspec.exceptions import NotFoundError
+
+    config = _bigquery_litestar_config()
+    store = BigQueryStore(config)
+    driver = MagicMock()
+    driver.select_one.side_effect = NotFoundError("not found")
+    driver.select_one_or_none.return_value = None
+    ctx = MagicMock()
+    ctx.__enter__.return_value = driver
+    ctx.__exit__.return_value = None
+    config.provide_session = MagicMock(return_value=ctx)  # type: ignore[method-assign]
+
+    assert store._get("missing") is None
+    assert store._exists("missing") is False
+    assert store._expires_in("missing") is None
+    assert driver.select_one_or_none.call_count == 3
+    driver.select_one.assert_not_called()

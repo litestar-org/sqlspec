@@ -664,7 +664,7 @@ def normalize_execute_many_parameters(parameters: Any) -> Any:
 
 def resolve_column_names(
     description: Sequence[Any] | None,
-    column_name_cache: dict[int, tuple[Any, list[str]]] | None = None,
+    column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] | None = None,
     *,
     lowercase: bool,
 ) -> list[str]:
@@ -672,7 +672,7 @@ def resolve_column_names(
 
     Args:
         description: DB-API cursor description sequence.
-        column_name_cache: Optional cache keyed by ``id(description)`` storing up to 256 entries.
+        column_name_cache: Optional cache keyed by column names and lowercase flag storing up to 256 entries.
         lowercase: Whether to lowercase unquoted names Db2 folded to uppercase.
 
     Returns:
@@ -680,23 +680,24 @@ def resolve_column_names(
     """
     if not description:
         return []
+    raw_names = tuple(str(desc[0]) for desc in description)
     if column_name_cache is None:
-        return _normalize_column_names([str(desc[0]) for desc in description], lowercase)
-    cache_key = id(description)
+        return _normalize_column_names(list(raw_names), lowercase)
+    cache_key = (raw_names, lowercase)
     cached = column_name_cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    names = _normalize_column_names([str(desc[0]) for desc in description], lowercase)
+    if cached is not None:
+        return cached
+    names = _normalize_column_names(list(raw_names), lowercase)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
-    column_name_cache[cache_key] = (description, names)
+    column_name_cache[cache_key] = names
     return names
 
 
 def collect_rows(
     fetched_data: Sequence[Any] | None,
     description: Sequence[Any] | None = None,
-    column_name_cache: dict[int, tuple[Any, list[str]]] | None = None,
+    column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] | None = None,
     *,
     lowercase: bool,
 ) -> tuple[list[Any], list[str], Literal["tuple"]]:
@@ -785,7 +786,7 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: StatementConfig,
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]],
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]],
     wire_sql: str | None = None,
 ) -> SQLResult:
     """Execute a cached statement on a synchronous pyDRDA connection and build its result.
@@ -861,7 +862,7 @@ async def execute_cache_hit_async(
     params: Any,
     cached: "CachedQuery",
     statement_config: StatementConfig,
-    state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]],
+    state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]],
     wire_sql: str | None = None,
 ) -> SQLResult:
     """Execute a cached statement on an asynchronous pyDRDA connection and build its result.
@@ -987,7 +988,12 @@ def apply_driver_features(
     features.setdefault("enable_events", True)
     features.setdefault("events_backend", "poll_queue")
 
-    if json_serializer is not None:
+    if json_serializer is not None and (
+        json_serializer is not to_json
+        or json_deserializer is not from_json
+        or statement_config.parameter_config.json_serializer is not to_json
+        or statement_config.parameter_config.json_deserializer is not from_json
+    ):
         parameter_config = statement_config.parameter_config.with_json_serializers(
             json_serializer, deserializer=json_deserializer
         )

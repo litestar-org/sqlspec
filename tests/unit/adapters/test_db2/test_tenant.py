@@ -1,5 +1,6 @@
 """Db2 tenant strategies set, verify, and restore session global variables."""
 
+import asyncio
 from inspect import isawaitable
 from typing import Any, cast
 
@@ -324,3 +325,48 @@ async def test_checkin_raises_cleanup_error_when_verification_rollback_fails(asy
     with pytest.raises(TenantCleanupError, match="verification unit of work") as caught:
         await _invoke(strategy.checkin, session, state)
     assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("phase", ["checkout", "checkin"])
+@pytest.mark.parametrize("primary_error", [RuntimeError("primary failure"), asyncio.CancelledError()])
+async def test_db2_async_global_variable_strategy_preserves_primary_error_on_close_failure(
+    phase: str, primary_error: BaseException
+) -> None:
+    """Async global variable strategy keeps the primary error when cursor.close() also fails."""
+
+    class _FailingCursor:
+        async def execute(self, _sql: str, _params: Any = None) -> None:
+            raise primary_error
+
+        async def fetchone(self) -> Any:
+            return None
+
+        async def close(self) -> None:
+            raise RuntimeError("close failure")
+
+    class _FailingConnection:
+        async def cursor(self) -> _FailingCursor:
+            return _FailingCursor()
+
+        async def rollback(self) -> None:
+            return None
+
+    strategy = _strategy(True)
+    payload = TenantContextPayload("tenant-a")
+    state = TenantLeaseState(payload, {"APP.CURRENT_TENANT_ID": "prev"})
+    connection = _FailingConnection()
+    if isinstance(primary_error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            if phase == "checkout":
+                await strategy.checkout(connection, payload)
+            else:
+                await strategy.checkin(connection, state)
+        assert exc_info.value is primary_error
+    else:
+        expected = TenantContextError if phase == "checkout" else TenantCleanupError
+        with pytest.raises(expected) as caught:
+            if phase == "checkout":
+                await strategy.checkout(connection, payload)
+            else:
+                await strategy.checkin(connection, state)
+        assert caught.value.__cause__ is primary_error

@@ -59,15 +59,19 @@ def test_postgres_typed_events_preserve_capacity_and_storage(backend: str) -> No
     )
 
 
-def test_psqlpy_typed_storage_and_unsupported_capacity() -> None:
-    settings = PsqlpyEventsConfig(fillfactor=80)
+def test_psqlpy_typed_storage_and_listener_capacity() -> None:
+    settings = PsqlpyEventsConfig(fillfactor=80, listener_queue_capacity=4)
     assert (
         "fillfactor = 80"
         in PsqlpyEventQueueStore(PsqlpyConfig(extension_config={"events": settings})).create_statements()[0]
     )
-    config = PsqlpyConfig(extension_config={"events": {"listener_queue_capacity": 4}})
-    with pytest.raises(ImproperConfigurationError, match=r"Unsupported events configuration.*listener_queue_capacity"):
-        AsyncEventChannel(config)
+    assert (
+        AsyncEventChannel(PsqlpyConfig(extension_config={"events": {**settings, "backend": "notify"}})).backend_name
+        == "notify"
+    )
+    bad_config = PsqlpyConfig(extension_config={"events": {"pragma_profile": True}})
+    with pytest.raises(ImproperConfigurationError, match=r"Unsupported events configuration.*pragma_profile"):
+        AsyncEventChannel(bad_config)
 
 
 def test_bigquery_typed_partitioning_preserves_queue_ddl() -> None:

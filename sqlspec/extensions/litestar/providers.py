@@ -152,7 +152,7 @@ def create_filter_dependencies(
     Returns:
         A dependency provider function for the combined filter function.
     """
-    cache_key, env_secret = resolve_filter_cache_key(config)
+    cache_key, env_secret = resolve_filter_cache_key(config, dep_defaults)
     if (deps := dep_cache.get_dependencies(cache_key)) is not None:
         return deps
     deps = _create_statement_filters(config, dep_defaults, env_secret=env_secret)
@@ -166,7 +166,7 @@ class _CollectionFilterProvider:
     def __init__(self, field: FieldNameType, *, negated: bool) -> None:
         self.type_hint = field.type_hint
         self.field_name = field.name
-        self.param_name = f"{field.name}_values"
+        self.param_name = f"{field.name}_{'not_in' if negated else 'in'}_values"
         self.filter_cls: Any = NotInCollectionFilter if negated else InCollectionFilter
         self.return_annotation = self.filter_cls[field.type_hint] | None
         annotation = query_parameter_annotation(
@@ -683,16 +683,19 @@ def _create_statement_filters(
 
     if filters:
         key = dep_defaults.FILTERS_DEPENDENCY_KEY
-        filters[key] = _create_provide(_configured_filter_aggregator(config), key=key)
+        filters[key] = _create_provide(_configured_filter_aggregator(config, dep_defaults), key=key)
 
     return filters
 
 
-def _configured_filter_aggregator(config: FilterConfig) -> Callable[..., list[FilterTypes]]:
+def _configured_filter_aggregator(
+    config: FilterConfig, dep_defaults: DependencyDefaults = DEPENDENCY_DEFAULTS
+) -> Callable[..., list[FilterTypes]]:
     """Create filter aggregation function based on configuration.
 
     Args:
         config: The filter configuration.
+        dep_defaults: Dependency defaults supplying filter dependency keys.
 
     Returns:
         Function that returns list of configured filters.
@@ -700,22 +703,24 @@ def _configured_filter_aggregator(config: FilterConfig) -> Callable[..., list[Fi
     annotations: dict[str, Any] = {}
 
     if cls := config.get("id_filter"):
-        annotations["id_filter"] = NamedDependency[SkipValidation[InCollectionFilter[cls]]]  # type: ignore[valid-type]
+        annotations[dep_defaults.ID_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[InCollectionFilter[cls]]]  # type: ignore[valid-type]
 
     if config.get("created_at"):
-        annotations["created_filter"] = NamedDependency[SkipValidation[BeforeAfterFilter]]
+        annotations[dep_defaults.CREATED_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[BeforeAfterFilter]]
 
     if config.get("updated_at"):
-        annotations["updated_filter"] = NamedDependency[SkipValidation[BeforeAfterFilter]]
+        annotations[dep_defaults.UPDATED_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[BeforeAfterFilter]]
 
     if config.get("search"):
-        annotations["search_filter"] = NamedDependency[SkipValidation[SearchFilter]]
+        annotations[dep_defaults.SEARCH_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[SearchFilter]]
 
     if config.get("pagination_type") == "limit_offset":
-        annotations["limit_offset_filter"] = NamedDependency[SkipValidation[LimitOffsetFilter]]
+        annotations[dep_defaults.LIMIT_OFFSET_FILTER_DEPENDENCY_KEY] = NamedDependency[
+            SkipValidation[LimitOffsetFilter]
+        ]
 
     if config.get("sort_field") and config.get("pagination_type") != "cursor":
-        annotations["order_by_filter"] = NamedDependency[SkipValidation[OrderByFilter]]
+        annotations[dep_defaults.ORDER_BY_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[OrderByFilter]]
 
     if not_in_fields := config.get("not_in_fields"):
         for field_def in normalize_collection_fields(not_in_fields):
@@ -742,7 +747,7 @@ def _configured_filter_aggregator(config: FilterConfig) -> Callable[..., list[Fi
             annotations[f"{choice_def.name}_choices_filter"] = NamedDependency[SkipValidation[ChoicesFilter[Any]]]
 
     if config.get("pagination_type") == "cursor":
-        annotations["cursor_filter"] = NamedDependency[SkipValidation[CursorFilter]]
+        annotations[dep_defaults.CURSOR_FILTER_DEPENDENCY_KEY] = NamedDependency[SkipValidation[CursorFilter]]
 
     parameters = [
         inspect.Parameter(name=name, kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation)

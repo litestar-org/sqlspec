@@ -1,5 +1,6 @@
 """pymssql database configuration."""
 
+import contextlib
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
@@ -125,25 +126,62 @@ class PymssqlDriverFeatures(TypedDict):
 class PymssqlConnectionContext(SyncPoolConnectionContext):
     """Context manager for pymssql connections."""
 
-    __slots__ = ()
+    __slots__ = ("_unpooled_conn",)
+
+    def __init__(self, config: "PymssqlConfig", tenant_lease: Any = None) -> None:
+        super().__init__(config, tenant_lease)
+        self._unpooled_conn: PymssqlConnection | None = None
 
     def __enter__(self) -> "PymssqlConnection":
         try:
+            if self._tenant_lease is None and not self._config.driver_features.get("enable_pooling", True):
+                conn = cast("PymssqlConnection", self._config.create_connection())
+                self._unpooled_conn = conn
+                return conn
             return cast("PymssqlConnection", super().__enter__())
         except Exception as exc:
             _raise_mapped_connection_error(exc)
             raise
 
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        conn, self._unpooled_conn = self._unpooled_conn, None
+        if conn is not None:
+            try:
+                if exc_type is not None and not bool(getattr(conn, "autocommit_state", True)):
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            return None
+        return super().__exit__(exc_type, exc_val, exc_tb)
+
 
 class _PymssqlSessionConnectionHandler(SyncPoolSessionFactory):
-    __slots__ = ()
+    __slots__ = ("_unpooled_conn",)
+
+    def __init__(self, config: "PymssqlConfig") -> None:
+        super().__init__(config)
+        self._unpooled_conn: PymssqlConnection | None = None
 
     def acquire_connection(self) -> "PymssqlConnection":
         try:
+            if self._tenant_lease is None and not self._config.driver_features.get("enable_pooling", True):
+                conn = cast("PymssqlConnection", self._config.create_connection())
+                self._unpooled_conn = conn
+                return conn
             return cast("PymssqlConnection", super().acquire_connection())
         except Exception as exc:
             _raise_mapped_connection_error(exc)
             raise
+
+    def release_connection(self, _conn: Any, **kwargs: Any) -> None:
+        unpooled, self._unpooled_conn = self._unpooled_conn, None
+        if unpooled is not None:
+            with contextlib.suppress(Exception):
+                unpooled.close()
+            return
+        super().release_connection(_conn, **kwargs)
 
 
 class _LazyPymssqlMigrationTracker:

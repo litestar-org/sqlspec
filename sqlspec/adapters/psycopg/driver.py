@@ -50,6 +50,7 @@ from sqlspec.adapters.psycopg.core import (
     resolve_rowcount,
     source_uses_pyformat,
 )
+from sqlspec.adapters.psycopg.core import resolve_column_types as _resolve_column_types
 from sqlspec.adapters.psycopg.data_dictionary import PsycopgAsyncDataDictionary, PsycopgSyncDataDictionary
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.compiler import SQLProcessor, is_copy_from_operation, is_copy_operation, is_copy_to_operation
@@ -96,124 +97,41 @@ __all__ = (
 
 logger = get_logger("sqlspec.adapters.psycopg")
 
-_PSYCOPG_OID_TOKENS: "dict[int, str]" = {
-    16: "bool",
-    17: "binary",
-    20: "int64",
-    21: "int16",
-    23: "int32",
-    25: "string",
-    114: "string",
-    700: "float32",
-    701: "float64",
-    1043: "string",
-    1082: "date",
-    1083: "time",
-    1114: "timestamp",
-    1184: "timestamptz",
-    1700: "decimal",
-    2950: "string",
-    3802: "string",
-}
+_PIPELINE_FAILED_STATUSES: Final[frozenset[Any]] = frozenset({
+    psycopg.pq.ExecStatus.FATAL_ERROR,
+    psycopg.pq.ExecStatus.NONFATAL_ERROR,
+    psycopg.pq.ExecStatus.PIPELINE_ABORTED,
+    psycopg.pq.ExecStatus.BAD_RESPONSE,
+})
 
 
 def pipeline_operation_failed(cursor: Any, statement: "SQL") -> bool:
     """Return True when a synced pipeline cursor reflects a failed non-select operation.
 
-    After a pipeline sync raises, the failing operation and every operation queued
-    behind it report a negative rowcount, while operations that committed report a
-    non-negative one. Row-returning operations surface their failure when the result
-    is fetched, so they are excluded here.
+    Checks ``cursor.pgresult.status`` when available so DDL and utility commands
+    that succeed with ``rowcount == -1`` are not treated as failed. Falls back to
+    ``cursor.rowcount`` when no ``pgresult`` metadata is attached.
     """
     if statement.returns_rows():
         return False
+    try:
+        pgresult = cursor.pgresult
+    except AttributeError:
+        pgresult = None
+    except Exception:
+        return True
+    if pgresult is not None:
+        try:
+            status = pgresult.status
+        except Exception:
+            return True
+        if status is not None:
+            return status in _PIPELINE_FAILED_STATUSES
     try:
         rowcount = cursor.rowcount
     except Exception:
         return True
     return isinstance(rowcount, int) and rowcount < 0
-
-
-def _psycopg_prepare_records_for_arrow(
-    driver: "PsycopgPipelineDriver", records: "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]"
-) -> "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]":
-    return cast(
-        "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]",
-        driver.prepare_driver_parameters(records, driver.statement_config, is_many=True),
-    )
-
-
-def _psycopg_prepare_pipeline_operations(
-    driver: "PsycopgPipelineDriver", stack: "StatementStack"
-) -> "list[PreparedStackOperation] | None":
-    prepared: list[PreparedStackOperation] = []
-    for index, operation in enumerate(stack.operations):
-        if operation.method != "execute":
-            return None
-
-        kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
-        statement_config = kwargs.pop("statement_config", None)
-        config = statement_config or driver.statement_config
-
-        sql_statement = driver.prepare_statement(
-            operation.statement, operation.arguments, statement_config=config, kwargs=kwargs
-        )
-
-        if sql_statement.is_script or sql_statement.is_many:
-            return None
-
-        cached_statement, prepared_parameters = cast(
-            "PsycopgSyncDriver | PsycopgAsyncDriver", driver
-        )._compiled_statement(sql_statement, config)
-        sql_text = cached_statement.compiled_sql
-        if prepared_parameters:
-            processed = sql_statement.get_processed_state()
-            if processed is not Empty:
-                if processed.parameter_casts:
-                    prepared_parameters = _coerce_parameters_with_casts(
-                        prepared_parameters,
-                        processed.parameter_casts,
-                        named_parameters=processed.parameter_profile.named_parameters,
-                    )
-            elif "::" in sql_text or "cast" in sql_text.lower():
-                parameter_casts: Mapping[int, str]
-                named_parameters: tuple[str, ...] | None
-                if cached_statement.expression is not None:
-                    parameter_casts = SQLProcessor._parameter_casts(cached_statement.expression)  # pyright: ignore[reportPrivateUsage]
-                    named_parameters = (
-                        cached_statement.parameter_profile.named_parameters
-                        if cached_statement.parameter_profile is not None
-                        else None
-                    )
-                else:
-                    sql_statement.compile()
-                    compiled_state = sql_statement.get_processed_state()
-                    if compiled_state is not Empty:
-                        parameter_casts = compiled_state.parameter_casts
-                        named_parameters = compiled_state.parameter_profile.named_parameters
-                    else:
-                        parameter_casts = {}
-                        named_parameters = None
-                if parameter_casts:
-                    prepared_parameters = _coerce_parameters_with_casts(
-                        prepared_parameters, parameter_casts, named_parameters=named_parameters
-                    )
-        sql_text = escape_literal_percent(
-            sql_text,
-            prepared_parameters,
-            config.parameter_validator,
-            preserve_percent_escapes=source_uses_pyformat(sql_statement.raw_sql, config.parameter_validator),
-        )
-        prepared.append(
-            PreparedStackOperation(
-                operation_index=index,
-                operation=operation,
-                statement=sql_statement,
-                sql=cast("LiteralString | PsycopgSQL | PsycopgComposed", sql_text),
-                parameters=cast("tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters),
-            )
-        )
-    return prepared
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -625,14 +543,6 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         """Handle database-specific exceptions and wrap them appropriately."""
         return PsycopgSyncExceptionHandler()
 
-    def _prepare_records_for_arrow(
-        self, records: "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]"
-    ) -> "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]":
-        return _psycopg_prepare_records_for_arrow(self, records)
-
-    def _prepare_pipeline_operations(self, stack: "StatementStack") -> "list[PreparedStackOperation] | None":
-        return _psycopg_prepare_pipeline_operations(self, stack)
-
     def execute_stack(self, stack: "StatementStack", *, continue_on_error: bool = False) -> "tuple[StackResult, ...]":
         """Execute a StatementStack using psycopg pipeline mode when supported."""
 
@@ -734,6 +644,16 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
 
+    def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
+        """Collect psycopg sync rows for the direct execution path."""
+        data = cast("list[Any] | None", fetched) or []
+        column_names = self._resolve_column_names(cursor.description)
+        return data, column_names, len(data)
+
+    def resolve_rowcount(self, cursor: Any) -> int:
+        """Resolve rowcount from psycopg cursor for the direct execution path."""
+        return resolve_rowcount(cursor)
+
     def _copy_arrow_batches(
         self,
         copy_sql: "PsycopgComposed",
@@ -758,15 +678,13 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
                     for record in records:
                         copy_ctx.write_row(record)
 
-    def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
-        """Collect psycopg sync rows for the direct execution path."""
-        data = cast("list[Any] | None", fetched) or []
-        column_names = self._resolve_column_names(cursor.description)
-        return data, column_names, len(data)
+    def _prepare_records_for_arrow(
+        self, records: "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]"
+    ) -> "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]":
+        return _psycopg_prepare_records_for_arrow(self, records)
 
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve rowcount from psycopg cursor for the direct execution path."""
-        return resolve_rowcount(cursor)
+    def _prepare_pipeline_operations(self, stack: "StatementStack") -> "list[PreparedStackOperation] | None":
+        return _psycopg_prepare_pipeline_operations(self, stack)
 
     def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
@@ -821,7 +739,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
 
                 if started_transaction:
                     self.commit()
-            except Exception:
+            except BaseException:
                 if started_transaction:
                     try:
                         self.rollback()
@@ -1424,6 +1342,16 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
 
+    def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
+        """Collect psycopg async rows for the direct execution path."""
+        data = cast("list[Any] | None", fetched) or []
+        column_names = self._resolve_column_names(cursor.description)
+        return data, column_names, len(data)
+
+    def resolve_rowcount(self, cursor: Any) -> int:
+        """Resolve rowcount from psycopg cursor for the direct execution path."""
+        return resolve_rowcount(cursor)
+
     async def _copy_arrow_batches(
         self,
         copy_sql: "PsycopgComposed",
@@ -1462,16 +1390,6 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             cursor_error = exc
         await exit_async_context(cursor_context, cursor_error)
 
-    def collect_rows(self, cursor: Any, fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
-        """Collect psycopg async rows for the direct execution path."""
-        data = cast("list[Any] | None", fetched) or []
-        column_names = self._resolve_column_names(cursor.description)
-        return data, column_names, len(data)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve rowcount from psycopg cursor for the direct execution path."""
-        return resolve_rowcount(cursor)
-
     async def _execute_cache_hit(
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
@@ -1499,7 +1417,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         started_transaction = False
 
         with StackExecutionObserver(self, stack, continue_on_error=False, native_pipeline=True):
-            pipeline_error: Exception | None = None
+            pipeline_error: BaseException | None = None
             try:
                 if not self._connection_in_transaction():
                     await self.begin()
@@ -1540,7 +1458,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
 
                 if started_transaction:
                     await self.commit()
-            except Exception as exc:
+            except BaseException as exc:
                 pipeline_error = exc
             if pipeline_error is not None:
                 if started_transaction:
@@ -1610,6 +1528,95 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         return self.driver_features.get("pooler_mode") in {"transaction", "statement"}
 
 
+def _psycopg_prepare_records_for_arrow(
+    driver: "PsycopgPipelineDriver", records: "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]"
+) -> "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]":
+    return cast(
+        "abc.Sequence[abc.Mapping[str, Any]] | abc.Sequence[abc.Sequence[Any]]",
+        driver.prepare_driver_parameters(records, driver.statement_config, is_many=True),
+    )
+
+
+def _psycopg_prepare_pipeline_operations(
+    driver: "PsycopgPipelineDriver", stack: "StatementStack"
+) -> "list[PreparedStackOperation] | None":
+    prepared: list[PreparedStackOperation] = []
+    for index, operation in enumerate(stack.operations):
+        if operation.method != "execute":
+            return None
+
+        kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
+        statement_config = kwargs.pop("statement_config", None)
+        config = statement_config or driver.statement_config
+
+        sql_statement = driver.prepare_statement(
+            operation.statement, operation.arguments, statement_config=config, kwargs=kwargs
+        )
+
+        if sql_statement.is_script or sql_statement.is_many:
+            return None
+
+        if "copy" in sql_statement.raw_sql.lower():
+            sql_statement.compile()
+            if is_copy_operation(sql_statement.operation_type):
+                return None
+
+        cached_statement, prepared_parameters = cast(
+            "PsycopgSyncDriver | PsycopgAsyncDriver", driver
+        )._compiled_statement(sql_statement, config)
+        if is_copy_operation(sql_statement.operation_type):
+            return None
+        sql_text = cached_statement.compiled_sql
+        if prepared_parameters:
+            processed = sql_statement.get_processed_state()
+            if processed is not Empty:
+                if processed.parameter_casts:
+                    prepared_parameters = _coerce_parameters_with_casts(
+                        prepared_parameters,
+                        processed.parameter_casts,
+                        named_parameters=processed.parameter_profile.named_parameters,
+                    )
+            elif "::" in sql_text or "cast" in sql_text.lower():
+                parameter_casts: Mapping[int, str]
+                named_parameters: tuple[str, ...] | None
+                if cached_statement.expression is not None:
+                    parameter_casts = SQLProcessor._parameter_casts(cached_statement.expression)  # pyright: ignore[reportPrivateUsage]
+                    named_parameters = (
+                        cached_statement.parameter_profile.named_parameters
+                        if cached_statement.parameter_profile is not None
+                        else None
+                    )
+                else:
+                    sql_statement.compile()
+                    compiled_state = sql_statement.get_processed_state()
+                    if compiled_state is not Empty:
+                        parameter_casts = compiled_state.parameter_casts
+                        named_parameters = compiled_state.parameter_profile.named_parameters
+                    else:
+                        parameter_casts = {}
+                        named_parameters = None
+                if parameter_casts:
+                    prepared_parameters = _coerce_parameters_with_casts(
+                        prepared_parameters, parameter_casts, named_parameters=named_parameters
+                    )
+        sql_text = escape_literal_percent(
+            sql_text,
+            prepared_parameters,
+            config.parameter_validator,
+            preserve_percent_escapes=source_uses_pyformat(sql_statement.raw_sql, config.parameter_validator),
+        )
+        prepared.append(
+            PreparedStackOperation(
+                operation_index=index,
+                operation=operation,
+                statement=sql_statement,
+                sql=cast("LiteralString | PsycopgSQL | PsycopgComposed", sql_text),
+                parameters=cast("tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters),
+            )
+        )
+    return prepared
+
+
 def _transaction_error(action: str, cause: "psycopg.Error") -> SQLSpecError:
     """Map a psycopg transaction-control failure, falling back to a generic error naming the action."""
     mapped = create_mapped_exception(cause)
@@ -1665,40 +1672,3 @@ def _stack_pipeline_sync_error(adapter: str, cause: "Exception") -> "StackExecut
 
 
 register_driver_profile("psycopg", driver_profile)
-
-
-_PSYCOPG_NUMERIC_OID: Final[int] = 1700
-_DECIMAL_MAX_PRECISION: Final[int] = 76
-
-
-def _numeric_token(col: Any) -> str:
-    """Resolve a psycopg numeric column descriptor to an exact or fallback decimal token."""
-    precision = getattr(col, "precision", None)
-    scale = getattr(col, "scale", None)
-    if isinstance(precision, bool) or not isinstance(precision, int):
-        return "decimal"
-    if isinstance(scale, bool) or not isinstance(scale, int):
-        return "decimal"
-    if 1 <= precision <= _DECIMAL_MAX_PRECISION and 0 <= scale <= precision:
-        return f"decimal({precision},{scale})"
-    return "decimal"
-
-
-def _resolve_column_types(description: Any) -> "dict[str, str] | None":
-    """Map psycopg cursor column OIDs to neutral Arrow type tokens.
-
-    Returns ``None`` when the cursor has no description or reports no
-    recognizable OIDs, so callers can pass the result straight through
-    without adding a code path for the empty case.
-    """
-    if not description:
-        return None
-    column_types: dict[str, str] = {}
-    for col in description:
-        if col.type_code == _PSYCOPG_NUMERIC_OID:
-            column_types[col.name] = _numeric_token(col)
-        else:
-            token = _PSYCOPG_OID_TOKENS.get(col.type_code)
-            if token is not None:
-                column_types[col.name] = token
-    return column_types or None

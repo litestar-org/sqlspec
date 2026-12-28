@@ -373,7 +373,7 @@ def test_table_and_index_options_render_on_googlesql(store_cls: Any) -> None:
     )
 
     assert store._table_ddl().endswith(
-        ") PRIMARY KEY (event_id), ROW DELETION POLICY (OLDER_THAN(acknowledged_at, INTERVAL 1 DAY)), "
+        ") PRIMARY KEY (event_id), ROW DELETION POLICY (OLDER_THAN(acknowledged_at, INTERVAL 1 DAY)) "
         "OPTIONS (locality_group = 'hot')"
     )
     assert store._index_ddl().endswith(
@@ -382,7 +382,7 @@ def test_table_and_index_options_render_on_googlesql(store_cls: Any) -> None:
     assert store._schema_target().table_name == "test_events"
 
     no_ttl_store = store_cls(_mock_spanner_config({"retention_seconds": 0, "table_options": "locality_group = 'hot'"}))
-    assert no_ttl_store._table_ddl().endswith(") PRIMARY KEY (event_id), OPTIONS (locality_group = 'hot')")
+    assert no_ttl_store._table_ddl().endswith(") PRIMARY KEY (event_id) OPTIONS (locality_group = 'hot')")
 
 
 @pytest.mark.parametrize("store_cls", [SpannerSyncEventQueueStore, SpannerAsyncEventQueueStore])
@@ -401,3 +401,15 @@ def test_table_and_index_options_ignored_on_spangres(store_cls: Any) -> None:
     assert table_sql.endswith("TTL INTERVAL '1 days' ON acknowledged_at")
     assert "OPTIONS" not in index_sql
     assert index_sql.endswith("INCLUDE (payload_json, metadata_json, attempts, lease_expires_at)")
+
+
+def test_spangres_schema_target_uses_postgres_dialect() -> None:
+    """Spangres _schema_target parses table DDL with the postgres dialect rather than spanner."""
+    from sqlspec.migrations.schema import SchemaTarget
+
+    store = SpannerSyncEventQueueStore(_mock_spanner_config(dialect="spangres"))
+    with patch.object(SchemaTarget, "from_ddl", wraps=SchemaTarget.from_ddl) as from_ddl:
+        target = store._schema_target()
+
+    assert target.table_name == "test_events"
+    assert from_ddl.call_args.kwargs["dialect"] == "postgres"

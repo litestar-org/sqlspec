@@ -471,3 +471,45 @@ async def test_asyncpg_store_write_after_failed_release_runs_in_rolled_back_tran
         clear_request_session(request_session, failed=True)
         await store.set("discarded", b"v")
     assert connection.events == ["begin", "INSERT", "rollback"]
+
+
+async def test_read_only_borrowed_lookups_skip_begin(tmp_path: Path) -> None:
+    """Borrowed get (without renew), exists, and expires_in do not begin a write transaction."""
+    database = prepare_database(tmp_path)
+    config = AiosqliteConfig(connection_config={"database": database})
+    store = AiosqliteStore(config)
+    await store.set("k", b"v", expires_in=60)
+    begins = 0
+
+    class _TrackingSession:
+        def __init__(self, wrapped: Any) -> None:
+            self._wrapped = wrapped
+            self.connection = wrapped.connection
+
+        def _connection_in_transaction(self) -> bool:
+            return False
+
+        async def begin(self) -> None:
+            nonlocal begins
+            begins += 1
+
+        async def rollback(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    try:
+        async with config.provide_session() as driver:
+            wrapped = _TrackingSession(driver)
+            with request_session_scope():
+                publish_request_session(config, wrapped, manual=True)
+                assert await store.get("k") == b"v"
+                assert await store.exists("k") is True
+                remaining = await store.expires_in("k")
+                assert remaining is not None and remaining > 0
+                assert begins == 0
+                assert await store.get("k", renew_for=120) == b"v"
+                assert begins == 1
+    finally:
+        await config.close_pool()

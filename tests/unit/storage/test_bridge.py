@@ -1511,3 +1511,25 @@ async def test_pipeline_list_sources_extensionless_local_glob_avoids_wildcard_di
     assert await async_pipeline.list_sources_async(source) == expected
     assert not (root / "*").exists()
     assert not (root / "sub*").exists()
+
+
+async def test_async_storage_pipeline_offloads_backend_cache_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AsyncStoragePipeline._backend_async offloads cache misses off the event loop via async_."""
+    offloaded: list[str] = []
+    real_async = storage_pipeline.async_
+
+    def _tracking_async(func: Any) -> Any:
+        offloaded.append(getattr(func, "__name__", repr(func)))
+        return real_async(func)
+
+    monkeypatch.setattr(storage_pipeline, "async_", _tracking_async)
+    pipeline = AsyncStoragePipeline(registry=StorageRegistry())
+    target = tmp_path / "payload.txt"
+    target.write_bytes(b"abc")
+
+    stream = await pipeline.stream_read_async(str(target))
+    chunks = [chunk async for chunk in stream]
+    assert b"".join(chunks) == b"abc"
+    assert "_resolve_storage_backend" in offloaded

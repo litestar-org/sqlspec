@@ -286,7 +286,7 @@ async def test_subscribe_propagates_startup_error_and_cleans_up() -> None:
     assert backend._tasks == {}
     assert backend._ready_states == {}
     assert backend._to_db_channel == {}
-    assert backend._to_litestar_channel == {}
+    assert not hasattr(backend, "_to_litestar_channel")
     await backend.on_shutdown()
 
 
@@ -302,3 +302,20 @@ async def test_subscribe_works_with_stub_lacking_subscribe_method() -> None:
 
     assert (channel, payload) == ("chat", b"first")
     await backend.on_shutdown()
+
+
+@pytest.mark.parametrize("raw_bytes", [b"", b"hello"])
+def test_payload_round_trip_preserves_empty_bytes(raw_bytes: bytes) -> None:
+    """_decode_payload preserves valid empty byte payloads encoded as empty base64 text."""
+    wrapped = SQLSpecChannelsBackend._wrap_payload(raw_bytes)
+    assert SQLSpecChannelsBackend._decode_payload(wrapped) == raw_bytes
+
+
+def test_db_channel_cache_is_bounded_for_publish_only_workers() -> None:
+    """Publishing to many unique channels bounds _to_db_channel size."""
+    from sqlspec.extensions.litestar.channels import _MAX_CHANNEL_CACHE_SIZE
+
+    backend = _backend("notify")
+    names = [backend._db_channel_name(f"topic-{idx}") for idx in range(_MAX_CHANNEL_CACHE_SIZE + 128)]
+    assert len(names) == _MAX_CHANNEL_CACHE_SIZE + 128
+    assert len(backend._to_db_channel) <= _MAX_CHANNEL_CACHE_SIZE

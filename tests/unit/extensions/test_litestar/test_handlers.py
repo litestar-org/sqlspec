@@ -1554,3 +1554,192 @@ async def test_finalize_request_transaction_handles_sync_and_async_sessions(
             await _finalize_request_transaction(session, conn, commit=commit)
     finally:
         sync_cfg.close_pool()
+
+
+@pytest.mark.parametrize("failing_step", ["observer", "streams"])
+async def test_release_connection_exits_cm_when_observer_or_streams_raise(failing_step: str) -> None:
+    """_release_connection always exits connection_cm even when observers or stream cleanup raise."""
+    from contextlib import AbstractAsyncContextManager
+    from types import SimpleNamespace
+
+    from sqlspec.extensions.litestar.handlers import _release_connection
+
+    exited = False
+
+    class _TrackingCM(AbstractAsyncContextManager[Any]):
+        async def __aenter__(self) -> Any:
+            return object()
+
+        async def __aexit__(self, *exc_info: Any) -> bool:
+            nonlocal exited
+            exited = True
+            return False
+
+    async def _fail_end(_session: Any) -> None:
+        msg = "observer failed"
+        raise RuntimeError(msg)
+
+    async def _ok_end(_session: Any) -> None:
+        return None
+
+    async def _fail_streams(*, error: bool = False) -> None:
+        _ = error
+        msg = "stream close failed"
+        raise RuntimeError(msg)
+
+    async def _ok_streams(*, error: bool = False) -> None:
+        _ = error
+
+    session = SimpleNamespace(
+        is_async=True,
+        observability=SimpleNamespace(
+            is_idle=False, emit_session_end_async=_fail_end if failing_step == "observer" else _ok_end
+        ),
+        _close_open_streams=_fail_streams if failing_step == "streams" else _ok_streams,
+        _mark_closed=lambda: None,
+    )
+    scope = cast("Scope", {})
+    set_sqlspec_scope_state(scope, "db_conn_session", session)
+    cm = _TrackingCM()
+    with pytest.raises(RuntimeError, match="observer failed" if failing_step == "observer" else "stream close failed"):
+        await _release_connection(cm, object(), scope, connection_key="db_conn")
+    assert exited is True
+
+
+async def test_no_pool_configs_work_in_di_and_ensure_connection() -> None:
+    """NoPoolSyncConfig and NoPoolAsyncConfig check out connections without requiring a pool in app state."""
+    from contextlib import asynccontextmanager, contextmanager
+    from types import SimpleNamespace
+
+    from sqlspec.config import NoPoolAsyncConfig, NoPoolSyncConfig
+    from sqlspec.extensions.litestar import SQLSpecPlugin
+    from sqlspec.extensions.litestar.handlers import db_connection_provider_maker
+
+    sync_conn = object()
+    async_conn = object()
+
+    class _NoPoolSync(NoPoolSyncConfig[Any, Any]):
+        connection_type = object
+        driver_type = object
+
+        @contextmanager
+        def provide_connection(self, *args: Any, **kwargs: Any) -> "Generator[Any, None, None]":
+            assert args == ()
+            yield sync_conn
+
+    class _NoPoolAsync(NoPoolAsyncConfig[Any, Any]):
+        connection_type = object
+        driver_type = object
+
+        @asynccontextmanager
+        async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+            assert args == ()
+            yield async_conn
+
+    sync_cfg = _NoPoolSync()
+    async_cfg = _NoPoolAsync()
+    plugin = SQLSpecPlugin([sync_cfg, async_cfg])
+    sync_state = plugin._plugin_configs[0]
+    async_state = plugin._plugin_configs[1]
+    app_state = cast("Any", SimpleNamespace(get=lambda _key, default=None: default))
+
+    sync_scope = cast("Scope", {"type": "http"})
+    assert plugin._ensure_connection_sync(sync_state, app_state, sync_scope) is sync_conn
+
+    async_scope = cast("Scope", {"type": "http"})
+    assert await plugin._ensure_connection_async(async_state, app_state, async_scope) is async_conn
+
+    provider = db_connection_provider_maker(async_cfg, "missing_pool", "async_conn")
+    di_scope = cast("Scope", {"type": "http"})
+    gen = provider(app_state, di_scope)
+    assert await anext(gen) is async_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen)
+
+
+async def test_ensure_connection_async_serializes_concurrent_checkouts() -> None:
+    """Concurrent _ensure_connection_async calls on one scope check out only a single connection."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from sqlspec.config import NoPoolAsyncConfig
+    from sqlspec.extensions.litestar import SQLSpecPlugin
+
+    checkouts = 0
+    conn = object()
+
+    class _SlowNoPoolAsync(NoPoolAsyncConfig[Any, Any]):
+        connection_type = object
+        driver_type = object
+
+        @asynccontextmanager
+        async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+            nonlocal checkouts
+            checkouts += 1
+            await asyncio.sleep(0.01)
+            yield conn
+
+    cfg = _SlowNoPoolAsync()
+    plugin = SQLSpecPlugin(cfg)
+    pstate = plugin._plugin_configs[0]
+    app_state = cast("Any", SimpleNamespace(get=lambda _key, default=None: default))
+    scope = cast("Scope", {"type": "http"})
+
+    first, second = await asyncio.gather(
+        plugin._ensure_connection_async(pstate, app_state, scope),
+        plugin._ensure_connection_async(pstate, app_state, scope),
+    )
+    assert first is conn
+    assert second is conn
+    assert checkouts == 1
+
+
+@pytest.mark.parametrize("commit_mode", ["manual", "autocommit", "autocommit_include_redirect"])
+@pytest.mark.parametrize("event_type", ["websocket.close", "websocket.disconnect"])
+async def test_websocket_rolls_back_uncommitted_tx_across_commit_modes(commit_mode: str, event_type: str) -> None:
+    """WebSocket close and disconnect roll back uncommitted transactions in every commit mode."""
+    connection_key = "ws_conn"
+    handler = (
+        manual_handler_maker(connection_key)
+        if commit_mode == "manual"
+        else autocommit_handler_maker(connection_key, commit_on_redirect=commit_mode == "autocommit_include_redirect")
+    )
+    mock_conn = AsyncMock()
+    cm_fake = _AsyncContextManagerFake(mock_conn)
+    scope = cast("Scope", {"type": "websocket"})
+    set_sqlspec_scope_state(scope, connection_key, mock_conn)
+    set_sqlspec_scope_state(scope, f"{connection_key}_ctx", cm_fake)
+
+    await handler(cast("Message", {"type": event_type}), scope)
+
+    mock_conn.commit.assert_not_awaited()
+    mock_conn.rollback.assert_awaited_once()
+    assert cm_fake.exit_args == (None, None, None)
+
+
+async def test_db_connection_provider_maker_rolls_back_on_normal_websocket_exit() -> None:
+    """db_connection_provider_maker rolls back uncommitted WebSocket transactions on normal exit."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from sqlspec.config import NoPoolAsyncConfig
+    from sqlspec.extensions.litestar.handlers import db_connection_provider_maker
+
+    mock_conn = AsyncMock()
+
+    class _NoPoolWsAsync(NoPoolAsyncConfig[Any, Any]):
+        @asynccontextmanager
+        async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+            yield mock_conn
+
+    provider = db_connection_provider_maker(_NoPoolWsAsync(), "unused_pool", "ws_conn")
+    app_state = cast("Any", SimpleNamespace(get=lambda _key, default=None: default))
+    scope = cast("Scope", {"type": "websocket"})
+    gen = provider(app_state, scope)
+    assert await anext(gen) is mock_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen)
+
+    mock_conn.commit.assert_not_awaited()
+    mock_conn.rollback.assert_awaited_once()

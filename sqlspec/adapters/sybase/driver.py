@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.adapters.sybase._typing import SybaseConnection, SybaseCursor, SybaseRawCursor, SybaseSessionContext
+from sqlspec.adapters.sybase._typing import (
+    SybaseConnection,
+    SybaseCursor,
+    SybaseError,
+    SybaseRawCursor,
+    SybaseSessionContext,
+)
 from sqlspec.adapters.sybase.core import (
     build_insert_statement,
     collect_rows,
@@ -37,7 +43,6 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -68,7 +73,7 @@ class SybaseExceptionHandler(BaseSyncExceptionHandler):
     def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: "BaseException") -> bool:
         if exc_type is None:
             return False
-        if isinstance(exc_val, Exception) and not isinstance(exc_val, SQLSpecError):
+        if isinstance(exc_val, SybaseError):
             self.pending_exception = create_mapped_exception(exc_val, logger=logger)
             return True
         return False
@@ -177,7 +182,7 @@ class SybaseDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: SybaseSyncDataDictionary | None = None
-        self._column_name_cache: dict[tuple[int, bool], tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[Any, ...], bool], list[str]] = {}
         self._lowercase_columns = bool(self.driver_features.get("enable_lowercase_column_names", False))
         self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), SybaseDriver) else None
         self._cache_hit_state = (self._column_name_cache, self._lowercase_columns)
@@ -256,6 +261,8 @@ class SybaseDriver(SyncDriverAdapterBase):
 
     def begin(self) -> None:
         """Begin a transaction on the Sybase ASE connection."""
+        if self._transaction_active:
+            return
         try:
             explicit = bool(getattr(self.connection, "autocommit_state", True))
             if explicit:

@@ -53,7 +53,7 @@ from sqlspec.driver._common import ExecutionResult, validate_load_from_storage_k
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import ReadOnlyTransactionError, SQLConversionError, with_cause
+from sqlspec.exceptions import ImproperConfigurationError, ReadOnlyTransactionError, SQLConversionError, with_cause
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.sync_tools import exit_async_context
 
@@ -146,13 +146,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
     """Synchronous Spanner driver operating on Snapshot or Transaction contexts."""
 
     dialect: "DialectType | None" = "spanner"
-    __slots__ = (
-        "_data_dictionary",
-        "_owns_transaction",
-        "_pending_execute_options",
-        "_row_plan_cache",
-        "_row_plan_deserializer",
-    )
+    __slots__ = ("_data_dictionary", "_owns_transaction", "_row_plan_cache", "_row_plan_deserializer")
 
     def __init__(
         self,
@@ -167,7 +161,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=features)
         self._data_dictionary: SpannerSyncDataDictionary | None = None
         self._owns_transaction = True
-        self._pending_execute_options: SpannerExecuteOptions | None = None
         self._row_plan_cache: dict[int, tuple[Any, list[str], tuple[tuple[int, Any], ...] | None]] = {}
         self._row_plan_deserializer = cast("Callable[[str], Any]", features.get("json_deserializer", from_json))
 
@@ -545,7 +538,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         partitioner: "dict[str, object] | None" = None,
         overwrite: bool = False,
         telemetry: "StorageTelemetry | None" = None,
-        stage_table: "bool | str | None" = False,
+        stage_table: "bool | str | None" = None,
         conflict_keys: "Sequence[str] | None" = None,
         on_conflict: Literal["update", "nothing"] = "update",
         exclude_update_columns: "Sequence[str] | None" = None,
@@ -573,9 +566,24 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
                     concurrent_indexes=concurrent_indexes,
                     type_casts=type_casts,
                 )
-        if stage_table or (
-            conflict_keys and on_conflict == "nothing" and not hasattr(self.connection, "insert_or_ignore")
-        ):
+        needs_stage = bool(
+            exclude_update_columns
+            or type_casts
+            or (
+                conflict_keys
+                and on_conflict == "nothing"
+                and (
+                    bool(self.driver_features.get("enable_batch_write_api"))
+                    or not hasattr(self.connection, "insert_or_ignore")
+                )
+            )
+        )
+        if needs_stage and stage_table is False:
+            msg = (
+                "Staged loading is required for the requested Spanner load_from_arrow options; omit stage_table=False."
+            )
+            raise ImproperConfigurationError(msg)
+        if stage_table or needs_stage:
             return self._execute_staged_load_sync(
                 table,
                 source,
@@ -583,7 +591,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
                 partitioner=partitioner,
                 overwrite=overwrite,
                 telemetry=telemetry,
-                stage_table=stage_table,
+                stage_table=True if stage_table is None else stage_table,
                 conflict_keys=conflict_keys,
                 on_conflict=on_conflict,
                 exclude_update_columns=exclude_update_columns,
@@ -766,7 +774,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         self._check_pending_exception(exc_handler)
 
     def _execute_kwargs(self, *, for_read: bool = False, for_batch: bool = False) -> dict[str, Any]:
-        options = _pending_spanner_options.get() or self._pending_execute_options
+        options = _pending_spanner_options.get()
         return build_execute_kwargs(self.driver_features, options, for_read=for_read, for_batch=for_batch)
 
     def _chunk_mutation_rows(self, columns: "list[str]", records: "list[tuple[Any, ...]]") -> "list[list[list[Any]]]":
@@ -1245,7 +1253,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         partitioner: "dict[str, object] | None" = None,
         overwrite: bool = False,
         telemetry: "StorageTelemetry | None" = None,
-        stage_table: "bool | str | None" = False,
+        stage_table: "bool | str | None" = None,
         conflict_keys: "Sequence[str] | None" = None,
         on_conflict: Literal["update", "nothing"] = "update",
         exclude_update_columns: "Sequence[str] | None" = None,
@@ -1284,9 +1292,24 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
                 msg = "Spanner Arrow load completed without returning a load job"
                 raise RuntimeError(msg)
             return index_job
-        if stage_table or (
-            conflict_keys and on_conflict == "nothing" and not hasattr(self.connection, "insert_or_ignore")
-        ):
+        needs_stage = bool(
+            exclude_update_columns
+            or type_casts
+            or (
+                conflict_keys
+                and on_conflict == "nothing"
+                and (
+                    bool(self.driver_features.get("enable_batch_write_api"))
+                    or not hasattr(self.connection, "insert_or_ignore")
+                )
+            )
+        )
+        if needs_stage and stage_table is False:
+            msg = (
+                "Staged loading is required for the requested Spanner load_from_arrow options; omit stage_table=False."
+            )
+            raise ImproperConfigurationError(msg)
+        if stage_table or needs_stage:
             return await self._execute_staged_load_async(
                 table,
                 source,
@@ -1294,7 +1317,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
                 partitioner=partitioner,
                 overwrite=overwrite,
                 telemetry=telemetry,
-                stage_table=stage_table,
+                stage_table=True if stage_table is None else stage_table,
                 conflict_keys=conflict_keys,
                 on_conflict=on_conflict,
                 exclude_update_columns=exclude_update_columns,

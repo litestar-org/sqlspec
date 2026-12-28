@@ -365,7 +365,9 @@ async def test_require_tenant_multi_tenant_config_disambiguation() -> None:
         await _invoke_guard(require_tenant(), scope, app=app)
 
     await _invoke_guard(require_tenant(config_key="db_two"), scope, app=app)
-    assert await _resolve(scope) == TenantContextPayload("globex")
+    resolved_two = resolve_litestar_tenant(scope, TenantResolutionSettings(), receipt_keys=("db_two",))
+    assert (await resolved_two if isawaitable(resolved_two) else resolved_two) == TenantContextPayload("globex")
+    assert resolve_litestar_tenant(scope, TenantResolutionSettings(), receipt_keys=("db_one",)) is None
 
     with pytest.raises(KeyError):
         await _invoke_guard(
@@ -780,3 +782,69 @@ def test_tenant_resolution_example_enforces_auth_and_membership(monkeypatch: pyt
         assert client.get("/orgs/acme/status", headers={"x-user": "alice"}).json() == {"org": "acme"}
         assert client.get("/orgs/globex/status", headers={"x-user": "bob"}).json() == {"org": "globex"}
         assert client.get("/orgs/evil/status", headers={"x-user": "alice"}).status_code == 403
+
+
+async def test_require_tenant_stacked_selector_overrides_evaluate_independently() -> None:
+    """Stacked require_tenant guards re-evaluate inner selector overrides instead of reusing outer guard receipts."""
+    outer = require_tenant(header="x-org-id")
+    inner = require_tenant(path_parameter="org_id")
+    allowed_scope: dict[str, Any] = {
+        "type": "http",
+        "user": {"tenant_ids": ("acme", "globex")},
+        "headers": [(b"x-org-id", b"acme")],
+        "path_params": {"org_id": "globex"},
+    }
+    await _invoke_guard(outer, allowed_scope)
+    await _invoke_guard(inner, allowed_scope)
+    assert await _resolve(allowed_scope) == TenantContextPayload("globex")
+
+    denied_scope: dict[str, Any] = {
+        "type": "http",
+        "user": {"tenant_ids": ("acme", "globex")},
+        "headers": [(b"x-org-id", b"acme")],
+        "path_params": {"org_id": "evil"},
+    }
+    await _invoke_guard(outer, denied_scope)
+    with pytest.raises(PermissionDeniedException):
+        await _invoke_guard(inner, denied_scope)
+
+
+async def test_require_tenant_initializes_frozenset_and_pool_key_writes_visible_receipt() -> None:
+    """First require_tenant call initializes a frozenset and pool_key writes a session-key receipt."""
+    from sqlspec.extensions.litestar._utils import get_sqlspec_scope_state
+    from sqlspec.extensions.litestar.tenant import (
+        _GUARD_RECEIPT_KEYS_SCOPE_KEY,
+        resolve_route_tenant,
+        tenant_receipt_key,
+    )
+    from tests.unit.extensions._tenant_configs import AsyncRecordingStrategy, TenantAiosqliteConfig
+
+    config = TenantAiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        driver_features={"tenant_strategy": AsyncRecordingStrategy()},
+        extension_config={
+            "litestar": {"session_key": "alpha_db", "connection_key": "alpha_conn", "pool_key": "alpha_pool"}
+        },
+    )
+    plugin = SQLSpecPlugin(config)
+    app = Litestar([], openapi_config=None, plugins=[plugin])
+    cfg_state = plugin._dependency_state("alpha_pool")
+    assert cfg_state is not None
+    guard = require_tenant(config_key="alpha_pool")
+    scope: dict[str, Any] = {
+        "type": "http",
+        "app": app,
+        "user": {"tenant_ids": ("acme",)},
+        "headers": [],
+        "path_params": {},
+    }
+
+    await _invoke_guard(guard, scope)
+
+    guard_keys = get_sqlspec_scope_state(cast("Scope", scope), _GUARD_RECEIPT_KEYS_SCOPE_KEY)
+    assert isinstance(guard_keys, frozenset)
+    assert guard_keys == frozenset({tenant_receipt_key("alpha_db")})
+    assert tenant_receipt_key("alpha_db") in cfg_state.tenant_receipt_keys
+    assert tenant_receipt_key("alpha_pool") not in cfg_state.tenant_receipt_keys
+    resolved = resolve_route_tenant(scope, cfg_state.tenant_settings, cfg_state.tenant_receipt_keys)
+    assert resolved == TenantContextPayload("acme")

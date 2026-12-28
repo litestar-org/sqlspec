@@ -444,14 +444,16 @@ async def test_on_response_multi_db_isolates_failure_releases_sibling_and_restor
         conn2.rollback.assert_awaited_once_with()
         assert cm2.exit_args is not None
         assert cm2.exit_args[0] is RuntimeError
-        conn1.commit.assert_awaited_once_with()
-        assert cm1.exit_args == (None, None, None)
+        conn1.commit.assert_not_awaited()
+        conn1.rollback.assert_awaited_once_with()
+        assert cm1.exit_args is not None
+        assert cm1.exit_args[0] is RuntimeError
         assert not has_context_value(request.ctx, "conn1")
         assert not has_context_value(request.ctx, "conn2")
         assert not has_context_value(conn_info.ctx, "_sqlspec_active_request")
 
         cm1_b = _AsyncConnectionManagerFake(
-            MagicMock(commit=AsyncMock(side_effect=asyncio.CancelledError("db1 cancel")), rollback=AsyncMock())
+            MagicMock(commit=AsyncMock(), rollback=AsyncMock(side_effect=asyncio.CancelledError("db1 cancel")))
         )
         cm2_b = _AsyncConnectionManagerFake(
             MagicMock(commit=AsyncMock(side_effect=RuntimeError("db2 error")), rollback=AsyncMock())

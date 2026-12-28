@@ -153,7 +153,7 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
     __slots__ = (
         "_column_name_cache",
         "_data_dictionary",
-        "_implicit_transaction",
+        "_implicit_tx_box",
         "_migration_schema_restore",
         "_restore_autocommit",
         "_transaction_active",
@@ -173,21 +173,29 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
             )
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: MssqlPythonSyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[str, ...], list[str]] = {}
+        self._implicit_tx_box: list[bool] = [False]
         self._cache_hit_executor = (
             execute_cache_hit if cache_hit_hooks_unchanged(type(self), MssqlPythonDriver) else None
         )
-        self._cache_hit_state = self._column_name_cache
+        self._cache_hit_state = (self._column_name_cache, self._implicit_tx_box)
         self._migration_schema_restore: tuple[str, str] | None = None
         self._restore_autocommit = False
         self._transaction_active = False
-        self._implicit_transaction = False
 
     @property
     def data_dictionary(self) -> "MssqlPythonSyncDataDictionary":
         if self._data_dictionary is None:
             self._data_dictionary = MssqlPythonSyncDataDictionary()
         return self._data_dictionary
+
+    @property
+    def _implicit_transaction(self) -> bool:
+        return self._implicit_tx_box[0]
+
+    @_implicit_transaction.setter
+    def _implicit_transaction(self, value: bool) -> None:
+        self._implicit_tx_box[0] = value
 
     def dispatch_execute(self, cursor: "MssqlPythonRawCursor", statement: "SQL") -> "ExecutionResult":
         if not self._transaction_active and not bool(getattr(self.connection, "autocommit", True)):
@@ -394,7 +402,7 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
                         table = cursor.arrow(**arrow_kwargs)
                         cursor_manager.__exit__(None, None, None)
                         cursor = None
-                except Exception:
+                except BaseException:
                     cursor_manager.__exit__(None, None, None)
                     cursor = None
                     raise
@@ -414,15 +422,21 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
                     arrow_schema=arrow_schema,
                 )
             if cursor is None or reader is None:
+                if cursor is not None:
+                    cursor_manager.__exit__(None, None, None)
                 msg = "mssql-python did not return an Arrow reader."
                 raise SQLSpecError(msg)
-            return build_arrow_result_from_reader(
-                prepared_statement,
-                arrow_reader_with_deferred_close(reader, cursor.close),
-                return_format=return_format,
-                batch_size=batch_size,
-                arrow_schema=arrow_schema,
-            )
+            try:
+                return build_arrow_result_from_reader(
+                    prepared_statement,
+                    arrow_reader_with_deferred_close(reader, cursor.close),
+                    return_format=return_format,
+                    batch_size=batch_size,
+                    arrow_schema=arrow_schema,
+                )
+            except BaseException:
+                cursor_manager.__exit__(None, None, None)
+                raise
 
         def _fetch_arrow() -> "ArrowResult":
             with self.with_cursor(self.connection) as cursor:
@@ -698,10 +712,24 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         """Execute a cached statement through the compiled mssql-python cache-hit executor."""
+        if (
+            self._auto_begin_on_write
+            and not cached.operation_profile.is_read_only
+            and not self._connection_in_transaction()
+        ):
+            self.begin()
+        elif not self._transaction_active and not bool(getattr(self.connection, "autocommit", True)):
+            self._implicit_transaction = True
         wire_sql = self._format_wire_sql(cached.compiled_sql) if self.statement_config.enable_sqlcommenter else None
-        return execute_cache_hit(
-            self.connection, sql, params, cached, self.statement_config, self._column_name_cache, wire_sql
+        result = execute_cache_hit(
+            self.connection, sql, params, cached, self.statement_config, self._cache_hit_state, wire_sql
         )
+        if result is None:
+            statement = self._build_cached_statement(
+                sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql or cached.compiled_sql
+            )
+            return self._execute_cached_statement(statement)
+        return result
 
     @staticmethod
     def _validate_bulk_column_mappings(column_mappings: "Sequence[str] | Sequence[tuple[int, str]] | None") -> None:

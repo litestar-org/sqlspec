@@ -76,6 +76,13 @@ __all__ = (
 logger = get_logger("sqlspec.adapters.pymssql")
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
+_ODBC_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[([0-9A-Z]{5})\]|\b(?:SQLSTATE|Driver\s+Error|DDBC\s+Error)[=:\s]+['\"]?([0-9A-Z]{5})\b)", re.IGNORECASE
+)
+_READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:\[25006\]|\bSQLSTATE[=:\s]+['\"]?25006\b)", re.IGNORECASE
+)
+_MIN_QUOTED_LEN: Final[int] = 2
 _MSSQL_CONSTRAINT_547: Final[int] = 547
 _MSSQL_REPLICA_UNAVAILABLE: Final[int] = 976
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -132,6 +139,7 @@ _TSQL_EXACT_TYPE_TOKENS: Final[dict[str, str]] = {
     "sql_variant": "null",
 }
 _ODBC_SQLSTATE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
+    "25006": (ReadOnlyTransactionError, "read-only transaction"),
     "08S01": (DatabaseConnectionError, "communication link failure"),
     "08001": (DatabaseConnectionError, "unable to connect to data source"),
     "HYT00": (QueryTimeoutError, "query timeout expired"),
@@ -178,9 +186,9 @@ _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
 def quote_bracket_identifier(identifier: str) -> str:
     """Quote a T-SQL identifier with square brackets."""
     cleaned = identifier.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
+    if len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1].replace("]]", "]")
-    elif cleaned.startswith('"') and cleaned.endswith('"'):
+    elif len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith('"') and cleaned.endswith('"'):
         cleaned = cleaned[1:-1].replace('""', '"')
     return f"[{cleaned.replace(']', ']]')}]"
 
@@ -351,14 +359,31 @@ def apply_driver_features(
     features.setdefault("events_backend", "poll_queue")
     features.setdefault("enable_uuid_conversion", False)
 
+    parameter_config = statement_config.parameter_config
     if json_serializer is not None and (
         json_serializer is not to_json
         or json_deserializer is not from_json
-        or statement_config.parameter_config.json_serializer is not to_json
+        or parameter_config.json_serializer is not to_json
+        or parameter_config.json_deserializer is not from_json
     ):
-        parameter_config = statement_config.parameter_config.with_json_serializers(
-            json_serializer, deserializer=json_deserializer
-        )
+        parameter_config = parameter_config.with_json_serializers(json_serializer, deserializer=json_deserializer)
+
+    uuid_coercions = build_uuid_coercions()
+    if not features["enable_uuid_conversion"]:
+        updated_map = dict(parameter_config.type_coercion_map)
+        removed = False
+        for uuid_type in uuid_coercions:
+            if uuid_type in updated_map:
+                updated_map.pop(uuid_type, None)
+                removed = True
+        if removed:
+            parameter_config = parameter_config.replace(type_coercion_map=updated_map)
+    elif any(uuid_type not in parameter_config.type_coercion_map for uuid_type in uuid_coercions):
+        updated_map = dict(parameter_config.type_coercion_map)
+        updated_map.update(uuid_coercions)
+        parameter_config = parameter_config.replace(type_coercion_map=updated_map)
+
+    if parameter_config is not statement_config.parameter_config:
         statement_config = statement_config.replace(parameter_config=parameter_config)
 
     return statement_config, features
@@ -372,13 +397,20 @@ def extract_sqlstate(error: BaseException) -> str | None:
     val = getattr(error, "sqlstate", None)
     if isinstance(val, str) and val:
         return val.strip().upper()
-    if hasattr(error, "args") and len(error.args) > 1:
-        second = error.args[1]
+    args: tuple[Any, ...] = getattr(error, "args", ())
+    if len(args) > 1:
+        second = args[1]
         if isinstance(second, str) and len(second.strip()) == _SQLSTATE_LENGTH:
             return second.strip().upper()
-    message = str(error).upper()
-    for code in _ODBC_SQLSTATE_MAP:
-        if code in message:
+    if len(args) >= 1:
+        first = args[0]
+        if isinstance(first, str):
+            stripped_first = first.strip().upper()
+            if len(stripped_first) == _SQLSTATE_LENGTH and stripped_first in _ODBC_SQLSTATE_MAP:
+                return stripped_first
+    for match in _ODBC_SQLSTATE_PATTERN.finditer(str(error)):
+        code = (match.group(1) or match.group(2)).upper()
+        if code in _ODBC_SQLSTATE_MAP:
             return code
     return None
 
@@ -386,12 +418,17 @@ def extract_sqlstate(error: BaseException) -> str | None:
 def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = None) -> SQLSpecError:
     """Map a SQL Server exception to SQLSpec's exception hierarchy."""
     code = extract_error_number(error)
-    if getattr(error, "sqlstate", None) == "25006" or "25006" in str(error) or code in {3906, 3908, 978, 976}:
+    sqlstate = extract_sqlstate(error)
+    raw_message = str(error)
+    if (
+        sqlstate == "25006"
+        or _READ_ONLY_SQLSTATE_PATTERN.search(raw_message) is not None
+        or code in {3906, 3908, 978, 976}
+    ):
         error_type = ReplicaUnavailableError if code == _MSSQL_REPLICA_UNAVAILABLE else ReadOnlyTransactionError
-        mapped_reader_error = error_type(str(error))
+        mapped_reader_error = error_type(raw_message)
         mapped_reader_error.__cause__ = error
         return mapped_reader_error
-    sqlstate = extract_sqlstate(error)
     if sqlstate is not None and sqlstate in _ODBC_SQLSTATE_MAP:
         error_class, description = _ODBC_SQLSTATE_MAP[sqlstate]
         return error_class(f"SQL Server SQLSTATE {sqlstate}: {description}. Original error: {error}")
@@ -430,21 +467,21 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
 
 def resolve_column_names(
-    description: "Sequence[Any] | None", column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None
+    description: "Sequence[Any] | None", column_name_cache: "dict[tuple[Any, ...], list[str]] | None" = None
 ) -> "list[str]":
     """Resolve ordered column names from cursor metadata."""
     if not description:
         return []
+    raw_names = tuple(desc[0] for desc in description)
     if column_name_cache is None:
-        return [desc[0] for desc in description]
-    cache_key = id(description)
-    cached = column_name_cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    column_names = [desc[0] for desc in description]
+        return list(raw_names)
+    cached = column_name_cache.get(raw_names)
+    if cached is not None:
+        return cached
+    column_names = list(raw_names)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
-    column_name_cache[cache_key] = (description, column_names)
+    column_name_cache[raw_names] = column_names
     return column_names
 
 
@@ -594,7 +631,7 @@ def describe_tsql_column_types(
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None",
-    column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[Any, ...], list[str]] | None" = None,
 ) -> "tuple[list[Any], list[str], Literal['dict', 'tuple', 'record']]":
     """Collect pymssql rows, preserving dictionary or tuple row shape."""
     column_names = resolve_column_names(description, column_name_cache)
@@ -622,7 +659,7 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    column_name_cache: "dict[int, tuple[Any, list[str]]]",
+    column_name_cache: "dict[tuple[Any, ...], list[str]]",
 ) -> "SQLResult | None":
     """Execute a cached statement on a pymssql connection and build its result.
 
@@ -677,32 +714,6 @@ def execute_cache_hit(
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
-
-
-def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
-    prefix = "_sqlspec_p"
-    while f"%({prefix}" in sql:
-        prefix = f"_{prefix}"
-    segments: list[str] = []
-    keys: list[str] = []
-    copied = 0
-    for index, info in enumerate(placeholders):
-        key = f"{prefix}{index}"
-        keys.append(key)
-        pos = info.position
-        segments.append(sql[copied:pos])
-        segments.append(f"%({key})s")
-        copied = pos + len(info.placeholder_text)
-    segments.append(sql[copied:])
-    return "".join(segments), tuple(keys)
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
 
 
 def resolve_many_rowcount(cursor: Any, parameters: Any, *, fallback_count: "int | None" = None) -> int:
@@ -776,6 +787,32 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         msg = "SQL Server read-only intent requires a target database"
         raise ImproperConfigurationError(msg)
     return config
+
+
+def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":
+    prefix = "_sqlspec_p"
+    while f"%({prefix}" in sql:
+        prefix = f"_{prefix}"
+    segments: list[str] = []
+    keys: list[str] = []
+    copied = 0
+    for index, info in enumerate(placeholders):
+        key = f"{prefix}{index}"
+        keys.append(key)
+        pos = info.position
+        segments.append(sql[copied:pos])
+        segments.append(f"%({key})s")
+        copied = pos + len(info.placeholder_text)
+    segments.append(sql[copied:])
+    return "".join(segments), tuple(keys)
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
 
 
 def _decimal_token(col: "Sequence[Any]") -> str:

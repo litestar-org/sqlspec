@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sized
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from sqlspec.adapters.sqlanywhere._typing import SqlanywhereError
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle
 from sqlspec.core.result._base import DMLResult, SQLResult
@@ -70,6 +71,7 @@ DEFAULT_SQLANYWHERE_PORT: Final[int] = 2638
 logger = get_logger("sqlspec.adapters.sqlanywhere")
 
 _MAX_SQLANYWHERE_PORT: Final[int] = 65535
+_MIN_QUOTED_LEN: Final[int] = 2
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
 _SQLANYDB_FULL_ARGS_LEN: Final[int] = 3
 _SQLANYDB_PAIR_ARGS_LEN: Final[int] = 2
@@ -132,8 +134,10 @@ _SQLSTATE_EXACT_MAPPING: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
 def quote_double_identifier(identifier: str) -> str:
     """Quote a SQL Anywhere identifier with double quotes."""
     cleaned = identifier.strip()
-    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("[") and cleaned.endswith("]")):
-        cleaned = cleaned[1:-1].replace('""', '"').replace("]]", "]")
+    if len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1].replace('""', '"')
+    elif len(cleaned) >= _MIN_QUOTED_LEN and cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].replace("]]", "]")
     return f'"{cleaned.replace(chr(34), chr(34) * 2)}"'
 
 
@@ -232,7 +236,12 @@ def apply_driver_features(
     json_serializer = features.setdefault("json_serializer", to_json)
     json_deserializer = features.setdefault("json_deserializer", from_json)
 
-    if json_serializer is not None:
+    if json_serializer is not None and (
+        json_serializer is not to_json
+        or json_deserializer is not from_json
+        or statement_config.parameter_config.json_serializer is not to_json
+        or statement_config.parameter_config.json_deserializer is not from_json
+    ):
         parameter_config = statement_config.parameter_config.with_json_serializers(
             json_serializer, deserializer=json_deserializer
         )
@@ -293,27 +302,23 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     }
 
 
-def resolve_column_names(
-    description: "Sequence[Any] | None", cache: "dict[int, tuple[Sequence[Any], list[str]]]"
-) -> "list[str]":
+def resolve_column_names(description: "Sequence[Any] | None", cache: "dict[tuple[Any, ...], list[str]]") -> "list[str]":
     """Resolve and cache column names from cursor description."""
     if not description:
         return []
-    desc_id = id(description)
-    cached = cache.get(desc_id)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    names = [col[0] for col in description]
+    cache_key = tuple(col[0] for col in description)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+    names = list(cache_key)
     if len(cache) >= _COLUMN_CACHE_MAX_SIZE:
         cache.pop(next(iter(cache)))
-    cache[desc_id] = (description, names)
+    cache[cache_key] = names
     return names
 
 
 def collect_rows(
-    fetched_data: "Sequence[Any] | None",
-    description: "Sequence[Any] | None",
-    cache: "dict[int, tuple[Sequence[Any], list[str]]]",
+    fetched_data: "Sequence[Any] | None", description: "Sequence[Any] | None", cache: "dict[tuple[Any, ...], list[str]]"
 ) -> "tuple[list[Any], list[str], Literal['dict', 'tuple']]":
     """Collect SQL Anywhere fetched rows into a row list, column names, and row format."""
     if not description:
@@ -342,7 +347,7 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    column_name_cache: "dict[int, tuple[Sequence[Any], list[str]]]",
+    column_name_cache: "dict[tuple[Any, ...], list[str]]",
     wire_sql: "str | None" = None,
 ) -> "SQLResult":
     """Execute a cached statement on a sqlanydb connection and build its result.
@@ -390,20 +395,10 @@ def execute_cache_hit(
             _close_cursor(cursor)
     except SQLSpecError:
         raise
-    except Exception as exc:
+    except SqlanywhereError as exc:
         mapped_error = create_mapped_exception(exc, logger=logger)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor that exposes ``close``, ignoring one that can no longer be closed."""
-    if not hasattr(cursor, "close"):
-        return
-    try:
-        cursor.close()
-    except Exception:
-        return
 
 
 def resolve_many_rowcount(cursor: Any, parameters: Any, *, fallback_count: int | None = None) -> int:
@@ -473,6 +468,16 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
         return _create_error(error, sqlcode, sqlstate, OperationalError, "operational error")
 
     return _create_error(error, sqlcode, sqlstate, SQLSpecError, "database error")
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor that exposes ``close``, ignoring one that can no longer be closed."""
+    if not hasattr(cursor, "close"):
+        return
+    try:
+        cursor.close()
+    except Exception:
+        return
 
 
 def _normalize_raw_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":

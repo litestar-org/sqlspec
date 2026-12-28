@@ -174,6 +174,11 @@ class AsyncpgHybridEventsBackend:
         self, channel: str, event_id: str, payload: "dict[str, Any]", metadata: "dict[str, Any] | None"
     ) -> None:
         now = datetime.now(UTC)
+        raw_features = getattr(self._config, "driver_features", None)
+        driver_features = raw_features if isinstance(raw_features, dict) else {}
+        encode_json = not driver_features.get("enable_json_codecs", True)
+        payload_value: Any = to_json(payload) if encode_json else payload
+        metadata_value: Any = (to_json(metadata) if encode_json else metadata) if metadata is not None else None
         async with self._config.provide_session() as driver:
             await driver.begin()
             try:
@@ -183,8 +188,8 @@ class AsyncpgHybridEventsBackend:
                         {
                             "event_id": event_id,
                             "channel": channel,
-                            "payload_json": to_json(payload),
-                            "metadata_json": to_json(metadata) if metadata is not None else None,
+                            "payload_json": payload_value,
+                            "metadata_json": metadata_value,
                             "status": "pending",
                             "available_at": now,
                             "lease_expires_at": None,

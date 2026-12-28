@@ -290,7 +290,7 @@ def test_batch_uuid_array_ordinals_are_detected() -> None:
 
 
 def test_non_postgres_dialect_leaves_uuid_array_unchanged() -> None:
-    compiled_sql, compiled_parameters = _compile("SELECT ?", ([UUID_VALUE],), dialect="sqlite")
+    compiled_sql, compiled_parameters = _compile("SELECT ?", ([UUID_VALUE],), dialect="duckdb")
 
     assert compiled_sql == "SELECT ?"
     assert list(cast("Any", compiled_parameters)) == [[UUID_VALUE]]

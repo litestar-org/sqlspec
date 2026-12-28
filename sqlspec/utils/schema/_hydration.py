@@ -353,17 +353,14 @@ def to_value_type(value: Any, value_type: "type[ValueT]") -> "ValueT":
 
     schema_converter = SCHEMA_CONVERTER_REGISTRY.get_converter(value_type)
     if schema_converter is not None:
-        if schema_converter is _MSGSPEC_CONVERT:
+        if schema_converter is _MSGSPEC_CONVERT or schema_converter == _MSGSPEC_CONVERT:
             if isinstance(value, (str, bytes, bytearray, memoryview)):
                 return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
-        elif schema_converter is _PYDANTIC_CONVERT:
-            if isinstance(value, (str, bytes)):
-                return cast("ValueT", PYDANTIC_CODEC.validate_json_value(value, value_type))
-        elif schema_converter == _MSGSPEC_CONVERT:
-            if isinstance(value, (str, bytes, bytearray, memoryview)):
-                return cast("ValueT", MSGSPEC_CODEC.decode_json_value(value, value_type))
-        elif schema_converter == _PYDANTIC_CONVERT and isinstance(value, (str, bytes)):
-            return cast("ValueT", PYDANTIC_CODEC.validate_json_value(value, value_type))
+        elif (schema_converter is _PYDANTIC_CONVERT or schema_converter == _PYDANTIC_CONVERT) and isinstance(
+            value, (str, bytes, bytearray, memoryview)
+        ):
+            raw = bytes(value) if isinstance(value, (bytearray, memoryview)) else value
+            return cast("ValueT", PYDANTIC_CODEC.validate_json_value(raw, value_type))
         parsed = _ensure_json_parsed(value)
         return cast("ValueT", schema_converter(parsed, value_type))
 
@@ -409,14 +406,6 @@ def try_hydrate_tuple_row(row: Any, column_names: "list[str]", schema_type: Any)
     return TUPLE_HYDRATOR.hydrate_row(row, column_names, schema_type)
 
 
-def _warn_deprecated_msgspec_hydrator(deprecated_name: str, alternative: str) -> None:
-    from sqlspec.utils.deprecation import warn_deprecation
-
-    warn_deprecation(
-        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
-    )
-
-
 def try_hydrate_tuple_rows_to_msgspec(
     rows: "list[Any]", column_names: "list[str]", schema_type: Any
 ) -> "list[Any] | None":
@@ -452,6 +441,14 @@ def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema
     if conv is not _MSGSPEC_CONVERT and conv != _MSGSPEC_CONVERT:
         return _TUPLE_HYDRATE_FALLBACK
     return MSGSPEC_CODEC.hydrate_row(row, column_names, schema_type)
+
+
+def _warn_deprecated_msgspec_hydrator(deprecated_name: str, alternative: str) -> None:
+    from sqlspec.utils.deprecation import warn_deprecation
+
+    warn_deprecation(
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+    )
 
 
 def _get_schema_converter(schema_type: Any) -> "Callable[[Any, Any], Any] | None":

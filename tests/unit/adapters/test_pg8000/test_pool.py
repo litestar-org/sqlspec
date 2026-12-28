@@ -632,3 +632,30 @@ def test_replace_holder_clears_connection_before_create_failure() -> None:
     assert len(created) == 2
     pool.release(cast("Any", second))
     pool.close()
+
+
+@pytest.mark.parametrize("reset_on_release", [False, True])
+def test_pool_restores_configured_autocommit_after_checkout_mutation(reset_on_release: bool) -> None:
+    """Checkin and session reset restore the pool's configured autocommit flag rather than False."""
+    created: list[FakePg8000Connection] = []
+
+    def make_conn() -> FakePg8000Connection:
+        conn = FakePg8000Connection(autocommit=True)
+        created.append(conn)
+        return conn
+
+    pool = Pg8000ConnectionPool(
+        {"host": "localhost", "autocommit": True},
+        reset_session_on_release=reset_on_release,
+        health_check_interval=3600.0,
+        connection_factory=cast("Any", make_conn),
+    )
+
+    with pool.get_connection() as raw_conn:
+        conn = cast("FakePg8000Connection", raw_conn)
+        conn.autocommit = False
+        conn._in_transaction = True
+
+    assert conn.rollback_calls == 1
+    assert conn.autocommit is True
+    pool.close()

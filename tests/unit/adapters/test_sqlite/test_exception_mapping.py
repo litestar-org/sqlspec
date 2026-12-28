@@ -150,3 +150,21 @@ def test_misuse_maps_to_data_error() -> None:
     result = create_mapped_exception(err)
     assert isinstance(result, DataError)
     assert result.__cause__ is err
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "name", "expected"),
+    [
+        ("not authorized", 23, "SQLITE_AUTH", PermissionDeniedError),
+        ("not authorized", None, "SQLITE_AUTH", PermissionDeniedError),
+        ("column index out of range", 25, "SQLITE_RANGE", DataError),
+        ("string or blob too big", 18, "SQLITE_TOOBIG", DataError),
+    ],
+)
+def test_auth_range_and_toobig_codes_match_aiosqlite(
+    message: str, code: int | None, name: str, expected: type[Exception]
+) -> None:
+    err = _SqliteError(message, code, name)
+    result = create_mapped_exception(err)
+    assert isinstance(result, expected)
+    assert result.__cause__ is err

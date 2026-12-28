@@ -77,7 +77,7 @@ def test_in_fields_provider_returns_filter_when_values_present() -> None:
     config = FilterConfig(in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_in_filter"]
-    result = _provider_fn(provider)(**{"status_values": ["active", "archived"]})
+    result = _provider_fn(provider)(**{"status_in_values": ["active", "archived"]})
     assert isinstance(result, InCollectionFilter)
     assert result.field_name == "status"
     assert result.values is not None
@@ -89,7 +89,7 @@ def test_in_fields_provider_returns_none_when_no_values() -> None:
     config = FilterConfig(in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_in_filter"]
-    result = _provider_fn(provider)(**{"status_values": None})
+    result = _provider_fn(provider)(**{"status_in_values": None})
     assert result is None
 
 
@@ -103,8 +103,8 @@ def test_in_fields_provider_uses_unique_signature_param_per_field() -> None:
     deps = _create_statement_filters(config)
     status_params = list(_inspect.signature(_provider_fn(deps["status_in_filter"])).parameters)
     role_params = list(_inspect.signature(_provider_fn(deps["role_in_filter"])).parameters)
-    assert status_params == ["status_values"]
-    assert role_params == ["role_values"]
+    assert status_params == ["status_in_values"]
+    assert role_params == ["role_in_values"]
 
 
 def test_not_in_fields_provider_returns_filter_when_values_present() -> None:
@@ -112,7 +112,7 @@ def test_not_in_fields_provider_returns_filter_when_values_present() -> None:
     config = FilterConfig(not_in_fields={FieldNameType(name="status", type_hint=str)})
     deps = _create_statement_filters(config)
     provider = deps["status_not_in_filter"]
-    result = _provider_fn(provider)(**{"status_values": ["deleted", "archived"]})
+    result = _provider_fn(provider)(**{"status_not_in_values": ["deleted", "archived"]})
     assert isinstance(result, NotInCollectionFilter)
     assert result.field_name == "status"
     assert result.values is not None
@@ -222,7 +222,7 @@ def test_in_fields_with_string_config() -> None:
     assert "status_in_filter" in deps
     assert "filters" in deps
     provider = deps["status_in_filter"]
-    result = _provider_fn(provider)(**{"status_values": ["active"]})
+    result = _provider_fn(provider)(**{"status_in_values": ["active"]})
     assert isinstance(result, InCollectionFilter)
     assert result.field_name == "status"
 
@@ -1078,13 +1078,13 @@ def test_search_provider_escape_opt_out() -> None:
         (
             {"in_fields": [FieldNameType("status", str)]},
             "status_in_filter",
-            {"status_values": ["active"]},
+            {"status_in_values": ["active"]},
             InCollectionFilter(field_name="status", values=["active"]),
         ),
         (
             {"not_in_fields": [FieldNameType("role", str)]},
             "role_not_in_filter",
-            {"role_values": ["guest"]},
+            {"role_not_in_values": ["guest"]},
             NotInCollectionFilter(field_name="role", values=["guest"]),
         ),
         (
@@ -1217,3 +1217,49 @@ def test_factory_registry_covers_all_discovered_classes() -> None:
     extra = registered - discovered
     assert not missing, f"_FACTORIES missing entries for newly added provider classes: {missing}"
     assert not extra, f"_FACTORIES has stale entries for removed/renamed classes: {extra}"
+
+
+def test_choice_field_hashing_and_dep_defaults_cache_isolation() -> None:
+    """ChoiceField hashes structurally and dep_defaults participates in cache keys and aggregation."""
+    from sqlspec.extensions._filter_providers import (
+        ChoiceField,
+        DependencyDefaults,
+        make_hashable,
+        resolve_filter_cache_key,
+    )
+
+    first_choice = ChoiceField("status", ["open", "closed"])
+    second_choice = ChoiceField("status", ["open", "closed"])
+    other_choice = ChoiceField("status", ["open", "pending"])
+    assert make_hashable(first_choice) == make_hashable(second_choice)
+    assert make_hashable(first_choice) != make_hashable(other_choice)
+
+    class _CustomDefaults(DependencyDefaults):
+        ID_FILTER_DEPENDENCY_KEY = "custom_id_filter"
+        SEARCH_FILTER_DEPENDENCY_KEY = "custom_search_filter"
+        FILTERS_DEPENDENCY_KEY = "custom_filters"
+
+    cfg = FilterConfig(id_filter=int, search="name", choice_fields=[first_choice])
+    default_key, _ = resolve_filter_cache_key(cfg, DependencyDefaults())
+    custom_key, _ = resolve_filter_cache_key(cfg, _CustomDefaults())
+    assert default_key != custom_key
+
+    deps = create_filter_dependencies(cfg, cast("Any", _CustomDefaults()))
+    assert "custom_id_filter" in deps
+    assert "custom_search_filter" in deps
+    assert "custom_filters" in deps
+    agg_params = set(inspect.signature(_provider_fn(deps["custom_filters"])).parameters)
+    assert {"custom_id_filter", "custom_search_filter", "status_choices_filter"} == agg_params
+
+
+def test_collection_filter_provider_disambiguates_in_and_not_in_param_names() -> None:
+    """Litestar _CollectionFilterProvider uses distinct param names when both in and not_in target one field."""
+    config = FilterConfig(
+        in_fields=[FieldNameType(name="status", type_hint=str)],
+        not_in_fields=[FieldNameType(name="status", type_hint=str)],
+    )
+    deps = _create_statement_filters(config)
+    in_params = set(inspect.signature(_provider_fn(deps["status_in_filter"])).parameters)
+    not_in_params = set(inspect.signature(_provider_fn(deps["status_not_in_filter"])).parameters)
+    assert in_params == {"status_in_values"}
+    assert not_in_params == {"status_not_in_values"}

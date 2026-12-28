@@ -10,7 +10,7 @@ from starlette.middleware import Middleware
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.core._cursor import resolve_plugin_cursor_settings
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import resolve_plugin_config
+from sqlspec.extensions._web_common import resolve_plugin_config, resolve_plugin_state
 from sqlspec.extensions.starlette._state import CommitMode, SQLSpecConfigState
 from sqlspec.extensions.starlette._utils import (
     get_or_create_db_session,
@@ -130,10 +130,6 @@ class SQLSpecPlugin:
             stage="init",
             config_count=len(self._config_states),
         )
-
-    def _tenant_configs(self) -> "tuple[Any, ...]":
-        """Return the tenant-enabled configurations in registration order."""
-        return tuple(state.config for state in self._config_states if has_tenant_strategy(state.config))
 
     @property
     def pagination_cursor_secret(self) -> str | bytes | None:
@@ -415,6 +411,10 @@ class SQLSpecPlugin:
             raise ImproperConfigurationError(msg)
         return await get_request_resource_async(request, selected, resource_key, "routing")
 
+    def _tenant_configs(self) -> "tuple[Any, ...]":
+        """Return the tenant-enabled configurations in registration order."""
+        return tuple(state.config for state in self._config_states if has_tenant_strategy(state.config))
+
     def _extract_extension_settings(self, config: Any) -> "dict[str, Any]":
         """Extract Starlette settings from config.extension_config.
 
@@ -615,34 +615,4 @@ class SQLSpecPlugin:
         Raises:
             ValueError: If no unique configuration matches the identifier.
         """
-        if isinstance(key, str):
-            for state in self._config_states:
-                if state.session_key == key:
-                    return state
-            for state in self._config_states:
-                if key in {
-                    state.connection_key,
-                    state.pool_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.routing_session_key,
-                    getattr(state.config, "bind_key", None),
-                }:
-                    return state
-            msg = f"No configuration found with session_key: {key}"
-            raise ValueError(msg)
-        if isinstance(key, type):
-            matches = [state for state in self._config_states if type(state.config) is key]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{key.__name__}'; specify a session_key or bind_key."
-                raise ValueError(msg)
-            msg = f"No configuration found with type: {key.__name__}"
-            raise ValueError(msg)
-        for state in self._config_states:
-            if state.config is key:
-                return state
-        msg = f"No configuration found for: {key!r}"
-        raise ValueError(msg)
+        return cast("SQLSpecConfigState", resolve_plugin_state(self._config_states, key))

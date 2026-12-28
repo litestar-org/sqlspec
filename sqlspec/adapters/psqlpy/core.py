@@ -122,6 +122,16 @@ _encoded_json_emitted: bool = False
 _DML_COUNT_COLUMN: Final = "_sqlspec_rows_affected"
 _DML_COUNT_QUERY_CACHE_SIZE: Final = 1024
 _CAST_DIALECTS: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pgvector", "paradedb", "pg_textsearch"})
+_PASSTHROUGH_WRITE_SCALARS: Final[frozenset[type[Any]]] = frozenset({int, str, bool, bytes, type(None)})
+_PASSTHROUGH_READ_SCALARS: Final[frozenset[type[Any]]] = frozenset({
+    int,
+    str,
+    bool,
+    bytes,
+    float,
+    decimal.Decimal,
+    type(None),
+})
 
 logger = get_logger("sqlspec.adapters.psqlpy.core")
 _NUMERIC_COERCE_TYPES: "tuple[type[Any], ...]" = (float, decimal.Decimal, list, tuple)
@@ -796,16 +806,22 @@ async def execute_cache_hit(
     operation_type = cached.operation_type
     compiled_sql = cached.compiled_sql
     try:
-        prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
-        if operation_type != "SELECT":
-            prepared = coerce_numeric_for_write(prepared)
-        args: Any = (
-            tuple(prepared)
-            if isinstance(prepared, (list, tuple))
-            else tuple(prepared.values())
-            if isinstance(prepared, dict)
-            else ()
+        fast_args = _passthrough_scalar_args(
+            params, cached.parameter_casts, statement_config, is_select=operation_type == "SELECT"
         )
+        if fast_args is not None:
+            args: Any = fast_args
+        else:
+            prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
+            if operation_type != "SELECT":
+                prepared = coerce_numeric_for_write(prepared)
+            args = (
+                tuple(prepared)
+                if isinstance(prepared, (list, tuple))
+                else tuple(prepared.values())
+                if isinstance(prepared, dict)
+                else ()
+            )
         if cached.operation_profile.returns_rows:
             query_result = (
                 await connection.fetch(compiled_sql, args, prepared=False)
@@ -835,7 +851,7 @@ async def execute_cache_hit(
             else await connection.execute(compiled_sql, args)
         )
         return DMLResult(operation_type, extract_rows_affected(result))
-    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, TypeError) as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
@@ -879,16 +895,22 @@ async def execute_raw_select_hit(
     operation_type = cached.operation_type
     compiled_sql = cached.compiled_sql
     try:
-        prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
-        if operation_type != "SELECT":
-            prepared = coerce_numeric_for_write(prepared)
-        args: Any = (
-            tuple(prepared)
-            if isinstance(prepared, (list, tuple))
-            else tuple(prepared.values())
-            if isinstance(prepared, dict)
-            else ()
+        fast_args = _passthrough_scalar_args(
+            params, cached.parameter_casts, statement_config, is_select=operation_type == "SELECT"
         )
+        if fast_args is not None:
+            args: Any = fast_args
+        else:
+            prepared: Any = prepare_parameters_with_casts(params, cached.parameter_casts, statement_config)
+            if operation_type != "SELECT":
+                prepared = coerce_numeric_for_write(prepared)
+            args = (
+                tuple(prepared)
+                if isinstance(prepared, (list, tuple))
+                else tuple(prepared.values())
+                if isinstance(prepared, dict)
+                else ()
+            )
         query_result = (
             await connection.fetch(compiled_sql, args, prepared=False)
             if unprepared
@@ -896,7 +918,7 @@ async def execute_raw_select_hit(
         )
         dict_rows, column_names = collect_rows(query_result)
         return cast("list[Any]", dict_rows), column_names, "dict"
-    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, TypeError) as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
@@ -955,10 +977,35 @@ async def execute_many_cache_hit(
         else:
             await connection.execute_many(cached.compiled_sql, formatted_parameters)
         return DMLResult(cached.operation_type, len(formatted_parameters))
-    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError) as exc:
+    except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, TypeError) as exc:
         mapped_error = create_mapped_exception(exc)
         mapped_error.__cause__ = exc
         raise mapped_error from exc
+
+
+def _passthrough_scalar_args(
+    params: Any, parameter_casts: "Mapping[int, str]", statement_config: "StatementConfig", *, is_select: bool
+) -> "tuple[Any, ...] | None":
+    """Return tuple args directly when parameters are passthrough scalars with no casts."""
+    if parameter_casts or _encoded_json_emitted:
+        return None
+    params_type = type(params)
+    if params_type is not tuple and params_type is not list:
+        return None
+    if not params:
+        return ()
+    allowed = _PASSTHROUGH_READ_SCALARS if is_select else _PASSTHROUGH_WRITE_SCALARS
+    type_map = statement_config.parameter_config.type_coercion_map
+    if type_map:
+        for value in params:
+            value_type = type(value)
+            if value_type not in allowed or value_type in type_map:
+                return None
+    else:
+        for value in params:
+            if type(value) not in allowed:
+                return None
+    return params if params_type is tuple else tuple(params)
 
 
 def _coerce_json_parameter(value: Any, cast_type: str, serializer: "Callable[[Any], str]") -> Any:

@@ -607,3 +607,26 @@ def test_adbc_atomic_connection_toggles_autocommit_for_duckdb_and_teradata(
         store.delete_session("app", "u1", "s1")
         assert toggles == [False, True]
         assert native_commits == ["native_commit", "native_commit"]
+
+
+async def test_adbc_sqlite_litestar_store_expiration_and_expires_in(tmp_path: Any) -> None:
+    """SQLite ADBC Litestar store compares ISO-8601 UTC timestamps accurately and reports expires_in seconds."""
+    pytest.importorskip("adbc_driver_sqlite")
+    from sqlspec.adapters.adbc.litestar import AdbcStore
+
+    db_path = tmp_path / "sessions.db"
+    config = AdbcConfig(connection_config={"driver_name": "adbc_driver_sqlite", "uri": f"file:{db_path}"})
+    store = AdbcStore(config)
+    await store.create_table()
+    await store.set("active", b"live", expires_in=120)
+    await store.set("expired", b"stale", expires_in=-5)
+
+    assert await store.get("active") == b"live"
+    assert await store.exists("active") is True
+    remaining = await store.expires_in("active")
+    assert remaining is not None
+    assert 60 <= remaining <= 120
+
+    assert await store.get("expired") is None
+    assert await store.exists("expired") is False
+    assert await store.delete_expired() == 1

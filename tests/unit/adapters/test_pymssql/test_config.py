@@ -423,3 +423,26 @@ def test_pymssql_hook_runtime_error_not_swallowed(monkeypatch: pytest.MonkeyPatc
         assert hook_conn.closed is True
     finally:
         config.close_pool()
+
+
+@pytest.mark.parametrize("provider", ["provide_connection", "provide_session"])
+def test_pymssql_enable_pooling_false_uses_and_closes_standalone_connection(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """Setting enable_pooling=False creates a standalone connection and closes it on exit."""
+    opened: list[FakeConnection] = []
+
+    def connect(**_kwargs: Any) -> FakeConnection:
+        conn = FakeConnection()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    config = PymssqlConfig(connection_config={"server": "localhost"}, driver_features={"enable_pooling": False})
+    try:
+        with getattr(config, provider)():
+            assert len(opened) == 1
+            assert opened[0].closed is False
+        assert opened[0].closed is True
+    finally:
+        config.close_pool()

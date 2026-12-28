@@ -1316,3 +1316,26 @@ def test_arrow_odbc_identifier_patterns_reject_trailing_newlines() -> None:
     assert _db2_table_reference('"orders\n"') == '"orders\n"'
     with pytest.raises(ImproperConfigurationError, match="Invalid ODBC connection parameter key"):
         _format_connection_value("DSN\n", "sample")
+
+
+def test_arrow_odbc_preserves_explicit_dialect_on_opaque_dsn_and_mssql_holder_identity() -> None:
+    """Opaque DSNs preserve caller statement_config dialect and treat mssql/tsql as equivalent."""
+    from sqlspec.core.statement import StatementConfig
+
+    pg_config = StatementConfig(dialect="postgres")
+    pg_driver = ArrowOdbcDriver(
+        cast("ArrowOdbcConnection", FakeConnection()),
+        statement_config=pg_config,
+        driver_features={"connection_string": "DSN=prod_pg"},
+    )
+    assert pg_driver.dialect == "postgres"
+    assert pg_driver.statement_config is pg_config
+
+    mssql_config = StatementConfig(dialect="mssql")
+    mssql_driver = ArrowOdbcDriver(
+        cast("ArrowOdbcConnection", FakeConnection()),
+        statement_config=mssql_config,
+        driver_features={"dbms_name": "Microsoft SQL Server"},
+    )
+    assert mssql_driver.dialect == "tsql"
+    assert mssql_driver.statement_config is mssql_config

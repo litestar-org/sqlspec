@@ -502,29 +502,6 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
         """
         return cast("SpannerSyncConnection", cast("Any", self.get_database()).snapshot(multi_use=True))
 
-    def _resolve_snapshot_options(
-        self,
-        *,
-        exact_staleness: "timedelta | None",
-        max_staleness: "timedelta | None",
-        read_timestamp: "datetime | None",
-        min_read_timestamp: "datetime | None",
-        multi_use: bool | None,
-        transaction: bool,
-        apply_defaults: bool,
-    ) -> dict[str, Any]:
-        return resolve_snapshot_kwargs(
-            exact_staleness=exact_staleness,
-            max_staleness=max_staleness,
-            read_timestamp=read_timestamp,
-            min_read_timestamp=min_read_timestamp,
-            multi_use=multi_use,
-            default_staleness=self.driver_features.get("default_staleness"),
-            transaction=transaction,
-            apply_default_staleness=apply_defaults,
-            bind_key=self.bind_key,
-        )
-
     def provide_replica_connection(
         self,
         *args: Any,
@@ -813,6 +790,29 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
         """Return queue defaults for Spanner JSON and transaction handling."""
         return EventRuntimeHints(cleanup_on_ack=False, use_run_in_transaction=True)
 
+    def _resolve_snapshot_options(
+        self,
+        *,
+        exact_staleness: "timedelta | None",
+        max_staleness: "timedelta | None",
+        read_timestamp: "datetime | None",
+        min_read_timestamp: "datetime | None",
+        multi_use: bool | None,
+        transaction: bool,
+        apply_defaults: bool,
+    ) -> dict[str, Any]:
+        return resolve_snapshot_kwargs(
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
+            default_staleness=self.driver_features.get("default_staleness"),
+            transaction=transaction,
+            apply_default_staleness=apply_defaults,
+            bind_key=self.bind_key,
+        )
+
     def _build_storage_capabilities(self) -> "StorageCapabilities":
         """Enable Arrow conversion and mutation ingestion when PyArrow is installed."""
         capabilities = super()._build_storage_capabilities()
@@ -902,6 +902,8 @@ class SpannerAsyncConnectionContext(AsyncPoolConnectionContext):
             )
             if hook:
                 modified = hook(self._connection)
+                if isawaitable(modified):
+                    modified = await modified
                 if modified is not None:
                     self._connection = cast("SpannerAsyncConnection", modified)
         except BaseException as exc:
@@ -1079,29 +1081,6 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
         """
         database = await self.get_database()
         return cast("SpannerAsyncConnection", cast("Any", database).snapshot(multi_use=True))
-
-    def _resolve_snapshot_options(
-        self,
-        *,
-        exact_staleness: "timedelta | None",
-        max_staleness: "timedelta | None",
-        read_timestamp: "datetime | None",
-        min_read_timestamp: "datetime | None",
-        multi_use: bool | None,
-        transaction: bool,
-        apply_defaults: bool,
-    ) -> dict[str, Any]:
-        return resolve_snapshot_kwargs(
-            exact_staleness=exact_staleness,
-            max_staleness=max_staleness,
-            read_timestamp=read_timestamp,
-            min_read_timestamp=min_read_timestamp,
-            multi_use=multi_use,
-            default_staleness=self.driver_features.get("default_staleness"),
-            transaction=transaction,
-            apply_default_staleness=apply_defaults,
-            bind_key=self.bind_key,
-        )
 
     def provide_replica_connection(
         self,
@@ -1392,6 +1371,29 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         """Return queue defaults for Spanner JSON and transaction handling."""
         return EventRuntimeHints(cleanup_on_ack=False, use_run_in_transaction=True)
+
+    def _resolve_snapshot_options(
+        self,
+        *,
+        exact_staleness: "timedelta | None",
+        max_staleness: "timedelta | None",
+        read_timestamp: "datetime | None",
+        min_read_timestamp: "datetime | None",
+        multi_use: bool | None,
+        transaction: bool,
+        apply_defaults: bool,
+    ) -> dict[str, Any]:
+        return resolve_snapshot_kwargs(
+            exact_staleness=exact_staleness,
+            max_staleness=max_staleness,
+            read_timestamp=read_timestamp,
+            min_read_timestamp=min_read_timestamp,
+            multi_use=multi_use,
+            default_staleness=self.driver_features.get("default_staleness"),
+            transaction=transaction,
+            apply_default_staleness=apply_defaults,
+            bind_key=self.bind_key,
+        )
 
     def _build_storage_capabilities(self) -> "StorageCapabilities":
         """Enable Arrow conversion and mutation ingestion when PyArrow is installed."""

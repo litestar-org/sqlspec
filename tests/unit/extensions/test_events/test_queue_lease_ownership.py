@@ -217,3 +217,107 @@ async def test_settle_losing_race_after_ownership_check_is_refused(
 
     assert settled is False
     assert await harness.status(event_id) == ("leased", 1)
+
+
+async def test_reliable_rowcount_zero_is_authoritative_on_same_second_deadline(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero rowcount on a reliable-rowcount driver rejects a claim even with identical rounded deadlines."""
+    fixed_now = datetime(2026, 12, 1, 12, 0, 0, 100000, tzinfo=UTC)
+    monkeypatch.setattr(_BaseTableEventQueue, "_utcnow", staticmethod(lambda: fixed_now))
+    first = harness.new_queue()
+    second = harness.new_queue()
+    event_id = await _maybe_await(first.publish("jobs", {"n": 10}))
+    claimed = await _maybe_await(first.dequeue("jobs"))
+    assert claimed is not None
+
+    original_sync_exec = SyncTableEventQueue._execute
+    original_async_exec = AsyncTableEventQueue._execute
+
+    def sync_zero_claim(self: Any, sql: str, parameters: dict[str, Any]) -> int | None:
+        if sql == self._claim_statement:
+            return 0
+        return original_sync_exec(self, sql, parameters)
+
+    async def async_zero_claim(self: Any, sql: str, parameters: dict[str, Any]) -> int | None:
+        if sql == self._claim_statement:
+            return 0
+        return await original_async_exec(self, sql, parameters)
+
+    monkeypatch.setattr(SyncTableEventQueue, "_execute", sync_zero_claim)
+    monkeypatch.setattr(AsyncTableEventQueue, "_execute", async_zero_claim)
+    assert await _maybe_await(second.dequeue_by_event_id(event_id, "jobs")) is None
+
+
+@pytest.mark.parametrize("operation", ["ack", "nack"])
+async def test_settle_preserves_local_lease_on_transient_db_error(
+    harness: _Harness, operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient DB errors during ack/nack preserve the local lease so a retry succeeds."""
+    owner = harness.new_queue()
+    event_id = await _maybe_await(owner.publish("retry", {"n": 11}))
+    assert await _maybe_await(owner.dequeue("retry")) is not None
+    original_sync_exec = SyncTableEventQueue._execute
+    original_async_exec = AsyncTableEventQueue._execute
+    fail_once = True
+
+    def sync_flaky(self: Any, sql: str, parameters: dict[str, Any]) -> int | None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            msg = "transient write error"
+            raise RuntimeError(msg)
+        return original_sync_exec(self, sql, parameters)
+
+    async def async_flaky(self: Any, sql: str, parameters: dict[str, Any]) -> int | None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            msg = "transient write error"
+            raise RuntimeError(msg)
+        return await original_async_exec(self, sql, parameters)
+
+    monkeypatch.setattr(SyncTableEventQueue, "_execute", sync_flaky)
+    monkeypatch.setattr(AsyncTableEventQueue, "_execute", async_flaky)
+    with pytest.raises(RuntimeError, match="transient write error"):
+        await _maybe_await(getattr(owner, operation)(event_id))
+    assert event_id in owner._leases
+    assert await _maybe_await(getattr(owner, operation)(event_id)) is True
+    assert event_id not in owner._leases
+
+
+@pytest.mark.parametrize("status", ["pending", "acked", "failed"])
+def test_owned_row_rejects_non_leased_status(tmp_path: Path, status: str) -> None:
+    """_owned_row rejects rows whose persisted status is no longer leased."""
+    config = SqliteConfig(connection_config={"database": str(tmp_path / f"status_{status}.db")})
+    try:
+        queue = SyncTableEventQueue(config, queue_table=_QUEUE_TABLE)
+        leased_until = datetime.now(UTC) + timedelta(minutes=5)
+        row = {"event_id": "e1", "channel": "ch", "status": status, "lease_expires_at": leased_until}
+        assert queue._owned_row(row, ("ch", leased_until)) is None
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize(
+    ("row_status", "row_lease_kind", "expected_status", "expected"),
+    [
+        (None, "none", None, True),
+        ("leased", "same", None, False),
+        ("acked", "same", "acked", True),
+        ("acked", "other", "acked", False),
+        ("leased", "same", "acked", False),
+        ("pending", "none", "pending", True),
+        ("pending", "same", "pending", False),
+        ("failed", "none", "failed", True),
+        ("leased", "same", "failed", False),
+    ],
+)
+def test_owned_write_applied_checks_target_post_write_state(
+    row_status: str | None, row_lease_kind: str, expected_status: str | None, expected: bool
+) -> None:
+    """_owned_write_applied validates target status and lease state after unreliable rowcount writes."""
+    leased_until = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    lease_map = {"none": None, "same": leased_until, "other": leased_until + timedelta(seconds=60)}
+    row = None if row_status is None else {"status": row_status, "lease_expires_at": lease_map[row_lease_kind]}
+    assert _BaseTableEventQueue._owned_write_applied(row, leased_until, expected_status=expected_status) is expected

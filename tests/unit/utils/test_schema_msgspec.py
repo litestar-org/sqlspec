@@ -1024,3 +1024,39 @@ def test_uuid_utils_deserialization_and_lazy_resolution(monkeypatch: pytest.Monk
     assert to_schema({"id": std_uid.bytes}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
     assert to_schema({"id": fast_uid}, schema_type=_FastUuidModel) == _FastUuidModel(id=fast_uid)
     assert to_value_type(f'{{"id": "{uid_str}"}}', _FastUuidModel) == _FastUuidModel(id=fast_uid)
+
+
+def test_msgspec_normalizes_aliases_in_nullable_and_unset_unions() -> None:
+    """Top-level Struct | None and nested Struct | UnsetType / Struct | None | UnsetType normalize aliases."""
+
+    class _Inner(msgspec.Struct, rename="camel"):
+        item_name: str
+
+    class _Outer(msgspec.Struct, rename="camel"):
+        maybe_unset: _Inner | msgspec.UnsetType = msgspec.UNSET
+        maybe_both: _Inner | msgspec.UnsetType | None = msgspec.UNSET
+
+    assert to_schema({"item_name": "bolt"}, schema_type=_Inner | None) == _Inner(item_name="bolt")  # type: ignore[arg-type]
+    assert to_schema(None, schema_type=_Inner | None) is None  # type: ignore[arg-type]
+    assert to_value_type('{"item_name": "nut"}', _Inner | None) == _Inner(item_name="nut")  # type: ignore[arg-type]
+
+    converted = to_schema(
+        {"maybe_unset": {"item_name": "a"}, "maybe_both": {"item_name": "b"}}, schema_type=_Outer, normalize_nested=True
+    )
+    assert converted == _Outer(maybe_unset=_Inner(item_name="a"), maybe_both=_Inner(item_name="b"))
+    assert to_schema({"maybe_both": None}, schema_type=_Outer, normalize_nested=True) == _Outer(
+        maybe_unset=msgspec.UNSET, maybe_both=None
+    )
+
+
+def test_msgspec_codec_accepts_deque_with_mapping_proxy() -> None:
+    """MsgspecCodec handles non-sliceable Sequences such as collections.deque containing non-dict Mappings."""
+    from collections import deque
+    from types import MappingProxyType
+
+    class _DequeItem(msgspec.Struct):
+        id: int
+
+    payload = deque([{"id": 1}, MappingProxyType({"id": 2})])
+    result: Any = to_schema(payload, schema_type=_DequeItem)
+    assert result == [_DequeItem(id=1), _DequeItem(id=2)]

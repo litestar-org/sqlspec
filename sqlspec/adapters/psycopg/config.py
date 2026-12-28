@@ -143,6 +143,11 @@ _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
 _ALLOYDB_CONNECTOR_PACKAGE = "google-cloud-alloydb-connector"
 _DEFAULT_PSYCOPG_PREPARE_THRESHOLD: Final[int] = 5
 _AUTH_TOKEN_DEFAULT_MAX_LIFETIME: Final[float] = 1800.0
+_RUNTIME_FEATURE_KEYS: Final[frozenset[str]] = frozenset({
+    "_statement_cache_holder",
+    "active_extensions",
+    "storage_capabilities",
+})
 
 
 class PsycopgConnectionParams(TypedDict):
@@ -296,54 +301,6 @@ def build_connection_config(connection_config: "PsycopgPoolParams | Mapping[str,
     if user is not None:
         config["user"] = user
     return config
-
-
-def _build_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
-    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
-
-    Args:
-        user_reset: Optional callback supplied through the pool configuration.
-
-    Returns:
-        Callback that resets the session and then runs the user callback.
-    """
-
-    def reset(connection: Any) -> None:
-        autocommit = connection.autocommit
-        connection.autocommit = True
-        try:
-            connection.execute("DISCARD ALL")
-        finally:
-            connection.autocommit = autocommit
-        if user_reset is not None:
-            user_reset(connection)
-
-    return reset
-
-
-def _build_async_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
-    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
-
-    Args:
-        user_reset: Optional callback supplied through the pool configuration.
-
-    Returns:
-        Coroutine function that resets the session and then runs the user callback.
-    """
-
-    async def reset(connection: Any) -> None:
-        autocommit = connection.autocommit
-        await connection.set_autocommit(True)
-        try:
-            await connection.execute("DISCARD ALL")
-        finally:
-            await connection.set_autocommit(autocommit)
-        if user_reset is not None:
-            result = user_reset(connection)
-            if inspect.isawaitable(result):
-                await result
-
-    return reset
 
 
 class PsycopgSyncConnectionContext(SyncPoolConnectionContext):
@@ -523,21 +480,26 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             _strip_endpoint_identity(conn_cfg)
             conn_cfg["conninfo"] = str(direct_dsn)
         is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if is_pooled and conn_cfg.get("prepare_threshold") is None:
+        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
             conn_cfg.pop("prepare_threshold", None)
-        features = dict(self.driver_features)
+        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
         features["pooler_mode"] = "session"
         features["direct_dsn"] = None
+        features["enable_alloydb"] = False
+        features.pop("enable_cloud_sql", None)
         if self._user_connection_hook is not None:
             features["on_connection_create"] = self._user_connection_hook
-        return type(self)(
+        derived = type(self)(
             connection_config=conn_cfg,
             migration_config=dict(self.migration_config) if self.migration_config else None,
             statement_config=self.statement_config,
             driver_features=features,
             bind_key=self.bind_key,
             extension_config=dict(self.extension_config) if self.extension_config else None,
+            observability_config=self.observability_config,
         )
+        derived._tenant_key = self._tenant_key
+        return derived
 
     def create_connection(self) -> "PsycopgSyncConnection":
         """Open a standalone connection owned by the caller.
@@ -621,9 +583,6 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     def provide_pool(self, *args: Any, **kwargs: Any) -> "ConnectionPool":
         """Provide pool instance.
 
@@ -660,6 +619,9 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
         """Return polling defaults for PostgreSQL queue fallback."""
 
         return EventRuntimeHints(poll_interval=0.5, select_for_update=True, skip_locked=True)
+
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
@@ -1077,21 +1039,26 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
             _strip_endpoint_identity(conn_cfg)
             conn_cfg["conninfo"] = str(direct_dsn)
         is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if is_pooled and conn_cfg.get("prepare_threshold") is None:
+        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
             conn_cfg.pop("prepare_threshold", None)
-        features = dict(self.driver_features)
+        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
         features["pooler_mode"] = "session"
         features["direct_dsn"] = None
+        features["enable_alloydb"] = False
+        features.pop("enable_cloud_sql", None)
         if self._user_connection_hook is not None:
             features["on_connection_create"] = self._user_connection_hook
-        return type(self)(
+        derived = type(self)(
             connection_config=conn_cfg,
             migration_config=dict(self.migration_config) if self.migration_config else None,
             statement_config=self.statement_config,
             driver_features=features,
             bind_key=self.bind_key,
             extension_config=dict(self.extension_config) if self.extension_config else None,
+            observability_config=self.observability_config,
         )
+        derived._tenant_key = self._tenant_key
+        return derived
 
     async def create_connection(self) -> "PsycopgAsyncConnection":
         """Open a standalone connection owned by the caller.
@@ -1200,9 +1167,6 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     async def provide_pool(self, *args: Any, **kwargs: Any) -> "AsyncConnectionPool":
         """Provide async pool instance.
 
@@ -1217,6 +1181,9 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         """Return polling defaults for PostgreSQL queue fallback."""
 
         return EventRuntimeHints(poll_interval=0.5, select_for_update=True, skip_locked=True)
+
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
@@ -1387,6 +1354,54 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         conninfo = all_config.pop("conninfo", None)
         all_config.update(all_config.pop("kwargs", {}))
         return cast("type[Any]", connection_class), str(conninfo or ""), all_config
+
+
+def _build_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
+    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
+
+    Args:
+        user_reset: Optional callback supplied through the pool configuration.
+
+    Returns:
+        Callback that resets the session and then runs the user callback.
+    """
+
+    def reset(connection: Any) -> None:
+        autocommit = connection.autocommit
+        connection.autocommit = True
+        try:
+            connection.execute("DISCARD ALL")
+        finally:
+            connection.autocommit = autocommit
+        if user_reset is not None:
+            user_reset(connection)
+
+    return reset
+
+
+def _build_async_session_reset(user_reset: "Callable[..., Any] | None") -> "Callable[..., Any]":
+    """Chain the built-in ``DISCARD ALL`` reset ahead of a user pool ``reset`` callback.
+
+    Args:
+        user_reset: Optional callback supplied through the pool configuration.
+
+    Returns:
+        Coroutine function that resets the session and then runs the user callback.
+    """
+
+    async def reset(connection: Any) -> None:
+        autocommit = connection.autocommit
+        await connection.set_autocommit(True)
+        try:
+            await connection.execute("DISCARD ALL")
+        finally:
+            await connection.set_autocommit(autocommit)
+        if user_reset is not None:
+            result = user_reset(connection)
+            if inspect.isawaitable(result):
+                await result
+
+    return reset
 
 
 def _make_alloydb_connection_class(

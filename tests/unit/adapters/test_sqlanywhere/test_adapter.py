@@ -377,7 +377,7 @@ def test_sqlanywhere_exception_handler_defers_mapped_exception() -> None:
     """SqlanywhereExceptionHandler captures DB-API errors into pending_exception."""
     handler = SqlanywhereExceptionHandler()
     with handler:
-        raise FakeSqlanydbError("23505", -193, "Primary key not unique")
+        raise SqlanywhereError("Primary key not unique", -193)
     assert isinstance(handler.pending_exception, UniqueViolationError)
 
 
@@ -1717,7 +1717,7 @@ def test_sqlanywhere_cache_hit_maps_driver_errors_and_keeps_sqlspec_errors() -> 
     statement = "UPDATE DBA.users SET name = ? WHERE id = ?"
     driver, connection = _cache_hit_driver(FakeCursor(rowcount=1))
     driver.execute(statement, "Ada", 1)
-    native = FakeSqlanydbError("23505", -193, "Primary key not unique")
+    native = SqlanywhereError("Primary key not unique", -193)
     failing = _raising_cursor(native)
     connection.cursor_obj = failing
 
@@ -1783,3 +1783,153 @@ def test_sqlanywhere_data_dictionary_dialect_package_rejects_unknown_attribute()
     """Dialect package lazy facade rejects unknown attributes."""
     with pytest.raises(AttributeError, match="has no attribute 'nonexistent_sqlanywhere_symbol'"):
         getattr(sqlanywhere_dialect, "nonexistent_sqlanywhere_symbol")
+
+
+@pytest.mark.parametrize("exc_type", [TypeError, ValueError, KeyError])
+def test_sqlanywhere_exception_handler_and_cache_hit_propagate_python_errors(exc_type: type[Exception]) -> None:
+    """Sqlanywhere exception handler and cache-hit executor only map SqlanywhereError instances."""
+    handler = SqlanywhereExceptionHandler()
+    err = exc_type("programming bug")
+    assert handler._handle_exception(exc_type, err) is False
+    assert handler.pending_exception is None
+
+    statement = "UPDATE DBA.users SET name = ? WHERE id = ?"
+    driver, connection = _cache_hit_driver(FakeCursor(rowcount=1))
+    driver.execute(statement, "Ada", 1)
+    connection.cursor_obj = _raising_cursor(err)
+
+    with pytest.raises(exc_type, match="programming bug"):
+        _run_cache_hit_executor(driver, statement, ("Grace", 2))
+
+
+def test_sqlanywhere_pool_waits_for_permit_and_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SqlanywhereConnectionPool waits up to timeout on exhaustion before raising ConnectionTimeoutError."""
+    from sqlspec.exceptions import ConnectionTimeoutError
+
+    connections = [FakeConnection(FakeCursor()), FakeConnection(FakeCursor())]
+
+    class MultiConnectModule:
+        def connect(self, **_kwargs: Any) -> FakeConnection:
+            return connections.pop(0)
+
+    monkeypatch.setattr(sqlanywhere_pool_module, "SQLANYDB_MODULE", MultiConnectModule())
+    pool = SqlanywhereConnectionPool(
+        {"user": "dba", "password": "sql", "database": "demo"},
+        min_size=1,
+        max_size=1,
+        timeout=0.05,
+        recycle_seconds=0,
+        health_check_interval=0,
+    )
+    released = threading.Event()
+    errors: list[BaseException] = []
+
+    def holder() -> None:
+        try:
+            with pool.get_connection():
+                released.wait(timeout=1.0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def waiter() -> None:
+        try:
+            with pool.get_connection():
+                pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        t1 = threading.Thread(target=holder, daemon=True)
+        t1.start()
+        t2 = threading.Thread(target=waiter, daemon=True)
+        t2.start()
+        t2.join(timeout=1.0)
+        released.set()
+        t1.join(timeout=1.0)
+        assert len(errors) == 1
+        assert isinstance(errors[0], ConnectionTimeoutError)
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("operation", ["commit", "rollback"])
+def test_sqlanywhere_commit_and_rollback_map_dbapi_errors(operation: str) -> None:
+    """commit() and rollback() map SqlanywhereError instances to specific SQLSpec exceptions."""
+    driver = SqlanywhereDriver(cast("SqlanywhereConnection", FakeConnection()))
+    native = SqlanywhereError("Server not found", -100)
+
+    class FailingConnection:
+        def commit(self) -> None:
+            raise native
+
+        def rollback(self) -> None:
+            raise native
+
+    driver.connection = cast("SqlanywhereConnection", FailingConnection())
+    with pytest.raises(DatabaseConnectionError) as exc_info:
+        getattr(driver, operation)()
+    assert exc_info.value.__cause__ is native
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"), [('"a]]b"', '"a]]b"'), ('[a""b]', '"a""""b"'), ('"my""col"', '"my""col"')]
+)
+def test_sqlanywhere_quote_double_identifier_preserves_other_quote_doubling(identifier: str, expected: str) -> None:
+    """quote_double_identifier only unescapes the delimiter pair wrapping the identifier."""
+    assert sqlanywhere_core.quote_double_identifier(identifier) == expected
+
+
+def test_sqlanywhere_apply_driver_features_reuses_unchanged_statement_config() -> None:
+    """apply_driver_features returns the original StatementConfig when defaults already match."""
+    updated, _ = sqlanywhere_core.apply_driver_features(default_statement_config, None)
+    assert updated is default_statement_config
+
+
+def test_sqlanywhere_resolve_column_names_hits_cache_across_distinct_descriptions() -> None:
+    """resolve_column_names reuses cached results for distinct description tuples with equal names."""
+    cache: dict[tuple[Any, ...], list[str]] = {}
+    first = sqlanywhere_core.resolve_column_names([("id",), ("name",)], cache)
+    second = sqlanywhere_core.resolve_column_names([("id",), ("name",)], cache)
+    assert first == ["id", "name"]
+    assert second is first
+
+
+def test_sqlanywhere_pool_reclaims_dead_thread_permit_and_checked_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """acquire() prunes dead-thread connections before permit acquisition and decrements checked_out."""
+    import sqlspec.adapters.sqlanywhere.pool as pool_module
+
+    created: list[FakeConnection] = []
+
+    class _CountingConnectModule:
+        def connect(self, **_kwargs: Any) -> FakeConnection:
+            conn = FakeConnection(FakeCursor())
+            created.append(conn)
+            return conn
+
+    monkeypatch.setattr(pool_module, "SQLANYDB_MODULE", _CountingConnectModule())
+    pool = SqlanywhereConnectionPool(
+        {"user": "dba", "password": "sql", "database": "demo"},
+        max_size=1,
+        timeout=0.5,
+        recycle_seconds=0,
+        health_check_interval=0,
+    )
+    try:
+
+        def _leak_connection() -> None:
+            pool.acquire()
+
+        worker = threading.Thread(target=_leak_connection)
+        worker.start()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert len(created) == 1
+        assert pool.checked_out() == 1
+
+        reclaimed = pool.acquire()
+        assert created[0].closed is True
+        assert pool.checked_out() == 1
+        pool.release(reclaimed)
+        assert pool.checked_out() == 0
+    finally:
+        pool.close()

@@ -108,6 +108,23 @@ def test_pem_and_private_key_object_produce_identical_der() -> None:
     )
     assert normalize_connection_params({"private_key": key})["private_key"] == expected
 
+    pem_bytes = pem.encode("utf-8")
+    encrypted_der = key.private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.BestAvailableEncryption(b"secret")
+    )
+    assert (
+        normalize_connection_params({"private_key": pem_bytes, "private_key_passphrase": "secret"})["private_key"]
+        == expected
+    )
+    assert (
+        normalize_connection_params({"private_key": encrypted_der, "private_key_passphrase": "secret"})["private_key"]
+        == expected
+    )
+    assert (
+        normalize_connection_params({"private_key": encrypted_der, "private_key_passphrase": b"secret"})["private_key"]
+        == expected
+    )
+
 
 @pytest.mark.parametrize(
     ("paramstyle", "expected"),
@@ -310,3 +327,21 @@ def test_derived_auth_and_passphrase_aliases_do_not_mutate_parent_or_eagerly_res
     assert normalized["session_parameters"]["QUERY_TAG"] == "explicit"
     assert primary.connection_config["private_key_file_pwd"] == "old"
     assert primary.connection_config["session_parameters"]["QUERY_TAG"] == "parent"
+
+
+def test_derive_pool_honors_explicit_paramstyle_override() -> None:
+    """SnowflakeConfig.derive_pool updates execution parameter style when paramstyle is overridden."""
+    from sqlspec.core.parameters._types import ParameterStyle
+
+    primary = SnowflakeConfig(connection_config={"account": "acct", "user": "writer", "paramstyle": "qmark"})
+    assert primary.statement_config.parameter_config.default_execution_parameter_style == ParameterStyle.QMARK
+
+    pyformat_pool = primary.derive_pool(paramstyle="pyformat")
+    assert (
+        pyformat_pool.statement_config.parameter_config.default_execution_parameter_style
+        == ParameterStyle.POSITIONAL_PYFORMAT
+    )
+
+    roundtrip = pyformat_pool.derive_pool(paramstyle="qmark")
+    assert roundtrip.statement_config.parameter_config.default_execution_parameter_style == ParameterStyle.QMARK
+    assert primary.statement_config.parameter_config.default_execution_parameter_style == ParameterStyle.QMARK

@@ -246,39 +246,6 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
 
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
-    async def _execute_cache_hit_with_cursor(
-        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
-    ) -> "SQLResult":
-        wire_sql = self._format_wire_sql(cached.compiled_sql)
-        timeout = self._timeout_value(self.statement_config)
-        args = (
-            params if isinstance(params, (tuple, list)) else tuple(params.values()) if isinstance(params, dict) else ()
-        )
-        if cached.operation_profile.returns_rows:
-            records = (
-                await self.connection.fetch(wire_sql, *args, timeout=timeout)
-                if timeout is not None
-                else await self.connection.fetch(wire_sql, *args)
-            )
-            data, column_names = collect_rows(records)
-            return self.build_cached_select_result(
-                sql,
-                params,
-                cached,
-                selected_data=data,
-                column_names=column_names,
-                data_row_count=len(data),
-                row_format="record",
-                compiled_sql=wire_sql,
-            )
-        status = (
-            await self.connection.execute(wire_sql, *args, timeout=timeout)
-            if timeout is not None
-            else await self.connection.execute(wire_sql, *args)
-        )
-        affected_rows = parse_status(status)
-        return DMLResult(cached.operation_type, affected_rows)
-
     async def dispatch_special_handling(self, cursor: "AsyncpgConnection", statement: "SQL") -> "SQLResult | None":
         """Handle PostgreSQL COPY operations and other special cases.
 
@@ -642,6 +609,39 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         }
         return self._storage_job(telemetry_payload)
 
+    async def _execute_cache_hit_with_cursor(
+        self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
+    ) -> "SQLResult":
+        wire_sql = self._format_wire_sql(cached.compiled_sql)
+        timeout = self._timeout_value(self.statement_config)
+        args = (
+            params if isinstance(params, (tuple, list)) else tuple(params.values()) if isinstance(params, dict) else ()
+        )
+        if cached.operation_profile.returns_rows:
+            records = (
+                await self.connection.fetch(wire_sql, *args, timeout=timeout)
+                if timeout is not None
+                else await self.connection.fetch(wire_sql, *args)
+            )
+            data, column_names = collect_rows(records)
+            return self.build_cached_select_result(
+                sql,
+                params,
+                cached,
+                selected_data=data,
+                column_names=column_names,
+                data_row_count=len(data),
+                row_format="record",
+                compiled_sql=wire_sql,
+            )
+        status = (
+            await self.connection.execute(wire_sql, *args, timeout=timeout)
+            if timeout is not None
+            else await self.connection.execute(wire_sql, *args)
+        )
+        affected_rows = parse_status(status)
+        return DMLResult(cached.operation_type, affected_rows)
+
     async def _truncate_table(self, table: str, quoted_target: str) -> None:
         """Truncate the target table and map driver errors."""
         try:
@@ -724,21 +724,39 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
         results: list[StackResult] = []
 
         caller_in_tx = self._connection_in_transaction()
-        transaction_cm = None
-        if not continue_on_error and not caller_in_tx:
-            transaction_cm = self.connection.transaction()
+        use_connection_transaction = (
+            not continue_on_error and not caller_in_tx and type(self).begin is AsyncpgDriver.begin
+        )
+        use_driver_begin = not continue_on_error and not caller_in_tx and not use_connection_transaction
 
         with StackExecutionObserver(self, stack, continue_on_error, native_pipeline=False) as observer:
-            if transaction_cm is not None:
+            if use_connection_transaction:
+                transaction_cm = self.connection.transaction()
                 await transaction_cm.__aenter__()
                 transaction_error: BaseException | None = None
                 try:
+                    if self._should_set_local_columnar():
+                        await self.connection.execute("SET LOCAL google_columnar_engine.enable_columnar_scan = 'on'")
                     await self._run_stack_operations(
                         stack, continue_on_error, observer, results, caller_in_tx=caller_in_tx
                     )
                 except BaseException as exc:
                     transaction_error = exc
                 await exit_async_context(transaction_cm, transaction_error)
+            elif use_driver_begin:
+                await self.begin()
+                transaction_error = None
+                try:
+                    await self._run_stack_operations(
+                        stack, continue_on_error, observer, results, caller_in_tx=caller_in_tx
+                    )
+                except BaseException as exc:
+                    transaction_error = exc
+                if transaction_error is not None:
+                    with suppress(Exception):
+                        await self.rollback()
+                    raise transaction_error
+                await self.commit()
             else:
                 await self._run_stack_operations(stack, continue_on_error, observer, results, caller_in_tx=caller_in_tx)
 
@@ -766,6 +784,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
                 scope_error: BaseException | None = None
                 try:
                     normalized: NormalizedStackOperation | None = None
+                    copy_statement: SQL | None = None
                     if operation.method == "execute":
                         kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
                         statement_config = kwargs.pop("statement_config", None)
@@ -776,20 +795,29 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
                         )
                         if not sql_statement.is_script and not sql_statement.is_many:
                             sql_text, prepared_parameters = self._compiled_sql(sql_statement, config)
-                            prepared_parameters = cast(
-                                "tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters
-                            )
-                            normalized = NormalizedStackOperation(
-                                operation=operation,
-                                statement=sql_statement,
-                                sql=sql_text,
-                                parameters=prepared_parameters,
-                            )
+                            if is_copy_operation(sql_statement.operation_type):
+                                copy_statement = sql_statement
+                            else:
+                                prepared_parameters = cast(
+                                    "tuple[Any, ...] | list[Any] | dict[str, Any] | None", prepared_parameters
+                                )
+                                normalized = NormalizedStackOperation(
+                                    operation=operation,
+                                    statement=sql_statement,
+                                    sql=sql_text,
+                                    parameters=prepared_parameters,
+                                )
 
                     if normalized is not None:
                         stack_result = await self._execute_stack_operation_prepared(normalized)
                     else:
-                        result = await self._execute_stack_operation(operation)
+                        result: SQLResult | ArrowResult | None
+                        if copy_statement is not None:
+                            result = await self.dispatch_statement_execution(
+                                statement=copy_statement, connection=self.connection
+                            )
+                        else:
+                            result = await self._execute_stack_operation(operation)
                         stack_result = StackResult(result=result)
                 except BaseException as scope_exc:
                     scope_error = scope_exc

@@ -41,7 +41,7 @@ __all__ = (
     "strip_sqlcomment",
 )
 
-_sqlcommenter_ctx: Final[ContextVar[dict[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
+_sqlcommenter_ctx: Final[ContextVar[Mapping[str, str] | None]] = ContextVar("_sqlcommenter_ctx", default=None)
 _UNRESERVED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_.\-~]*\Z")
 _SQLCOMMENTER_PAIR_RE: Final[re.Pattern[str]] = re.compile(
     r"\A(?:[A-Za-z0-9_.\-~]|%[0-9A-Fa-f]{2})+='[^',]*'(?:,\s*(?:[A-Za-z0-9_.\-~]|%[0-9A-Fa-f]{2})+='[^',]*')*\Z"
@@ -84,21 +84,21 @@ class SQLCommenterContext:
 
     __slots__ = ()
 
-    _var: ClassVar[ContextVar[dict[str, str] | None]] = _sqlcommenter_ctx
+    _var: ClassVar[ContextVar[Mapping[str, str] | None]] = _sqlcommenter_ctx
 
     @classmethod
-    def get(cls) -> dict[str, str] | None:
+    def get(cls) -> Mapping[str, str] | None:
         """Get the current request-scoped attributes."""
         return cls._var.get()
 
     @classmethod
-    def set(cls, attrs: dict[str, str] | None) -> None:
+    def set(cls, attrs: Mapping[str, str] | None) -> None:
         """Set request-scoped attributes."""
         cls._var.set(attrs)
 
     @classmethod
     @contextmanager
-    def scope(cls, attrs: dict[str, str]) -> Generator[None, None, None]:
+    def scope(cls, attrs: Mapping[str, str]) -> Generator[None, None, None]:
         """Context manager that sets attributes for the duration of a block."""
         previous = cls._var.get()
         cls._var.set(attrs)

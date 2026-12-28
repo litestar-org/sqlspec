@@ -11,7 +11,10 @@ from sqlspec.exceptions import FileExistsInStorageError, StorageOperationFailedE
 from sqlspec.storage._paths import (
     check_local_delete_target,
     ensure_path_within_root,
+    extract_uri_scheme,
+    is_file_uri,
     parse_file_uri_path,
+    reject_remote_root_delete,
     resolve_storage_path,
 )
 from sqlspec.storage.backends.local import LocalStore
@@ -341,3 +344,197 @@ def test_path_containment_helpers_with_root_resolved_flag(tmp_path: Path) -> Non
     with pytest.raises(StorageOperationFailedError, match="recursive=True"):
         check_local_delete_target(subdir, root, recursive=False, root_resolved=True)
     check_local_delete_target(subdir, root, recursive=True, root_resolved=True)
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected_scheme", "expected_is_file"),
+    [
+        ("file:///tmp/data", "file", True),
+        ("FILE:///tmp/data", "file", True),
+        ("FiLe:///tmp/data", "file", True),
+        ("MEMORY://bucket", "memory", False),
+        ("LOCAL:///tmp/data", "local", False),
+        ("HTTPS://example.com/path", "https", False),
+        ("/tmp/foo://bar", None, False),
+        ("relative/path", None, False),
+    ],
+)
+def test_uri_scheme_normalization_helpers(uri: str, expected_scheme: str | None, expected_is_file: bool) -> None:
+    """URI scheme helpers normalize schemes case-insensitively and ignore non-scheme colons."""
+    assert extract_uri_scheme(uri) == expected_scheme
+    assert is_file_uri(uri) is expected_is_file
+
+
+@pytest.mark.parametrize(
+    "remote_uri",
+    [
+        "http://example.com/bucket",
+        "https://example.com/bucket",
+        "HTTPS://example.com/bucket",
+        "s3://bucket/prefix",
+        "S3://bucket/prefix",
+        "gs://bucket/prefix",
+        "az://container/prefix",
+        "abfs://container@acct/path",
+        "ftp://example.com/pub",
+        "memory://bucket",
+    ],
+)
+def test_local_store_rejects_remote_uri_schemes_without_creating_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote_uri: str
+) -> None:
+    """LocalStore rejects remote URI schemes case-insensitively without creating directories in CWD."""
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="Unsupported URI scheme for LocalStore"):
+        LocalStore(remote_uri)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+def test_obstore_uppercase_file_and_memory_schemes(tmp_path: Path) -> None:
+    """ObStoreBackend recognizes uppercase FILE:// and MEMORY:// schemes."""
+    from sqlspec.storage.backends.obstore import ObStoreBackend
+
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"secret")
+    (root / "escape.txt").symlink_to(outside / "secret.txt")
+
+    file_store = ObStoreBackend(f"FILE://{root}")
+    assert file_store.protocol == "file"
+    assert file_store._is_local_store is True
+    with pytest.raises(StoragePathTraversalError):
+        file_store.resolve_uri(f"FILE://{outside / 'secret.txt'}")
+    with pytest.raises(StoragePathTraversalError):
+        file_store.resolve_uri("escape.txt")
+
+    mem_store = ObStoreBackend("MEMORY://")
+    assert mem_store.protocol == "memory"
+    assert mem_store._is_local_store is False
+    mem_store.write_bytes_sync("k.txt", b"ok")
+    assert mem_store.read_bytes_sync("k.txt") == b"ok"
+
+
+def test_ensure_path_within_root_follow_leaf_symlink_false(tmp_path: Path) -> None:
+    """follow_leaf_symlink=False keeps leaf symlinks while rejecting escaping parent symlinks."""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target.txt").write_bytes(b"secret")
+    (root / "leaf_link.txt").symlink_to(outside / "target.txt")
+    (root / "dir_link").symlink_to(outside)
+
+    assert ensure_path_within_root("leaf_link.txt", root, follow_leaf_symlink=False) == "leaf_link.txt"
+    assert ensure_path_within_root("dir_link", root, follow_leaf_symlink=False) == "dir_link"
+    assert ensure_path_within_root(root, root, follow_leaf_symlink=False) == ""
+    with pytest.raises(StoragePathTraversalError):
+        ensure_path_within_root("dir_link/target.txt", root, follow_leaf_symlink=False)
+    with pytest.raises(StoragePathTraversalError):
+        ensure_path_within_root("leaf_link.txt", root, follow_leaf_symlink=True)
+
+
+@pytest.mark.parametrize("backend_kind", ["local", "fsspec"])
+@pytest.mark.parametrize("chained", [False, True], ids=["direct-escape", "chained-escape"])
+def test_local_copy_rejects_nested_escaping_symlinks(tmp_path: Path, backend_kind: str, chained: bool) -> None:
+    """Directory copies reject nested and chained symlinks pointing outside the store root."""
+    if backend_kind == "fsspec" and not FSSPEC_INSTALLED:
+        pytest.skip("fsspec missing")
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    (root / "src_dir").mkdir(parents=True)
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_bytes(b"top-secret")
+
+    if chained:
+        inner = root / "inner"
+        inner.mkdir()
+        (inner / "esc.txt").symlink_to(secret)
+        (root / "src_dir" / "sub_link").symlink_to(inner)
+    else:
+        (root / "src_dir" / "esc.txt").symlink_to(secret)
+
+    if backend_kind == "local":
+        store: object = LocalStore(str(root))
+    else:
+        from sqlspec.storage.backends.fsspec import FSSpecBackend
+
+        store = FSSpecBackend(f"file://{root}")
+
+    with pytest.raises(StoragePathTraversalError):
+        store.copy_sync("src_dir", "dst_dir")  # type: ignore[attr-defined]
+    assert not (root / "dst_dir").exists()
+
+
+@pytest.mark.parametrize("backend_kind", ["local", "fsspec", "obstore"])
+def test_local_delete_and_move_operate_on_symlinks_without_dereferencing(tmp_path: Path, backend_kind: str) -> None:
+    """delete, delete_many, and move act on the symlink entry itself instead of outside targets."""
+    if backend_kind == "fsspec" and not FSSPEC_INSTALLED:
+        pytest.skip("fsspec missing")
+    if backend_kind == "obstore" and not OBSTORE_INSTALLED:
+        pytest.skip("obstore missing")
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    outside_file = outside / "keep.txt"
+    outside_file.write_bytes(b"keep")
+    outside_dir = outside / "keep_dir"
+    outside_dir.mkdir()
+    (outside_dir / "nested.txt").write_bytes(b"nested")
+
+    (root / "link_one.txt").symlink_to(outside_file)
+    (root / "link_two.txt").symlink_to(outside_file)
+    (root / "link_dir").symlink_to(outside_dir)
+    (root / "dangling.txt").symlink_to(outside / "missing.txt")
+
+    if backend_kind == "local":
+        store: object = LocalStore(str(root))
+    elif backend_kind == "fsspec":
+        from sqlspec.storage.backends.fsspec import FSSpecBackend
+
+        store = FSSpecBackend(f"file://{root}")
+    else:
+        from sqlspec.storage.backends.obstore import ObStoreBackend
+
+        store = ObStoreBackend(f"file://{root}")
+
+    store.delete_sync("link_dir")  # type: ignore[attr-defined]
+    assert not (root / "link_dir").is_symlink()
+    assert (outside_dir / "nested.txt").read_bytes() == b"nested"
+
+    store.delete_many_sync(["link_one.txt", "dangling.txt"])  # type: ignore[attr-defined]
+    assert not (root / "link_one.txt").is_symlink()
+    assert not (root / "dangling.txt").is_symlink()
+    assert outside_file.read_bytes() == b"keep"
+
+    store.move_sync("link_two.txt", "moved_link.txt")  # type: ignore[attr-defined]
+    assert not (root / "link_two.txt").is_symlink()
+    assert (root / "moved_link.txt").is_symlink()
+    assert outside_file.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    ("resolved_path", "base_path"),
+    [
+        ("", ""),
+        (".", ""),
+        ("./.", ""),
+        ("/./.", ""),
+        ("file:///", ""),
+        ("file:///.", ""),
+        ("bucket/prefix", "bucket/prefix"),
+        ("bucket/prefix/./.", "bucket/prefix"),
+    ],
+)
+def test_reject_remote_root_delete_normalizes_segments(resolved_path: str, base_path: str) -> None:
+    """reject_remote_root_delete refuses normalized root paths with or without base_path."""
+    with pytest.raises(StorageOperationFailedError, match="storage root"):
+        reject_remote_root_delete(resolved_path, base_path)

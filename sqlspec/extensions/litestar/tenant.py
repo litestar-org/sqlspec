@@ -43,6 +43,7 @@ class _UnsetType:
     __slots__ = ()
 
 
+_GUARD_RECEIPT_KEYS_SCOPE_KEY: Final = "_sqlspec_guard_tenant_keys"
 _TENANT_SCOPE_KEY: Final = "_sqlspec_tenant_context"
 _UNSET: Final[_UnsetType] = _UnsetType()
 
@@ -195,18 +196,23 @@ def require_tenant(
         overrides["jwt_claim"] = jwt_claim
 
     async def guard(connection: "ASGIConnection[Any, Any, Any, Any]", route_handler: "BaseRouteHandler") -> None:
-        if route_tenant_plan(route_handler).bypass:
-            set_request_tenant(connection, TenantContextPayload.bypass())
-            return
         scope = cast("MutableMapping[str, Any]", connection.scope)
         scope.setdefault("route_handler", route_handler)
-        settings = _resolve_guard_settings(connection, overrides, config_key)
-        payload = resolve_litestar_tenant(scope, settings)
+        settings, receipt_key, receipt_keys = _resolve_guard_context(connection, overrides, config_key)
+        target_state_key = tenant_receipt_key(receipt_key)
+        if route_tenant_plan(route_handler).bypass:
+            set_request_tenant(connection, TenantContextPayload.bypass(), key=receipt_key)
+            _record_guard_receipt_key(scope, target_state_key)
+            return
+        payload = _resolve_guard_tenant(
+            scope, settings, route_handler=route_handler, overrides=overrides, receipt_keys=receipt_keys
+        )
         if inspect.isawaitable(payload):
             payload = await payload
         if payload is None:
             raise_missing_tenant_http_exception(scope)
-        set_request_tenant(connection, payload)
+        set_request_tenant(connection, payload, key=receipt_key)
+        _record_guard_receipt_key(scope, target_state_key)
 
     if isinstance(path_parameter, str):
         guard.tenant_parameter = path_parameter  # type: ignore[attr-defined]
@@ -233,11 +239,126 @@ class _TenantPayloadAwaitable:
         return coerce_tenant_payload(await self._result)
 
 
-def _resolve_guard_settings(
+def _resolve_guard_context(
     connection: "ASGIConnection[Any, Any, Any, Any]", overrides: dict[str, Any], config_key: Any
-) -> TenantResolutionSettings:
-    base = _plugin_tenant_settings(connection, config_key)
-    return replace(base, **overrides) if overrides else base
+) -> tuple[TenantResolutionSettings, str | None, tuple[str, ...]]:
+    base, receipt_key, receipt_keys = _plugin_tenant_context(connection, config_key)
+    settings = replace(base, **overrides) if overrides else base
+    return settings, receipt_key, receipt_keys
+
+
+def _record_guard_receipt_key(scope: MutableMapping[str, Any], state_key: str) -> None:
+    state = cast("Scope", scope)
+    existing = cast("frozenset[str] | None", get_sqlspec_scope_state(state, _GUARD_RECEIPT_KEYS_SCOPE_KEY))
+    updated = existing | {state_key} if existing is not None else frozenset({state_key})
+    set_sqlspec_scope_state(state, _GUARD_RECEIPT_KEYS_SCOPE_KEY, updated)
+
+
+def _resolve_guard_tenant(
+    scope: MutableMapping[str, Any],
+    settings: TenantResolutionSettings,
+    *,
+    route_handler: "BaseRouteHandler",
+    overrides: dict[str, Any],
+    receipt_keys: Sequence[str],
+) -> "Awaitable[TenantContextPayload | None] | TenantContextPayload | None":
+    plan = route_tenant_plan(route_handler)
+    if plan.bypass:
+        return TenantContextPayload.bypass()
+    state = cast("Scope", scope)
+    guard_written_keys = cast(
+        "frozenset[str]", get_sqlspec_scope_state(state, _GUARD_RECEIPT_KEYS_SCOPE_KEY) or frozenset()
+    )
+    candidate_state_keys = tuple(tenant_receipt_key(key) for key in receipt_keys)
+    receipt = None
+    for state_key in candidate_state_keys:
+        if overrides and state_key in guard_written_keys:
+            continue
+        receipt = get_sqlspec_scope_state(state, state_key)
+        if receipt is not None:
+            break
+    if receipt is None and _TENANT_SCOPE_KEY not in guard_written_keys:
+        receipt = get_sqlspec_scope_state(state, _TENANT_SCOPE_KEY)
+    if receipt is not None:
+        return coerce_tenant_payload(receipt)
+    if settings.tenant_extractor is not None:
+        result = settings.tenant_extractor(scope)
+        if inspect.isawaitable(result):
+            return _TenantPayloadAwaitable(result)
+        return coerce_tenant_payload(result)
+    if "path_parameter" in overrides:
+        override_param = overrides["path_parameter"]
+        guard_parameters: tuple[str, ...] = (override_param,) if isinstance(override_param, str) else ()
+    else:
+        guard_parameters = plan.guard_parameters
+    return resolve_tenant_from_auth(scope, settings, guard_parameters=guard_parameters)
+
+
+def _plugin_tenant_context(
+    connection: "ASGIConnection[Any, Any, Any, Any]", config_key: Any
+) -> tuple[TenantResolutionSettings, str | None, tuple[str, ...]]:
+    app = getattr(connection, "app", None) or connection.scope.get("app")
+    state = getattr(app, "state", None) if app is not None else None
+    if state is None:
+        fallback_key = config_key if isinstance(config_key, str) else None
+        return TenantResolutionSettings(), fallback_key, ((fallback_key,) if fallback_key is not None else ())
+    plugins: tuple[Any, ...] = getattr(state, "_sqlspec_plugins", ())
+    if not plugins:
+        single = getattr(state, "sqlspec", None)
+        plugins = (single,) if single is not None else ()
+    if not plugins:
+        fallback_key = config_key if isinstance(config_key, str) else None
+        return TenantResolutionSettings(), fallback_key, ((fallback_key,) if fallback_key is not None else ())
+    if config_key is not None:
+        for plugin in plugins:
+            cfg_state = _lookup_plugin_config_state(plugin, config_key)
+            if cfg_state is not None:
+                settings = cast("TenantResolutionSettings", cfg_state.tenant_settings)
+                canonical_keys = (
+                    cfg_state.session_key,
+                    cfg_state.connection_key,
+                    getattr(cfg_state.config, "bind_key", None),
+                )
+                receipt_key = (
+                    config_key
+                    if isinstance(config_key, str) and config_key and config_key in canonical_keys
+                    else cfg_state.session_key
+                )
+                keys = [
+                    key
+                    for key in (config_key if isinstance(config_key, str) else None, *canonical_keys)
+                    if isinstance(key, str) and key
+                ]
+                return settings, receipt_key, tuple(dict.fromkeys(keys))
+            resolver = getattr(plugin, "resolve_tenant_settings", None)
+            if not callable(resolver):
+                continue
+            try:
+                resolved = cast("TenantResolutionSettings", resolver(config_key))
+            except KeyError:
+                continue
+            fallback_key = config_key if isinstance(config_key, str) else None
+            return resolved, fallback_key, ((fallback_key,) if fallback_key is not None else ())
+        raise KeyError(config_key)
+    return _plugin_tenant_settings(connection, None), None, ()
+
+
+def _lookup_plugin_config_state(plugin: Any, config_key: Any) -> Any:
+    registry_state = getattr(plugin, "_registry_state", None)
+    if callable(registry_state):
+        try:
+            matched = registry_state(config_key)
+        except KeyError:
+            return None
+        if matched is not None:
+            return matched
+    dependency_state = getattr(plugin, "_dependency_state", None)
+    if callable(dependency_state):
+        try:
+            return dependency_state(config_key)
+        except (KeyError, ImproperConfigurationError):
+            return None
+    return None
 
 
 def _plugin_tenant_settings(

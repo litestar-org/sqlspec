@@ -339,3 +339,34 @@ def test_arrow_reader_from_iterable_empty_with_schema() -> None:
     assert reader.schema.field("id").type == pa.int64()
     assert reader.schema.field("name").type == pa.string()
     assert reader.read_all().num_rows == 0
+
+
+def test_storage_write_api_maps_google_api_error_and_closes_owned_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Owned Storage Write clients close transport on exit and map GoogleAPIError through exception handler."""
+    from google.api_core.exceptions import PermissionDenied
+
+    from sqlspec.exceptions import PermissionDeniedError
+
+    closed: list[str] = []
+
+    class _ErrorWriteClient(_FakeWriteClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.transport = SimpleNamespace(close=lambda: closed.append("closed"))
+
+        def create_write_stream(self, *, parent: str, write_stream: Any) -> _WriteStream:
+            raise PermissionDenied("denied")  # type: ignore[no-untyped-call]
+
+    import google.cloud.bigquery_storage_v1 as bqs
+
+    monkeypatch.setattr(bqs, "BigQueryWriteClient", _ErrorWriteClient)
+    driver = BigQueryDriver(
+        cast("Any", _Connection()),
+        driver_features={"enable_storage_write_api": True, "storage_capabilities": CAPABILITIES},
+    )
+
+    with pytest.raises(PermissionDeniedError):
+        driver.load_from_arrow("dataset.table", pa.table({"id": [1]}))
+
+    assert closed == ["closed"]
+    assert _FakeWriteClient.instances[0].finalize_calls == []

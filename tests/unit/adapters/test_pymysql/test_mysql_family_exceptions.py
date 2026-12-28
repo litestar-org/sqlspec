@@ -229,3 +229,34 @@ def test_mysql_gtid_wait_refuses_unbounded_or_empty_inputs(module_path: str, gti
     core = importlib.import_module(module_path)
     with pytest.raises(ValueError, match="GTID wait"):
         core.build_gtid_wait_query(gtid, timeout, mariadb=False)
+
+
+def test_pymysql_maps_type_error_to_data_error() -> None:
+    from sqlspec.exceptions import DataError
+
+    core = importlib.import_module("sqlspec.adapters.pymysql.core")
+    err = TypeError("not all arguments converted during string formatting")
+    mapped = core.create_mapped_exception(err)
+    assert isinstance(mapped, DataError)
+    assert mapped.__cause__ is err
+
+
+def test_mysqlconnector_interface_error_respects_dispatch_tables_and_formatting() -> None:
+    core = importlib.import_module("sqlspec.adapters.mysqlconnector.core")
+
+    class InterfaceError(Exception):
+        def __init__(self, msg: str, *, errno: int | None = None, sqlstate: str | None = None) -> None:
+            super().__init__(msg)
+            self.errno = errno
+            self.sqlstate = sqlstate
+
+    dup = InterfaceError("duplicate", errno=1062)
+    mapped_dup = core.create_mapped_exception(dup)
+    assert isinstance(mapped_dup, UniqueViolationError)
+    assert mapped_dup.__cause__ is dup
+
+    disconnected = InterfaceError("lost", errno=-1)
+    mapped_disconnected = core.create_mapped_exception(disconnected)
+    assert isinstance(mapped_disconnected, DatabaseConnectionError)
+    assert "interface error" in str(mapped_disconnected)
+    assert mapped_disconnected.__cause__ is disconnected

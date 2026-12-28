@@ -429,11 +429,17 @@ def format_identifier(identifier: str) -> str:
     return formatted or quote_backtick_identifier(cleaned)
 
 
-def build_insert_statement(table: str, columns: "list[str]") -> str:
+def build_insert_statement(table: str, columns: "list[str]", *, escape_percent: bool = False) -> str:
     """Construct an INSERT statement with positional placeholders."""
-    column_clause = ", ".join([quote_backtick_identifier(column) for column in columns])
+    table_sql = format_identifier(table)
+    if escape_percent:
+        table_sql = table_sql.replace("%", "%%")
+    column_clause = ", ".join([
+        quote_backtick_identifier(column).replace("%", "%%") if escape_percent else quote_backtick_identifier(column)
+        for column in columns
+    ])
     placeholders = ", ".join(["%s" for _ in columns])
-    return f"INSERT INTO {format_identifier(table)} ({column_clause}) VALUES ({placeholders})"
+    return f"INSERT INTO {table_sql} ({column_clause}) VALUES ({placeholders})"
 
 
 def can_use_local_infile_records(arrow_table: Any, records: "Sequence[Sequence[Any]]") -> bool:
@@ -644,11 +650,7 @@ def execute_cache_hit(
         SQLSpecError: Mapped from any PyMySQL error the statement raises.
     """
     compiled_sql = cached.compiled_sql
-    if (
-        "%" in compiled_sql
-        and escape_literal_percent(compiled_sql, params or (None,), statement_config.parameter_validator)
-        != compiled_sql
-    ):
+    if _has_unescaped_percent(compiled_sql, params, statement_config.parameter_validator):
         return None
     deserializer, json_type_codes = state
     try:
@@ -665,8 +667,9 @@ def execute_cache_hit(
                 )
                 return DMLResult(cached.operation_type, affected_rows, last_inserted_id)
             fetched_data = cursor.fetchall()
+            description = cursor.description or None
             rows, column_names, _row_format = collect_rows(
-                fetched_data, resolve_row_plan(cursor.description or None, json_type_codes), deserializer, logger=logger
+                fetched_data, resolve_row_plan(description, json_type_codes), deserializer, logger=logger
             )
             return SQLResult.create_cached_select(
                 sql,
@@ -678,6 +681,7 @@ def execute_cache_hit(
                 column_names,
                 len(rows),
                 resolve_row_format(rows),
+                column_types=_resolve_column_types(description),
             )
         finally:
             with contextlib.suppress(Exception):
@@ -716,11 +720,7 @@ def execute_raw_select_hit(
     if not cached.operation_profile.returns_rows:
         return None
     compiled_sql = cached.compiled_sql
-    if (
-        "%" in compiled_sql
-        and escape_literal_percent(compiled_sql, params or (None,), statement_config.parameter_validator)
-        != compiled_sql
-    ):
+    if _has_unescaped_percent(compiled_sql, params, statement_config.parameter_validator):
         return None
     deserializer, json_type_codes = state
     try:
@@ -772,10 +772,7 @@ def execute_many_cache_hit(
     if cached.operation_profile.returns_rows or not parameter_sets:
         return None
     compiled_sql = cached.compiled_sql
-    if (
-        "%" in compiled_sql
-        and escape_literal_percent(compiled_sql, parameter_sets, statement_config.parameter_validator) != compiled_sql
-    ):
+    if _has_unescaped_percent(compiled_sql, parameter_sets, statement_config.parameter_validator, is_many=True):
         return None
     prepared_sets = normalize_execute_many_parameters(parameter_sets)
     if not prepared_sets:
@@ -865,7 +862,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     dispatch = _MYSQL_DATA_ERROR_DISPATCH.get(error_code) if error_code is not None else None
     if dispatch is not None:
         return _create_mysql_error(error, sqlstate, error_code, dispatch[0], dispatch[1])
-    if sqlstate_prefix == "22" or type(error).__name__ == "DataError":
+    if sqlstate_prefix == "22" or type(error).__name__ == "DataError" or isinstance(error, TypeError):
         dispatch = _MYSQL_SQLSTATE_PREFIX_DISPATCH["22"]
         return _create_mysql_error(error, sqlstate, error_code, dispatch[0], dispatch[1])
 
@@ -884,6 +881,10 @@ def escape_literal_percent(sql: str, parameters: Any, validator: "ParameterValid
     """Escape literal percent characters before driver-side interpolation."""
     if not parameters or "%" not in sql:
         return sql
+    if isinstance(parameters, (tuple, list)) and not isinstance(parameters[0], (tuple, list, dict)):
+        percent_count = sql.count("%")
+        if percent_count == len(parameters) == sql.count("%s"):
+            return sql
     keep = {info.position for info in validator.extract_parameters(sql, dialect="mysql")}
     if len(keep) == sql.count("%"):
         return sql
@@ -1009,6 +1010,19 @@ def build_gtid_wait_query(gtid_set: str, timeout: float, *, mariadb: bool) -> st
         msg = "GTID wait requires a nonempty GTID set and a finite nonnegative timeout"
         raise ValueError(msg)
     return "SELECT MASTER_GTID_WAIT(%s, %s)" if mariadb else "SELECT WAIT_FOR_EXECUTED_GTID_SET(%s, %s)"
+
+
+def _has_unescaped_percent(sql: str, params: Any, validator: "ParameterValidator", *, is_many: bool = False) -> bool:
+    """Return whether compiled SQL contains literal percent tokens needing escaping."""
+    if "%" not in sql:
+        return False
+    if params and isinstance(params, (tuple, list)):
+        sample = params[0] if is_many else params
+        if is_many and not isinstance(sample, (tuple, list)):
+            sample = None
+        if sample is not None and sql.count("%") == len(sample) == sql.count("%s"):
+            return False
+    return escape_literal_percent(sql, params or (None,), validator) != sql
 
 
 def _deserialize_json_value(value: Any, deserializer: "Callable[[Any], Any]", *, logger: Any | None = None) -> Any:

@@ -179,7 +179,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         Returns:
             ExecutionResult with execution metadata
         """
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         profiling_enabled = bool(self.driver_features.get("enable_statement_profiling", False))
         if profiling_enabled:
             self._ensure_statement_profiling(cursor)
@@ -235,7 +235,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         Returns:
             ExecutionResult with batch execution metadata
         """
-        cached_statement, prepared_parameters = self._compiled_statement(statement, self.statement_config)
+        cached_statement, prepared_parameters = self._compiled_statement(statement, statement.statement_config)
         sql = cached_statement.compiled_sql
 
         if prepared_parameters:
@@ -291,7 +291,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         if bound_statements is not None:
             return self._dispatch_bound_script(cursor, bound_statements)
 
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         statements = self.split_script_statements(sql, statement.statement_config, strip_trailing_semicolon=True)
 
         statement_count = len(statements)
@@ -339,7 +339,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         """Return a native DuckDB row stream backed by Arrow record batches."""
         if not statement.returns_rows():
             return None
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(_DuckDBStreamSource(self._open_stream_reader, sql, prepared_parameters, chunk_size))
 
     def begin(self) -> None:
@@ -688,7 +688,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         temp_view = f"_sqlspec_arrow_{uuid4().hex}"
         inserted_rows = 0
         manage_transaction = overwrite and not self._connection_in_transaction()
-        columns_sql = ", ".join(format_identifier(col) for col in source_columns) if source_columns else None
+        columns_sql = ", ".join(quote_identifier(col) for col in source_columns) if source_columns else None
         if columns_sql and source_columns:
             try:
                 table_info_rows = self.connection.execute(f"PRAGMA table_info({table_name})").fetchall()
@@ -1088,23 +1088,13 @@ class DuckDBDriver(SyncDriverAdapterBase):
         close_cb = stream_cursor.close if close_cursor else None
 
         def _fetch_reader() -> "tuple[Any, list[Any] | None]":
-            reader: Any = None
-            sql_method = getattr(stream_cursor, "sql", None)
-            if callable(sql_method):
-                relation: Any = sql_method(sql, params=parameters or None)
-                description = relation.description if relation is not None else None
-                if description and description_has_arrow_divergent_types(description):
-                    cursor_result = stream_cursor.execute(sql, normalize_execute_parameters(parameters))
-                    reader = _DuckDBFetchManyReader(cursor_result, chunk_size, description, close_callback=close_cb)
-                else:
-                    reader = relation.to_arrow_reader(chunk_size) if relation is not None else None
+            result = stream_cursor.execute(sql, normalize_execute_parameters(parameters))
+            description = result.description
+            if description and description_has_arrow_divergent_types(description):
+                reader: Any = _DuckDBFetchManyReader(result, chunk_size, description, close_callback=close_cb)
             else:
-                result = stream_cursor.execute(sql, normalize_execute_parameters(parameters))
-                description = result.description
-                if description and description_has_arrow_divergent_types(description):
-                    reader = _DuckDBFetchManyReader(result, chunk_size, description, close_callback=close_cb)
-                else:
-                    reader = result.to_arrow_reader(chunk_size)
+                fetch_reader = getattr(result, "fetch_arrow_reader", None)
+                reader = fetch_reader(chunk_size) if callable(fetch_reader) else result.to_arrow_reader(chunk_size)
             return reader, description
 
         try:

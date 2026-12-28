@@ -291,10 +291,14 @@ def test_storage_registry_sanitizes_uri_credentials_in_logs_and_errors(caplog: p
     )
     expected_sanitized = "https://storage.example.com:8443/bucket/path"
 
+    registry.register_backend(
+        "stub", lambda uri, **_kw: cast("ObjectStoreProtocol", _CustomStoreStub(uri, protocol="https"))
+    )
+
     with caplog.at_level(logging.DEBUG, logger="sqlspec"):
-        registry.register_alias("sanitized_store", secret_uri, backend="local")
-        backend_first = registry.get(secret_uri, backend="local")
-        backend_cached = registry.get(secret_uri, backend="local")
+        registry.register_alias("sanitized_store", secret_uri, backend="stub")
+        backend_first = registry.get(secret_uri, backend="stub")
+        backend_cached = registry.get(secret_uri, backend="stub")
 
     assert backend_first is backend_cached
     resolve_uris = [

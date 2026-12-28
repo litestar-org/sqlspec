@@ -12,6 +12,7 @@ from sqlglot import exp
 
 from sqlspec.adapters.arrow_odbc._typing import ArrowOdbcConnection, ArrowOdbcCursor, ArrowOdbcError, ArrowOdbcRawCursor
 from sqlspec.adapters.arrow_odbc.core import (
+    _match_dialect_from_dbms_name,
     build_statement_config,
     create_mapped_exception,
     driver_profile,
@@ -176,14 +177,26 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             },
         )
         self._dbms_name = self._resolve_dbms_name(features)
-        self._dialect = resolve_dialect_from_dbms_name(self._dbms_name)
-        statement_dialect = "tsql" if self._dialect == "mssql" else self._dialect
+        matched_dialect = _match_dialect_from_dbms_name(self._dbms_name)
+        if matched_dialect is not None:
+            self._dialect = matched_dialect
+            statement_dialect = "tsql" if self._dialect == "mssql" else self._dialect
+        elif statement_config is not None and statement_config.dialect:
+            configured_name = str(statement_config.dialect).lower()
+            self._dialect = "mssql" if configured_name == "tsql" else configured_name
+            statement_dialect = "tsql" if self._dialect == "mssql" else self._dialect
+        else:
+            self._dialect = "sqlite"
+            statement_dialect = "sqlite"
         if statement_config is None:
             statement_config = build_statement_config(dialect=statement_dialect).replace(
                 enable_caching=get_cache_config().compiled_cache_enabled
             )
-        elif statement_config.dialect != statement_dialect:
-            statement_config = statement_config.replace(dialect=statement_dialect)
+        else:
+            configured_dialect = str(statement_config.dialect).lower() if statement_config.dialect else None
+            equivalent_mssql = configured_dialect in {"mssql", "tsql"} and statement_dialect == "tsql"
+            if configured_dialect != statement_dialect and not equivalent_mssql:
+                statement_config = statement_config.replace(dialect=statement_dialect)
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=features)
         self._chunk_size_val: int = int(features.get("chunk_size") or 65_536)
@@ -681,7 +694,9 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
         names = normalize_column_names(schema.names, self._lowercase_column_names)
         if names == schema.names:
             return reader
-        return arrow_reader_with_deferred_close(rename_record_batch_reader_columns(reader, names), reader.close)
+        return arrow_reader_with_deferred_close(
+            rename_record_batch_reader_columns(reader, names), reader.close, close_reader=False
+        )
 
     @staticmethod
     def _resolve_dbms_name(features: "dict[str, Any]") -> str | None:

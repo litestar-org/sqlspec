@@ -460,6 +460,38 @@ def test_asyncpg_derive_direct_config_uses_direct_dsn_and_session_mode() -> None
     assert derived_mapping.driver_features["pooler_mode"] == "session"
 
 
+def test_asyncpg_derive_direct_config_clears_connectors_strips_runtime_keys_and_preserves_tenant_key() -> None:
+    """derive_direct_config disables cloud connectors, strips runtime keys, and keeps _tenant_key."""
+    pooled_config = AsyncpgConfig(
+        connection_config={"dsn": "postgresql://pooler:6432/test"},
+        driver_features=cast(
+            "Any",
+            {
+                "pooler_mode": "transaction",
+                "direct_dsn": "postgresql://direct:5432/test",
+                "enable_cloud_sql": True,
+                "cloud_sql_instance": "proj:region:inst",
+                "_statement_cache_holder": object(),
+                "active_extensions": {"vector"},
+                "storage_capabilities": {"arrow_import_enabled": True},
+            },
+        ),
+    )
+    pooled_storage = {"sentinel": True}
+    pooled_config.driver_features["storage_capabilities"] = cast("Any", pooled_storage)
+    direct = pooled_config.derive_direct_config()
+    assert direct.driver_features["enable_cloud_sql"] is False
+    assert direct.driver_features["enable_alloydb"] is False
+    assert (
+        direct.driver_features["_statement_cache_holder"]
+        is not pooled_config.driver_features["_statement_cache_holder"]
+    )
+    assert "active_extensions" not in direct.driver_features
+    assert direct.driver_features["storage_capabilities"] is not pooled_storage
+    assert "sentinel" not in cast("dict[str, Any]", direct.driver_features["storage_capabilities"])
+    assert direct._tenant_key is pooled_config._tenant_key
+
+
 async def test_asyncpg_columnar_engine_session_vs_transaction() -> None:
     """enable_alloydb_columnar should use server_settings in session mode and SET LOCAL in transaction mode."""
     session_config = AsyncpgConfig(

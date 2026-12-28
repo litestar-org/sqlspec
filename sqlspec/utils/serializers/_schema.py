@@ -35,6 +35,7 @@ from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.schema._coercers import partial_evict_dict
 from sqlspec.utils.serializers._json import JSONTypeEncoder
 from sqlspec.utils.type_guards import (
+    _convert_dataclass_value,
     _reset_msgspec_rename_caches,
     dataclass_to_dict,
     has_dict_attribute,
@@ -87,13 +88,6 @@ _TO_BUILTINS_PASSTHROUGH_TYPES: Final[tuple[type[Any], ...]] = (
     Decimal,
     UUID,
 )
-_DATACLASS_PASSTHROUGH_TYPES: Final[frozenset[type[Any]]] = _SCALAR_PASSTHROUGH_TYPES | frozenset((
-    dict,
-    list,
-    tuple,
-    set,
-    frozenset,
-))
 _SCHEMA_SERIALIZER_CACHE_MAX_SIZE: Final[int] = 1000
 _DUMPER_CACHE_MAX_SIZE: Final[int] = 1024
 _NONE_TYPE: Final[type[None]] = type(None)
@@ -878,85 +872,14 @@ class DataclassDumper:
         return [self._dump_general_one(item) for item in items]
 
     def _dump_flat_one(self, value: Any) -> "dict[str, Any]":
-        arity = self._arity
-        if arity == 1:
-            f0 = self._f0
-            return {f0: getattr(value, f0)}
-        if arity == _TWO_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            return {f0: getattr(value, f0), f1: getattr(value, f1)}
-        if arity == _THREE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2)}
-        if arity == _FOUR_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2), f3: getattr(value, f3)}
-        if arity == _FIVE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            f4 = self._f4
-            return {
-                f0: getattr(value, f0),
-                f1: getattr(value, f1),
-                f2: getattr(value, f2),
-                f3: getattr(value, f3),
-                f4: getattr(value, f4),
-            }
-        if arity == 0:
-            return {}
-        return {name: getattr(value, name) for name in self._field_names}
+        return _dump_flat_fields_one(
+            value, self._arity, self._field_names, self._f0, self._f1, self._f2, self._f3, self._f4
+        )
 
     def _dump_flat_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
-        arity = self._arity
-        if arity == 1:
-            f0 = self._f0
-            return [{f0: getattr(item, f0)} for item in items]
-        if arity == _TWO_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            return [{f0: getattr(item, f0), f1: getattr(item, f1)} for item in items]
-        if arity == _THREE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            return [{f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2)} for item in items]
-        if arity == _FOUR_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            return [
-                {f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2), f3: getattr(item, f3)}
-                for item in items
-            ]
-        if arity == _FIVE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            f4 = self._f4
-            return [
-                {
-                    f0: getattr(item, f0),
-                    f1: getattr(item, f1),
-                    f2: getattr(item, f2),
-                    f3: getattr(item, f3),
-                    f4: getattr(item, f4),
-                }
-                for item in items
-            ]
-        if arity == 0:
-            return [{} for _ in items]
-        names = self._field_names
-        return [{name: getattr(item, name) for name in names} for item in items]
+        return _dump_flat_fields_many(
+            items, self._arity, self._field_names, self._f0, self._f1, self._f2, self._f3, self._f4
+        )
 
     def _dump_general_one(self, value: Any) -> "dict[str, Any]":
         result: dict[str, Any] = {}
@@ -967,15 +890,18 @@ class DataclassDumper:
                 if field_value is not Empty:
                     result[name] = field_value
             return result
-        passthrough = _DATACLASS_PASSTHROUGH_TYPES
+        scalar_passthrough = _SCALAR_PASSTHROUGH_TYPES
         for name in self._field_names:
             field_value = getattr(value, name)
             if exclude_unset and field_value is Empty:
                 continue
-            if field_value is None or type(field_value) in passthrough:
+            val_type = type(field_value)
+            if field_value is None or val_type in scalar_passthrough:
                 result[name] = field_value
             elif is_dataclass_instance(field_value):
                 result[name] = dataclass_to_dict(field_value, exclude_empty=exclude_unset)
+            elif val_type is list or val_type is tuple or val_type is dict:
+                result[name] = _convert_dataclass_value(field_value, False, exclude_unset)
             else:
                 result[name] = field_value
         return result
@@ -1073,85 +999,14 @@ class AttrsDumper:
         return [asdict_fn(item, recurse=True) for item in items]
 
     def _dump_flat_one(self, value: Any) -> "dict[str, Any]":
-        arity = self._arity
-        if arity == 1:
-            f0 = self._f0
-            return {f0: getattr(value, f0)}
-        if arity == _TWO_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            return {f0: getattr(value, f0), f1: getattr(value, f1)}
-        if arity == _THREE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2)}
-        if arity == _FOUR_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2), f3: getattr(value, f3)}
-        if arity == _FIVE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            f4 = self._f4
-            return {
-                f0: getattr(value, f0),
-                f1: getattr(value, f1),
-                f2: getattr(value, f2),
-                f3: getattr(value, f3),
-                f4: getattr(value, f4),
-            }
-        if arity == 0:
-            return {}
-        return {name: getattr(value, name) for name in self._attr_names}
+        return _dump_flat_fields_one(
+            value, self._arity, self._attr_names, self._f0, self._f1, self._f2, self._f3, self._f4
+        )
 
     def _dump_flat_many(self, items: "Iterable[Any]") -> "list[dict[str, Any]]":
-        arity = self._arity
-        if arity == 1:
-            f0 = self._f0
-            return [{f0: getattr(item, f0)} for item in items]
-        if arity == _TWO_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            return [{f0: getattr(item, f0), f1: getattr(item, f1)} for item in items]
-        if arity == _THREE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            return [{f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2)} for item in items]
-        if arity == _FOUR_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            return [
-                {f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2), f3: getattr(item, f3)}
-                for item in items
-            ]
-        if arity == _FIVE_FIELDS:
-            f0 = self._f0
-            f1 = self._f1
-            f2 = self._f2
-            f3 = self._f3
-            f4 = self._f4
-            return [
-                {
-                    f0: getattr(item, f0),
-                    f1: getattr(item, f1),
-                    f2: getattr(item, f2),
-                    f3: getattr(item, f3),
-                    f4: getattr(item, f4),
-                }
-                for item in items
-            ]
-        if arity == 0:
-            return [{} for _ in items]
-        names = self._attr_names
-        return [{name: getattr(item, name) for name in names} for item in items]
+        return _dump_flat_fields_many(
+            items, self._arity, self._attr_names, self._f0, self._f1, self._f2, self._f3, self._f4
+        )
 
     @classmethod
     def _resolve_asdict(cls) -> "Callable[..., dict[str, Any]] | None":
@@ -1444,6 +1299,62 @@ _SCHEMA_SERIALIZERS: "dict[tuple[type[Any] | None, bool, bool], SchemaSerializer
 _SERIALIZER_METRICS = _SerializerCacheMetrics()
 _SERIALIZER_RESET_GENERATION: int = 0
 _METRICS_ENABLED: Final[bool] = (os.getenv(DEBUG_ENV_FLAG) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _dump_flat_fields_one(
+    value: Any, arity: int, names: "tuple[str, ...]", f0: str, f1: str, f2: str, f3: str, f4: str
+) -> "dict[str, Any]":
+    """Build a dictionary from 0 to 5 unrolled attribute names or arbitrary tuples."""
+    if arity == 1:
+        return {f0: getattr(value, f0)}
+    if arity == _TWO_FIELDS:
+        return {f0: getattr(value, f0), f1: getattr(value, f1)}
+    if arity == _THREE_FIELDS:
+        return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2)}
+    if arity == _FOUR_FIELDS:
+        return {f0: getattr(value, f0), f1: getattr(value, f1), f2: getattr(value, f2), f3: getattr(value, f3)}
+    if arity == _FIVE_FIELDS:
+        return {
+            f0: getattr(value, f0),
+            f1: getattr(value, f1),
+            f2: getattr(value, f2),
+            f3: getattr(value, f3),
+            f4: getattr(value, f4),
+        }
+    if arity == 0:
+        return {}
+    return {name: getattr(value, name) for name in names}
+
+
+def _dump_flat_fields_many(
+    items: "Iterable[Any]", arity: int, names: "tuple[str, ...]", f0: str, f1: str, f2: str, f3: str, f4: str
+) -> "list[dict[str, Any]]":
+    """Build dictionaries across ``items`` using unrolled attribute lookups for 0 to 5 fields."""
+    if arity == 1:
+        return [{f0: getattr(item, f0)} for item in items]
+    if arity == _TWO_FIELDS:
+        return [{f0: getattr(item, f0), f1: getattr(item, f1)} for item in items]
+    if arity == _THREE_FIELDS:
+        return [{f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2)} for item in items]
+    if arity == _FOUR_FIELDS:
+        return [
+            {f0: getattr(item, f0), f1: getattr(item, f1), f2: getattr(item, f2), f3: getattr(item, f3)}
+            for item in items
+        ]
+    if arity == _FIVE_FIELDS:
+        return [
+            {
+                f0: getattr(item, f0),
+                f1: getattr(item, f1),
+                f2: getattr(item, f2),
+                f3: getattr(item, f3),
+                f4: getattr(item, f4),
+            }
+            for item in items
+        ]
+    if arity == 0:
+        return [{} for _ in items]
+    return [{name: getattr(item, name) for name in names} for item in items]
 
 
 def _make_serializer_key(sample: Any, exclude_unset: bool, wire_format: bool) -> "tuple[type[Any] | None, bool, bool]":

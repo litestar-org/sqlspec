@@ -17,7 +17,7 @@ def adbc_sqlite_session() -> "Any":
         yield session
 
 
-@pytest.mark.parametrize("parameter", [[1, "x"], object()], ids=["nested-list", "object"])
+@pytest.mark.parametrize("parameter", [{1, "x"}, object()], ids=["mixed-set", "object"])
 def test_adbc_arrow_errors_map_to_data_error(adbc_sqlite_session: "Any", parameter: object) -> None:
     with pytest.raises(DataError, match="could not convert"):
         adbc_sqlite_session.execute("select ? as v", [parameter])

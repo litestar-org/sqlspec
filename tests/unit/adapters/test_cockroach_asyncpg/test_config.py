@@ -366,6 +366,38 @@ async def test_create_connection_consumes_no_pool_slot(monkeypatch: pytest.Monke
     assert "max_size" not in connect.call_args.kwargs
 
 
+async def test_cockroach_asyncpg_chains_user_init_with_internal_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    """User-supplied connection_config['init'] runs after internal codec and hook initialization."""
+    events: list[str] = []
+
+    async def internal_hook(_conn: Any) -> None:
+        events.append("internal_hook")
+
+    async def user_init(_conn: Any) -> None:
+        events.append("user_init")
+
+    sentinel = AsyncMock()
+    connect = AsyncMock(return_value=sentinel)
+    create_pool = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("sqlspec.adapters.cockroach_asyncpg.config.asyncpg_connect", connect)
+    monkeypatch.setattr("sqlspec.adapters.cockroach_asyncpg.config.asyncpg_create_pool", create_pool)
+    monkeypatch.setattr("sqlspec.adapters.cockroach_asyncpg.config.register_json_codecs", AsyncMock())
+
+    config = CockroachAsyncpgConfig(
+        connection_config={"host": "localhost", "init": user_init},
+        driver_features={"on_connection_create": internal_hook},
+    )
+
+    await config.create_connection()
+    assert events == ["internal_hook", "user_init"]
+
+    events.clear()
+    await config._create_pool()
+    chained_init = create_pool.call_args.kwargs["init"]
+    await chained_init(sentinel)
+    assert events == ["internal_hook", "user_init"]
+
+
 def test_build_connection_config_resolves_aliases() -> None:
     """build_connection_config should map conninfo/url to dsn, dbname/db to database, and username to user."""
     cfg = build_connection_config({

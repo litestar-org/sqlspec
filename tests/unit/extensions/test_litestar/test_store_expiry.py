@@ -266,3 +266,82 @@ def test_row_value_supports_subscriptable_record_rows() -> None:
     index_row = _IndexOnlyRow((b"indexed", 99))
     assert BaseSQLSpecStore._row_value(index_row, "data", 0) == b"indexed"
     assert BaseSQLSpecStore._row_value(index_row, "expires_at", 1) == 99
+
+
+@pytest.mark.parametrize(
+    "store_cls",
+    [
+        "MySQLSyncStoreBase",
+        "MySQLAsyncStoreBase",
+        "PostgresSyncStoreBase",
+        "PostgresAsyncStoreBase",
+        "SqliteSyncStoreBase",
+        "SqliteAsyncStoreBase",
+        "TsqlSyncStoreBase",
+    ],
+)
+def test_renew_sql_templates_guard_unexpired_non_null_rows(store_cls: str) -> None:
+    """Every base store renew template requires a non-null, unexpired expires_at value."""
+    from sqlspec.extensions.litestar import store as store_mod
+
+    template: str = getattr(store_mod, store_cls)._renew_sql_template
+    upper = template.upper()
+    assert "EXPIRES_AT IS NOT NULL" in upper
+    assert "EXPIRES_AT >" in upper
+
+
+def test_base_sync_store_create_table_calls_prepare_schema_sync() -> None:
+    """BaseSyncSQLSpecStore._create_table invokes prepare_schema_sync(driver) before executing DDL."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from sqlspec.extensions.litestar.store import BaseSyncSQLSpecStore
+
+    events: list[str] = []
+
+    class _FakeDriver:
+        def execute_script(self, _sql: str) -> None:
+            events.append("execute")
+
+        def commit(self) -> None:
+            events.append("commit")
+
+    class _FakeConfig:
+        @contextmanager
+        def provide_session(self) -> Any:
+            yield _FakeDriver()
+
+    class _PreparingSyncStore(BaseSyncSQLSpecStore[Any]):
+        def prepare_schema_sync(self, driver: Any) -> None:
+            assert driver is not None
+            events.append("prepare")
+
+        def _table_ddl(self) -> str:
+            return "CREATE TABLE litestar_session (session_id TEXT PRIMARY KEY)"
+
+        def _drop_table_sql(self) -> list[str]:
+            return []
+
+        def _get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+            return None
+
+        def _set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+            return None
+
+        def _delete(self, key: str) -> None:
+            return None
+
+        def _delete_all(self) -> None:
+            return None
+
+        def _exists(self, key: str) -> bool:
+            return False
+
+        def _expires_in(self, key: str) -> int | None:
+            return None
+
+        def _delete_expired(self) -> int:
+            return 0
+
+    _PreparingSyncStore(SimpleNamespace(provide_session=_FakeConfig().provide_session))._create_table()
+    assert events == ["prepare", "execute", "commit"]

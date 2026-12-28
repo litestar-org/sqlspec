@@ -86,8 +86,6 @@ class _RecordingDmlJob:
 
     def result(self, **kwargs: Any) -> None:
         self.result_calls.append(kwargs)
-        msg = "DML job.result() should not be called in this test"
-        raise AssertionError(msg)
 
 
 class _RecordingScriptJob:
@@ -166,14 +164,17 @@ def test_resolve_column_names_reuses_cached_schema() -> None:
     assert len(cache) == 1
 
 
-def test_resolve_column_names_distinguishes_schema_identity() -> None:
+def test_resolve_column_names_reuses_cached_schema_by_value() -> None:
     schema_one = [_schema_field("id")]
     schema_two = [_schema_field("id")]
-    cache: dict[int, tuple[object, list[str]]] = {}
+    schema_other = [_schema_field("name")]
+    cache: dict[tuple[str, ...], list[str]] = {}
     first = resolve_column_names(schema_one, cache)
     second = resolve_column_names(schema_two, cache)
+    other = resolve_column_names(schema_other, cache)
     assert first == second == ["id"]
-    assert first is not second
+    assert first is second
+    assert other == ["name"]
     assert len(cache) == 2
 
 
@@ -359,7 +360,7 @@ def test_bigquery_driver_dml_and_script_do_not_pass_job_result_kwargs() -> None:
     )
 
     assert dml_result.is_select_result is False
-    assert connection.job.result_calls == []
+    assert connection.job.result_calls == [{"job_retry": driver._job_retry, "timeout": 3.0}]
 
     connection.job = _RecordingScriptJob(num_dml_affected_rows=1)
     script_result = driver.dispatch_execute_script(
@@ -1028,3 +1029,70 @@ def test_bigquery_create_parameters_preserves_custom_json_serializer_override() 
     assert array_param.array_type == "JSON"
     assert array_param.values == [{"custom": "encoded", "amount": "12.34"}]
     assert seen == [{"amount": Decimal("12.34")}, {"amount": Decimal("12.34")}]
+
+
+def test_dispatch_execute_waits_for_non_query_and_wait_dml_job() -> None:
+    """Non-query_and_wait DML/DDL jobs wait on job.result() so rowcounts and errors surface."""
+    calls: list[str] = []
+
+    class _Job:
+        statement_type = "UPDATE"
+        schema = None
+
+        def __init__(self) -> None:
+            self.num_dml_affected_rows: int | None = None
+
+        def result(self, **_kwargs: Any) -> Any:
+            calls.append("result")
+            self.num_dml_affected_rows = 4
+            return []
+
+    job = _Job()
+    connection = SimpleNamespace(query=lambda *_args, **_kwargs: job)
+    driver = BigQueryDriver(cast("Any", connection), driver_features={"enable_query_and_wait": False})
+    cursor = BigQueryCursor(cast("Any", connection))
+
+    result = driver.dispatch_execute(cursor, driver.prepare_statement("UPDATE t SET x = 1 WHERE y = 2"))
+
+    assert calls == ["result"]
+    assert result.rowcount_override == 4
+    assert cast("Any", cursor.job) is job
+    assert not hasattr(connection, "job")
+
+
+@pytest.mark.parametrize(
+    ("in_transaction", "session_id"),
+    [pytest.param(True, None, id="transaction"), pytest.param(False, "sess-123", id="session")],
+)
+def test_dispatch_execute_many_bypasses_parquet_load_in_transaction_or_session(
+    monkeypatch: pytest.MonkeyPatch, in_transaction: bool, session_id: str | None
+) -> None:
+    """execute_many skips Parquet load jobs while inside a transaction or session."""
+    bulk_calls: list[Any] = []
+
+    def _fake_bulk_insert(*args: Any, **kwargs: Any) -> int:
+        bulk_calls.append((args, kwargs))
+        return 1
+
+    monkeypatch.setattr("sqlspec.adapters.bigquery.driver.try_bulk_insert", _fake_bulk_insert)
+    job = SimpleNamespace(statement_type="INSERT", num_dml_affected_rows=2, result=lambda **_kwargs: [])
+    query_calls: list[str] = []
+
+    def _query(sql: str, **_kwargs: Any) -> Any:
+        query_calls.append(sql)
+        return job
+
+    from sqlspec.core.statement import SQL
+
+    connection = SimpleNamespace(query=_query)
+    driver = BigQueryDriver(cast("Any", connection))
+    driver._in_transaction = in_transaction
+    driver._session_id = session_id
+    cursor = BigQueryCursor(cast("Any", connection))
+    stmt = SQL("INSERT INTO t (a) VALUES (@a)", [{"a": 1}, {"a": 2}], is_many=True)
+
+    result = driver.dispatch_execute_many(cursor, stmt)
+
+    assert bulk_calls == []
+    assert len(query_calls) == 1
+    assert result.rowcount_override == 2

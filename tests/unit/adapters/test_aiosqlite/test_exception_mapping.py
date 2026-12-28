@@ -216,3 +216,11 @@ def test_create_mapped_exception_accepts_logger_parameter() -> None:
     err = sqlite3.OperationalError("generic")
     result = create_mapped_exception(err, logger=None)
     assert isinstance(result, OperationalError)
+
+
+@pytest.mark.parametrize(("code", "name"), [(21, "SQLITE_MISUSE"), (None, "SQLITE_MISUSE")])
+def test_misuse_maps_to_data_error(code: int | None, name: str) -> None:
+    err = _SqliteError("bad call", code, name)
+    result = create_mapped_exception(err)
+    assert isinstance(result, DataError)
+    assert result.__cause__ is err

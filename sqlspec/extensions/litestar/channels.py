@@ -29,6 +29,7 @@ __all__ = ("SQLSpecChannelsBackend",)
 logger = get_logger("sqlspec.extensions.litestar.channels")
 
 _IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MAX_CHANNEL_CACHE_SIZE = 1024
 
 
 class SQLSpecChannelsBackend(ChannelsBackend):
@@ -65,7 +66,6 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._ready_states: dict[str, _ChannelReadyState] = {}
         self._to_db_channel: dict[str, str] = {}
-        self._to_litestar_channel: dict[str, str] = {}
 
     @property
     def output_queue_depth(self) -> int:
@@ -103,7 +103,6 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._to_db_channel.clear()
-        self._to_litestar_channel.clear()
         self._output_queue = None
         await self._event_channel.shutdown()
 
@@ -212,9 +211,7 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         active = set(self._tasks)
         removed = [name for name in self._to_db_channel if name not in active]
         for name in removed:
-            db_name = self._to_db_channel.pop(name, None)
-            if db_name:
-                self._to_litestar_channel.pop(db_name, None)
+            self._to_db_channel.pop(name, None)
 
     async def _event_generator(self) -> "AsyncGenerator[tuple[str, bytes], None]":
         if self._output_queue is None:
@@ -231,8 +228,12 @@ class SQLSpecChannelsBackend(ChannelsBackend):
             return existing
         digest = hashlib.sha256(channel.encode("utf-8")).hexdigest()[:24]
         db_channel = f"{self._channel_prefix}_{digest}"
-        self._to_db_channel[channel] = db_channel
-        self._to_litestar_channel[db_channel] = channel
+        if len(self._to_db_channel) >= _MAX_CHANNEL_CACHE_SIZE:
+            evict_key = next((key for key in self._to_db_channel if key not in self._tasks), None)
+            if evict_key is not None:
+                self._to_db_channel.pop(evict_key, None)
+        if channel in self._tasks or len(self._to_db_channel) < _MAX_CHANNEL_CACHE_SIZE:
+            self._to_db_channel[channel] = db_channel
         return db_channel
 
     async def _stream_channel(
@@ -301,7 +302,7 @@ class SQLSpecChannelsBackend(ChannelsBackend):
         if not isinstance(payload, dict):
             return None
         encoded = payload.get("data_b64")
-        if not isinstance(encoded, str) or not encoded:
+        if not isinstance(encoded, str):
             return None
         try:
             return _b64decode(encoded.encode("ascii"))

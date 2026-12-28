@@ -447,10 +447,17 @@ class MysqlConnectorSyncConfig(
         )
         self._initialized_connections: WeakSet[Any] = WeakSet()
 
-        features_dict.setdefault("enable_local_infile_bulk_load", connection_config["allow_local_infile"])
-        if features_dict.get("enable_local_infile_bulk_load") and not connection_config.get("allow_local_infile"):
-            msg = "enable_local_infile_bulk_load requires local_infile=True or allow_local_infile=True in connection_config."
+        infile_path = connection_config.get("allow_local_infile_in_path")
+        has_local_infile = bool(connection_config.get("allow_local_infile") or infile_path)
+        features_dict.setdefault("enable_local_infile_bulk_load", has_local_infile)
+        if features_dict.get("enable_local_infile_bulk_load") and not has_local_infile:
+            msg = (
+                "enable_local_infile_bulk_load requires local_infile=True, allow_local_infile=True, "
+                "or allow_local_infile_in_path in connection_config."
+            )
             raise ImproperConfigurationError(msg)
+        if infile_path:
+            features_dict.setdefault("_local_infile_in_path", str(infile_path))
 
         super().__init__(
             connection_config=connection_config,
@@ -630,10 +637,17 @@ class MysqlConnectorAsyncConfig(
             bool(kwargs.get("is_replica", False)) if replica_read_only is None else bool(replica_read_only)
         )
 
-        features_dict.setdefault("enable_local_infile_bulk_load", connection_config["allow_local_infile"])
-        if features_dict.get("enable_local_infile_bulk_load") and not connection_config.get("allow_local_infile"):
-            msg = "enable_local_infile_bulk_load requires local_infile=True or allow_local_infile=True in connection_config."
+        infile_path = connection_config.get("allow_local_infile_in_path")
+        has_local_infile = bool(connection_config.get("allow_local_infile") or infile_path)
+        features_dict.setdefault("enable_local_infile_bulk_load", has_local_infile)
+        if features_dict.get("enable_local_infile_bulk_load") and not has_local_infile:
+            msg = (
+                "enable_local_infile_bulk_load requires local_infile=True, allow_local_infile=True, "
+                "or allow_local_infile_in_path in connection_config."
+            )
             raise ImproperConfigurationError(msg)
+        if infile_path:
+            features_dict.setdefault("_local_infile_in_path", str(infile_path))
 
         self._initialized_connections: WeakSet[Any] = WeakSet()
 

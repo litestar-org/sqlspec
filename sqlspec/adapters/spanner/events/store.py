@@ -164,7 +164,7 @@ class _SpannerEventStoreMixin:
         )
 
         table_options = self._extension_settings.get("table_options")
-        options_clause = f", OPTIONS ({table_options})" if table_options else ""
+        options_clause = f" OPTIONS ({table_options})" if table_options else ""
 
         return (
             f"CREATE TABLE {self.table_name} ("
@@ -209,8 +209,9 @@ class _SpannerEventStoreMixin:
     def _schema_target(self) -> SchemaTarget:
         """Parse the queue DDL, removing NOT NULL before a generated expression only for parsing."""
         statement = self.create_statements()[0]
+        dialect = "postgres" if self._is_spangres() else "spanner"
         parsed = SchemaTarget.from_ddl(
-            self.table_name, _SPANNER_GENERATED_NOT_NULL.sub(" AS (", statement), dialect="spanner"
+            self.table_name, _SPANNER_GENERATED_NOT_NULL.sub(" AS (", statement), dialect=dialect
         )
         return SchemaTarget(
             parsed.table_name,

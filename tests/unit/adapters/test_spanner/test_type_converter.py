@@ -279,3 +279,11 @@ def test_spanner_coerce_params_preserves_custom_json_serializer() -> None:
     assert isinstance(coerced["docs"], JsonObject)
     assert coerced["docs"] == {"custom": True, "amount": "12.34"}
     assert seen == [{"amount": Decimal("12.34")}, [{"amount": Decimal("12.34")}]]
+
+
+@pytest.mark.parametrize("semantic_name", ["JSON", "JSONB", " jsonb "])
+def test_infer_spanner_param_types_supports_json_and_jsonb(semantic_name: str) -> None:
+    """TypedParameter semantic_name JSON and JSONB both map to Spanner JSON param type."""
+    types = infer_spanner_param_types({"payload": TypedParameter('{"ok": true}', str, semantic_name)})
+
+    assert types["payload"] == param_types.JSON

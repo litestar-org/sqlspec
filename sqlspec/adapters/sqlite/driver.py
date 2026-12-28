@@ -134,7 +134,7 @@ class SqliteDriver(SyncDriverAdapterBase):
         Returns:
             ExecutionResult with statement execution details
         """
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         self._invalidate_rowid_target_cache(statement.operation_type)
         cursor.execute(sql, normalize_execute_parameters(prepared_parameters))
 
@@ -186,7 +186,7 @@ class SqliteDriver(SyncDriverAdapterBase):
         Returns:
             ExecutionResult with batch execution details
         """
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         self._invalidate_rowid_target_cache(statement.operation_type)
         cursor.executemany(sql, normalize_execute_many_parameters(prepared_parameters))
         affected_rows = resolve_rowcount(cursor)
@@ -285,7 +285,7 @@ class SqliteDriver(SyncDriverAdapterBase):
         """Return a native SQLite row stream backed by chunked ``fetchmany``."""
         if not statement.returns_rows():
             return None
-        sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
+        sql, prepared_parameters = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(SqliteStreamSource(self, sql, prepared_parameters, chunk_size))
 
     def handle_database_exceptions(self) -> "SqliteExceptionHandler":

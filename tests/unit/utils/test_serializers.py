@@ -2629,3 +2629,43 @@ def test_msgspec_dumper_flat_small_struct_single_and_batch_enum_subtype_parity()
         assert candidate == {"code": _Code.OK, "mode": _Mode.FAST}
         assert type(candidate["code"]) is _Code
         assert type(candidate["mode"]) is _Mode
+
+
+def test_msgspec_serializer_preserves_custom_type_encoders_on_stdlib_fallback() -> None:
+    """MsgspecSerializer.encode and encode_jsonl retain caller type_encoders during stdlib fallback."""
+    from sqlspec.utils.serializers._json import MsgspecSerializer
+
+    class _CustomToken:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    serializer = MsgspecSerializer(type_encoders={_CustomToken: lambda obj: f"tok:{obj.label}"})
+    huge_int = 10**40
+    payload = {"big": huge_int, "tok": _CustomToken("ok")}
+
+    encoded = serializer.encode(payload)
+    assert isinstance(encoded, str)
+    assert '"tok":"tok:ok"' in encoded or '"tok": "tok:ok"' in encoded
+    assert str(huge_int) in encoded
+
+    jsonl = serializer.encode_jsonl([payload])
+    assert b"tok:ok" in jsonl
+    assert str(huge_int).encode("utf-8") in jsonl
+
+
+def test_dataclass_dumper_recurses_into_nested_containers() -> None:
+    """DataclassDumper converts nested dataclasses inside list, tuple, and dict fields."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _Leaf:
+        value: int
+
+    @dataclass
+    class _Container:
+        items: list[_Leaf]
+        pair: tuple[_Leaf, int]
+        mapping: dict[str, _Leaf]
+
+    obj = _Container(items=[_Leaf(1)], pair=(_Leaf(2), 3), mapping={"k": _Leaf(4)})
+    assert schema_dump(obj) == {"items": [{"value": 1}], "pair": ({"value": 2}, 3), "mapping": {"k": {"value": 4}}}

@@ -1554,3 +1554,28 @@ def test_is_msgspec_struct_skips_origin_lookup_on_plain_objects() -> None:
             raise AttributeError(name)
 
     assert is_msgspec_struct(_NoOriginProbe()) is False
+
+
+def test_dataclass_to_dict_recurses_into_containers() -> None:
+    """dataclass_to_dict converts nested dataclasses inside list, tuple, and dict containers."""
+    from dataclasses import dataclass
+
+    from sqlspec.utils.type_guards import dataclass_to_dict
+
+    @dataclass
+    class _Leaf:
+        v: int | None
+
+    @dataclass
+    class _Holder:
+        items: list[_Leaf]
+        pair: tuple[_Leaf, str]
+        mapping: dict[str, _Leaf]
+
+    holder = _Holder(items=[_Leaf(1), _Leaf(None)], pair=(_Leaf(2), "x"), mapping={"a": _Leaf(3)})
+    assert dataclass_to_dict(holder, exclude_none=True) == {
+        "items": [{"v": 1}, {}],
+        "pair": ({"v": 2}, "x"),
+        "mapping": {"a": {"v": 3}},
+    }
+    assert dataclass_to_dict(holder, convert_nested=False)["items"] == [_Leaf(1), _Leaf(None)]

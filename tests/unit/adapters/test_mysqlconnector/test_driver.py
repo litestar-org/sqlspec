@@ -173,3 +173,130 @@ def test_mysqlconnector_maps_1040_and_bare_operational_error() -> None:
     assert mapped_too_many.__cause__ is too_many
     assert type(mapped_op) is OperationalError
     assert mapped_op.__cause__ is bare_op
+
+
+@pytest.mark.parametrize(
+    ("sql_text", "rowcount", "lastrowid", "expected_id"),
+    [
+        ("INSERT INTO t (a) VALUES (1)", 1, 7, 7),
+        ("INSERT INTO t (a) VALUES (1)", 0, 7, None),
+        ("UPDATE t SET a = 2", 1, 0, None),
+        ("DELETE FROM t WHERE id = 1", 1, 9, None),
+    ],
+)
+def test_mysqlconnector_sync_dispatch_execute_last_inserted_id_matches_cache_hit(
+    sql_text: str, rowcount: int, lastrowid: int, expected_id: int | None
+) -> None:
+    from unittest.mock import MagicMock
+
+    from sqlspec import SQL
+
+    cursor = MagicMock(with_rows=False, description=None, rowcount=rowcount, lastrowid=lastrowid)
+    driver = MysqlConnectorSyncDriver(connection=MagicMock())
+    result = driver.dispatch_execute(cursor, SQL(sql_text, statement_config=driver.statement_config))
+    assert result.last_inserted_id == expected_id
+
+
+@pytest.mark.parametrize(
+    ("sql_text", "rowcount", "lastrowid", "expected_id"),
+    [
+        ("INSERT INTO t (a) VALUES (1)", 1, 7, 7),
+        ("INSERT INTO t (a) VALUES (1)", 0, 7, None),
+        ("UPDATE t SET a = 2", 1, 0, None),
+        ("DELETE FROM t WHERE id = 1", 1, 9, None),
+    ],
+)
+async def test_mysqlconnector_async_dispatch_execute_last_inserted_id_matches_cache_hit(
+    sql_text: str, rowcount: int, lastrowid: int, expected_id: int | None
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlspec import SQL
+
+    cursor = MagicMock(with_rows=False, description=None, rowcount=rowcount, lastrowid=lastrowid)
+    cursor.execute = AsyncMock()
+    driver = MysqlConnectorAsyncDriver(connection=MagicMock())
+    result = await driver.dispatch_execute(cursor, SQL(sql_text, statement_config=driver.statement_config))
+    assert result.last_inserted_id == expected_id
+
+
+def test_mysqlconnector_sync_execute_cache_hit_preserves_column_types() -> None:
+    from unittest.mock import MagicMock
+
+    from sqlspec.adapters.mysqlconnector.core import execute_cache_hit
+    from sqlspec.core import OperationProfile, ParameterProfile, ProcessedState
+    from sqlspec.core.cache import CachedQuery
+
+    cursor = MagicMock(description=[("id", 3, None, None, None, None, True)], rowcount=1)
+    cursor.fetchall.return_value = [(1,)]
+    conn = MagicMock(unread_result=False)
+    conn.cursor.return_value = cursor
+    driver = MysqlConnectorSyncDriver(connection=conn)
+    cached = CachedQuery(
+        compiled_sql="SELECT id FROM t",
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts={},
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+        param_count=0,
+        processed_state=ProcessedState(
+            compiled_sql="SELECT id FROM t", execution_parameters=[], operation_type="SELECT"
+        ),
+    )
+    result = execute_cache_hit(conn, "SELECT id FROM t", (), cached, driver.statement_config, driver._cache_hit_state)
+    assert result.get_metadata("column_types") == {"id": "int64"}
+
+
+async def test_mysqlconnector_async_execute_cache_hit_preserves_column_types() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlspec.adapters.mysqlconnector.core import execute_cache_hit_async
+    from sqlspec.core import OperationProfile, ParameterProfile, ProcessedState
+    from sqlspec.core.cache import CachedQuery
+
+    cursor = MagicMock(description=[("id", 3, None, None, None, None, True)], rowcount=1)
+    cursor.execute = AsyncMock()
+    cursor.fetchall = AsyncMock(return_value=[(1,)])
+    cursor.close = AsyncMock()
+    conn = MagicMock(unread_result=False)
+    conn.cursor = AsyncMock(return_value=cursor)
+    driver = MysqlConnectorAsyncDriver(connection=conn)
+    cached = CachedQuery(
+        compiled_sql="SELECT id FROM t",
+        parameter_profile=ParameterProfile(),
+        input_named_parameters=(),
+        applied_wrap_types=False,
+        parameter_casts={},
+        operation_type="SELECT",
+        operation_profile=OperationProfile(returns_rows=True, modifies_rows=False),
+        param_count=0,
+        processed_state=ProcessedState(
+            compiled_sql="SELECT id FROM t", execution_parameters=[], operation_type="SELECT"
+        ),
+    )
+    result = await execute_cache_hit_async(
+        conn, "SELECT id FROM t", (), cached, driver.statement_config, driver._cache_hit_state
+    )
+    assert result.get_metadata("column_types") == {"id": "int64"}
+
+
+def test_mysqlconnector_dispatch_select_stream_forwards_statement_config() -> None:
+    from unittest.mock import MagicMock
+
+    from sqlspec import SQL
+    from sqlspec.core import StatementConfig
+
+    custom_config = StatementConfig(dialect="mysql", enable_caching=False)
+    stmt = SQL("SELECT 1", statement_config=custom_config)
+
+    sync_driver = MysqlConnectorSyncDriver(connection=MagicMock())
+    sync_stream = sync_driver.dispatch_select_stream(stmt, chunk_size=10)
+    assert sync_stream is not None
+    assert getattr(sync_stream._source, "_statement_config", None) is custom_config
+
+    async_driver = MysqlConnectorAsyncDriver(connection=MagicMock())
+    async_stream = async_driver.dispatch_select_stream(stmt, chunk_size=10)
+    assert async_stream is not None
+    assert getattr(async_stream._source, "_statement_config", None) is custom_config

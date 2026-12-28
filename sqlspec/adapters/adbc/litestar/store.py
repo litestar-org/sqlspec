@@ -35,6 +35,7 @@ _CURRENT_TIMESTAMP_EXPRS: Final[dict[str, str]] = {
     "mariadb": "UTC_TIMESTAMP()",
     "bigquery": "CURRENT_TIMESTAMP()",
     "snowflake": "CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())",
+    "sqlite": "strftime('%Y-%m-%dT%H:%M:%f', 'now')",
 }
 
 _TABLE_DDL_TEMPLATES: Final[dict[str, str]] = {
@@ -546,6 +547,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
             return store_session.session.select_one_or_none(sql, key) is not None
 
     def _expires_in(self, key: str) -> "int | None":
+        dialect = self._get_dialect()
         sql = (
             f"SELECT expires_at FROM {self._table_name} "
             f"WHERE session_id = {self._get_param_placeholder(1)} AND expires_at IS NOT NULL"
@@ -554,7 +556,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
             result = store_session.session.select_one_or_none(sql, key)
             if result is None:
                 return None
-            return self._seconds_until_expiry(self._row_value(result, "expires_at", 0))
+            return self._seconds_until_expiry(self._row_value(result, "expires_at", 0), parse_iso=dialect == "sqlite")
 
     def _delete_expired(self) -> int:
         current_ts = self._get_current_timestamp_expr()

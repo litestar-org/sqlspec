@@ -398,3 +398,47 @@ async def test_async_driver_load_from_arrow_empty_and_multi_chunk(monkeypatch: p
     multi_job = await driver.load_from_arrow("users", multi_table)
     assert multi_job.telemetry["rows_processed"] == 5
     assert [count for _, _, count in txn.insert_or_update_calls] == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "load_kwargs",
+    [
+        pytest.param({"exclude_update_columns": ["name"]}, id="exclude"),
+        pytest.param({"type_casts": {"id": "INT64"}}, id="type-casts"),
+        pytest.param({"conflict_keys": ["id"], "on_conflict": "nothing"}, id="on-conflict-nothing"),
+    ],
+)
+async def test_async_driver_load_from_arrow_stages_real_ingest_and_rejects_explicit_false(
+    monkeypatch: pytest.MonkeyPatch, load_kwargs: dict[str, Any]
+) -> None:
+    """Async load_from_arrow runs real staged load when stage_table is omitted and rejects explicit False."""
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    class _FakeAsyncMutationTxn:
+        def __init__(self) -> None:
+            self.insert_or_update_calls: list[tuple[str, list[str], int]] = []
+
+        def insert_or_update(self, table: str, columns: Any, values: Any) -> None:
+            self.insert_or_update_calls.append((table, list(columns), len(values)))
+
+    monkeypatch.setattr(spanner_driver_module, "SpannerAsyncTransaction", _FakeAsyncMutationTxn)
+    driver = SpannerAsyncDriver(
+        connection=cast("Any", _FakeAsyncMutationTxn()), driver_features={"storage_capabilities": _ARROW_CAPABILITIES}
+    )
+    executed_sql: list[str] = []
+
+    async def _recording_execute(_self: Any, sql: Any, *_args: Any, **_kwargs: Any) -> Any:
+        executed_sql.append(str(sql))
+        return None
+
+    monkeypatch.setattr(SpannerAsyncDriver, "execute", _recording_execute)
+    arrow_table = pa.table({"id": [1], "name": ["a"]})
+
+    with pytest.raises(ImproperConfigurationError, match="stage_table=False"):
+        await driver.load_from_arrow("users", arrow_table, stage_table=False, **load_kwargs)
+
+    job = await driver.load_from_arrow("users", arrow_table, **load_kwargs)
+    assert job.telemetry["destination"] == "users"
+    assert any("CREATE TABLE" in sql for sql in executed_sql)
+    assert any("MERGE" in sql or "INSERT" in sql for sql in executed_sql)
+    assert any("DROP TABLE" in sql for sql in executed_sql)

@@ -74,6 +74,7 @@ class _BaseTableEventQueue:
         "_select_for_update",
         "_select_statement",
         "_statement_config",
+        "_supports_reliable_rowcount",
         "_table_name",
         "_use_run_in_transaction",
     )
@@ -116,6 +117,7 @@ class _BaseTableEventQueue:
         self._max_claim_attempts = 5
         self._select_for_update = bool(select_for_update)
         self._cleanup_on_ack = bool(cleanup_on_ack)
+        self._supports_reliable_rowcount = bool(getattr(config, "supports_reliable_rowcount", True))
         self._use_run_in_transaction = bool(use_run_in_transaction)
         self._insert_statement = self._insert_sql()
         self._select_statement = self._select_sql(self._select_for_update, bool(skip_locked))
@@ -164,7 +166,7 @@ class _BaseTableEventQueue:
     def _select_by_id_sql(self) -> str:
         top_clause = select_limit_prefix(self._dialect, 1)
         limit_clause = self._row_limit_clause()
-        base = f"SELECT {top_clause}event_id, channel, payload_json, metadata_json, attempts, available_at, lease_expires_at, created_at FROM {self._table_name} WHERE event_id = :event_id"
+        base = f"SELECT {top_clause}event_id, channel, status, payload_json, metadata_json, attempts, available_at, lease_expires_at, created_at FROM {self._table_name} WHERE event_id = :event_id"
         return base + limit_clause
 
     def _select_claimable_by_id_sql(self) -> str:
@@ -249,16 +251,28 @@ class _BaseTableEventQueue:
         self._record_lease(event.event_id, event.channel, leased_until)
         return event
 
-    def _take_lease(self, event_id: str) -> "tuple[str, datetime] | None":
+    def _peek_lease(self, event_id: str) -> "tuple[str, datetime] | None":
         with self._lease_lock:
-            return self._leases.pop(event_id, None)
+            return self._leases.get(event_id)
+
+    def _release_lease(self, event_id: str, expected_lease: "tuple[str, datetime]") -> None:
+        with self._lease_lock:
+            if self._leases.get(event_id) == expected_lease:
+                self._leases.pop(event_id, None)
+
+    def _requires_row_verification(self, rows_affected: "int | None") -> bool:
+        """Return whether a zero, negative, or missing rowcount needs post-write row inspection."""
+        if rows_affected is None or rows_affected < 0:
+            return True
+        return rows_affected == 0 and not self._supports_reliable_rowcount
 
     def _owned_row(self, row: "dict[str, Any] | None", lease: "tuple[str, datetime]") -> "dict[str, Any] | None":
-        """Return the row when it still carries the unexpired lease this instance claimed."""
+        """Return the row when it still carries the unexpired leased status claimed by this instance."""
         channel, leased_until = lease
         if (
             row is None
             or row.get("channel") != channel
+            or row.get("status") != _LEASED_STATUS
             or leased_until <= self._utcnow()
             or not claim_verified(row, leased_until)
         ):
@@ -266,23 +280,27 @@ class _BaseTableEventQueue:
         return row
 
     @staticmethod
-    def _owned_write_applied(row: "dict[str, Any] | None", leased_until: "datetime") -> bool:
-        """Return whether a lease-guarded write that reported no affected rows took effect.
-
-        Drivers that report zero or an unknown count for successful writes fall back to the
-        stored row: the write counts as lost when the row now carries another claimer's lease.
+    def _owned_write_applied(
+        row: "dict[str, Any] | None", leased_until: "datetime", *, expected_status: "str | None"
+    ) -> bool:
+        """Return whether a lease-guarded write that reported no reliable rowcount took effect.
 
         Args:
             row: The event row read after the write, or ``None`` when it no longer exists.
             leased_until: The lease this instance held.
+            expected_status: Expected target status after update, or ``None`` after deletion.
 
         Returns:
-            ``True`` when the write took effect.
+            ``True`` when the stored row matches the expected post-write state.
         """
-        if row is None:
-            return True
+        if expected_status is None:
+            return row is None
+        if row is None or row.get("status") != expected_status:
+            return False
         lease_value = row.get("lease_expires_at")
-        return lease_value is None or parse_event_timestamp(lease_value) == leased_until
+        if expected_status == _ACKED_STATUS:
+            return lease_value is not None and parse_event_timestamp(lease_value) == leased_until
+        return lease_value is None
 
     @staticmethod
     def _owned_parameters(row: "dict[str, Any]") -> "dict[str, Any]":
@@ -478,7 +496,9 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
             rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+            claimed = rows_affected is not None and rows_affected > 0
+            if not claimed and self._requires_row_verification(rows_affected):
+                claimed = claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 return self._hydrate_claimed_event(row, leased_until)
         return None
@@ -491,24 +511,35 @@ class SyncTableEventQueue(_BaseTableEventQueue):
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
         rows_affected = self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        claimed = rows_affected > 0 or claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
+        claimed = rows_affected is not None and rows_affected > 0
+        if not claimed and self._requires_row_verification(rows_affected):
+            claimed = claim_verified(self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             return self._hydrate_claimed_event(row, leased_until)
         return None
 
     def ack(self, event_id: str) -> bool:
-        lease = self._take_lease(event_id)
-        row = self._owned_row(self._fetch_by_event_id(event_id), lease) if lease is not None else None
-        if row is None or lease is None:
+        lease = self._peek_lease(event_id)
+        if lease is None:
+            self._runtime.increment_metric("events.ack.unowned")
+            return False
+        row = self._owned_row(self._fetch_by_event_id(event_id), lease)
+        if row is None:
+            self._release_lease(event_id, lease)
             self._runtime.increment_metric("events.ack.unowned")
             return False
         owned = self._owned_parameters(row)
         now = self._utcnow()
-        if self._cleanup_on_ack and self._retention_seconds <= 0:
+        deletes_row = self._cleanup_on_ack and self._retention_seconds <= 0
+        if deletes_row:
             rows_affected = self._execute(self._delete_by_id_statement, owned)
+            expected_status: str | None = None
         else:
             rows_affected = self._execute(self._ack_statement, {**owned, "acked": _ACKED_STATUS, "acked_at": now})
-        if not self._owned_write_confirmed(event_id, rows_affected, lease[1]):
+            expected_status = _ACKED_STATUS
+        confirmed = self._owned_write_confirmed(event_id, rows_affected, lease[1], expected_status=expected_status)
+        self._release_lease(event_id, lease)
+        if not confirmed:
             self._runtime.increment_metric("events.ack.unowned")
             return False
         if self._cleanup_on_ack and self._retention_seconds > 0:
@@ -517,15 +548,20 @@ class SyncTableEventQueue(_BaseTableEventQueue):
         return True
 
     def nack(self, event_id: str) -> bool:
-        lease = self._take_lease(event_id)
-        row = self._owned_row(self._fetch_by_event_id(event_id), lease) if lease is not None else None
-        if row is None or lease is None:
+        lease = self._peek_lease(event_id)
+        if lease is None:
+            self._runtime.increment_metric("events.nack.unowned")
+            return False
+        row = self._owned_row(self._fetch_by_event_id(event_id), lease)
+        if row is None:
+            self._release_lease(event_id, lease)
             self._runtime.increment_metric("events.nack.unowned")
             return False
         owned = self._owned_parameters(row)
         attempts = int(row["attempts"])
         if attempts >= self._max_attempts:
             rows_affected = self._execute(self._fail_statement, {**owned, "failed_status": _FAILED_STATUS})
+            expected_status = _FAILED_STATUS
         else:
             now = self._utcnow()
             delay = self._retry_backoff_seconds * (2 ** max(0, attempts - 1))
@@ -533,7 +569,10 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                 self._nack_statement,
                 {**owned, "pending": _PENDING_STATUS, "available_at": now + timedelta(seconds=delay)},
             )
-        if not self._owned_write_confirmed(event_id, rows_affected, lease[1]):
+            expected_status = _PENDING_STATUS
+        confirmed = self._owned_write_confirmed(event_id, rows_affected, lease[1], expected_status=expected_status)
+        self._release_lease(event_id, lease)
+        if not confirmed:
             self._runtime.increment_metric("events.nack.unowned")
             return False
         self._runtime.increment_metric("events.nack")
@@ -555,10 +594,16 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             msg = f"Failed to decode claimed event {event_id!r}"
             raise with_cause(EventChannelError(msg), exc) from exc
 
-    def _owned_write_confirmed(self, event_id: str, rows_affected: int, leased_until: "datetime") -> bool:
-        if rows_affected > 0:
+    def _owned_write_confirmed(
+        self, event_id: str, rows_affected: "int | None", leased_until: "datetime", *, expected_status: "str | None"
+    ) -> bool:
+        if rows_affected is not None and rows_affected > 0:
             return True
-        return self._owned_write_applied(self._fetch_by_event_id(event_id), leased_until)
+        if not self._requires_row_verification(rows_affected):
+            return False
+        return self._owned_write_applied(
+            self._fetch_by_event_id(event_id), leased_until, expected_status=expected_status
+        )
 
     def _cleanup(self, reference: "datetime") -> None:
         cutoff = reference - timedelta(seconds=self._retention_seconds)
@@ -601,7 +646,7 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             )
             return self._normalize_queue_row(row)
 
-    def _execute(self, sql: str, parameters: "dict[str, Any]") -> int:
+    def _execute(self, sql: str, parameters: "dict[str, Any]") -> "int | None":
         session_ctx = (
             _provide_session(self._config, read_only=True)
             if self._use_run_in_transaction
@@ -611,7 +656,9 @@ class SyncTableEventQueue(_BaseTableEventQueue):
             if self._use_run_in_transaction:
                 run_in_tx = getattr(driver, "run_in_transaction", None)
                 if callable(run_in_tx):
-                    return cast("int", run_in_tx(partial(self._execute_with_driver, sql=sql, parameters=parameters)))
+                    return cast(
+                        "int | None", run_in_tx(partial(self._execute_with_driver, sql=sql, parameters=parameters))
+                    )
             rows_affected = self._execute_with_driver(driver, sql, parameters)
             driver.commit()
             return rows_affected
@@ -633,8 +680,8 @@ class SyncTableEventQueue(_BaseTableEventQueue):
                 rows_affected = self._execute_with_driver(
                     driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
                 )
-                claimed = rows_affected > 0
-                if not claimed:
+                claimed = rows_affected is not None and rows_affected > 0
+                if not claimed and self._requires_row_verification(rows_affected):
                     verify_row = driver.select_one_or_none(
                         SQL(
                             self._select_by_id_statement,
@@ -697,7 +744,9 @@ class SyncTableEventQueue(_BaseTableEventQueue):
     def _execute_many_with_driver(self, driver: "SyncDriverAdapterBase", records: "list[dict[str, Any]]") -> None:
         driver.execute_many(self._insert_statement, records, statement_config=self._statement_config)
 
-    def _execute_with_driver(self, driver: "SyncDriverAdapterBase", sql: str, parameters: "dict[str, Any]") -> int:
+    def _execute_with_driver(
+        self, driver: "SyncDriverAdapterBase", sql: str, parameters: "dict[str, Any]"
+    ) -> "int | None":
         result = driver.execute(SQL(sql, parameters, statement_config=self._statement_config))
         return result.rows_affected
 
@@ -784,7 +833,9 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             now = self._utcnow()
             leased_until = self._lease_deadline(now)
             rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-            claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+            claimed = rows_affected is not None and rows_affected > 0
+            if not claimed and self._requires_row_verification(rows_affected):
+                claimed = claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
             if claimed:
                 return await self._hydrate_claimed_event(row, leased_until)
         return None
@@ -797,24 +848,37 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         now = self._utcnow()
         leased_until = self._lease_deadline(now)
         rows_affected = await self._execute(self._claim_statement, self._claim_parameters(row, now, leased_until))
-        claimed = rows_affected > 0 or claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
+        claimed = rows_affected is not None and rows_affected > 0
+        if not claimed and self._requires_row_verification(rows_affected):
+            claimed = claim_verified(await self._fetch_by_event_id(row["event_id"]), leased_until)
         if claimed:
             return await self._hydrate_claimed_event(row, leased_until)
         return None
 
     async def ack(self, event_id: str) -> bool:
-        lease = self._take_lease(event_id)
-        row = self._owned_row(await self._fetch_by_event_id(event_id), lease) if lease is not None else None
-        if row is None or lease is None:
+        lease = self._peek_lease(event_id)
+        if lease is None:
+            self._runtime.increment_metric("events.ack.unowned")
+            return False
+        row = self._owned_row(await self._fetch_by_event_id(event_id), lease)
+        if row is None:
+            self._release_lease(event_id, lease)
             self._runtime.increment_metric("events.ack.unowned")
             return False
         owned = self._owned_parameters(row)
         now = self._utcnow()
-        if self._cleanup_on_ack and self._retention_seconds <= 0:
+        deletes_row = self._cleanup_on_ack and self._retention_seconds <= 0
+        if deletes_row:
             rows_affected = await self._execute(self._delete_by_id_statement, owned)
+            expected_status: str | None = None
         else:
             rows_affected = await self._execute(self._ack_statement, {**owned, "acked": _ACKED_STATUS, "acked_at": now})
-        if not await self._owned_write_confirmed(event_id, rows_affected, lease[1]):
+            expected_status = _ACKED_STATUS
+        confirmed = await self._owned_write_confirmed(
+            event_id, rows_affected, lease[1], expected_status=expected_status
+        )
+        self._release_lease(event_id, lease)
+        if not confirmed:
             self._runtime.increment_metric("events.ack.unowned")
             return False
         if self._cleanup_on_ack and self._retention_seconds > 0:
@@ -823,15 +887,20 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         return True
 
     async def nack(self, event_id: str) -> bool:
-        lease = self._take_lease(event_id)
-        row = self._owned_row(await self._fetch_by_event_id(event_id), lease) if lease is not None else None
-        if row is None or lease is None:
+        lease = self._peek_lease(event_id)
+        if lease is None:
+            self._runtime.increment_metric("events.nack.unowned")
+            return False
+        row = self._owned_row(await self._fetch_by_event_id(event_id), lease)
+        if row is None:
+            self._release_lease(event_id, lease)
             self._runtime.increment_metric("events.nack.unowned")
             return False
         owned = self._owned_parameters(row)
         attempts = int(row["attempts"])
         if attempts >= self._max_attempts:
             rows_affected = await self._execute(self._fail_statement, {**owned, "failed_status": _FAILED_STATUS})
+            expected_status = _FAILED_STATUS
         else:
             now = self._utcnow()
             delay = self._retry_backoff_seconds * (2 ** max(0, attempts - 1))
@@ -839,7 +908,12 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
                 self._nack_statement,
                 {**owned, "pending": _PENDING_STATUS, "available_at": now + timedelta(seconds=delay)},
             )
-        if not await self._owned_write_confirmed(event_id, rows_affected, lease[1]):
+            expected_status = _PENDING_STATUS
+        confirmed = await self._owned_write_confirmed(
+            event_id, rows_affected, lease[1], expected_status=expected_status
+        )
+        self._release_lease(event_id, lease)
+        if not confirmed:
             self._runtime.increment_metric("events.nack.unowned")
             return False
         self._runtime.increment_metric("events.nack")
@@ -863,10 +937,16 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         msg = f"Failed to decode claimed event {event_id!r}"
         raise with_cause(EventChannelError(msg), decode_error) from decode_error
 
-    async def _owned_write_confirmed(self, event_id: str, rows_affected: int, leased_until: "datetime") -> bool:
-        if rows_affected > 0:
+    async def _owned_write_confirmed(
+        self, event_id: str, rows_affected: "int | None", leased_until: "datetime", *, expected_status: "str | None"
+    ) -> bool:
+        if rows_affected is not None and rows_affected > 0:
             return True
-        return self._owned_write_applied(await self._fetch_by_event_id(event_id), leased_until)
+        if not self._requires_row_verification(rows_affected):
+            return False
+        return self._owned_write_applied(
+            await self._fetch_by_event_id(event_id), leased_until, expected_status=expected_status
+        )
 
     async def _cleanup(self, reference: "datetime") -> None:
         cutoff = reference - timedelta(seconds=self._retention_seconds)
@@ -916,7 +996,7 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
             read_only=True,
         )
 
-    async def _execute(self, sql: str, parameters: "dict[str, Any]") -> int:
+    async def _execute(self, sql: str, parameters: "dict[str, Any]") -> "int | None":
         session_ctx = (
             _provide_session(self._config, read_only=True)
             if self._use_run_in_transaction
@@ -925,14 +1005,14 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         session = cast("AbstractAsyncContextManager[AsyncDriverAdapterBase]", session_ctx)
         driver = await session.__aenter__()
         execute_error: BaseException | None = None
-        rows_affected = 0
+        rows_affected: int | None = 0
         try:
             run_in_tx = (
                 cast("Any", getattr(driver, "run_in_transaction", None)) if self._use_run_in_transaction else None
             )
             if callable(run_in_tx):
                 rows_affected = cast(
-                    "int",
+                    "int | None",
                     await cast("Any", run_in_tx)(partial(self._execute_with_driver, sql=sql, parameters=parameters)),
                 )
             else:
@@ -976,8 +1056,8 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
         rows_affected = await self._execute_with_driver(
             driver, self._claim_statement, self._claim_parameters(row, now, leased_until)
         )
-        claimed = rows_affected > 0
-        if not claimed:
+        claimed = rows_affected is not None and rows_affected > 0
+        if not claimed and self._requires_row_verification(rows_affected):
             verify_row = await driver.select_one_or_none(
                 SQL(
                     self._select_by_id_statement, {"event_id": row["event_id"]}, statement_config=self._statement_config
@@ -1041,7 +1121,7 @@ class AsyncTableEventQueue(_BaseTableEventQueue):
 
     async def _execute_with_driver(
         self, driver: "AsyncDriverAdapterBase", sql: str, parameters: "dict[str, Any]"
-    ) -> int:
+    ) -> "int | None":
         result = await driver.execute(SQL(sql, parameters, statement_config=self._statement_config))
         return result.rows_affected
 

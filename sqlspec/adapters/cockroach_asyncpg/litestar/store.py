@@ -1,7 +1,8 @@
 """CockroachDB session store for Litestar integration using asyncpg."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired
 
+from sqlspec.adapters.cockroach_asyncpg._typing import cockroach_asyncpg_module as asyncpg
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import CockroachAsyncStoreBase
 
@@ -9,6 +10,8 @@ if TYPE_CHECKING:
     from sqlspec.adapters.cockroach_asyncpg.config import CockroachAsyncpgConfig
 
 __all__ = ("CockroachAsyncpgLitestarConfig", "CockroachAsyncpgStore")
+
+_UNDEFINED_TABLE_SQLSTATE: Final[str] = "42P01"
 
 
 class CockroachAsyncpgLitestarConfig(LitestarConfig):
@@ -37,6 +40,12 @@ class CockroachAsyncpgStore(CockroachAsyncStoreBase["CockroachAsyncpgConfig"]):
 
     def __init__(self, config: "CockroachAsyncpgConfig") -> None:
         super().__init__(config)
+
+    def _is_missing_table_error(self, exc: BaseException) -> bool:
+        return (
+            isinstance(exc, asyncpg.exceptions.UndefinedTableError)
+            or getattr(exc, "sqlstate", None) == _UNDEFINED_TABLE_SQLSTATE
+        )
 
     async def _fetch_one_async(
         self, conn: Any, sql: Any, params: tuple[Any, ...] = (), *, dict_cursor: bool = False

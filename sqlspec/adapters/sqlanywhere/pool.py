@@ -49,11 +49,17 @@ class SqlanywhereConnectionPool(SyncTaskConnectionPool):
             close_on_context_error=True,
             zero_disables_health_check=True,
             recycle_inclusive=True,
+            use_permit_limiter=True,
         )
 
     @property
     def _database_name(self) -> str:
         return str(self._connection_parameters.get("dbn", self._connection_parameters.get("eng", "unknown")))
+
+    def acquire(self) -> SqlanywhereConnection:
+        """Reclaim dead-thread permits before acquiring a connection."""
+        self._prune_dead_thread_connections()
+        return super().acquire()
 
     def _open_connection(self) -> SqlanywhereConnection:
         return SQLANYDB_MODULE.connect(**self._connection_parameters)
@@ -79,3 +85,22 @@ class SqlanywhereConnectionPool(SyncTaskConnectionPool):
 
     def _is_connection_alive(self, connection: SqlanywhereConnection) -> bool:
         return ping_sync_connection(connection)
+
+    def _prune_dead_thread_connections(self) -> None:
+        """Close dead-thread connections and release their checkout permits."""
+        dead_entries: list[tuple[Any, Any]] = []
+        with self._registry_lock:
+            for conn, owner_thread in list(self._connection_threads.items()):
+                if not owner_thread.is_alive():
+                    self._connection_registry.discard(conn)
+                    self._connection_threads.pop(conn, None)
+                    holder = self._connection_holders.pop(conn, None)
+                    self._detached_holders.pop(conn, None)
+                    if holder is not None and holder.depth > 0:
+                        self._checked_out = max(0, self._checked_out - holder.depth)
+                    dead_entries.append((conn, holder))
+        for conn, holder in dead_entries:
+            if holder is not None:
+                holder.reset(closed=True)
+                self._release_permit(holder)
+            self._close_task_connection(conn)

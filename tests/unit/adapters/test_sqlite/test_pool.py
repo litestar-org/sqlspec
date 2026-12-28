@@ -714,3 +714,21 @@ def test_memory_detection_parses_uri(database: str, uri: "bool | None", expected
     if uri is not None:
         params["uri"] = uri
     assert sqlite_pool_module._classify_memory_mode(params) == expected
+
+
+def test_reset_session_on_release_runs_on_exception_exit() -> None:
+    """Committed temp tables created before an exception are dropped before the next checkout."""
+    pool = SqliteConnectionPool({"database": ":memory:"}, reset_session_on_release=True)
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            with pool.get_connection() as connection:
+                connection.execute("CREATE TEMP TABLE leaked_temp (id INTEGER)")
+                connection.commit()
+                raise RuntimeError("boom")
+        with pool.get_connection() as connection:
+            rows = connection.execute(
+                "SELECT name FROM temp.sqlite_master WHERE type = 'table' AND name = 'leaked_temp'"
+            ).fetchall()
+            assert rows == []
+    finally:
+        pool.close()

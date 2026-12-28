@@ -455,3 +455,36 @@ def test_validate_bulk_identifier_rejects_malformed_identifiers(invalid_identifi
     """Malformed or multi-catalog bulk identifiers raise ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError):
         validate_bulk_identifier(invalid_identifier, allow_schema=True)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_readonly"),
+    [
+        ("Violation of PRIMARY KEY constraint. The duplicate key value is (25006).", False),
+        ("[25006] transaction is read-only", True),
+        ("SQLSTATE=25006 transaction is read-only", True),
+    ],
+)
+def test_mssql_python_anchored_25006_matching(message: str, expected_readonly: bool) -> None:
+    """Unanchored 25006 values in constraint messages do not map to ReadOnlyTransactionError."""
+    from sqlspec.exceptions import ReadOnlyTransactionError
+
+    mapped = create_mapped_exception(Exception(message))
+    assert isinstance(mapped, ReadOnlyTransactionError) is expected_readonly
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"), [('[a""b]', '[a""b]'), ('"a]]b"', "[a]]]]b]"), ("[my]]table]", "[my]]table]")]
+)
+def test_mssql_python_quote_bracket_identifier_preserves_other_quote_doubling(identifier: str, expected: str) -> None:
+    """quote_bracket_identifier only unescapes the delimiter pair wrapping the identifier."""
+    assert mssql_core.quote_bracket_identifier(identifier) == expected
+
+
+def test_mssql_python_resolve_column_names_hits_cache_across_distinct_descriptions() -> None:
+    """resolve_column_names reuses cached results for distinct description tuples with equal names."""
+    cache: dict[tuple[str, ...], list[str]] = {}
+    first = mssql_core.resolve_column_names([("id",), ("name",)], cache)
+    second = mssql_core.resolve_column_names([("id",), ("name",)], cache)
+    assert first == ["id", "name"]
+    assert second is first

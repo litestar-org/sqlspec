@@ -30,7 +30,7 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext, format_wire_sqlcommen
 from sqlspec.core.statement import StatementConfig
 from sqlspec.core.type_converter import build_uuid_coercions
 from sqlspec.data_dictionary.dialects.oracle.config import (
-    ORACLE_JSON_STORAGE_NATIVE,
+    ORACLE_JSON_STORAGE_BLOB_JSON,
     OracleVersionCache,
     resolve_oracle_connection_compatible_major,
     resolve_oracle_connection_major,
@@ -508,6 +508,9 @@ _DBMS_CLOUD_FORMAT_MAP: Final[dict[str, str]] = {
 _ORACLE_UPPER_SIMPLE_IDENTIFIER_PATTERN: "re.Pattern[str]" = re.compile(r"\A[A-Z][A-Z0-9_$#]*\Z")
 _WALLET_DIR_MODE: Final[int] = 0o700
 _WALLET_FILE_MODE: Final[int] = 0o600
+_MAX_WALLET_ARCHIVE_ENTRIES: Final[int] = 64
+_MAX_WALLET_ARCHIVE_BYTES: Final[int] = 16 * 1024 * 1024
+_WALLET_EXTRACT_CHUNK_SIZE: Final[int] = 65536
 _MIN_QUOTED_IDENTIFIER_LEN: Final[int] = 2
 _QUALIFIED_TABLE_PARTS: Final[int] = 2
 _WALLET_DIR_LOCK: Final = _Lock()
@@ -956,6 +959,7 @@ def prepare_session_checkout_with_probe(
             username = getattr(connection, "username", "")
             initial_schema = normalize_identifier(username, "oracle") if isinstance(username, str) else username
         if isinstance(initial_schema, str):
+            _ensure_session_state_finalizer(connection)
             _INITIAL_SCHEMA_BY_CONN_ID.setdefault(id(connection), initial_schema)
     if resolved.transaction_priority is not None:
         if getattr(oracledb_module, "TransactionPriority", None) is None:
@@ -963,6 +967,7 @@ def prepare_session_checkout_with_probe(
             raise oracledb_module.NotSupportedError(msg)
         initial_priority = get_oracle_transaction_priority(connection)
         if initial_priority is not None:
+            _ensure_session_state_finalizer(connection)
             _INITIAL_PRIORITY_BY_CONN_ID.setdefault(id(connection), initial_priority)
         apply_oracle_transaction_priority(connection, resolved.transaction_priority)
     if resolved.end_user_security is not None:
@@ -2469,7 +2474,7 @@ def execute_cache_hit(
     cached: "CachedQuery",
     statement_config: "StatementConfig",
     state: "OracleCacheHitState",
-) -> "SQLResult":
+) -> "SQLResult | None":
     """Execute a cached statement on a synchronous Oracle connection and build its result.
 
     Args:
@@ -2481,11 +2486,14 @@ def execute_cache_hit(
         state: Session-scoped settings of the owning driver.
 
     Returns:
-        The statement result.
+        The statement result, or ``None`` when ``oracle_suspend_on_success`` requires the full execution path.
 
     Raises:
         SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
     """
+    execution_args = statement_config.execution_args
+    if execution_args and execution_args.get("oracle_suspend_on_success", False):
+        return None
     driver_features = state.driver_features
     session_tracing_enabled = state.session_tracing_enabled
     try:
@@ -2561,7 +2569,7 @@ async def execute_cache_hit_async(
     cached: "CachedQuery",
     statement_config: "StatementConfig",
     state: "OracleCacheHitState",
-) -> "SQLResult":
+) -> "SQLResult | None":
     """Execute a cached statement on an asynchronous Oracle connection and build its result.
 
     Args:
@@ -2573,11 +2581,14 @@ async def execute_cache_hit_async(
         state: Session-scoped settings of the owning driver.
 
     Returns:
-        The statement result.
+        The statement result, or ``None`` when ``oracle_suspend_on_success`` requires the full execution path.
 
     Raises:
         SQLSpecError: Mapped from any ``oracledb.DatabaseError`` the statement raises.
     """
+    execution_args = statement_config.execution_args
+    if execution_args and execution_args.get("oracle_suspend_on_success", False):
+        return None
     driver_features = state.driver_features
     session_tracing_enabled = state.session_tracing_enabled
     try:
@@ -2954,27 +2965,6 @@ async def execute_many_cache_hit_async(
         raise mapped_error from exc
 
 
-def _cache_hit_wire_sql(compiled_sql: str, statement_config: "StatementConfig", session_tracing_enabled: bool) -> str:
-    """Return the SQL text sent to Oracle for a cached statement.
-
-    Session tracing carries the request attributes on the connection, so the sqlcommenter comment
-    is removed; otherwise sqlcommenter formatting applies when the statement configuration enables it.
-    """
-    if session_tracing_enabled:
-        return strip_sqlcomment(compiled_sql)
-    if not statement_config.enable_sqlcommenter:
-        return compiled_sql
-    return format_wire_sqlcomment(compiled_sql, statement_config)
-
-
-def _close_cache_hit_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
-
-
 def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpecError:
     """Map Oracle exceptions to SQLSpec exceptions.
 
@@ -3101,27 +3091,6 @@ def build_statement_config(*, json_serializer: "Callable[[Any], str] | None" = N
         statement_overrides={"dialect": "oracle"},
         json_serializer=serializer,
     )
-
-
-def _unwrap_oracle_param(value: Any) -> Any:
-    return value.value
-
-
-def _coerce_declared_json(value: Any, declared_type: str) -> Any:
-    """Wrap declared JSON and JSONB values in ``OracleJson`` so numeric lists stay JSON."""
-    _ = declared_type
-    if isinstance(value, OracleJson):
-        return value
-    return OracleJson(value)
-
-
-driver_profile = build_profile()
-
-default_statement_config = build_statement_config()
-
-register_param_wrapper(("json", "jsonb"), OracleJson, unwrap=_unwrap_oracle_param)
-register_param_wrapper(("str", "bytes"), OracleClob, unwrap=_unwrap_oracle_param)
-register_param_wrapper(("bytes", "str"), OracleBlob, unwrap=_unwrap_oracle_param)
 
 
 def extract_oracle_wallet_zip(
@@ -4291,6 +4260,39 @@ def read_oracle_lob_sync(value: Any) -> Any:
     return value
 
 
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Wrap declared JSON and JSONB values in ``OracleJson`` so numeric lists stay JSON."""
+    _ = declared_type
+    if isinstance(value, OracleJson):
+        return value
+    return OracleJson(value)
+
+
+def _cache_hit_wire_sql(compiled_sql: str, statement_config: "StatementConfig", session_tracing_enabled: bool) -> str:
+    """Return the SQL text sent to Oracle for a cached statement.
+
+    Session tracing carries the request attributes on the connection, so the sqlcommenter comment
+    is removed; otherwise sqlcommenter formatting applies when the statement configuration enables it.
+    """
+    if session_tracing_enabled:
+        return strip_sqlcomment(compiled_sql)
+    if not statement_config.enable_sqlcommenter:
+        return compiled_sql
+    return format_wire_sqlcomment(compiled_sql, statement_config)
+
+
+def _close_cache_hit_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
+
+
+def _unwrap_oracle_param(value: Any) -> Any:
+    return value.value
+
+
 def _validate_end_user_identity(value: Any) -> None:
     if isinstance(value, str) and value:
         return
@@ -4331,9 +4333,11 @@ def _ensure_session_state_finalizer(connection: Any) -> None:
     conn_id = id(connection)
     if conn_id in _REGISTERED_SESSION_CLEANUP_IDS:
         return
-    _REGISTERED_SESSION_CLEANUP_IDS.add(conn_id)
-    with contextlib.suppress(TypeError):
+    try:
         weakref.finalize(connection, _forget_session_state_by_id, conn_id)
+    except TypeError:
+        return
+    _REGISTERED_SESSION_CLEANUP_IDS.add(conn_id)
 
 
 def _build_initial_session_settings_query(
@@ -5053,7 +5057,12 @@ def _extract_wallet_bytes_into(
 ) -> None:
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as archive:
-            for info in archive.infolist():
+            members = archive.infolist()
+            if len(members) > _MAX_WALLET_ARCHIVE_ENTRIES:
+                msg = f"Oracle wallet archive exceeds maximum entry count ({_MAX_WALLET_ARCHIVE_ENTRIES})"
+                raise ImproperConfigurationError(msg)
+            declared_bytes = 0
+            for info in members:
                 raw_name = info.filename
                 if stat.S_ISLNK(info.external_attr >> 16):
                     msg = f"Unsafe symlink in Oracle wallet archive: {raw_name!r}"
@@ -5071,16 +5080,38 @@ def _extract_wallet_bytes_into(
                 if dest_path != resolved_root and resolved_root not in dest_path.parents:
                     msg = f"Unsafe path in Oracle wallet archive: {raw_name!r}"
                     raise ImproperConfigurationError(msg)
+                if info.file_size > 0:
+                    declared_bytes += info.file_size
+                    if declared_bytes > _MAX_WALLET_ARCHIVE_BYTES:
+                        msg = (
+                            f"Oracle wallet archive exceeds maximum uncompressed size "
+                            f"({_MAX_WALLET_ARCHIVE_BYTES} bytes)"
+                        )
+                        raise ImproperConfigurationError(msg)
 
-            for info in archive.infolist():
+            extracted_bytes = 0
+            for info in members:
                 dest_path = resolved_root / Path(info.filename)
                 if info.is_dir() or info.filename.endswith("/"):
                     _ensure_private_wallet_dir(dest_path, check_owner=False)
                     continue
                 if dest_path.parent != resolved_root:
                     _ensure_private_wallet_dir(dest_path.parent, check_owner=False)
+                chunks: list[bytes] = []
                 with archive.open(info, "r") as src_file:
-                    _write_private_wallet_file(dest_path, src_file.read())
+                    while True:
+                        chunk = src_file.read(_WALLET_EXTRACT_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        extracted_bytes += len(chunk)
+                        if extracted_bytes > _MAX_WALLET_ARCHIVE_BYTES:
+                            msg = (
+                                f"Oracle wallet archive exceeds maximum uncompressed size "
+                                f"({_MAX_WALLET_ARCHIVE_BYTES} bytes)"
+                            )
+                            raise ImproperConfigurationError(msg)
+                        chunks.append(chunk)
+                _write_private_wallet_file(dest_path, b"".join(chunks))
     except zipfile.BadZipFile as exc:
         msg = f"Invalid Oracle wallet zip archive: {exc}"
         raise with_cause(ImproperConfigurationError(msg), exc) from exc
@@ -5329,7 +5360,7 @@ class _OracleJsonBindingState:
                 isinstance(server_major, int)
                 and not isinstance(server_major, bool)
                 and resolve_oracle_json_storage(server_major, compatible_major=compatible_major)
-                != ORACLE_JSON_STORAGE_NATIVE
+                == ORACLE_JSON_STORAGE_BLOB_JSON
             )
             self._resolved = True
         return self._use_blob
@@ -5797,3 +5828,10 @@ def _resolve_transaction_priority_value(value: Any, priority_type: Any) -> Any:
 def _coerce_oracle_df(oracle_df: Any, pa_module: Any, arrow_schema: Any) -> "tuple[bool, Any]":
     pa = pa_module if pa_module is not None else import_pyarrow()
     return coerce_arrow_stream_or_table(oracle_df, arrow_schema=arrow_schema, pa_module=pa)
+
+
+driver_profile = build_profile()
+default_statement_config = build_statement_config()
+register_param_wrapper(("json", "jsonb"), OracleJson, unwrap=_unwrap_oracle_param)
+register_param_wrapper(("str", "bytes"), OracleClob, unwrap=_unwrap_oracle_param)
+register_param_wrapper(("bytes", "str"), OracleBlob, unwrap=_unwrap_oracle_param)

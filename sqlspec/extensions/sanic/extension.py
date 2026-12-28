@@ -13,7 +13,7 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config
+from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config, resolve_plugin_state
 from sqlspec.extensions.sanic._state import CommitMode, SanicConfigState
 from sqlspec.extensions.sanic._utils import (
     get_context_value,
@@ -847,8 +847,12 @@ class SQLSpecPlugin:
         try:
             for config_state in self._di_states_reversed:
                 try:
-                    await self._finalize_request_connection(request, response, config_state)
+                    await self._finalize_request_connection(
+                        request, response, config_state, force_rollback=primary_exc is not None
+                    )
                 except BaseException as exc:
+                    if primary_exc is None and get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None) is None:
+                        set_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, exc)
                     primary_exc = self._select_teardown_exception(primary_exc, exc)
             try:
                 await self._close_read_routing_resources(request, response)
@@ -1020,13 +1024,16 @@ class SQLSpecPlugin:
 
         set_context_value(request.ctx, config_state.connection_key, connection)
 
-    async def _finalize_request_connection(self, request: Any, response: Any, config_state: SanicConfigState) -> None:
+    async def _finalize_request_connection(
+        self, request: Any, response: Any, config_state: SanicConfigState, *, force_rollback: bool = False
+    ) -> None:
         """Commit or rollback, then release one request connection.
 
         Args:
             request: Sanic request instance.
             response: Sanic response instance.
             config_state: Configuration state.
+            force_rollback: Roll back instead of committing after an earlier config failed.
         """
         pop_context_value(request.ctx, config_state.deferred_key)
         connection = get_context_value(request.ctx, config_state.connection_key, None)
@@ -1036,7 +1043,7 @@ class SQLSpecPlugin:
 
         exc_override: BaseException | None = None
         try:
-            if config_state.commit_mode == "manual":
+            if config_state.commit_mode == "manual" or force_rollback:
                 await self._rollback_target(request, connection, config_state)
             else:
                 has_exception = get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None) is not None
@@ -1110,44 +1117,43 @@ class SQLSpecPlugin:
         )
         stream_owner = session if session is not None else deferred
         try:
-            if stream_owner is not None:
-                close_result = stream_owner._close_open_streams(error=request_exc is not None)
-                if inspect.isawaitable(close_result):
-                    await close_result
+            try:
+                if stream_owner is not None:
+                    close_result = stream_owner._close_open_streams(error=request_exc is not None)
+                    if inspect.isawaitable(close_result):
+                        await close_result
+            finally:
+                if deferred is not None:
+                    deferred._mark_closed()
         finally:
-            if deferred is not None:
-                deferred._mark_closed()
-
-        if connection is None and connection_manager is None and session is None:
-            return
-
-        try:
-            if session is not None:
+            if connection is not None or connection_manager is not None or session is not None:
                 try:
-                    runtime = getattr(session, "observability", None)
-                    if runtime is not None and not runtime.is_idle:
-                        await runtime.emit_session_end_async(session)
+                    if session is not None:
+                        try:
+                            runtime = getattr(session, "observability", None)
+                            if runtime is not None and not runtime.is_idle:
+                                await runtime.emit_session_end_async(session)
+                        finally:
+                            session._mark_closed()
                 finally:
-                    session._mark_closed()
-        finally:
-            if connection is not None or connection_manager is not None:
-                exc = (
-                    exc_override
-                    if exc_override is not None
-                    else get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None)
-                )
-                exit_args = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)
+                    if connection is not None or connection_manager is not None:
+                        exc = (
+                            exc_override
+                            if exc_override is not None
+                            else get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None)
+                        )
+                        exit_args = (type(exc), exc, exc.__traceback__) if exc is not None else (None, None, None)
 
-                with TenantContext.bind(captured_payload) if has_payload else contextlib.nullcontext():
-                    if connection_manager is not None:
-                        if self._is_sync_context_manager(connection_manager, is_async=config_state.is_async):
-                            connection_manager.__exit__(*exit_args)
-                        else:
-                            await connection_manager.__aexit__(*exit_args)
-                    elif connection is not None:
-                        close_result = connection.close()
-                        if inspect.isawaitable(close_result):
-                            await close_result
+                        with TenantContext.bind(captured_payload) if has_payload else contextlib.nullcontext():
+                            if connection_manager is not None:
+                                if self._is_sync_context_manager(connection_manager, is_async=config_state.is_async):
+                                    connection_manager.__exit__(*exit_args)
+                                else:
+                                    await connection_manager.__aexit__(*exit_args)
+                            elif connection is not None:
+                                close_result = connection.close()
+                                if inspect.isawaitable(close_result):
+                                    await close_result
 
     def _response_status_code(self, response: Any) -> int:
         """Return a Sanic response status code.
@@ -1178,6 +1184,7 @@ class SQLSpecPlugin:
             app: Sanic application instance.
             *_: Optional Sanic listener arguments.
         """
+        opened_states: list[SanicConfigState] = []
         for config_state in self._config_states:
             if not config_state.config.supports_connection_pooling:
                 continue
@@ -1189,13 +1196,14 @@ class SQLSpecPlugin:
                 if inspect.isawaitable(pool):
                     pool = await pool
                 set_context_value(app.ctx, config_state.pool_key, pool)
+                opened_states.append(config_state)
                 if config_state.config.has_replicas:
                     set_context_value(
                         app.ctx,
                         config_state.replica_pool_key,
                         config_state.config.replica_groups.get("default", config_state.config.replica_groups),
                     )
-            except Exception:
+            except BaseException:
                 log_with_context(
                     logger,
                     logging.ERROR,
@@ -1204,6 +1212,24 @@ class SQLSpecPlugin:
                     pool_key=config_state.pool_key,
                     session_key=config_state.session_key,
                 )
+                for opened in reversed(opened_states):
+                    try:
+                        closed = opened.config.close_pool()
+                        if inspect.isawaitable(closed):
+                            await closed
+                    except Exception as close_exc:
+                        log_with_context(
+                            logger,
+                            logging.ERROR,
+                            "pool.close.failed",
+                            framework="sanic",
+                            pool_key=opened.pool_key,
+                            session_key=opened.session_key,
+                            error_type=type(close_exc).__name__,
+                        )
+                    finally:
+                        pop_context_value(app.ctx, opened.pool_key)
+                        pop_context_value(app.ctx, opened.replica_pool_key)
                 raise
             log_with_context(
                 logger,
@@ -1293,37 +1319,7 @@ class SQLSpecPlugin:
         Raises:
             ValueError: If no unique configuration matches the identifier.
         """
-        if isinstance(key, str):
-            for state in self._config_states:
-                if state.session_key == key:
-                    return state
-            for state in self._config_states:
-                if key in {
-                    state.connection_key,
-                    state.pool_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.routing_session_key,
-                    getattr(state.config, "bind_key", None),
-                }:
-                    return state
-            msg = f"No configuration found with session_key: {key}"
-            raise ValueError(msg)
-        if isinstance(key, type):
-            matches = [state for state in self._config_states if type(state.config) is key]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                msg = f"Multiple configurations share type '{key.__name__}'; specify a session_key or bind_key."
-                raise ValueError(msg)
-            msg = f"No configuration found with type: {key.__name__}"
-            raise ValueError(msg)
-        for state in self._config_states:
-            if state.config is key:
-                return state
-        msg = f"No configuration found for: {key!r}"
-        raise ValueError(msg)
+        return cast("SanicConfigState", resolve_plugin_state(self._config_states, key))
 
     @staticmethod
     def _is_sync_context_manager(manager: Any, *, is_async: bool) -> bool:

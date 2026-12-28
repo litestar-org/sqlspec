@@ -1221,3 +1221,77 @@ async def test_local_store_delete_missing_ok_and_delete_many(tmp_path: Path, use
     assert not (tmp_path / "two.txt").exists()
     assert (tmp_path / "keep.txt").exists()
     assert (tmp_path / "a" / "f.txt").exists()
+
+
+def test_local_store_exclusive_write_cleans_up_partial_file_on_failure(tmp_path: Path) -> None:
+    """Failed overwrite=False writes unlink the newly created file on both fast and resolved paths."""
+    store = LocalStore(str(tmp_path))
+
+    with pytest.raises(StorageOperationFailedError):
+        store.write_bytes_sync("fast_fail.bin", "not-bytes", overwrite=False)  # type: ignore[arg-type]
+    assert not (tmp_path / "fast_fail.bin").exists()
+
+    with pytest.raises(StorageOperationFailedError):
+        store.write_bytes_sync("sub/resolved_fail.bin", "not-bytes", overwrite=False)  # type: ignore[arg-type]
+    assert not (tmp_path / "sub" / "resolved_fail.bin").exists()
+
+
+def test_publish_local_stage_suppresses_missing_destination_in_copymode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_publish_local_stage completes atomically if destination disappears before copymode."""
+    import shutil
+
+    from sqlspec.storage.backends.local import _publish_local_stage
+
+    stage = tmp_path / ".stage"
+    destination = tmp_path / "dest.txt"
+    stage.write_bytes(b"new")
+    destination.write_bytes(b"old")
+
+    def _missing_copymode(_src: object, _dst: object) -> None:
+        raise FileNotFoundError("vanished")
+
+    monkeypatch.setattr(shutil, "copymode", _missing_copymode)
+    _publish_local_stage(stage, destination, overwrite=True)
+    assert destination.read_bytes() == b"new"
+    assert not stage.exists()
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="pyarrow missing")
+def test_local_store_stream_arrow_closes_parquet_file_on_early_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LocalStore.stream_arrow_sync closes ParquetFile when iteration stops early."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import sqlspec.storage.backends.local as local_module
+
+    pq.write_table(pa.table({"id": [1, 2, 3, 4]}), tmp_path / "sample.parquet")
+    closed_flags: list[bool] = []
+    real_open = local_module.open_parquet_file
+
+    def _tracking_open(source: object, *, pq_module: object = None) -> Any:
+        parquet_file = real_open(source, pq_module=pq_module)
+        real_close = getattr(parquet_file, "close", None)
+
+        class _Proxy:
+            num_row_groups = parquet_file.num_row_groups
+
+            def iter_batches(self, **kw: Any) -> Any:
+                return parquet_file.iter_batches(**kw)
+
+            def close(self) -> None:
+                closed_flags.append(True)
+                if callable(real_close):
+                    real_close()
+
+        return _Proxy()
+
+    monkeypatch.setattr(local_module, "open_parquet_file", _tracking_open)
+    store = LocalStore(str(tmp_path))
+    stream = store.stream_arrow_sync("*.parquet", batch_size=1)
+    assert next(stream).num_rows == 1
+    cast("Any", stream).close()
+    assert closed_flags == [True]

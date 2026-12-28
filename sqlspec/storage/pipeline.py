@@ -1047,7 +1047,7 @@ class AsyncStoragePipeline(_StoragePipelineBase):
     async def read_arrow_async(
         self, source: StorageDestination, *, file_format: StorageFormat, storage_options: "dict[str, Any] | None" = None
     ) -> "tuple[ArrowTable, StorageTelemetry]":
-        backend, path, backend_name = self._backend(source, storage_options)
+        backend, path, backend_name = await self._backend_async(source, storage_options)
         if supports_async_read_bytes(backend):
             try:
                 payload = await backend.read_bytes_async(path)
@@ -1075,7 +1075,7 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         storage_options: "dict[str, Any] | None" = None,
     ) -> "AsyncIterator[bytes]":
         """Stream bytes from an artifact asynchronously."""
-        backend, path, _backend_name = self._backend(source, storage_options)
+        backend, path, _backend_name = await self._backend_async(source, storage_options)
         return await backend.stream_read_async(path, chunk_size=chunk_size)
 
     def read_arrow_batches_async(
@@ -1166,7 +1166,7 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         self._validate_arrow_write_format(format_choice)
         resolved_write_options = self._resolve_arrow_write_options(format_choice, write_options, storage_options)
         backend_options = self._resolve_backend_options(storage_options)
-        target = self._backend(destination, backend_options)
+        target = await self._backend_async(destination, backend_options)
         backend, path, backend_name = target
         if supports_direct_stream_write(backend) and backend.supports_direct_arrow_write(
             format_choice, overwrite=overwrite
@@ -1229,7 +1229,7 @@ class AsyncStoragePipeline(_StoragePipelineBase):
         if resolved_target is not None:
             backend, path, backend_name = resolved_target
         else:
-            backend, path, backend_name = self._backend(destination, storage_options)
+            backend, path, backend_name = await self._backend_async(destination, storage_options)
         start = perf_counter()
         if supports_async_write_bytes(backend):
             try:
@@ -1256,6 +1256,24 @@ class AsyncStoragePipeline(_StoragePipelineBase):
             "backend": backend_name,
         }
         return telemetry
+
+    async def _backend_async(
+        self, destination: StorageDestination, backend_options: "dict[str, Any] | None"
+    ) -> "tuple[ObjectStoreProtocol, str, str]":
+        """Resolve storage backend asynchronously, offloading cache misses off the event loop."""
+        if type(self)._backend is not _StoragePipelineBase._backend:
+            return self._backend(destination, backend_options)
+        cache_key = self._backend_cache_key(destination, backend_options)
+        if cache_key is None:
+            return await async_(self._resolve_storage_backend)(destination, backend_options)
+        with self._cache_lock:
+            cached = self._resolved_backend_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = await async_(self._resolve_storage_backend)(destination, backend_options)
+        with self._cache_lock:
+            self._resolved_backend_cache[cache_key] = resolved
+        return resolved
 
     @staticmethod
     async def _collect_async_batches(source: Any) -> "list[ArrowRecordBatch]":

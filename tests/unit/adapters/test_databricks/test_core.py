@@ -16,8 +16,11 @@ from sqlspec.adapters.databricks.core import (
     IMPLICIT_UPPER_COLUMN_PATTERN,
     POOL_CONFIG_KEYS,
     apply_driver_features,
+    build_copy_into_volume_sql,
     build_empty_arrow_table_from_description,
     build_profile,
+    build_put_volume_sql,
+    build_remove_volume_sql,
     build_statement_config,
     collect_rows,
     databricks_type_code_to_arrow_type,
@@ -222,6 +225,7 @@ def test_validate_staging_volume_path_valid(raw_path: str, expected: str) -> Non
         "/Volumes/cat/sch/vol/..",
         "/Volumes/cat/sch/.",
         "/Volumes/cat/sch/vol'bad",
+        "/Volumes/cat/sch/vol\\bad",
         "/Volumes/cat/sch/vol\x00",
         "/Volumes/cat/sch/vol bad",
         "/Volumes/cat/sch/vol\n",
@@ -535,3 +539,15 @@ def test_arrow_helpers_raise_missing_dependency_when_pyarrow_absent(monkeypatch:
 
     with pytest.raises(MissingDependencyError, match="pyarrow"):
         build_empty_arrow_table_from_description([("ID", "INT", None, None, None, None, True)], {})
+
+
+def test_volume_sql_builders_escape_backslash_before_single_quote() -> None:
+    """Spark SQL string literals escape backslashes before single quotes."""
+    raw = "dir\\o'brien"
+    put_sql = build_put_volume_sql(raw, "/Volumes/cat/sch/vol/a\\b'c.parquet")
+    copy_sql = build_copy_into_volume_sql("tbl", "/Volumes/cat/sch/vol/a\\b'c.parquet")
+    remove_sql = build_remove_volume_sql("/Volumes/cat/sch/vol/a\\b'c.parquet")
+
+    assert put_sql == "PUT 'dir\\\\o\\'brien' INTO '/Volumes/cat/sch/vol/a\\\\b\\'c.parquet' OVERWRITE"
+    assert copy_sql == "COPY INTO tbl FROM '/Volumes/cat/sch/vol/a\\\\b\\'c.parquet' FILEFORMAT = PARQUET"
+    assert remove_sql == "REMOVE '/Volumes/cat/sch/vol/a\\\\b\\'c.parquet'"

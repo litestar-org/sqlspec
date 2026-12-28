@@ -679,3 +679,81 @@ def test_non_duckdb_load_from_arrow_preserves_large_sources(
     assert len(connection.cursor_obj.ingest_calls) == 1
     _target, ingested_source, _mode, _kwargs = connection.cursor_obj.ingest_calls[0]
     assert ingested_source is source
+
+
+def test_stream_fetch_chunk_maps_errors_and_rolls_back_postgres() -> None:
+    """AdbcSelectStreamSource.fetch_chunk maps Arrow errors and rolls back Postgres connections."""
+    from sqlspec.adapters.adbc.driver import AdbcSelectStreamSource
+    from sqlspec.exceptions import DataError
+
+    rolled_back: list[str] = []
+
+    class _FailingReader:
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> Any:
+            raise pa.ArrowInvalid("corrupt chunk")
+
+        def close(self) -> None:
+            return None
+
+    class _PgCursor:
+        def __init__(self) -> None:
+            self.connection = type("_Conn", (), {"rollback": lambda _self: rolled_back.append("rb")})()
+
+        def execute(self, _sql: str, parameters: Any = None) -> None:
+            return None
+
+        def fetch_record_batch(self) -> _FailingReader:
+            return _FailingReader()
+
+        def close(self) -> None:
+            return None
+
+    class _PgConn:
+        def adbc_get_info(self) -> dict[str, str]:
+            return {"vendor_name": "PostgreSQL"}
+
+        def cursor(self) -> _PgCursor:
+            return _PgCursor()
+
+    driver = AdbcDriver(cast("AdbcConnection", _PgConn()), dialect="postgres")
+    source = AdbcSelectStreamSource(driver, "SELECT 1", None, chunk_size=2)
+    source.start()
+    try:
+        with pytest.raises(DataError, match="corrupt chunk"):
+            source.fetch_chunk()
+    finally:
+        source.close()
+    assert rolled_back == ["rb"]
+
+
+def test_select_to_arrow_reader_fallback_lowercases_column_names() -> None:
+    """select_to_arrow normalizes column names when fetch_record_batch is unavailable."""
+    table = pa.table({"ID": [1], "MixedName": ["a"]})
+
+    class _NoBatchCursor:
+        def execute(self, _sql: str, parameters: Any = None) -> None:
+            return None
+
+        def fetch_arrow_table(self) -> pa.Table:
+            return table
+
+        def close(self) -> None:
+            return None
+
+    class _NoBatchConn:
+        def adbc_get_info(self) -> dict[str, str]:
+            return {"vendor_name": "Oracle"}
+
+        def cursor(self) -> _NoBatchCursor:
+            return _NoBatchCursor()
+
+    driver = AdbcDriver(
+        cast("AdbcConnection", _NoBatchConn()),
+        dialect="oracle",
+        driver_features={"enable_lowercase_column_names": True},
+    )
+    result = driver.select_to_arrow("SELECT 1", return_format="reader")
+    assert result.column_names == ["id", "MixedName"]

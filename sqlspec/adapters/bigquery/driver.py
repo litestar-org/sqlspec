@@ -166,7 +166,7 @@ class BigQueryDriver(SyncDriverAdapterBase):
                 default_job_config = connection_default
         self._default_query_job_config: QueryJobConfig | None = default_job_config
         self._data_dictionary: BigQueryDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[str, ...], list[str]] = {}
         self._job_result_kwargs_defaults = self._build_job_result_kwargs(features)
         self._job_retry_deadline = float(features.get("job_retry_deadline", 60.0))
         self._job_retry: Retry | None = build_retry(self._job_retry_deadline) if self._job_retry_deadline > 0 else None
@@ -199,10 +199,11 @@ class BigQueryDriver(SyncDriverAdapterBase):
             ExecutionResult with query results and metadata
         """
         sql, parameters = self._compiled_sql(statement, self.statement_config)
+        connection = cursor.connection if isinstance(cursor, BigQueryCursor) else cursor
         result_rows: Any
         if self._can_use_query_and_wait(statement, sql=sql):
             result_rows = run_query_and_wait(
-                cursor,
+                connection,
                 sql,
                 parameters,
                 default_job_config=self._default_query_job_config,
@@ -218,11 +219,12 @@ class BigQueryDriver(SyncDriverAdapterBase):
             if not (statement.returns_rows() or result_schema):
                 return self.create_execution_result(cursor, rowcount_override=build_dml_rowcount(result_rows, 0))
         else:
-            cursor.job = self._run_query_job(cursor, sql, parameters)
+            cursor.job = self._run_query_job(connection, sql, parameters)
             statement_type = str(cursor.job.statement_type or "").upper()
             if not (
                 statement.returns_rows() or statement_type == "SELECT" or self._should_force_select(statement, cursor)
             ):
+                cursor.job.result(job_retry=self._job_retry, timeout=self._job_result_timeout)
                 return self.create_execution_result(cursor, rowcount_override=build_dml_rowcount(cursor.job, 0))
             result_rows = cursor.job.result(
                 job_retry=self._job_retry, timeout=self._job_result_timeout, **self._job_result_kwargs()
@@ -266,10 +268,15 @@ class BigQueryDriver(SyncDriverAdapterBase):
         if not isinstance(prepared_parameters, list):
             return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
 
+        connection = cursor.connection if isinstance(cursor, BigQueryCursor) else cursor
         allow_parse = statement.statement_config.enable_parsing
-        if is_simple_insert(sql, parsed_expression, allow_parse=allow_parse):
+        if (
+            not self._in_transaction
+            and self._session_id is None
+            and is_simple_insert(sql, parsed_expression, allow_parse=allow_parse)
+        ):
             rowcount = try_bulk_insert(
-                self.connection,
+                connection,
                 sql,
                 prepared_parameters,
                 parsed_expression,
@@ -283,7 +290,7 @@ class BigQueryDriver(SyncDriverAdapterBase):
         script_sql = build_inlined_script(
             sql, prepared_parameters, parsed_expression, allow_parse=allow_parse, literal_inliner=self._literal_inliner
         )
-        cursor.job = self._run_query_job(cursor, script_sql, None)
+        cursor.job = self._run_query_job(connection, script_sql, None)
         cursor.job.result(job_retry=self._job_retry, timeout=self._job_result_timeout)
         affected_rows = build_dml_rowcount(cursor.job, len(prepared_parameters))
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
@@ -309,7 +316,8 @@ class BigQueryDriver(SyncDriverAdapterBase):
         stmt_count = max(
             len(self.split_script_statements(sql, statement.statement_config, strip_trailing_semicolon=True)), 1
         )
-        cursor.job = self._run_query_job(cursor, sql, parameters)
+        connection = cursor.connection if isinstance(cursor, BigQueryCursor) else cursor
+        cursor.job = self._run_query_job(connection, sql, parameters)
         cursor.job.result(job_retry=self._job_retry, timeout=self._job_result_timeout)
         return self.create_execution_result(
             cursor,
@@ -367,26 +375,6 @@ class BigQueryDriver(SyncDriverAdapterBase):
     def rollback(self) -> None:
         """Rollback the active BigQuery session transaction."""
         self._end_transaction("ROLLBACK TRANSACTION")
-
-    def _end_transaction(self, sql: str) -> None:
-        was_in_tx = self._in_transaction
-        self._in_transaction = False
-        if not was_in_tx or not hasattr(self.connection, "query"):
-            return
-        exc_handler = self.handle_database_exceptions()
-
-        def _end_op() -> None:
-            job = self._run_query_job(self.connection, sql, None)
-            result_fn = getattr(job, "result", None)
-            if callable(result_fn):
-                result_fn(job_retry=self._job_retry, timeout=self._job_result_timeout)
-
-        if sys.exc_info()[1] is None:
-            with exc_handler:
-                _end_op()
-        else:
-            self._run_with_exception_handler(exc_handler, _end_op)
-        self._check_pending_exception(exc_handler)
 
     def dry_run(
         self,
@@ -702,11 +690,12 @@ class BigQueryDriver(SyncDriverAdapterBase):
                     concurrent_indexes=concurrent_indexes,
                     type_casts=type_casts,
                 )
+        rows = _records_to_json_rows(records, columns)
         if stage_table or conflict_keys:
             return self._execute_staged_load_sync(
                 table,
-                records,
-                raw_loader=lambda tbl, src, **kwargs: self.load_from_records(tbl, src, columns=columns, **kwargs),
+                rows,
+                raw_loader=self.load_from_arrow,
                 overwrite=overwrite,
                 stage_table=stage_table,
                 conflict_keys=conflict_keys,
@@ -717,7 +706,6 @@ class BigQueryDriver(SyncDriverAdapterBase):
                 concurrent_indexes=concurrent_indexes,
                 type_casts=type_casts,
             )
-        rows = _records_to_json_rows(records, columns)
         job_config = build_load_job_config("jsonl", overwrite)
         qualified_table = self._qualify_table_name(table)
         exc_handler = self.handle_database_exceptions()
@@ -907,6 +895,26 @@ class BigQueryDriver(SyncDriverAdapterBase):
         """Resolve rowcount from BigQuery job for the direct execution path."""
         return build_dml_rowcount(cursor.job, 0) if cursor.job else 0
 
+    def _end_transaction(self, sql: str) -> None:
+        was_in_tx = self._in_transaction
+        self._in_transaction = False
+        if not was_in_tx or not hasattr(self.connection, "query"):
+            return
+        exc_handler = self.handle_database_exceptions()
+
+        def _end_op() -> None:
+            job = self._run_query_job(self.connection, sql, None)
+            result_fn = getattr(job, "result", None)
+            if callable(result_fn):
+                result_fn(job_retry=self._job_retry, timeout=self._job_result_timeout)
+
+        if sys.exc_info()[1] is None:
+            with exc_handler:
+                _end_op()
+        else:
+            self._run_with_exception_handler(exc_handler, _end_op)
+        self._check_pending_exception(exc_handler)
+
     def _default_dataset_id(self) -> "str | None":
         if self._default_query_job_config is None:
             return None
@@ -1022,6 +1030,7 @@ class BigQueryDriver(SyncDriverAdapterBase):
         project, dataset, table_name = _resolve_storage_write_table_path(table, self.connection.project)
 
         provider = self.driver_features.get("_storage_write_client_provider")
+        owns_client = provider is None
         if provider is not None:
             client = provider(self.connection)
         else:
@@ -1030,31 +1039,46 @@ class BigQueryDriver(SyncDriverAdapterBase):
             client = write_client_cls(credentials=credentials)
         parent = f"projects/{project}/datasets/{dataset}/tables/{table_name}"
         write_stream_type_enum = types.WriteStream.Type.COMMITTED if is_committed else types.WriteStream.Type.PENDING
-        write_stream = client.create_write_stream(
-            parent=parent, write_stream=types.WriteStream(type_=write_stream_type_enum)
-        )
-        stream_name = write_stream.name
-
+        exc_handler = self.handle_database_exceptions()
         try:
-            requests = build_arrow_write_stream_payload(stream_name, arrow_table, types)
-            if requests:
-                for response in client.append_rows(requests=iter(requests)):
-                    if response.error.code:
-                        _raise_storage_write_append_failed(response.error.message)
+            with exc_handler:
+                write_stream = client.create_write_stream(
+                    parent=parent, write_stream=types.WriteStream(type_=write_stream_type_enum)
+                )
+                active_stream_name = str(write_stream.name)
 
-        except BaseException:
-            with suppress(Exception):
-                client.finalize_write_stream(name=stream_name)
-            raise
+                try:
+                    requests = build_arrow_write_stream_payload(active_stream_name, arrow_table, types)
+                    if requests:
+                        for response in client.append_rows(requests=iter(requests)):
+                            if response.error.code:
+                                _raise_storage_write_append_failed(response.error.message)
+                except BaseException:
+                    with suppress(Exception):
+                        client.finalize_write_stream(name=active_stream_name)
+                    raise
 
-        client.finalize_write_stream(name=stream_name)
-        if not is_committed:
-            commit = client.batch_commit_write_streams(
-                request=types.BatchCommitWriteStreamsRequest(parent=parent, write_streams=[stream_name])
-            )
-            if getattr(commit, "stream_errors", None):
-                msg = f"Storage Write API commit failed: {commit.stream_errors}"
-                raise StorageOperationFailedError(msg)
+                client.finalize_write_stream(name=active_stream_name)
+                if not is_committed:
+                    commit = client.batch_commit_write_streams(
+                        request=types.BatchCommitWriteStreamsRequest(parent=parent, write_streams=[active_stream_name])
+                    )
+                    if getattr(commit, "stream_errors", None):
+                        msg = f"Storage Write API commit failed: {commit.stream_errors}"
+                        raise StorageOperationFailedError(msg)
+        finally:
+            if owns_client:
+                transport = getattr(client, "transport", None)
+                close_transport = getattr(transport, "close", None)
+                if callable(close_transport):
+                    with suppress(Exception):
+                        close_transport()
+                else:
+                    close_client = getattr(client, "close", None)
+                    if callable(close_client):
+                        with suppress(Exception):
+                            close_client()
+        self._check_pending_exception(exc_handler)
 
         telemetry_payload = self._ingest_telemetry(arrow_table, format_label="arrow-storage-write")
         telemetry_payload["destination"] = table

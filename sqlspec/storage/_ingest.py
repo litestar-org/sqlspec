@@ -54,14 +54,6 @@ __all__ = (
 )
 
 
-def _require_storage_job(job: StorageBridgeJob | None, label: str) -> StorageBridgeJob:
-    """Return ``job`` or raise ``RuntimeError`` when an ingest path returned ``None``."""
-    if job is None:
-        msg = f"{label} completed without returning a StorageBridgeJob"
-        raise RuntimeError(msg)
-    return job
-
-
 def execute_staged_load_sync(
     driver: Any,
     table: str,
@@ -359,13 +351,9 @@ def execute_load_from_storage_sync(
     read_duration = 0.0
     write_duration = 0.0
     observed_columns: list[str] = []
-    wrote_first_non_empty_shard = False
     start_wall = perf_counter()
 
     try:
-        if overwrite and pending_shards and not conflict_keys:
-            driver.execute(build_delete_all_sql(dialect, table))
-
         decoded_shards = _decode_pending_shards_sync(
             pending_shards,
             file_format=file_format,
@@ -374,6 +362,11 @@ def execute_load_from_storage_sync(
             max_workers=max_workers,
             executor=executor,
         )
+        observed_columns = _validate_decoded_shards(decoded_shards)
+        if resolved_stage is not None and observed_columns:
+            _validate_stage_conflict_keys(observed_columns, conflict_keys)
+        if overwrite and pending_shards and not conflict_keys and resolved_stage is None:
+            driver.execute(build_delete_all_sql(dialect, table))
 
         for shard_uri, shard_table, shard_bytes, r_dur in decoded_shards:
             read_duration += r_dur
@@ -384,16 +377,8 @@ def execute_load_from_storage_sync(
                         driver, dialect, checkpoint_table, checkpoint_phase, shard_uri, 0, shard_bytes, r_dur
                     )
                 continue
-            shard_cols = list(shard_table.column_names) if hasattr(shard_table, "column_names") else []
-            observed_columns = _matching_shard_columns(shard_uri, shard_cols, observed_columns)
             w0 = perf_counter()
-            shard_overwrite = bool(
-                overwrite and not wrote_first_non_empty_shard and resolved_stage is None and not conflict_keys
-            )
-            wrote_first_non_empty_shard = True
-            shard_job = driver.load_from_arrow(
-                effective_target, shard_table, partitioner=partitioner, overwrite=shard_overwrite
-            )
+            shard_job = driver.load_from_arrow(effective_target, shard_table, partitioner=partitioner, overwrite=False)
             w_dur = perf_counter() - w0
             write_duration += w_dur
             s_rows = int(shard_job.telemetry.get("rows_processed", shard_table.num_rows))
@@ -403,8 +388,10 @@ def execute_load_from_storage_sync(
                     driver, dialect, checkpoint_table, checkpoint_phase, shard_uri, s_rows, shard_bytes, r_dur + w_dur
                 )
 
+        if overwrite and pending_shards and not conflict_keys and resolved_stage is not None:
+            driver.execute(build_delete_all_sql(dialect, table))
+
         if resolved_stage is not None and observed_columns and total_rows > 0:
-            _validate_stage_conflict_keys(observed_columns, conflict_keys)
             merge_sql = build_stage_merge_sql(
                 dialect,
                 table,
@@ -441,20 +428,6 @@ def execute_load_from_storage_sync(
     return create_storage_job(telemetry_payload)
 
 
-def _matching_shard_columns(shard_uri: str, shard_columns: list[str], observed_columns: list[str]) -> list[str]:
-    """Return the columns every shard must share, taken from the first non-empty shard.
-
-    Raises:
-        SQLSpecError: The shard's columns differ from the columns already observed.
-    """
-    if not observed_columns:
-        return shard_columns
-    if shard_columns != observed_columns:
-        msg = f"Shard {shard_uri!r} columns {shard_columns} do not match expected columns {observed_columns}"
-        raise SQLSpecError(msg)
-    return observed_columns
-
-
 async def execute_load_from_storage_async(
     driver: Any,
     table: str,
@@ -480,7 +453,6 @@ async def execute_load_from_storage_async(
     regular_stage_table: bool = False,
 ) -> StorageBridgeJob:
     """Execute single-shard or multi-shard asynchronous storage ingestion with checkpointing, staging, and index management."""
-    _ = executor
     is_source_sequence, source_str, has_glob_or_prefix = _is_multi_shard_source(source)
 
     is_simple_single_load = (
@@ -580,33 +552,23 @@ async def execute_load_from_storage_async(
     read_duration = 0.0
     write_duration = 0.0
     observed_columns: list[str] = []
-    wrote_first_non_empty_shard = False
     start_wall = perf_counter()
 
     load_error: BaseException | None = None
     try:
-        if overwrite and pending_shards and not conflict_keys:
+        decoded_shards = await _decode_pending_shards_async(
+            pending_shards,
+            file_format=file_format,
+            storage_options=storage_options,
+            arrow_schema=arrow_schema,
+            max_workers=max_workers,
+            executor=executor,
+        )
+        observed_columns = _validate_decoded_shards(decoded_shards)
+        if resolved_stage is not None and observed_columns:
+            _validate_stage_conflict_keys(observed_columns, conflict_keys)
+        if overwrite and pending_shards and not conflict_keys and resolved_stage is None:
             await driver.execute(build_delete_all_sql(dialect, table))
-
-        decoded_shards: list[tuple[str, Any, int, float]] = []
-        if pending_shards:
-            loop = asyncio.get_running_loop()
-            if max_workers > 1 and len(pending_shards) > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    tasks = [
-                        loop.run_in_executor(
-                            pool, read_shard_bytes_and_decode, s, file_format, storage_options, arrow_schema
-                        )
-                        for s in pending_shards
-                    ]
-                    decoded_shards = list(await asyncio.gather(*tasks))
-            else:
-                for shard_uri in pending_shards:
-                    decoded_shards.append(
-                        await loop.run_in_executor(
-                            None, read_shard_bytes_and_decode, shard_uri, file_format, storage_options, arrow_schema
-                        )
-                    )
 
         for shard_uri, shard_table, shard_bytes, r_dur in decoded_shards:
             read_duration += r_dur
@@ -617,15 +579,9 @@ async def execute_load_from_storage_async(
                         driver, dialect, checkpoint_table, checkpoint_phase, shard_uri, 0, shard_bytes, r_dur
                     )
                 continue
-            shard_cols = list(shard_table.column_names) if hasattr(shard_table, "column_names") else []
-            observed_columns = _matching_shard_columns(shard_uri, shard_cols, observed_columns)
             w0 = perf_counter()
-            shard_overwrite = bool(
-                overwrite and not wrote_first_non_empty_shard and resolved_stage is None and not conflict_keys
-            )
-            wrote_first_non_empty_shard = True
             shard_job = await driver.load_from_arrow(
-                effective_target, shard_table, partitioner=partitioner, overwrite=shard_overwrite
+                effective_target, shard_table, partitioner=partitioner, overwrite=False
             )
             w_dur = perf_counter() - w0
             write_duration += w_dur
@@ -636,8 +592,10 @@ async def execute_load_from_storage_async(
                     driver, dialect, checkpoint_table, checkpoint_phase, shard_uri, s_rows, shard_bytes, r_dur + w_dur
                 )
 
+        if overwrite and pending_shards and not conflict_keys and resolved_stage is not None:
+            await driver.execute(build_delete_all_sql(dialect, table))
+
         if resolved_stage is not None and observed_columns and total_rows > 0:
-            _validate_stage_conflict_keys(observed_columns, conflict_keys)
             merge_sql = build_stage_merge_sql(
                 dialect,
                 table,
@@ -801,6 +759,84 @@ def _decode_pending_shards_sync(
             return [f.result() for f in futures]
     return [
         read_shard_bytes_and_decode(shard_uri, file_format, storage_options, arrow_schema)
+        for shard_uri in pending_shards
+    ]
+
+
+def _require_storage_job(job: StorageBridgeJob | None, label: str) -> StorageBridgeJob:
+    """Return ``job`` or raise ``RuntimeError`` when an ingest path returned ``None``."""
+    if job is None:
+        msg = f"{label} completed without returning a StorageBridgeJob"
+        raise RuntimeError(msg)
+    return job
+
+
+def _matching_shard_columns(shard_uri: str, shard_columns: list[str], observed_columns: list[str]) -> list[str]:
+    """Return the columns every shard must share, taken from the first non-empty shard.
+
+    Raises:
+        SQLSpecError: The shard's columns differ from the columns already observed.
+    """
+    if not observed_columns:
+        return shard_columns
+    if shard_columns != observed_columns:
+        msg = f"Shard {shard_uri!r} columns {shard_columns} do not match expected columns {observed_columns}"
+        raise SQLSpecError(msg)
+    return observed_columns
+
+
+def _validate_decoded_shards(decoded_shards: Sequence[tuple[str, Any, int, float]]) -> list[str]:
+    """Validate matching column names across all non-empty decoded shards before modifying the target table."""
+    observed_columns: list[str] = []
+    for shard_uri, shard_table, _shard_bytes, _r_dur in decoded_shards:
+        if int(getattr(shard_table, "num_rows", 0)) == 0:
+            continue
+        shard_cols = list(shard_table.column_names) if hasattr(shard_table, "column_names") else []
+        observed_columns = _matching_shard_columns(shard_uri, shard_cols, observed_columns)
+    return observed_columns
+
+
+async def _decode_pending_shards_async(
+    pending_shards: Sequence[str],
+    *,
+    file_format: StorageFormat,
+    storage_options: dict[str, Any] | None,
+    arrow_schema: Any,
+    max_workers: int,
+    executor: Literal["thread", "process"],
+) -> list[tuple[str, Any, int, float]]:
+    """Decode pending shards asynchronously using sequential, thread-pool, or spawn process-pool execution."""
+    if not pending_shards:
+        return []
+    loop = asyncio.get_running_loop()
+    if max_workers > 1 and len(pending_shards) > 1:
+        if executor == "process":
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=max_workers,
+                mp_context=mp_ctx,
+                initializer=init_spawn_worker_thread_budget,
+                initargs=(max_workers,),
+            ) as pool:
+                tasks = [
+                    loop.run_in_executor(pool, decode_shard_in_process_worker, (s, file_format, storage_options))
+                    for s in pending_shards
+                ]
+                raw_results = await asyncio.gather(*tasks)
+            return [
+                (shard_uri, decode_arrow_payload(ipc_bytes, "arrow-ipc", arrow_schema=arrow_schema), raw_bytes, r_dur)
+                for shard_uri, ipc_bytes, raw_bytes, r_dur in raw_results
+            ]
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            tasks = [
+                loop.run_in_executor(pool, read_shard_bytes_and_decode, s, file_format, storage_options, arrow_schema)
+                for s in pending_shards
+            ]
+            return list(await asyncio.gather(*tasks))
+    return [
+        await loop.run_in_executor(
+            None, read_shard_bytes_and_decode, shard_uri, file_format, storage_options, arrow_schema
+        )
         for shard_uri in pending_shards
     ]
 

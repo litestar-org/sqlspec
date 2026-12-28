@@ -53,6 +53,7 @@ async def _create_async_claim_queue(tmp_path: Any) -> "tuple[AiosqliteConfig, As
 def test_sync_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """A successful claim UPDATE reported as zero rows still delivers the event."""
     config, queue = _create_sync_claim_queue(tmp_path)
+    queue._supports_reliable_rowcount = False
     try:
         event_id = queue.publish("alerts", {"type": "alert"})
         original = SyncTableEventQueue._execute_with_driver
@@ -73,6 +74,7 @@ def test_sync_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monk
 def test_sync_dequeue_by_event_id_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """dequeue_by_event_id verifies claim ownership when the rowcount is zero."""
     config, queue = _create_sync_claim_queue(tmp_path)
+    queue._supports_reliable_rowcount = False
     try:
         event_id = queue.publish("alerts", {"type": "alert"})
         original = SyncTableEventQueue._execute_with_driver
@@ -101,7 +103,7 @@ def test_sync_dequeue_ignores_claim_owned_by_other_consumer(
         original = SyncTableEventQueue._execute_with_driver
         rival_lease = queue._utcnow() + timedelta(seconds=300)
 
-        def _rival_claim(self: Any, driver: Any, sql: str, parameters: "dict[str, Any]") -> int:
+        def _rival_claim(self: Any, driver: Any, sql: str, parameters: "dict[str, Any]") -> int | None:
             if sql == self._claim_statement:
                 original(self, driver, sql, {**parameters, "lease_expires_at": rival_lease})
                 return reported_rowcount
@@ -116,6 +118,7 @@ def test_sync_dequeue_ignores_claim_owned_by_other_consumer(
 async def test_async_dequeue_delivers_when_rows_affected_unreported(tmp_path: Any, monkeypatch: Any) -> None:
     """The async queue verifies claims through the lease token as well."""
     config, queue = await _create_async_claim_queue(tmp_path)
+    queue._supports_reliable_rowcount = False
     try:
         event_id = await queue.publish("alerts", {"type": "alert"})
         original = AsyncTableEventQueue._execute_with_driver
@@ -166,6 +169,7 @@ async def test_async_locked_candidate_verifies_claim_when_rowcount_unreported(re
     config_stub = SimpleNamespace(
         statement_config=StatementConfig(dialect="postgres"),
         extension_config={"events": {"queue_table": _QUEUE_TABLE, "lease_seconds": 30}},
+        supports_reliable_rowcount=reported_rowcount != 0,
         provide_session=provide_session,
         get_observability_runtime=lambda: SimpleNamespace(increment_metric=lambda *_a, **_k: None),
     )
@@ -184,6 +188,7 @@ def test_claim_update_binds_channel_availability_and_max_attempts_and_verifies_u
 ) -> None:
     """Claim UPDATE binds channel, available_cutoff, and max_attempts while post-claim verification uses unfiltered _select_by_id_statement."""
     config, queue = _create_sync_claim_queue(tmp_path)
+    queue._supports_reliable_rowcount = False
     try:
         event_id = queue.publish("alerts", {"type": "alert"})
         captured_claims: list[dict[str, Any]] = []

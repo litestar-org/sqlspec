@@ -907,8 +907,8 @@ def test_memory_detection_parses_uri(database: str, uri: "bool | None", expected
     assert pool_module._classify_memory_mode(params) == expected
 
 
-async def test_end_transaction_skips_worker_hop_on_clean_idle_commit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clean commit on an idle empty-queue connection avoids dispatching to the worker thread."""
+async def test_end_transaction_dispatches_commit_and_rollback_on_worker_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both commit and rollback run on the worker thread without reading raw_conn.in_transaction on the loop thread."""
     import sqlspec.adapters.aiosqlite.core as aiosqlite_core
 
     pool = AiosqliteConnectionPool({"database": ":memory:"}, pool_size=1, min_size=1)
@@ -926,10 +926,60 @@ async def test_end_transaction_skips_worker_hop_on_clean_idle_commit(monkeypatch
 
             monkeypatch.setattr(aiosqlite_core, "run_on_worker_thread", _counting_worker_hop)
             await aiosqlite_core.end_transaction(conn, commit=True)
-            assert worker_calls == 0
+            assert worker_calls == 1
 
             await aiosqlite_core.end_transaction(conn, commit=False)
+            assert worker_calls == 2
+    finally:
+        await pool.close()
+
+
+async def test_reset_session_state_uses_single_worker_thread_hop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Session reset runs row_factory restoration and cleanup inside a single worker-thread call."""
+    pool = AiosqliteConnectionPool(
+        {"database": ":memory:"}, pool_size=1, min_size=1, runtime_setup={"row_factory": "dict"}
+    )
+    worker_calls = 0
+    original_worker_hop = pool_module.run_on_worker_thread
+
+    async def _counting_worker_hop(connection: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal worker_calls
+        worker_calls += 1
+        return await original_worker_hop(connection, fn, *args, **kwargs)
+
+    try:
+        async with pool.get_connection() as conn:
+            await conn.execute("CREATE TEMP TABLE scratch (id INTEGER)")
+            await conn.commit()
+            monkeypatch.setattr(pool_module, "run_on_worker_thread", _counting_worker_hop)
+            await pool_module._reset_session_state(
+                conn, query_only=False, foreign_keys=False, busy_timeout=True, runtime_pragmas=()
+            )
             assert worker_calls == 1
+            cursor = await conn.execute("SELECT name FROM temp.sqlite_master WHERE type = 'table' AND name = 'scratch'")
+            assert await cursor.fetchall() == []
+            await cursor.close()
+            probe = await conn.execute("SELECT 1 AS value")
+            rows = await probe.fetchall()
+            await probe.close()
+            assert list(rows) == [{"value": 1}]
+    finally:
+        await pool.close()
+
+
+async def test_get_connection_enforces_idle_timeout_below_health_check_interval() -> None:
+    """Connections older than idle_timeout are retired even when idle_timeout < health_check_interval."""
+    pool = AiosqliteConnectionPool({"database": ":memory:"}, pool_size=1, idle_timeout=0.05, health_check_interval=60.0)
+    try:
+        first = await pool.acquire()
+        first_id = first.id
+        await pool.release(first)
+        await asyncio.sleep(0.08)
+        second = await pool._get_connection()
+        try:
+            assert second.id != first_id
+        finally:
+            await pool.release(second)
     finally:
         await pool.close()
 

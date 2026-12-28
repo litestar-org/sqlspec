@@ -18,6 +18,7 @@ __all__ = (
     "has_tenant_strategy",
     "merge_tenant_payload",
     "resolve_plugin_config",
+    "resolve_plugin_state",
     "should_auto_begin_on_write",
     "should_commit_status",
     "tenant_receipt_key",
@@ -191,6 +192,62 @@ def resolve_plugin_config(states: Sequence[Any], name: Any = None) -> Any:
             return state.config
     msg = f"No configuration found for '{name!r}'."
     raise KeyError(msg)
+
+
+def resolve_plugin_state(
+    states: Sequence[Any],
+    key: Any,
+    *,
+    error_type: type[Exception] = ValueError,
+    missing_key_template: str = "No configuration found with session_key: {key}",
+    missing_type_template: str = "No configuration found with type: {type_name}",
+    missing_object_template: str = "No configuration found for: {key!r}",
+) -> Any:
+    """Resolve a plugin config-state object by session key, secondary key, unique type, or instance.
+
+    Args:
+        states: Registered plugin configuration state objects.
+        key: Identifier matching ``session_key``, a secondary key, ``bind_key``, a unique
+            config type, or a config instance.
+        error_type: Exception class raised when lookup fails or is ambiguous.
+        missing_key_template: Message format used when a string key does not match.
+        missing_type_template: Message format used when a config class does not match.
+        missing_object_template: Message format used when a config instance does not match.
+
+    Returns:
+        The matching plugin configuration state object.
+
+    Raises:
+        error_type: If no unique configuration state matches ``key``.
+    """
+    if isinstance(key, str):
+        for state in states:
+            if state.session_key == key:
+                return state
+        for state in states:
+            if key in {
+                state.connection_key,
+                getattr(state, "pool_key", None),
+                state.replica_session_key,
+                state.replica_connection_key,
+                getattr(state, "replica_pool_key", None),
+                state.routing_session_key,
+                getattr(state.config, "bind_key", None),
+            }:
+                return state
+        raise error_type(missing_key_template.format(key=key))
+    if isinstance(key, type):
+        matches = [state for state in states if type(state.config) is key]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            msg = f"Multiple configurations share type '{key.__name__}'; specify a session_key or bind_key."
+            raise error_type(msg)
+        raise error_type(missing_type_template.format(type_name=key.__name__))
+    for state in states:
+        if state.config is key:
+            return state
+    raise error_type(missing_object_template.format(key=key))
 
 
 def uses_request_routing(config: Any) -> bool:

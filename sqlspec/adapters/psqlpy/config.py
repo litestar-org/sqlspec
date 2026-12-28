@@ -1,9 +1,11 @@
 """Psqlpy database configuration."""
 
+import asyncio
 import contextlib
 import inspect
 import re
 import sys
+import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -54,6 +56,11 @@ if TYPE_CHECKING:
 __all__ = ("PsqlpyConfig", "PsqlpyConnectionParams", "PsqlpyCursor", "PsqlpyDriverFeatures", "PsqlpyPoolParams")
 
 _MAX_INITIALIZED_CONNECTION_IDS: Final[int] = 4096
+_RUNTIME_FEATURE_KEYS: Final[frozenset[str]] = frozenset({
+    "_statement_cache_holder",
+    "active_extensions",
+    "storage_capabilities",
+})
 _PSQLPY_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "dsn",
     "conninfo",
@@ -408,7 +415,9 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         self._user_connection_hook: Callable[[PsqlpyConnection], Awaitable[None]] | None = features_dict.get(
             "on_connection_create"
         )
+        self._initialized_connections: weakref.WeakSet[Any] = weakref.WeakSet()
         self._initialized_connection_ids: set[int] = set()
+        self._probe_lock: asyncio.Lock | None = None
         self._pgvector_available: bool | None = None
         self._paradedb_available: bool | None = None
         self._pg_textsearch_available: bool | None = None
@@ -509,9 +518,6 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             prepare_driver=self._prepare_driver,
         )
 
-    def _default_runtime_statement_config(self) -> "StatementConfig":
-        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
-
     async def provide_pool(self, *args: Any, **kwargs: Any) -> "ConnectionPool":
         """Provide async pool instance.
 
@@ -567,12 +573,16 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
                 for key in _PSQLPY_ENDPOINT_IDENTITY_KEYS:
                     conn_cfg.pop(key, None)
             conn_cfg.update(normalized_direct)
-        features: dict[str, Any] = dict(self.driver_features)
+        features: dict[str, Any] = {
+            key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS
+        }
         features["pooler_mode"] = "session"
         features["direct_dsn"] = None
+        features.pop("enable_cloud_sql", None)
+        features.pop("enable_alloydb", None)
         if self._user_connection_hook is not None:
             features["on_connection_create"] = self._user_connection_hook
-        return type(self)(
+        derived = type(self)(
             connection_config=cast("PsqlpyPoolParams", conn_cfg),
             connection_instance=None,
             migration_config=dict(self.migration_config),
@@ -582,6 +592,11 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             extension_config=cast("ExtensionConfigs", dict(self.extension_config)),
             observability_config=self.observability_config,
         )
+        derived._tenant_key = self._tenant_key
+        return derived
+
+    def _default_runtime_statement_config(self) -> "StatementConfig":
+        return resolve_runtime_statement_config(None, self.statement_config, default_statement_config)
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
@@ -722,38 +737,59 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
     async def _ensure_connection(self, connection: "PsqlpyConnection") -> None:
         """Ensure connection callback has been called once for this connection.
 
-        Detects PostgreSQL extensions on first connection and updates dialect accordingly.
+        Detects PostgreSQL extensions on first connection under a lock and updates
+        dialect accordingly. Tracks initialized connections with a ``WeakSet`` and
+        falls back to a bounded id set for non-weakrefable extension objects.
         """
         if self._pgvector_available is None:
-            detected_extensions: set[str] = set()
-            extensions = build_postgres_extension_probe_names(self.driver_features)
-            probe_succeeded = True
-            if extensions:
-                try:
-                    result = await connection.fetch(
-                        "SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])", [extensions]
-                    )
-                    rows = result.result() if result else []
-                    detected_extensions = {r["extname"] for r in rows}
-                except Exception as exc:
-                    probe_succeeded = False
-                    self._pg_textsearch_probe_error = exc
-            if probe_succeeded:
-                self.statement_config, self._pgvector_available, self._paradedb_available = (
-                    resolve_postgres_extension_state(self.statement_config, self.driver_features, detected_extensions)
-                )
-                self._pg_textsearch_available = is_postgres_extension_active(self.driver_features, "pg_textsearch")
-                self._pg_textsearch_probe_error = None
+            if self._probe_lock is None:
+                self._probe_lock = asyncio.Lock()
+            async with self._probe_lock:
+                if self._pgvector_available is None:
+                    detected_extensions: set[str] = set()
+                    extensions = build_postgres_extension_probe_names(self.driver_features)
+                    probe_succeeded = True
+                    if extensions:
+                        try:
+                            result = await connection.fetch(
+                                "SELECT extname FROM pg_extension WHERE extname = ANY($1::text[])", [extensions]
+                            )
+                            rows = result.result() if result else []
+                            detected_extensions = {r["extname"] for r in rows}
+                        except Exception as exc:
+                            probe_succeeded = False
+                            self._pg_textsearch_probe_error = exc
+                    if probe_succeeded:
+                        self.statement_config, self._pgvector_available, self._paradedb_available = (
+                            resolve_postgres_extension_state(
+                                self.statement_config, self.driver_features, detected_extensions
+                            )
+                        )
+                        self._pg_textsearch_available = is_postgres_extension_active(
+                            self.driver_features, "pg_textsearch"
+                        )
+                        self._pg_textsearch_probe_error = None
 
-        conn_id = id(connection)
-        if conn_id not in self._initialized_connection_ids:
+        try:
+            conn_ref: weakref.ReferenceType[Any] | None = weakref.ref(connection)
+        except TypeError:
+            conn_ref = None
+        already_initialized = (
+            connection in self._initialized_connections
+            if conn_ref is not None
+            else id(connection) in self._initialized_connection_ids
+        )
+        if not already_initialized:
             if self._user_connection_hook is not None:
                 hook_res = self._user_connection_hook(connection)
                 if inspect.isawaitable(hook_res):
                     await hook_res
-            if len(self._initialized_connection_ids) >= _MAX_INITIALIZED_CONNECTION_IDS:
-                self._initialized_connection_ids.clear()
-            self._initialized_connection_ids.add(conn_id)
+            if conn_ref is not None:
+                self._initialized_connections.add(connection)
+            else:
+                if len(self._initialized_connection_ids) >= _MAX_INITIALIZED_CONNECTION_IDS:
+                    self._initialized_connection_ids.clear()
+                self._initialized_connection_ids.add(id(connection))
 
     def _ensure_pg_textsearch_available(self) -> None:
         """Raise MissingDependencyError if pg_textsearch is required but unavailable."""
@@ -783,6 +819,7 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
 
         self.connection_instance.close()
         self.connection_instance = None
+        self._initialized_connections.clear()
         self._initialized_connection_ids.clear()
 
 

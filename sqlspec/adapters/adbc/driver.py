@@ -210,11 +210,27 @@ class AdbcSelectStreamSource:
             return results
 
         while len(results) < chunk_size:
+            cursor = self._owner._cursor if self._owner is not None else None
+            batch: Any = None
+            handler = self._driver.handle_database_exceptions()
             try:
-                batch = next(reader)
+                if sys.exc_info()[1] is None:
+                    with handler:
+                        batch = next(reader)
+                else:
+                    batch = self._driver._run_with_exception_handler(handler, next, reader)
             except StopIteration:
                 self._reader = None
                 break
+            except BaseException:
+                if cursor is not None:
+                    with contextlib.suppress(BaseException):
+                        handle_postgres_rollback(self._driver._dialect_name, cursor, logger)
+                raise
+            if getattr(handler, "pending_exception", None) is not None and cursor is not None:
+                with contextlib.suppress(BaseException):
+                    handle_postgres_rollback(self._driver._dialect_name, cursor, logger)
+            self._driver._check_pending_exception(handler)
 
             if bool(self._driver.driver_features.get("enable_lowercase_column_names", False)) and hasattr(
                 batch, "schema"
@@ -331,7 +347,7 @@ class AdbcDriver(SyncDriverAdapterBase):
         self._is_postgres = is_postgres_dialect(self._dialect_name)
         self._json_serializer = cast("Callable[[Any], str]", self.driver_features.get("json_serializer", to_json))
         self._data_dictionary: AdbcDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
         self._transaction_active = False
         self._previous_autocommit: bool | None = None
         self._has_streams = False
@@ -817,6 +833,13 @@ class AdbcDriver(SyncDriverAdapterBase):
                         arrow_table = cursor.fetch_arrow_table()
                         cursor_manager.__exit__(None, None, None)
                         cursor = None
+                        if bool(self.driver_features.get("enable_lowercase_column_names", False)) and hasattr(
+                            arrow_table, "column_names"
+                        ):
+                            raw_column_names = list(arrow_table.column_names)
+                            normalized_column_names = normalize_column_names(raw_column_names, self.driver_features)
+                            if normalized_column_names != raw_column_names and hasattr(arrow_table, "rename_columns"):
+                                arrow_table = arrow_table.rename_columns(normalized_column_names)
                         arrow_result = build_arrow_result_from_table(
                             prepared_statement,
                             arrow_table,
@@ -858,7 +881,7 @@ class AdbcDriver(SyncDriverAdapterBase):
                         reader = rename_record_batch_reader_columns(reader, normalized_names)
                 result = build_arrow_result_from_reader(
                     prepared_statement,
-                    arrow_reader_with_deferred_close(reader, owner.finish),
+                    arrow_reader_with_deferred_close(reader, owner.finish, close_reader=False),
                     return_format=return_format,
                     batch_size=batch_size,
                     arrow_schema=arrow_schema,
@@ -1336,13 +1359,13 @@ class AdbcDriver(SyncDriverAdapterBase):
         if not cursor.description:
             return fallback
         try:
-            rows = cursor.fetchall()
+            rows: Any = cursor.fetchall()
         except Exception:
             return fallback
         if not rows:
             return fallback
 
-        first_row = rows[0]
+        first_row: Any = rows[0]
         if isinstance(first_row, dict):
             first_value = next(iter(first_row.values()), None)
         elif isinstance(first_row, (tuple, list)) and first_row:

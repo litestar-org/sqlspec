@@ -312,12 +312,26 @@ def test_tenant_lease_acquire_and_release_lifecycle(autocommit: bool, with_body_
     if autocommit:
         assert connection.commit_calls == 0
         assert connection.rollback_calls == 0
-    elif with_body_error:
+    else:
         assert connection.rollback_calls == 1
         assert connection.commit_calls == 2
-    else:
-        assert connection.rollback_calls == 0
-        assert connection.commit_calls == 3
+
+
+def test_tenant_lease_skips_rollback_when_non_autocommit_connection_is_idle() -> None:
+    """Idle non-autocommit connections skip redundant rollback on tenant lease exit."""
+    connection, _ = _make_guc_connection(autocommit=False)
+    pool = FakePg8000Pool(connection)
+    lease = Pg8000TenantLease(FakePg8000Config(pool), Pg8000RLSStrategy())
+
+    with TenantContext.scope(TenantContextPayload("tenant-idle")):
+        lease.acquire()
+
+    connection._in_transaction = False
+    lease.release()
+
+    assert connection.rollback_calls == 0
+    assert connection.commit_calls == 2
+    assert pool.released == [connection]
 
 
 def test_tenant_lease_discards_connection_when_checkout_fails() -> None:

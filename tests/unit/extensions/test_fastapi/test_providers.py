@@ -1304,3 +1304,24 @@ def test_factory_registry_covers_all_discovered_classes() -> None:
     extra = registered - discovered
     assert not missing, f"_FACTORIES missing entries for newly added provider classes: {missing}"
     assert not extra, f"_FACTORIES has stale entries for removed/renamed classes: {extra}"
+
+
+def test_fastapi_choice_field_and_dep_defaults_cache_keys() -> None:
+    """FastAPI provide_filters isolates cache entries by ChoiceField contents and dep_defaults."""
+    from sqlspec.extensions._filter_providers import ChoiceField, resolve_filter_cache_key
+
+    first = FilterConfig(choice_fields=[ChoiceField("role", ["admin", "user"])])
+    second = FilterConfig(choice_fields=[ChoiceField("role", ["admin", "user"])])
+    assert (
+        resolve_filter_cache_key(first, DependencyDefaults())[0]
+        == (resolve_filter_cache_key(second, DependencyDefaults())[0])
+    )
+
+    class _CustomDefaults(DependencyDefaults):
+        SEARCH_FILTER_DEPENDENCY_KEY = "alt_search_filter"
+
+    search_cfg = FilterConfig(search="name")
+    default_dep = provide_filters(search_cfg, DependencyDefaults())
+    custom_dep = provide_filters(search_cfg, _CustomDefaults())
+    assert default_dep is not custom_dep
+    assert "alt_search_filter" in inspect.signature(custom_dep).parameters

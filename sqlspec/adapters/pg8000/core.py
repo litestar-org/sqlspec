@@ -712,11 +712,8 @@ def execute_cache_hit(
             len(data),
             resolve_row_format(data),
             None,
+            resolve_column_types(description),
         )
-        if not data:
-            column_types = resolve_column_types(description)
-            if column_types:
-                result.set_metadata("column_types", column_types)
     except PG8000_DRIVER_ERRORS as exc:
         raise create_mapped_exception(exc) from exc
     else:

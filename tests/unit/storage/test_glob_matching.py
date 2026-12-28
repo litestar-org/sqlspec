@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from sqlspec.storage._paths import glob_to_regex, has_glob_magic, strip_glob_root
+from sqlspec.storage._paths import glob_to_regex, has_glob_magic, match_glob, strip_glob_root
 from sqlspec.storage.backends.local import LocalStore
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
 
@@ -231,3 +231,62 @@ def test_glob_to_regex_uses_lru_cache() -> None:
     second = glob_to_regex("cache_test/*.parquet")
     assert first is second
     assert glob_to_regex.cache_info().hits == 1
+
+
+@pytest.mark.parametrize(
+    ("pattern", "candidate", "matches"),
+    [
+        ("data/*.parquet", "data/a.parquet", True),
+        ("data/*.parquet", "data/sub/b.parquet", False),
+        ("*.parquet", "top.parquet", True),
+        ("data/**/*.parquet", "data/a.parquet", True),
+        ("data/**/*.parquet", "data/x/y/z.parquet", True),
+        ("data/?.parquet", "data/a.parquet", True),
+        ("data/?.parquet", "data/ab.parquet", False),
+        ("data/[a-z].parquet", "data/q.parquet", True),
+        ("data/[!a-z].parquet", "data/1.parquet", True),
+        ("data/[[].parquet", "data/[.parquet", True),
+        ("a/**/b", "a/b", True),
+        ("a/**/b", "a//b", False),
+        ("a/**", "a", False),
+        ("a/**", "a/", True),
+        ("a/**", "a/b/c", True),
+        ("a/**/**/b", "a/x/b", True),
+        ("a/**/**", "a/b/c", True),
+        ("a***b", "axxxb", True),
+        ("", "a.parquet", False),
+        ("**", "", True),
+        ("**/", "a/b/", True),
+    ],
+)
+def test_match_glob_matches_glob_to_regex_semantics(pattern: str, candidate: str, matches: bool) -> None:
+    """match_glob matches glob_to_regex semantics including collapsed stars and character classes."""
+    assert match_glob(pattern, candidate) is matches
+    assert bool(glob_to_regex(pattern).match(candidate)) is matches
+
+
+def test_glob_collapses_repeated_double_stars_without_backtracking() -> None:
+    """Repeated double-star segments collapse so matching finishes immediately."""
+    import time
+
+    pattern = "**/" * 11 + "x"
+    candidate = "a/" * 20 + "y"
+
+    start = time.monotonic()
+    assert match_glob(pattern, candidate) is False
+    assert glob_to_regex(pattern).match(candidate) is None
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.5
+    assert glob_to_regex(pattern).pattern == "(?s:(?:[^/]+/)*x)\\Z"
+
+
+@pytest.mark.skipif(not OBSTORE_INSTALLED, reason="obstore missing")
+def test_obstore_glob_accepts_uppercase_file_scheme(populated_root: Path) -> None:
+    """ObStoreBackend treats uppercase FILE:// URIs as local stores during globbing."""
+    from sqlspec.storage.backends.obstore import ObStoreBackend
+
+    store = ObStoreBackend(f"FILE://{populated_root}")
+    assert store.protocol == "file"
+    assert store._is_local_store is True
+    assert store.glob_sync("data/**/*.parquet") == ["data/a.parquet", "data/sub/b.parquet", "data/x/y/z.parquet"]

@@ -156,3 +156,47 @@ async def test_execute_cache_hit_declines_without_cast_aware_preparation(
     assert result is None
     connection.fetch.assert_not_awaited()
     connection.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("executor_name", ["execute_cache_hit", "execute_raw_select_hit", "execute_many_cache_hit"])
+async def test_psqlpy_cache_hit_executors_map_type_error_to_data_error(executor_name: str) -> None:
+    """Warm cache-hit executors map TypeError to DataError to match PsqlpyExceptionHandler."""
+    from sqlspec.exceptions import DataError
+
+    error = TypeError("bad parameter type")
+    is_many = executor_name == "execute_many_cache_hit"
+    connection = SimpleNamespace(
+        fetch=AsyncMock(side_effect=error),
+        execute=AsyncMock(side_effect=error),
+        execute_many=AsyncMock(side_effect=error),
+    )
+    sql = "INSERT INTO items (id) VALUES ($1)" if is_many else "SELECT $1 AS value"
+    params: Any = [(1,)] if is_many else (1,)
+    cached = _cached(sql, "INSERT" if is_many else "SELECT", returns_rows=not is_many)
+    executor = getattr(psqlpy_core, executor_name)
+
+    with pytest.raises(DataError) as exc_info:
+        await executor(connection, sql, params, cached, default_statement_config, STATE)
+
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize("executor_name", ["execute_cache_hit", "execute_raw_select_hit"])
+async def test_psqlpy_cache_hit_skips_coercion_for_passthrough_scalars(
+    monkeypatch: pytest.MonkeyPatch, executor_name: str
+) -> None:
+    """Passthrough scalar params with empty casts bypass prepare_parameters_with_casts and coerce_numeric_for_write."""
+    connection = SimpleNamespace(fetch=AsyncMock(return_value=_rows([{"id": 1}])))
+    sql = "SELECT id FROM items WHERE id = $1 AND name = $2"
+    cached = _cached(sql, "SELECT", returns_rows=True)
+    prepare_spy = AsyncMock()
+    coerce_spy = AsyncMock()
+    monkeypatch.setattr(psqlpy_core, "prepare_parameters_with_casts", prepare_spy)
+    monkeypatch.setattr(psqlpy_core, "coerce_numeric_for_write", coerce_spy)
+    executor = getattr(psqlpy_core, executor_name)
+
+    await executor(connection, sql, [1, "alice"], cached, default_statement_config, STATE)
+
+    prepare_spy.assert_not_called()
+    coerce_spy.assert_not_called()
+    connection.fetch.assert_awaited_once_with(sql, (1, "alice"))

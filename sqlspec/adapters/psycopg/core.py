@@ -86,6 +86,7 @@ __all__ = (
     "execute_with_optional_parameters",
     "execute_with_optional_parameters_async",
     "pipeline_supported",
+    "resolve_column_types",
     "resolve_many_rowcount",
     "resolve_rowcount",
     "source_uses_pyformat",
@@ -93,6 +94,27 @@ __all__ = (
 
 _JSON_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSON", "JSONB", "TYPE.JSON", "TYPE.JSONB"})
 _JSONB_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSONB", "TYPE.JSONB"})
+_PSYCOPG_NUMERIC_OID: Final[int] = 1700
+_DECIMAL_MAX_PRECISION: Final[int] = 76
+_PSYCOPG_OID_TOKENS: Final[dict[int, str]] = {
+    16: "bool",
+    17: "binary",
+    20: "int64",
+    21: "int16",
+    23: "int32",
+    25: "string",
+    114: "string",
+    700: "float32",
+    701: "float64",
+    1043: "string",
+    1082: "date",
+    1083: "time",
+    1114: "timestamp",
+    1184: "timestamptz",
+    1700: "decimal",
+    2950: "string",
+    3802: "string",
+}
 
 
 TRANSACTION_STATUS_IDLE = 0
@@ -553,6 +575,7 @@ def execute_cache_hit(
             len(data),
             resolve_row_format(data),
             None,
+            resolve_column_types(description),
         )
     except psycopg.Error as exc:
         mapped_error = create_mapped_exception(exc)
@@ -621,6 +644,7 @@ async def execute_cache_hit_async(
                 len(data),
                 resolve_row_format(data),
                 None,
+                resolve_column_types(description),
             )
     except psycopg.Error as exc:
         mapped_error = create_mapped_exception(exc)
@@ -1019,6 +1043,27 @@ _EXCEPTION_MAPPING: Final[dict[type[Any], tuple[str, type[SQLSpecError], str]]] 
 _EXCEPTION_MAPPING_CACHE: Final[dict[type[Any], tuple[str, type[SQLSpecError], str]]] = {}
 
 
+def resolve_column_types(description: Any) -> "dict[str, str] | None":
+    """Map psycopg cursor column OIDs to neutral Arrow type tokens.
+
+    Returns ``None`` when the cursor has no description or reports no
+    recognizable OIDs, so callers can pass the result straight through
+    without adding a code path for the empty case.
+    """
+    if not description:
+        return None
+    column_types: dict[str, str] = {}
+    for col in description:
+        type_code = getattr(col, "type_code", None)
+        if type_code == _PSYCOPG_NUMERIC_OID:
+            column_types[col.name] = _numeric_token(col)
+        elif type_code is not None:
+            token = _PSYCOPG_OID_TOKENS.get(type_code)
+            if token is not None:
+                column_types[col.name] = token
+    return column_types or None
+
+
 def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpecError:
     """Map psycopg exceptions to SQLSpec exceptions.
 
@@ -1027,9 +1072,10 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     avoids issues with exception control flow in different Python versions.
 
     Mapping priority:
-        1. Native psycopg exception types via adapter-local dispatch table
-        2. SQLSTATE code via centralized utility
-        3. Generic SQLSpecError fallback
+        1. Exact native psycopg exception types (excluding broad ``OperationalError``)
+        2. Non-null SQLSTATE code via centralized utility
+        3. Inherited psycopg exception type fallback (including ``OperationalError`` with ``sqlstate=None``)
+        4. Generic SQLSpecError fallback
 
     Args:
         error: The psycopg exception to map
@@ -1040,11 +1086,9 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
     """
     _ = logger
     error_type = type(error)
-    mapped_error = _EXCEPTION_MAPPING.get(error_type)
-    if mapped_error is None:
-        mapped_error = _resolve_exception_mapping(error_type)
-    if mapped_error is not None:
-        mapped_error_code, error_class, description = mapped_error
+    exact_match = _EXCEPTION_MAPPING.get(error_type) if error_type is not psycopg.OperationalError else None
+    if exact_match is not None:
+        mapped_error_code, error_class, description = exact_match
         sqlstate_code = getattr(error, "sqlstate", None) or mapped_error_code
         if sqlstate_code == "57014":
             termination_class = _classify_timeout_or_cancellation(str(error)) or OperationalError
@@ -1058,7 +1102,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         return _create_postgres_error(error, sqlstate_code, error_class, description)
 
     sqlstate_attr = error.sqlstate if has_sqlstate(error) else None
-    error_code = sqlstate_attr if sqlstate_attr is not None else None
+    error_code: str | None = str(sqlstate_attr) if sqlstate_attr is not None else None
     if error_code:
         if error_code == "57014":
             termination_class = _classify_timeout_or_cancellation(str(error)) or OperationalError
@@ -1072,6 +1116,14 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         exc_class = map_sqlstate_to_exception(error_code)
         if exc_class:
             return _create_postgres_error(error, error_code, exc_class, "database error")
+
+    fallback_error = _EXCEPTION_MAPPING.get(error_type)
+    if fallback_error is None:
+        fallback_error = _resolve_exception_mapping(error_type)
+    if fallback_error is not None:
+        mapped_error_code, error_class, description = fallback_error
+        sqlstate_code = error_code or mapped_error_code
+        return _create_postgres_error(error, sqlstate_code, error_class, description)
 
     return _create_postgres_error(error, error_code, SQLSpecError, "database error")
 
@@ -1317,6 +1369,19 @@ def _create_postgres_error(
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
+
+
+def _numeric_token(col: Any) -> str:
+    """Resolve a psycopg numeric column descriptor to an exact or fallback decimal token."""
+    precision = getattr(col, "precision", None)
+    scale = getattr(col, "scale", None)
+    if isinstance(precision, bool) or not isinstance(precision, int):
+        return "decimal"
+    if isinstance(scale, bool) or not isinstance(scale, int):
+        return "decimal"
+    if 1 <= precision <= _DECIMAL_MAX_PRECISION and 0 <= scale <= precision:
+        return f"decimal({precision},{scale})"
+    return "decimal"
 
 
 def _resolve_exception_mapping(error_type: type[Any]) -> "tuple[str, type[SQLSpecError], str] | None":

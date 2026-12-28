@@ -456,6 +456,7 @@ def test_execute_cache_hit_select() -> None:
 
     assert isinstance(result, SQLResult)
     assert result.column_names == ["id", "name"]
+    assert result.get_metadata("column_types") == {"id": "int32", "name": "string"}
     assert result.data == [(1, "alice"), (2, "bob")]
     assert result.rows_affected == 2
     assert conn.cursor_calls == 1

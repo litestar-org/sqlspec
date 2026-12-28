@@ -154,191 +154,6 @@ and falls back to sequential execution on databases that cannot pipeline.
 """
 
 
-def _oracle_apply_session_tracing(driver: Any, connection: Any = None) -> None:
-    if not (getattr(driver, "_session_tracing_enabled", False) or getattr(driver, "_otel_tracing_enabled", False)):
-        return
-    target_conn = connection if connection is not None else getattr(driver, "connection", None)
-    if target_conn is None:
-        return
-    apply_session_tracing(
-        target_conn,
-        driver.statement_config,
-        driver.driver_features,
-        enable_session_attributes=getattr(driver, "_session_tracing_enabled", False),
-        enable_otel_trace_context=getattr(driver, "_otel_tracing_enabled", False),
-    )
-
-
-def _oracle_format_wire_sql(driver: Any, sql: str, config: "StatementConfig | None" = None) -> str:
-    effective_config = config or driver.statement_config
-    if getattr(driver, "_session_tracing_enabled", False):
-        return strip_sqlcomment(sql)
-    if not effective_config.enable_sqlcommenter:
-        return sql
-    return format_wire_sqlcomment(sql, effective_config)
-
-
-def _oracle_log_pipeline_skip(driver: Any, reason: str, stack: "StatementStack") -> None:
-    log_level = logging.INFO if reason == "env_override" else logging.DEBUG
-    log_with_context(
-        logger,
-        log_level,
-        "stack.native_pipeline.skip",
-        driver=type(driver).__name__,
-        reason=reason,
-        hashed_operations=hash_stack_operations(stack),
-    )
-
-
-def _oracle_prepare_pipeline_operation(
-    driver: "OracleSyncDriver | OracleAsyncDriver", operation: "StackOperation"
-) -> "_CompiledStackOperation":
-    kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
-    statement_config = kwargs.pop("statement_config", None)
-    config = statement_config or driver.statement_config
-
-    if operation.method == "execute":
-        sql_statement = driver.prepare_statement(
-            operation.statement, operation.arguments, statement_config=config, kwargs=kwargs
-        )
-    elif operation.method == "execute_many":
-        if not operation.arguments:
-            msg = "execute_many stack operation requires parameter sets"
-            raise ValueError(msg)
-        parameter_sets = operation.arguments[0]
-        filters = operation.arguments[1:]
-        if isinstance(operation.statement, SQL):
-            statement_seed = operation.statement.raw_expression or operation.statement.raw_sql
-            sql_statement = SQL(statement_seed, parameter_sets, statement_config=config, is_many=True, **kwargs)
-        else:
-            base_statement = driver.prepare_statement(
-                operation.statement, filters, statement_config=config, kwargs=kwargs
-            )
-            statement_seed = base_statement.raw_expression or base_statement.raw_sql
-            sql_statement = SQL(statement_seed, parameter_sets, statement_config=config, is_many=True, **kwargs)
-    else:
-        msg = f"Unsupported stack operation method: {operation.method}"
-        raise ValueError(msg)
-
-    compiled_sql, prepared_parameters = driver._compiled_sql(sql_statement, config)
-    summary = describe_stack_statement(operation.statement)
-    return _CompiledStackOperation(
-        statement=sql_statement,
-        sql=compiled_sql,
-        parameters=prepared_parameters,
-        method=operation.method,
-        returns_rows=sql_statement.returns_rows()
-        and sql_statement.operation_type not in {"INSERT", "UPDATE", "DELETE"},
-        summary=summary,
-    )
-
-
-def _oracle_add_pipeline_operation(
-    driver: "OracleSyncDriver | OracleAsyncDriver", pipeline: Any, operation: "_CompiledStackOperation"
-) -> None:
-    parameters = operation.parameters or []
-    if operation.method == "execute":
-        if operation.returns_rows:
-            fetch_kwargs = build_fetch_kwargs(driver.driver_features)
-            arraysize = driver.driver_features.get("arraysize")
-            if arraysize is not None:
-                fetch_kwargs["arraysize"] = arraysize
-            pipeline.add_fetchall(operation.sql, parameters, **fetch_kwargs)
-        else:
-            pipeline.add_execute(operation.sql, parameters)
-        return
-
-    if operation.method == "execute_many":
-        pipeline.add_executemany(operation.sql, parameters)
-        return
-
-    msg = f"Unsupported pipeline operation: {operation.method}"
-    raise ValueError(msg)
-
-
-def _require_sessionless_method(connection: Any, name: str) -> Any:
-    """Return a sessionless transaction method of the connection or raise when the driver lacks it."""
-    method = getattr(connection, name, None)
-    if not callable(method):
-        msg = "Sessionless transactions require python-oracledb 26.1 or newer"
-        raise oracledb_module.NotSupportedError(msg)
-    return method
-
-
-class _OracleAsyncArrowBatchIterator:
-    """Async iterator yielding Oracle DataFrame batches as Arrow record batches."""
-
-    __slots__ = ("_arrow_schema", "_closed", "_driver_features", "_oracle_dfs", "_pending_batches", "_yielded")
-
-    def __init__(
-        self,
-        connection: Any,
-        sql: str,
-        parameters: "StatementParameters | None",
-        batch_size: int | None,
-        driver_features: Any,
-        arrow_schema: "ArrowSchema | None",
-    ) -> None:
-        self._oracle_dfs = _fetch_dataframe_batches(
-            connection, sql, parameters, batch_size, driver_features, arrow_schema
-        )
-        self._driver_features = driver_features
-        self._arrow_schema = arrow_schema
-        self._pending_batches: list[Any] = []
-        self._yielded = False
-        self._closed = False
-
-    def __aiter__(self) -> "_OracleAsyncArrowBatchIterator":
-        return self
-
-    async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        aclose_dfs = getattr(self._oracle_dfs, "aclose", None)
-        if callable(aclose_dfs):
-            await cast("Any", aclose_dfs)()
-            return
-        close_dfs = getattr(self._oracle_dfs, "close", None)
-        if callable(close_dfs):
-            close_dfs()
-
-    async def __anext__(self) -> "ArrowRecordBatch":
-        while not self._pending_batches:
-            next_error: BaseException | None = None
-            oracle_df: Any = None
-            stop_iteration = False
-            try:
-                oracle_df = await self._oracle_dfs.__anext__()
-            except StopAsyncIteration:
-                stop_iteration = True
-            except OracleError as exc:
-                next_error = exc
-            except BaseException as exc:
-                next_error = exc
-            if next_error is not None:
-                await self.aclose()
-                if isinstance(next_error, OracleError):
-                    raise with_cause(create_mapped_exception(next_error), next_error) from next_error
-                raise next_error
-            if stop_iteration:
-                await self.aclose()
-                if not self._yielded and self._arrow_schema is not None:
-                    self._yielded = True
-                    return empty_record_batch(self._arrow_schema)
-                raise StopAsyncIteration
-            batch_table = _coerce_oracle_arrow_batch_table(oracle_df, self._driver_features, self._arrow_schema)
-            if batch_table.num_rows:
-                batches = list(batch_table.to_batches())
-                batches.reverse()
-                self._pending_batches = batches
-            else:
-                self._yielded = True
-                return empty_record_batch(batch_table.schema)
-        self._yielded = True
-        return cast("ArrowRecordBatch", self._pending_batches.pop())
-
-
 @mypyc_attr(allow_interpreted_subclasses=True)
 class OracleSyncExceptionHandler(BaseSyncExceptionHandler):
     """Synchronous context manager for handling Oracle database exceptions.
@@ -404,24 +219,6 @@ class OracleSyncDriver(SyncDriverAdapterBase):
     _pipeline_support: ClassVar[bool] = False
     _pipeline_support_reason: ClassVar[str] = "asyncio_thin_required"
 
-    @classmethod
-    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
-        """Resolve class-invariant override flags for Oracle sync drivers.
-
-        ``OracleSyncDriver.execute`` only adds optional ``suspend_on_success`` handling
-        and delegates standard calls directly to ``SyncDriverAdapterBase.execute``, so
-        raw-select fast paths remain safe unless a subclass overrides ``execute``.
-
-        Returns:
-            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
-        """
-        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
-        return (
-            getattr(cls, "execute", None) is OracleSyncDriver.execute,
-            uses_default_prepare_params,
-            uses_default_cache_hit,
-        )
-
     def __init__(
         self,
         connection: OracleSyncConnection,
@@ -463,6 +260,17 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         return self._sessionless_transaction_id
 
     @property
+    def data_dictionary(self) -> "OracledbSyncDataDictionary":
+        """Get the data dictionary for this driver.
+
+        Returns:
+            Data dictionary instance for metadata queries
+        """
+        if self._data_dictionary is None:
+            self._data_dictionary = OracledbSyncDataDictionary()
+        return self._data_dictionary
+
+    @property
     def _oracle_version_cache(self) -> "OracleVersionCache | None":
         return cast("OracleVersionCache | None", self._oracle_cache_hit_state.version_cache)
 
@@ -484,42 +292,6 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         self._otel_tracing_enabled = (
             bool(self.driver_features.get("enable_otel_trace_context", True)) and runtime.span_manager.is_enabled
         )
-
-    def _apply_session_tracing(self, connection: Any = None) -> None:
-        _oracle_apply_session_tracing(self, connection)
-
-    def _format_wire_sql(self, sql: str, config: "StatementConfig | None" = None) -> str:
-        return _oracle_format_wire_sql(self, sql, config)
-
-    def _compiled_sql(
-        self, statement: "SQL", statement_config: "StatementConfig", flatten_single_parameters: bool = False
-    ) -> "tuple[str, Any]":
-        compiled_sql, prepared_parameters = super()._compiled_sql(
-            statement, statement_config, flatten_single_parameters=flatten_single_parameters
-        )
-        if self._session_tracing_enabled:
-            return strip_sqlcomment(compiled_sql), prepared_parameters
-        return compiled_sql, prepared_parameters
-
-    def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
-        _oracle_log_pipeline_skip(self, reason, stack)
-
-    def _prepare_pipeline_operation(self, operation: "StackOperation") -> "_CompiledStackOperation":
-        return _oracle_prepare_pipeline_operation(self, operation)
-
-    def _add_pipeline_operation(self, pipeline: Any, operation: "_CompiledStackOperation") -> None:
-        _oracle_add_pipeline_operation(self, pipeline, operation)
-
-    @property
-    def data_dictionary(self) -> "OracledbSyncDataDictionary":
-        """Get the data dictionary for this driver.
-
-        Returns:
-            Data dictionary instance for metadata queries
-        """
-        if self._data_dictionary is None:
-            self._data_dictionary = OracledbSyncDataDictionary()
-        return self._data_dictionary
 
     def set_transaction_priority(self, priority: Any) -> None:
         """Set native transaction priority as a zero-round-trip connection field."""
@@ -896,28 +668,50 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         """
         normalized_schema = normalize_identifier(schema, "oracle")
         quoted_schema = quote_identifier(normalized_schema)
-        with self.with_cursor(self.connection) as cursor:
-            if self._migration_schema_restore is None:
-                cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
-                row = cursor.fetchone()
-                self._migration_schema_restore = str(row[0])
-            cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quoted_schema}")
+
+        def _set_schema() -> None:
+            with self.with_cursor(self.connection) as cursor:
+                if self._migration_schema_restore is None:
+                    cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
+                    row = cursor.fetchone()
+                    if row is not None and row[0] is not None:
+                        self._migration_schema_restore = str(row[0])
+                cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quoted_schema}")
+
+        exc_handler = self.handle_database_exceptions()
+        self._run_with_exception_handler(exc_handler, _set_schema)
+        self._check_pending_exception(exc_handler)
 
     def reset_migration_session_schema(self) -> None:
         """Restore the schema captured by ``set_migration_session_schema`` with its exact catalog case."""
         previous_schema = self._migration_schema_restore
         if previous_schema is None:
             return
-        with self.with_cursor(self.connection) as cursor:
-            cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quote_identifier(previous_schema)}")
+
+        def _reset_schema() -> None:
+            with self.with_cursor(self.connection) as cursor:
+                cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quote_identifier(previous_schema)}")
+
+        exc_handler = self.handle_database_exceptions()
+        self._run_with_exception_handler(exc_handler, _reset_schema)
+        self._check_pending_exception(exc_handler)
         self._migration_schema_restore = None
 
     def has_schema(self, schema: str) -> bool:
         """Return whether an Oracle schema/user exists."""
         normalized_schema = normalize_identifier(schema, "oracle")
-        with self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT 1 FROM ALL_USERS WHERE USERNAME = :schema_name", {"schema_name": normalized_schema})
-            return cursor.fetchone() is not None
+
+        def _check_schema() -> bool:
+            with self.with_cursor(self.connection) as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM ALL_USERS WHERE USERNAME = :schema_name", {"schema_name": normalized_schema}
+                )
+                return cursor.fetchone() is not None
+
+        exc_handler = self.handle_database_exceptions()
+        exists = bool(self._run_with_exception_handler(exc_handler, _check_schema))
+        self._check_pending_exception(exc_handler)
+        return exists
 
     def with_cursor(self, connection: OracleSyncConnection) -> OracleSyncCursor:
         """Create context manager for Oracle cursor.
@@ -949,6 +743,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         native_only: bool = False,
         **kwargs: Any,
     ) -> "SyncRowStream[SchemaT]": ...
+
     @overload
     def select_stream(
         self,
@@ -961,6 +756,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         native_only: bool = False,
         **kwargs: Any,
     ) -> "SyncRowStream[dict[str, Any]]": ...
+
     def select_stream(
         self,
         statement: "SQL | Statement | QueryBuilder",
@@ -1089,7 +885,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
                 return create_arrow_result(prepared_statement, record_batches, rows_affected=rows_affected)
 
             oracle_df = self._run_with_exception_handler(
-                exc_handler, self._execute_arrow_dataframe, sql, prepared_parameters, batch_size
+                exc_handler, self._execute_arrow_dataframe, sql, prepared_parameters, batch_size, arrow_schema
             )
         except AttributeError as exc:
             if native_only:
@@ -1359,6 +1155,49 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         """Resolve rowcount from Oracle cursor for the direct execution path."""
         return resolve_rowcount(cursor)
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle sync drivers.
+
+        ``OracleSyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``SyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleSyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
+
+    def _apply_session_tracing(self, connection: Any = None) -> None:
+        _oracle_apply_session_tracing(self, connection)
+
+    def _format_wire_sql(self, sql: str, config: "StatementConfig | None" = None) -> str:
+        return _oracle_format_wire_sql(self, sql, config)
+
+    def _compiled_sql(
+        self, statement: "SQL", statement_config: "StatementConfig", flatten_single_parameters: bool = False
+    ) -> "tuple[str, Any]":
+        compiled_sql, prepared_parameters = super()._compiled_sql(
+            statement, statement_config, flatten_single_parameters=flatten_single_parameters
+        )
+        if self._session_tracing_enabled:
+            return strip_sqlcomment(compiled_sql), prepared_parameters
+        return compiled_sql, prepared_parameters
+
+    def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
+        _oracle_log_pipeline_skip(self, reason, stack)
+
+    def _prepare_pipeline_operation(self, operation: "StackOperation") -> "_CompiledStackOperation":
+        return _oracle_prepare_pipeline_operation(self, operation)
+
+    def _add_pipeline_operation(self, pipeline: Any, operation: "_CompiledStackOperation") -> None:
+        _oracle_add_pipeline_operation(self, pipeline, operation)
+
     def _pipeline_native_supported(self) -> bool:
         """Sync Oracle connections do not support native pipelining."""
         return False
@@ -1373,9 +1212,11 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         parameter coercion, fetch options, and LOB handling stay in effect.
         """
         if self._cache_hit_executor is not None:
-            return execute_cache_hit(
+            hit_result = execute_cache_hit(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
+            if hit_result is not None:
+                return hit_result
         statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
@@ -1488,7 +1329,9 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             cursor.execute(PLAN_CLEANUP_SQL, {"statement_id": statement_id})
         return result
 
-    def _execute_arrow_dataframe(self, sql: str, parameters: "Any", batch_size: int | None) -> "Any":
+    def _execute_arrow_dataframe(
+        self, sql: str, parameters: "Any", batch_size: int | None, arrow_schema: "Any" = None
+    ) -> "Any":
         """Execute SQL and return an Oracle DataFrame."""
         params = parameters if parameters is not None else []
         try:
@@ -1500,7 +1343,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
                 return execute_df(sql, params, arraysize=batch_size or 1000)
             except TypeError:
                 return execute_df(sql, params)
-        fetch_kwargs = build_arrow_fetch_kwargs(self.driver_features)
+        fetch_kwargs = build_arrow_fetch_kwargs(self.driver_features, arrow_schema=arrow_schema)
         try:
             return self.connection.fetch_df_all(
                 statement=sql, parameters=params, arraysize=batch_size or 1000, **fetch_kwargs
@@ -1588,24 +1431,6 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
     dialect: "DialectType | None" = "oracle"
     export_integers_may_widen: ClassVar[bool] = True
 
-    @classmethod
-    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
-        """Resolve class-invariant override flags for Oracle async drivers.
-
-        ``OracleAsyncDriver.execute`` only adds optional ``suspend_on_success`` handling
-        and delegates standard calls directly to ``AsyncDriverAdapterBase.execute``, so
-        raw-select fast paths remain safe unless a subclass overrides ``execute``.
-
-        Returns:
-            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
-        """
-        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
-        return (
-            getattr(cls, "execute", None) is OracleAsyncDriver.execute,
-            uses_default_prepare_params,
-            uses_default_cache_hit,
-        )
-
     def __init__(
         self,
         connection: OracleAsyncConnection,
@@ -1649,6 +1474,17 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         return self._sessionless_transaction_id
 
     @property
+    def data_dictionary(self) -> "OracledbAsyncDataDictionary":
+        """Get the data dictionary for this driver.
+
+        Returns:
+            Data dictionary instance for metadata queries
+        """
+        if self._data_dictionary is None:
+            self._data_dictionary = OracledbAsyncDataDictionary()
+        return self._data_dictionary
+
+    @property
     def _oracle_version_cache(self) -> "OracleVersionCache | None":
         return cast("OracleVersionCache | None", self._oracle_cache_hit_state.version_cache)
 
@@ -1670,109 +1506,6 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         self._otel_tracing_enabled = (
             bool(self.driver_features.get("enable_otel_trace_context", True)) and runtime.span_manager.is_enabled
         )
-
-    def _apply_session_tracing(self, connection: Any = None) -> None:
-        _oracle_apply_session_tracing(self, connection)
-
-    def _format_wire_sql(self, sql: str, config: "StatementConfig | None" = None) -> str:
-        return _oracle_format_wire_sql(self, sql, config)
-
-    def _compiled_sql(
-        self, statement: "SQL", statement_config: "StatementConfig", flatten_single_parameters: bool = False
-    ) -> "tuple[str, Any]":
-        compiled_sql, prepared_parameters = super()._compiled_sql(
-            statement, statement_config, flatten_single_parameters=flatten_single_parameters
-        )
-        if self._session_tracing_enabled:
-            return strip_sqlcomment(compiled_sql), prepared_parameters
-        return compiled_sql, prepared_parameters
-
-    def _stack_native_blocker(self, stack: "StatementStack") -> "str | None":
-        for operation in stack.operations:
-            if operation.method == "execute_arrow":
-                return "arrow_operation"
-            if operation.method == "execute_script":
-                return "script_operation"
-        return None
-
-    def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
-        _oracle_log_pipeline_skip(self, reason, stack)
-
-    def _prepare_pipeline_operation(self, operation: "StackOperation") -> "_CompiledStackOperation":
-        return _oracle_prepare_pipeline_operation(self, operation)
-
-    def _add_pipeline_operation(self, pipeline: Any, operation: "_CompiledStackOperation") -> None:
-        _oracle_add_pipeline_operation(self, pipeline, operation)
-
-    def _build_stack_results_from_pipeline(
-        self,
-        compiled_operations: "Sequence[_CompiledStackOperation]",
-        pipeline_results: "Sequence[Any]",
-        continue_on_error: bool,
-        observer: StackExecutionObserver,
-        *,
-        coerced_rows_by_index: "Mapping[int, Sequence[Any] | None] | None" = None,
-    ) -> "list[StackResult]":
-        stack_results: list[StackResult] = []
-        for index, (compiled, result) in enumerate(zip(compiled_operations, pipeline_results, strict=False)):
-            try:
-                error = result.error
-            except AttributeError:
-                error = None
-            if error is not None:
-                mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
-                stack_error = StackExecutionError(
-                    index,
-                    compiled.summary,
-                    mapped_error,
-                    adapter=type(self).__name__,
-                    mode="continue-on-error" if continue_on_error else "fail-fast",
-                )
-                if continue_on_error:
-                    observer.record_operation_error(stack_error)
-                    stack_results.append(StackResult.from_error(stack_error))
-                    continue
-                raise stack_error
-
-            stack_results.append(
-                build_pipeline_stack_result(
-                    compiled.statement,
-                    compiled.method,
-                    compiled.returns_rows,
-                    compiled.parameters,
-                    result,
-                    self.driver_features,
-                    coerced_rows=coerced_rows_by_index.get(index) if coerced_rows_by_index is not None else None,
-                )
-            )
-        return stack_results
-
-    def _check_pipeline_commit_result(self, result: Any) -> None:
-        error = getattr(result, "error", None)
-        if error is not None:
-            raise create_mapped_exception(error)
-
-    def _wrap_pipeline_error(
-        self, error: Exception, stack: "StatementStack", continue_on_error: bool
-    ) -> StackExecutionError:
-        mode = "continue-on-error" if continue_on_error else "fail-fast"
-        mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
-        wrapped = StackExecutionError(
-            -1, "Oracle pipeline execution failed", mapped_error, adapter=type(self).__name__, mode=mode
-        )
-        wrapped.__cause__ = error
-        return wrapped
-
-    @property
-    def data_dictionary(self) -> "OracledbAsyncDataDictionary":
-        """Get the data dictionary for this driver.
-
-        Returns:
-            Data dictionary instance for metadata queries
-        """
-        if self._data_dictionary is None:
-            self._data_dictionary = OracledbAsyncDataDictionary()
-        return self._data_dictionary
 
     def set_transaction_priority(self, priority: Any) -> None:
         """Set native transaction priority as a zero-round-trip connection field."""
@@ -2153,31 +1886,51 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         """
         normalized_schema = normalize_identifier(schema, "oracle")
         quoted_schema = quote_identifier(normalized_schema)
-        async with self.with_cursor(self.connection) as cursor:
-            if self._migration_schema_restore is None:
-                await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
-                row = await cursor.fetchone()
-                self._migration_schema_restore = str(row[0])
-            await cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quoted_schema}")
+
+        async def _set_schema() -> None:
+            async with self.with_cursor(self.connection) as cursor:
+                if self._migration_schema_restore is None:
+                    await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
+                    row = await cursor.fetchone()
+                    if row is not None and row[0] is not None:
+                        self._migration_schema_restore = str(row[0])
+                await cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quoted_schema}")
+
+        exc_handler = self.handle_database_exceptions()
+        await self._run_with_exception_handler(exc_handler, _set_schema)
+        self._check_pending_exception(exc_handler)
 
     async def reset_migration_session_schema(self) -> None:
         """Restore the schema captured by ``set_migration_session_schema`` with its exact catalog case."""
         previous_schema = self._migration_schema_restore
         if previous_schema is None:
             return
-        async with self.with_cursor(self.connection) as cursor:
-            await cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quote_identifier(previous_schema)}")
+
+        async def _reset_schema() -> None:
+            async with self.with_cursor(self.connection) as cursor:
+                await cursor.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {quote_identifier(previous_schema)}")
+
+        exc_handler = self.handle_database_exceptions()
+        await self._run_with_exception_handler(exc_handler, _reset_schema)
+        self._check_pending_exception(exc_handler)
         self._migration_schema_restore = None
 
     async def has_schema(self, schema: str) -> bool:
         """Return whether an Oracle schema/user exists."""
         normalized_schema = normalize_identifier(schema, "oracle")
-        async with self.with_cursor(self.connection) as cursor:
-            await cursor.execute(
-                "SELECT 1 FROM ALL_USERS WHERE USERNAME = :schema_name", {"schema_name": normalized_schema}
-            )
-            row = await cursor.fetchone()
-            return row is not None
+
+        async def _check_schema() -> bool:
+            async with self.with_cursor(self.connection) as cursor:
+                await cursor.execute(
+                    "SELECT 1 FROM ALL_USERS WHERE USERNAME = :schema_name", {"schema_name": normalized_schema}
+                )
+                row = await cursor.fetchone()
+                return row is not None
+
+        exc_handler = self.handle_database_exceptions()
+        exists = bool(await self._run_with_exception_handler(exc_handler, _check_schema))
+        self._check_pending_exception(exc_handler)
+        return exists
 
     def with_cursor(self, connection: OracleAsyncConnection) -> OracleAsyncCursor:
         """Create context manager for Oracle cursor.
@@ -2209,6 +1962,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         native_only: bool = False,
         **kwargs: Any,
     ) -> "AsyncRowStream[SchemaT]": ...
+
     @overload
     def select_stream(
         self,
@@ -2221,6 +1975,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         native_only: bool = False,
         **kwargs: Any,
     ) -> "AsyncRowStream[dict[str, Any]]": ...
+
     def select_stream(
         self,
         statement: "SQL | Statement | QueryBuilder",
@@ -2344,7 +2099,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                 return create_arrow_result(prepared_statement, arrow_data, rows_affected=rows_affected)
 
             oracle_df = await self._run_with_exception_handler(
-                exc_handler, self._execute_arrow_dataframe, sql, prepared_parameters, batch_size
+                exc_handler, self._execute_arrow_dataframe, sql, prepared_parameters, batch_size, arrow_schema
             )
         except AttributeError as exc:
             arrow_fallback_error = exc
@@ -2641,6 +2396,116 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         """Resolve rowcount from Oracle cursor for the direct execution path."""
         return resolve_rowcount(cursor)
 
+    @classmethod
+    def _resolve_driver_class_flags(cls) -> "tuple[bool, bool, bool]":
+        """Resolve class-invariant override flags for Oracle async drivers.
+
+        ``OracleAsyncDriver.execute`` only adds optional ``suspend_on_success`` handling
+        and delegates standard calls directly to ``AsyncDriverAdapterBase.execute``, so
+        raw-select fast paths remain safe unless a subclass overrides ``execute``.
+
+        Returns:
+            Tuple of ``(uses_default_execute, uses_default_prepare_params, uses_default_cache_hit)``.
+        """
+        _, uses_default_prepare_params, uses_default_cache_hit = super()._resolve_driver_class_flags()
+        return (
+            getattr(cls, "execute", None) is OracleAsyncDriver.execute,
+            uses_default_prepare_params,
+            uses_default_cache_hit,
+        )
+
+    def _apply_session_tracing(self, connection: Any = None) -> None:
+        _oracle_apply_session_tracing(self, connection)
+
+    def _format_wire_sql(self, sql: str, config: "StatementConfig | None" = None) -> str:
+        return _oracle_format_wire_sql(self, sql, config)
+
+    def _compiled_sql(
+        self, statement: "SQL", statement_config: "StatementConfig", flatten_single_parameters: bool = False
+    ) -> "tuple[str, Any]":
+        compiled_sql, prepared_parameters = super()._compiled_sql(
+            statement, statement_config, flatten_single_parameters=flatten_single_parameters
+        )
+        if self._session_tracing_enabled:
+            return strip_sqlcomment(compiled_sql), prepared_parameters
+        return compiled_sql, prepared_parameters
+
+    def _stack_native_blocker(self, stack: "StatementStack") -> "str | None":
+        for operation in stack.operations:
+            if operation.method == "execute_arrow":
+                return "arrow_operation"
+            if operation.method == "execute_script":
+                return "script_operation"
+        return None
+
+    def _log_pipeline_skip(self, reason: str, stack: "StatementStack") -> None:
+        _oracle_log_pipeline_skip(self, reason, stack)
+
+    def _prepare_pipeline_operation(self, operation: "StackOperation") -> "_CompiledStackOperation":
+        return _oracle_prepare_pipeline_operation(self, operation)
+
+    def _add_pipeline_operation(self, pipeline: Any, operation: "_CompiledStackOperation") -> None:
+        _oracle_add_pipeline_operation(self, pipeline, operation)
+
+    def _build_stack_results_from_pipeline(
+        self,
+        compiled_operations: "Sequence[_CompiledStackOperation]",
+        pipeline_results: "Sequence[Any]",
+        continue_on_error: bool,
+        observer: StackExecutionObserver,
+        *,
+        coerced_rows_by_index: "Mapping[int, Sequence[Any] | None] | None" = None,
+    ) -> "list[StackResult]":
+        stack_results: list[StackResult] = []
+        for index, (compiled, result) in enumerate(zip(compiled_operations, pipeline_results, strict=False)):
+            try:
+                error = result.error
+            except AttributeError:
+                error = None
+            if error is not None:
+                mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
+                stack_error = StackExecutionError(
+                    index,
+                    compiled.summary,
+                    mapped_error,
+                    adapter=type(self).__name__,
+                    mode="continue-on-error" if continue_on_error else "fail-fast",
+                )
+                if continue_on_error:
+                    observer.record_operation_error(stack_error)
+                    stack_results.append(StackResult.from_error(stack_error))
+                    continue
+                raise stack_error
+
+            stack_results.append(
+                build_pipeline_stack_result(
+                    compiled.statement,
+                    compiled.method,
+                    compiled.returns_rows,
+                    compiled.parameters,
+                    result,
+                    self.driver_features,
+                    coerced_rows=coerced_rows_by_index.get(index) if coerced_rows_by_index is not None else None,
+                )
+            )
+        return stack_results
+
+    def _check_pipeline_commit_result(self, result: Any) -> None:
+        error = getattr(result, "error", None)
+        if error is not None:
+            raise create_mapped_exception(error)
+
+    def _wrap_pipeline_error(
+        self, error: Exception, stack: "StatementStack", continue_on_error: bool
+    ) -> StackExecutionError:
+        mode = "continue-on-error" if continue_on_error else "fail-fast"
+        mapped_error = create_mapped_exception(error) if not isinstance(error, SQLSpecError) else error
+        wrapped = StackExecutionError(
+            -1, "Oracle pipeline execution failed", mapped_error, adapter=type(self).__name__, mode=mode
+        )
+        wrapped.__cause__ = error
+        return wrapped
+
     async def _select_for_storage(
         self,
         statement: "Statement | QueryBuilder | SQL | str",
@@ -2690,9 +2555,11 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         parameter coercion, fetch options, and async LOB collection stay in effect.
         """
         if self._cache_hit_executor is not None:
-            return await execute_cache_hit_async(
+            hit_result = await execute_cache_hit_async(
                 self.connection, sql, params, cached, self.statement_config, self._oracle_cache_hit_state
             )
+            if hit_result is not None:
+                return hit_result
         statement = self._build_cached_statement(
             sql, params, cached, params, params_are_simple=True, compiled_sql=self._format_wire_sql(cached.compiled_sql)
         )
@@ -2811,7 +2678,9 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             raise RuntimeError(msg)
         return result
 
-    async def _execute_arrow_dataframe(self, sql: str, parameters: "Any", batch_size: int | None) -> "Any":
+    async def _execute_arrow_dataframe(
+        self, sql: str, parameters: "Any", batch_size: int | None, arrow_schema: "Any" = None
+    ) -> "Any":
         """Execute SQL and return an Oracle DataFrame."""
         params = parameters if parameters is not None else []
         try:
@@ -2826,7 +2695,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                 fallback_to_plain = True
             if fallback_to_plain:
                 return await execute_df(sql, params)
-        fetch_kwargs = build_arrow_fetch_kwargs(self.driver_features)
+        fetch_kwargs = build_arrow_fetch_kwargs(self.driver_features, arrow_schema=arrow_schema)
         retry_kwargs: dict[str, Any] | None = None
         fetch_error: TypeError | None = None
         try:
@@ -2928,7 +2797,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
         owns_transaction = not self._connection_in_transaction()
 
         with StackExecutionObserver(self, stack, continue_on_error, native_pipeline=True) as observer:
-            pipeline_error: Exception | None = None
+            pipeline_error: BaseException | None = None
             try:
                 pipelined_commit = owns_transaction and not continue_on_error
                 if owns_transaction:
@@ -2962,7 +2831,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                         await self.commit()
                     else:
                         await self.rollback()
-            except Exception as exc:
+            except BaseException as exc:
                 pipeline_error = exc
             if pipeline_error is not None:
                 if owns_transaction:
@@ -2971,6 +2840,8 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
                     except Exception as rollback_error:
                         logger.debug("Rollback after pipeline failure failed: %s", rollback_error)
                 if isinstance(pipeline_error, StackExecutionError):
+                    raise pipeline_error
+                if not isinstance(pipeline_error, Exception):
                     raise pipeline_error
                 raise with_cause(
                     self._wrap_pipeline_error(pipeline_error, stack, continue_on_error), pipeline_error
@@ -3024,6 +2895,191 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
 
 
 register_driver_profile("oracledb", driver_profile)
+
+
+def _oracle_apply_session_tracing(driver: Any, connection: Any = None) -> None:
+    if not (getattr(driver, "_session_tracing_enabled", False) or getattr(driver, "_otel_tracing_enabled", False)):
+        return
+    target_conn = connection if connection is not None else getattr(driver, "connection", None)
+    if target_conn is None:
+        return
+    apply_session_tracing(
+        target_conn,
+        driver.statement_config,
+        driver.driver_features,
+        enable_session_attributes=getattr(driver, "_session_tracing_enabled", False),
+        enable_otel_trace_context=getattr(driver, "_otel_tracing_enabled", False),
+    )
+
+
+def _oracle_format_wire_sql(driver: Any, sql: str, config: "StatementConfig | None" = None) -> str:
+    effective_config = config or driver.statement_config
+    if getattr(driver, "_session_tracing_enabled", False):
+        return strip_sqlcomment(sql)
+    if not effective_config.enable_sqlcommenter:
+        return sql
+    return format_wire_sqlcomment(sql, effective_config)
+
+
+def _oracle_log_pipeline_skip(driver: Any, reason: str, stack: "StatementStack") -> None:
+    log_level = logging.INFO if reason == "env_override" else logging.DEBUG
+    log_with_context(
+        logger,
+        log_level,
+        "stack.native_pipeline.skip",
+        driver=type(driver).__name__,
+        reason=reason,
+        hashed_operations=hash_stack_operations(stack),
+    )
+
+
+def _oracle_prepare_pipeline_operation(
+    driver: "OracleSyncDriver | OracleAsyncDriver", operation: "StackOperation"
+) -> "_CompiledStackOperation":
+    kwargs = dict(operation.keyword_arguments) if operation.keyword_arguments else {}
+    statement_config = kwargs.pop("statement_config", None)
+    config = statement_config or driver.statement_config
+
+    if operation.method == "execute":
+        sql_statement = driver.prepare_statement(
+            operation.statement, operation.arguments, statement_config=config, kwargs=kwargs
+        )
+    elif operation.method == "execute_many":
+        if not operation.arguments:
+            msg = "execute_many stack operation requires parameter sets"
+            raise ValueError(msg)
+        parameter_sets = operation.arguments[0]
+        filters = operation.arguments[1:]
+        if isinstance(operation.statement, SQL):
+            statement_seed = operation.statement.raw_expression or operation.statement.raw_sql
+            sql_statement = SQL(statement_seed, parameter_sets, statement_config=config, is_many=True, **kwargs)
+        else:
+            base_statement = driver.prepare_statement(
+                operation.statement, filters, statement_config=config, kwargs=kwargs
+            )
+            statement_seed = base_statement.raw_expression or base_statement.raw_sql
+            sql_statement = SQL(statement_seed, parameter_sets, statement_config=config, is_many=True, **kwargs)
+    else:
+        msg = f"Unsupported stack operation method: {operation.method}"
+        raise ValueError(msg)
+
+    compiled_sql, prepared_parameters = driver._compiled_sql(sql_statement, config)
+    summary = describe_stack_statement(operation.statement)
+    return _CompiledStackOperation(
+        statement=sql_statement,
+        sql=compiled_sql,
+        parameters=prepared_parameters,
+        method=operation.method,
+        returns_rows=sql_statement.returns_rows()
+        and sql_statement.operation_type not in {"INSERT", "UPDATE", "DELETE"},
+        summary=summary,
+    )
+
+
+def _oracle_add_pipeline_operation(
+    driver: "OracleSyncDriver | OracleAsyncDriver", pipeline: Any, operation: "_CompiledStackOperation"
+) -> None:
+    parameters = operation.parameters or []
+    if operation.method == "execute":
+        if operation.returns_rows:
+            fetch_kwargs = build_fetch_kwargs(driver.driver_features)
+            arraysize = driver.driver_features.get("arraysize")
+            if arraysize is not None:
+                fetch_kwargs["arraysize"] = arraysize
+            pipeline.add_fetchall(operation.sql, parameters, **fetch_kwargs)
+        else:
+            pipeline.add_execute(operation.sql, parameters)
+        return
+
+    if operation.method == "execute_many":
+        pipeline.add_executemany(operation.sql, parameters)
+        return
+
+    msg = f"Unsupported pipeline operation: {operation.method}"
+    raise ValueError(msg)
+
+
+def _require_sessionless_method(connection: Any, name: str) -> Any:
+    """Return a sessionless transaction method of the connection or raise when the driver lacks it."""
+    method = getattr(connection, name, None)
+    if not callable(method):
+        msg = "Sessionless transactions require python-oracledb 26.1 or newer"
+        raise oracledb_module.NotSupportedError(msg)
+    return method
+
+
+class _OracleAsyncArrowBatchIterator:
+    """Async iterator yielding Oracle DataFrame batches as Arrow record batches."""
+
+    __slots__ = ("_arrow_schema", "_closed", "_driver_features", "_oracle_dfs", "_pending_batches", "_yielded")
+
+    def __init__(
+        self,
+        connection: Any,
+        sql: str,
+        parameters: "StatementParameters | None",
+        batch_size: int | None,
+        driver_features: Any,
+        arrow_schema: "ArrowSchema | None",
+    ) -> None:
+        self._oracle_dfs = _fetch_dataframe_batches(
+            connection, sql, parameters, batch_size, driver_features, arrow_schema
+        )
+        self._driver_features = driver_features
+        self._arrow_schema = arrow_schema
+        self._pending_batches: list[Any] = []
+        self._yielded = False
+        self._closed = False
+
+    def __aiter__(self) -> "_OracleAsyncArrowBatchIterator":
+        return self
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        aclose_dfs = getattr(self._oracle_dfs, "aclose", None)
+        if callable(aclose_dfs):
+            await cast("Any", aclose_dfs)()
+            return
+        close_dfs = getattr(self._oracle_dfs, "close", None)
+        if callable(close_dfs):
+            close_dfs()
+
+    async def __anext__(self) -> "ArrowRecordBatch":
+        while not self._pending_batches:
+            next_error: BaseException | None = None
+            oracle_df: Any = None
+            stop_iteration = False
+            try:
+                oracle_df = await self._oracle_dfs.__anext__()
+            except StopAsyncIteration:
+                stop_iteration = True
+            except OracleError as exc:
+                next_error = exc
+            except BaseException as exc:
+                next_error = exc
+            if next_error is not None:
+                await self.aclose()
+                if isinstance(next_error, OracleError):
+                    raise with_cause(create_mapped_exception(next_error), next_error) from next_error
+                raise next_error
+            if stop_iteration:
+                await self.aclose()
+                if not self._yielded and self._arrow_schema is not None:
+                    self._yielded = True
+                    return empty_record_batch(self._arrow_schema)
+                raise StopAsyncIteration
+            batch_table = _coerce_oracle_arrow_batch_table(oracle_df, self._driver_features, self._arrow_schema)
+            if batch_table.num_rows:
+                batches = list(batch_table.to_batches())
+                batches.reverse()
+                self._pending_batches = batches
+            else:
+                self._yielded = True
+                return empty_record_batch(batch_table.schema)
+        self._yielded = True
+        return cast("ArrowRecordBatch", self._pending_batches.pop())
 
 
 class _CompiledStackOperation(NamedTuple):

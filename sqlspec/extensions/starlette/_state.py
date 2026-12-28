@@ -56,7 +56,7 @@ class SQLSpecConfigState:
     enable_routing_middleware: bool = True
     routing_header: str | None = None
     primary_pin_cookie: str | None = None
-    primary_pin_secret: str | bytes | None = None
+    primary_pin_secret: str | bytes | None = field(default=None, repr=False)
     routing_header_bytes: bytes | None = field(default=None, init=False, repr=False, compare=False)
     is_async: bool = field(default=False, init=False, repr=False, compare=False)
     auto_begin_on_write: bool = field(default=False, init=False, repr=False, compare=False)

@@ -981,13 +981,23 @@ def rename_record_batch_reader_columns(reader: Any, names: "Sequence[str]") -> "
     )
 
     def _iter_renamed() -> "Iterator[ArrowRecordBatch]":
-        for batch in reader:
-            if isinstance(batch, pa.RecordBatch):
-                yield pa.RecordBatch.from_arrays(batch.columns, schema=renamed_schema)
-            else:
-                yield batch.rename_columns(name_list)
+        try:
+            for batch in reader:
+                if isinstance(batch, pa.RecordBatch):
+                    yield pa.RecordBatch.from_arrays(batch.columns, schema=renamed_schema)
+                else:
+                    yield batch.rename_columns(name_list)
+        finally:
+            close_fn = getattr(reader, "close", None)
+            if callable(close_fn):
+                close_fn()
 
-    return pa.RecordBatchReader.from_batches(renamed_schema, _iter_renamed())
+    raw_reader = pa.RecordBatchReader.from_batches(renamed_schema, _iter_renamed())
+    reader_close = getattr(reader, "close", None)
+    if callable(reader_close):
+        deferred_cls = _get_deferred_close_reader_cls()
+        return cast("ArrowRecordBatchReader", deferred_cls(raw_reader, reader_close))
+    return raw_reader
 
 
 def coerce_arrow_reader(source: Any) -> "ArrowRecordBatchReader":
@@ -1161,12 +1171,14 @@ def arrow_schema_supports_direct_path(schema: Any) -> bool:
     return True
 
 
-def arrow_reader_with_deferred_close(reader: Any, close_callback: "Callable[[], None]") -> "ArrowRecordBatchReader":
+def arrow_reader_with_deferred_close(
+    reader: Any, close_callback: "Callable[[], None]", *, close_reader: bool = True
+) -> "ArrowRecordBatchReader":
     """Wrap a RecordBatchReader so close_callback fires on close, exhaustion, or error."""
     ensure_pyarrow()
     import pyarrow as pa
 
-    iterator = _DeferredCloseBatchIterator(reader, close_callback)
+    iterator = _DeferredCloseBatchIterator(reader, close_callback, close_reader=close_reader)
     base_reader = pa.RecordBatchReader.from_batches(reader.schema, iterator)
     reader_cls = _get_deferred_close_reader_cls()
     return cast("ArrowRecordBatchReader", reader_cls(base_reader, iterator.close))
@@ -1669,11 +1681,12 @@ def _arrow_schema_needs_preparation(schema: Any) -> bool:
 class _DeferredCloseBatchIterator:
     """Iterate RecordBatches from a reader and invoke a callback on exhaustion or error."""
 
-    __slots__ = ("_close_callback", "_closed", "_reader")
+    __slots__ = ("_close_callback", "_close_reader", "_closed", "_reader")
 
-    def __init__(self, reader: Any, close_callback: "Callable[[], None]") -> None:
+    def __init__(self, reader: Any, close_callback: "Callable[[], None]", *, close_reader: bool = True) -> None:
         self._reader = reader
         self._close_callback = close_callback
+        self._close_reader = close_reader
         self._closed = False
 
     def __del__(self) -> None:
@@ -1698,6 +1711,11 @@ class _DeferredCloseBatchIterator:
     def _finalize(self) -> None:
         if not self._closed:
             self._closed = True
+            if self._close_reader:
+                reader_close = getattr(self._reader, "close", None)
+                if callable(reader_close):
+                    with contextlib.suppress(Exception):
+                        reader_close()
             with contextlib.suppress(Exception):
                 self._close_callback()
 

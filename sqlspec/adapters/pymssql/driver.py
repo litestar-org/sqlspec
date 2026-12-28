@@ -1,6 +1,7 @@
 """pymssql SQL Server driver implementation."""
 
 import contextlib
+import sys
 from collections.abc import Sized
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -45,7 +46,6 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.arrow_helpers import convert_dict_to_arrow_with_schema
 from sqlspec.utils.logging import get_logger
 
@@ -102,14 +102,19 @@ class PymssqlStreamSource:
         try:
             cursor = cursor_manager.__enter__()
             handler = self._driver.handle_database_exceptions()
-            with handler:
-                sql, exec_params = prepare_execution_statement(
-                    self._sql, self._parameters, self._driver.statement_config.parameter_validator
-                )
-                if exec_params is None:
-                    cursor.execute(sql)
-                else:
-                    cursor.execute(sql, exec_params)
+            sql, exec_params = prepare_execution_statement(
+                self._sql, self._parameters, self._driver.statement_config.parameter_validator
+            )
+            if sys.exc_info()[1] is None:
+                with handler:
+                    if exec_params is None:
+                        cursor.execute(sql)
+                    else:
+                        cursor.execute(sql, exec_params)
+            elif exec_params is None:
+                self._driver._run_with_exception_handler(handler, cursor.execute, sql)
+            else:
+                self._driver._run_with_exception_handler(handler, cursor.execute, sql, exec_params)
             self._driver._check_pending_exception(handler)
             self.column_types = resolve_column_types(cursor.description or None)
         except BaseException:
@@ -125,8 +130,11 @@ class PymssqlStreamSource:
         cursor = cursor_manager.cursor
         handler = self._driver.handle_database_exceptions()
         rows: Any = []
-        with handler:
-            rows = cursor.fetchmany(self._chunk_size)
+        if sys.exc_info()[1] is None:
+            with handler:
+                rows = cursor.fetchmany(self._chunk_size)
+        else:
+            rows = self._driver._run_with_exception_handler(handler, cursor.fetchmany, self._chunk_size)
         self._driver._check_pending_exception(handler)
         if not rows:
             return []
@@ -170,7 +178,7 @@ class PymssqlDriver(SyncDriverAdapterBase):
 
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: PymssqlSyncDataDictionary | None = None
-        self._column_name_cache: dict[int, tuple[Any, list[str]]] = {}
+        self._column_name_cache: dict[tuple[Any, ...], list[str]] = {}
         self._cache_hit_executor = execute_cache_hit if cache_hit_hooks_unchanged(type(self), PymssqlDriver) else None
         self._cache_hit_state = self._column_name_cache
         self._migration_schema_restore: tuple[str, str] | None = None
@@ -263,8 +271,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
             self._explicit_transaction = explicit
             self._transaction_active = True
         except PymssqlError as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to begin SQL Server transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
 
@@ -278,8 +287,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
             self._explicit_transaction = False
             self._transaction_active = False
         except PymssqlError as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to commit SQL Server transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
 
@@ -291,8 +301,9 @@ class PymssqlDriver(SyncDriverAdapterBase):
             else:
                 self.connection.rollback()
         except PymssqlError as exc:
+            mapped = create_mapped_exception(exc, logger=logger)
             msg = f"Failed to rollback SQL Server transaction: {exc}"
-            error = SQLSpecError(msg)
+            error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         finally:
@@ -323,20 +334,28 @@ class PymssqlDriver(SyncDriverAdapterBase):
 
     def set_migration_session_schema(self, schema: str) -> None:
         """Point the database user's default schema at the migration schema, remembering the prior one."""
+
+        def _set_schema() -> None:
+            with self.with_cursor(self.connection) as cursor:
+                if self._migration_schema_restore is None:
+                    cursor.execute("SELECT USER_NAME() AS user_name, SCHEMA_NAME() AS schema_name;")
+                    row: Any = cursor.fetchone()
+                    if row is not None:
+                        user_name, current_schema = (
+                            (row["user_name"], row["schema_name"]) if isinstance(row, dict) else (row[0], row[1])
+                        )
+                        resolved_schema = str(current_schema or "dbo")
+                        cursor.execute(_alter_default_schema_sql(str(user_name), schema))
+                        self._migration_schema_restore = (str(user_name), resolved_schema)
+                else:
+                    cursor.execute(_alter_default_schema_sql(self._migration_schema_restore[0], schema))
+
         exc_handler = self.handle_database_exceptions()
-        with exc_handler, self.with_cursor(self.connection) as cursor:
-            if self._migration_schema_restore is None:
-                cursor.execute("SELECT USER_NAME() AS user_name, SCHEMA_NAME() AS schema_name;")
-                row: Any = cursor.fetchone()
-                if row is not None:
-                    user_name, current_schema = (
-                        (row["user_name"], row["schema_name"]) if isinstance(row, dict) else (row[0], row[1])
-                    )
-                    resolved_schema = str(current_schema or "dbo")
-                    cursor.execute(_alter_default_schema_sql(str(user_name), schema))
-                    self._migration_schema_restore = (str(user_name), resolved_schema)
-            else:
-                cursor.execute(_alter_default_schema_sql(self._migration_schema_restore[0], schema))
+        if sys.exc_info()[1] is None:
+            with exc_handler:
+                _set_schema()
+        else:
+            self._run_with_exception_handler(exc_handler, _set_schema)
         self._check_pending_exception(exc_handler)
 
     def reset_migration_session_schema(self) -> None:
@@ -344,21 +363,36 @@ class PymssqlDriver(SyncDriverAdapterBase):
         if self._migration_schema_restore is None:
             return
         user_name, previous_schema = self._migration_schema_restore
-        exc_handler = self.handle_database_exceptions()
-        with exc_handler:
+
+        def _reset_schema() -> None:
             with self.with_cursor(self.connection) as cursor:
                 cursor.execute(_alter_default_schema_sql(user_name, previous_schema))
             self.connection.commit()
+
+        exc_handler = self.handle_database_exceptions()
+        if sys.exc_info()[1] is None:
+            with exc_handler:
+                _reset_schema()
+        else:
+            self._run_with_exception_handler(exc_handler, _reset_schema)
         self._check_pending_exception(exc_handler)
         self._migration_schema_restore = None
 
     def has_schema(self, schema: str) -> bool:
         """Return whether the specified schema exists."""
+
+        def _check_schema() -> bool:
+            with self.with_cursor(self.connection) as cursor:
+                cursor.execute("SELECT 1 FROM sys.schemas WHERE name = %s", (schema,))
+                return cursor.fetchone() is not None
+
         result = False
         exc_handler = self.handle_database_exceptions()
-        with exc_handler, self.with_cursor(self.connection) as cursor:
-            cursor.execute("SELECT 1 FROM sys.schemas WHERE name = %s", (schema,))
-            result = cursor.fetchone() is not None
+        if sys.exc_info()[1] is None:
+            with exc_handler:
+                result = _check_schema()
+        else:
+            result = bool(self._run_with_exception_handler(exc_handler, _check_schema))
         self._check_pending_exception(exc_handler)
         return result
 
@@ -512,8 +546,12 @@ class PymssqlDriver(SyncDriverAdapterBase):
         if overwrite:
             statement = f"DELETE FROM {format_identifier(table)}"
             exc_handler = self.handle_database_exceptions()
-            with exc_handler, self.with_cursor(self.connection) as cursor:
-                cursor.execute(statement)
+            with self.with_cursor(self.connection) as cursor:
+                if sys.exc_info()[1] is None:
+                    with exc_handler:
+                        cursor.execute(statement)
+                else:
+                    self._run_with_exception_handler(exc_handler, cursor.execute, statement)
             self._check_pending_exception(exc_handler)
 
         columns, records = self._arrow_table_to_rows(arrow_table)
@@ -528,8 +566,14 @@ class PymssqlDriver(SyncDriverAdapterBase):
                 build_insert_statement(table, columns), prepared_records, self.statement_config.parameter_validator
             )
             exc_handler = self.handle_database_exceptions()
-            with exc_handler, self.with_cursor(self.connection) as cursor:
-                cursor.executemany(insert_sql, cast("Sequence[QueryParams]", normalized_records))
+            with self.with_cursor(self.connection) as cursor:
+                if sys.exc_info()[1] is None:
+                    with exc_handler:
+                        cursor.executemany(insert_sql, cast("Sequence[QueryParams]", normalized_records))
+                else:
+                    self._run_with_exception_handler(
+                        exc_handler, cursor.executemany, insert_sql, cast("Sequence[QueryParams]", normalized_records)
+                    )
             self._check_pending_exception(exc_handler)
 
         telemetry_payload = self._ingest_telemetry(arrow_table)

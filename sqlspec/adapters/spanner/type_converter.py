@@ -378,7 +378,7 @@ def _resolve_declared_param_type(
             return param_types_mod.Array(param_types_mod.FLOAT32)
         if normalized == "INTERVAL":
             return param_types_mod.INTERVAL
-        if normalized == "JSON":
+        if normalized in {"JSON", "JSONB"}:
             return _json_param_type()
         return getattr(param_types_mod, normalized, None)
     resolver = _NULL_PARAM_TYPE_NAMES.get(raw_value.original_type)

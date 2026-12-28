@@ -307,3 +307,30 @@ def test_load_from_arrow_column_mapping_is_the_same_with_and_without_overwrite(
 
         rows = driver.execute("SELECT id, email, name FROM mapped_target ORDER BY id").get_data()
         assert rows == ([expected_row] if overwrite else [seeded_row, expected_row])
+
+
+def test_load_from_arrow_quotes_dotted_column_names() -> None:
+    """Dotted column names are quoted as single identifiers rather than split on dots."""
+    with _seed_driver() as driver:
+        driver.execute('CREATE OR REPLACE TABLE dotted_cols ("user.id" INTEGER, "user.name" VARCHAR)')
+        table = pa.table({"user.id": [1, 2], "user.name": ["Ada", "Grace"]})
+
+        driver.load_from_arrow("dotted_cols", table)
+
+        rows = driver.execute('SELECT "user.id", "user.name" FROM dotted_cols ORDER BY "user.id"').get_data()
+        assert rows == [{"user.id": 1, "user.name": "Ada"}, {"user.id": 2, "user.name": "Grace"}]
+
+
+@pytest.mark.parametrize("select_expr", ["nextval('seq_once')", "CAST(nextval('seq_once') AS HUGEINT)"])
+def test_open_stream_reader_executes_query_once(select_expr: str) -> None:
+    """_open_stream_reader executes statements once for both Arrow and divergent-type readers."""
+    with _seed_driver() as driver:
+        driver.execute("CREATE SEQUENCE seq_once START 1")
+        reader, _description = driver._open_stream_reader(f"SELECT {select_expr} AS val", (), 10)
+        try:
+            batch = reader.read_next_batch()
+            values = [row["val"] for row in batch.to_pylist()]
+        finally:
+            reader.close()
+        assert values == [1]
+        assert driver.select_value("SELECT currval('seq_once')") == 1

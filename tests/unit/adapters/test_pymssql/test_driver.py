@@ -679,3 +679,42 @@ def test_stream_source_populates_column_types() -> None:
     with driver.select_stream("SELECT id, name, seen_at FROM dbo.users", native_only=True, chunk_size=10) as stream:
         assert next(stream) == {"id": 1, "name": "Ada", "seen_at": None}
         assert stream.column_types == {"id": "null", "name": "string", "seen_at": "null"}
+
+
+@pytest.mark.parametrize("operation", ["begin", "commit", "rollback"])
+def test_pymssql_transaction_boundaries_map_dbapi_errors(operation: str) -> None:
+    """begin(), commit(), and rollback() map PymssqlError instances to domain exceptions."""
+    from sqlspec.exceptions import DeadlockError
+
+    native = pymssql.OperationalError(1205, b"Transaction was deadlocked")
+
+    class FailingCursor(FakeCursor):
+        def execute(self, sql: str, parameters: Any = None) -> None:
+            raise native
+
+    class FailingConnection(FakeConnection):
+        def __init__(self) -> None:
+            super().__init__(FailingCursor())
+            self.autocommit_state = True
+
+    driver = PymssqlDriver(cast("PymssqlConnection", FailingConnection()))
+    if operation != "begin":
+        driver._transaction_active = True
+        driver._explicit_transaction = True
+    with pytest.raises(DeadlockError) as exc_info:
+        getattr(driver, operation)()
+    assert exc_info.value.__cause__ is native
+
+
+def test_pymssql_migration_helpers_and_stream_source_run_inside_active_exception() -> None:
+    """Migration helpers and stream source run cleanly inside an active except handler."""
+    cursor = FakeCursor(rows=[("dbo", "dbo")], description=[("user_name",), ("schema_name",)])
+    driver = PymssqlDriver(cast("PymssqlConnection", FakeConnection(cursor)))
+    try:
+        raise ValueError("ambient error")
+    except ValueError:
+        driver.set_migration_session_schema("app")
+        assert driver.has_schema("app") is True
+        driver.reset_migration_session_schema()
+        with driver.select_stream("SELECT 1", native_only=True, chunk_size=5) as stream:
+            assert len(list(stream)) == 1

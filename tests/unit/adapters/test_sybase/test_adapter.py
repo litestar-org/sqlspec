@@ -2324,7 +2324,7 @@ def test_sybase_resolve_column_names_and_types_casing_with_shared_cache(
         ("MY COL", pymssql.STRING, None, None, None, None, True),
         ("MY-COL", pymssql.DATETIME, None, None, None, None, True),
     ]
-    cache: dict[tuple[int, bool], tuple[Any, list[str]]] = {}
+    cache: dict[tuple[tuple[Any, ...], bool], list[str]] = {}
 
     assert resolve_column_names(description, cache, lowercase=False) == [
         "ID",
@@ -2524,3 +2524,70 @@ def test_sybase_select_to_arrow_lowercase_column_names(lowercase: bool, as_dict:
         assert table.schema.field(expected_columns[2]).type == pa.null()
         assert table.schema.field(expected_columns[3]).type == pa.string()
         assert table.schema.field(expected_columns[4]).type == pa.string()
+
+
+@pytest.mark.parametrize("exc_type", [TypeError, ValueError, KeyError])
+def test_sybase_exception_handler_and_cache_hit_propagate_python_errors(exc_type: type[Exception]) -> None:
+    """Sybase exception handler and cache-hit executor only map SybaseError instances."""
+    from sqlspec.adapters.sybase.driver import SybaseExceptionHandler
+
+    handler = SybaseExceptionHandler()
+    err = exc_type("programming bug")
+    assert handler._handle_exception(exc_type, err) is False
+    assert handler.pending_exception is None
+
+    statement = "UPDATE dbo.users SET name = ? WHERE id = ?"
+    driver, connection = _cache_hit_driver(FakeCursor(rowcount=1))
+    driver.execute(statement, "Ada", 1)
+    connection.cursor_obj = _raising_cursor(err)
+
+    with pytest.raises(exc_type, match="programming bug"):
+        _run_cache_hit_executor(driver, statement, ("Grace", 2))
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_type"),
+    [
+        ("Violation of PRIMARY KEY constraint. The duplicate key value is (25006).", UniqueViolationError),
+        ("SQLSTATE=25006 cannot modify", OperationalError),
+    ],
+)
+def test_sybase_anchored_25006_matching(message: str, expected_type: type[Exception]) -> None:
+    """Unanchored 25006 literals in constraint messages do not map to ReadOnlyTransactionError."""
+    from sqlspec.exceptions import ReadOnlyTransactionError
+
+    mapped = create_mapped_exception(Exception(message))
+    if message.startswith("SQLSTATE="):
+        assert isinstance(mapped, ReadOnlyTransactionError)
+    else:
+        assert not isinstance(mapped, ReadOnlyTransactionError)
+        assert isinstance(mapped, expected_type)
+
+
+def test_sybase_driver_begin_is_idempotent_when_active() -> None:
+    """Calling begin() while a transaction is active does not emit a nested BEGIN TRANSACTION."""
+    cursor = FakeCursor()
+    connection = FakeConnection(cursor)
+    driver = SybaseDriver(cast("SybaseConnection", connection))
+    driver.begin()
+    driver.begin()
+    assert cursor.calls.count(("BEGIN TRANSACTION", None)) == 1
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"), [('[a""b]', '[a""b]'), ('"a]]b"', "[a]]]]b]"), ("[my]]table]", "[my]]table]")]
+)
+def test_sybase_quote_bracket_identifier_preserves_other_quote_doubling(identifier: str, expected: str) -> None:
+    """quote_bracket_identifier only unescapes the delimiter pair wrapping the identifier."""
+    from sqlspec.adapters.sybase.core import quote_bracket_identifier
+
+    assert quote_bracket_identifier(identifier) == expected
+
+
+def test_sybase_resolve_column_names_hits_cache_across_distinct_descriptions() -> None:
+    """resolve_column_names reuses cached results for distinct description tuples with equal names."""
+    cache: dict[tuple[tuple[Any, ...], bool], list[str]] = {}
+    first = resolve_column_names([("ID",), ("NAME",)], cache, lowercase=True)
+    second = resolve_column_names([("ID",), ("NAME",)], cache, lowercase=True)
+    assert first == ["id", "name"]
+    assert second is first

@@ -413,8 +413,7 @@ async def test_sybase_staged_upserts_execute_native_inserts_and_always_cleanup(
         return driver.load_from_arrow("items", source, stage_table="staged", conflict_keys=["id"])
 
     if fail_merge:
-        error_type = RuntimeError if asynchronous else SQLSpecError
-        with pytest.raises(error_type, match="native merge failure"):
+        with pytest.raises(RuntimeError, match="native merge failure"):
             await run_load()
     else:
         result = await run_load()
@@ -740,3 +739,86 @@ async def test_multi_shard_overwrite_delete_has_where_clause_on_spanner_and_bigq
 
     deletes = [statement for statement in executed if str(statement).startswith("DELETE")]
     assert deletes == [expected]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_multi_shard_overwrite_validates_before_delete_and_avoids_double_delete(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    """Multi-shard overwrite validates shard schemas before DELETE and never passes overwrite=True to shards."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    shard_a = tmp_path / "a.parquet"
+    shard_b = tmp_path / "b.parquet"
+    shard_bad = tmp_path / "bad.parquet"
+    pq.write_table(pa.table({"id": [1]}), shard_a)
+    pq.write_table(pa.table({"id": [2]}), shard_b)
+    pq.write_table(pa.table({"other": [3]}), shard_bad)
+
+    driver = MagicMock()
+    driver.dialect = "sqlite"
+    loaded = MagicMock(telemetry={"rows_processed": 1})
+    if asynchronous:
+        driver.execute = AsyncMock()
+        driver.execute_script = AsyncMock()
+        driver.load_from_arrow = AsyncMock(return_value=loaded)
+        with pytest.raises(SQLSpecError, match="do not match expected columns"):
+            await execute_load_from_storage_async(
+                driver, "items", [shard_a, shard_bad], file_format="parquet", overwrite=True
+            )
+        assert driver.execute.await_count == 0
+        await execute_load_from_storage_async(
+            driver, "items", [shard_a, shard_b], file_format="parquet", overwrite=True
+        )
+        deletes = [
+            str(call.args[0]) for call in driver.execute.await_args_list if str(call.args[0]).startswith("DELETE")
+        ]
+        shard_overwrites = [call.kwargs["overwrite"] for call in driver.load_from_arrow.await_args_list]
+    else:
+        driver.load_from_arrow = MagicMock(return_value=loaded)
+        with pytest.raises(SQLSpecError, match="do not match expected columns"):
+            execute_load_from_storage_sync(driver, "items", [shard_a, shard_bad], file_format="parquet", overwrite=True)
+        assert driver.execute.call_count == 0
+        execute_load_from_storage_sync(driver, "items", [shard_a, shard_b], file_format="parquet", overwrite=True)
+        deletes = [
+            str(call.args[0]) for call in driver.execute.call_args_list if str(call.args[0]).startswith("DELETE")
+        ]
+        shard_overwrites = [call.kwargs["overwrite"] for call in driver.load_from_arrow.call_args_list]
+
+    assert len(deletes) == 1
+    assert shard_overwrites == [False, False]
+
+
+async def test_execute_load_from_storage_async_wires_process_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """execute_load_from_storage_async uses ProcessPoolExecutor when executor='process' and max_workers > 1."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import sqlspec.storage._ingest as ingest_module
+
+    shard_a = tmp_path / "p1.parquet"
+    shard_b = tmp_path / "p2.parquet"
+    pq.write_table(pa.table({"id": [1]}), shard_a)
+    pq.write_table(pa.table({"id": [2]}), shard_b)
+
+    pool_calls: list[int] = []
+    real_pool = ingest_module.ProcessPoolExecutor
+
+    def _tracking_pool(*args: Any, **kwargs: Any) -> Any:
+        pool_calls.append(kwargs.get("max_workers", 0))
+        return real_pool(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_module, "ProcessPoolExecutor", _tracking_pool)
+
+    driver = MagicMock()
+    driver.dialect = "sqlite"
+    driver.execute = AsyncMock()
+    driver.execute_script = AsyncMock()
+    driver.load_from_arrow = AsyncMock(return_value=MagicMock(telemetry={"rows_processed": 1}))
+
+    job = await execute_load_from_storage_async(
+        driver, "items", [shard_a, shard_b], file_format="parquet", max_workers=2, executor="process"
+    )
+    assert pool_calls == [2]
+    assert job.telemetry["rows_processed"] == 2

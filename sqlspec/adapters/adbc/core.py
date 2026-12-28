@@ -28,7 +28,7 @@ from sqlspec.core.parameters._transformers import build_null_pruning_transform
 from sqlspec.core.parameters._types import DriverParameterProfile, ParameterStyle, TypedParameter
 from sqlspec.core.result._base import DMLResult, SQLResult
 from sqlspec.core.statement import StatementConfig
-from sqlspec.core.type_converter import build_uuid_coercions, hash_callable
+from sqlspec.core.type_converter import build_decimal_converter, build_uuid_coercions, hash_callable, time_iso_convert
 from sqlspec.data_dictionary._registry import normalize_dialect_name
 from sqlspec.exceptions import (
     CheckViolationError,
@@ -55,6 +55,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED, Empty, import_optional_attr
+from sqlspec.utils.arrow_helpers import arrow_table_to_pylist
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import import_optional, import_string
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -1176,7 +1177,9 @@ def get_statement_config(detected_dialect: str) -> StatementConfig:
     }
 
     statement_overrides: dict[str, Any] = {"dialect": sqlglot_dialect}
-    if detected_dialect == "duckdb":
+    if detected_dialect == "sqlite":
+        parameter_overrides["type_coercion_map"] = _SQLITE_TYPE_COERCION_MAP
+    elif detected_dialect == "duckdb":
         parameter_overrides["preserve_parameter_format"] = False
         parameter_overrides["supported_execution_parameter_styles"] = {ParameterStyle.QMARK, ParameterStyle.NUMERIC}
         statement_overrides["statement_transformers"] = (_transform_duckdb_copy_parameters,)
@@ -1190,9 +1193,14 @@ def get_statement_config(detected_dialect: str) -> StatementConfig:
     if is_postgres_dialect(detected_dialect) or detected_dialect == "snowflake":
         parameter_overrides["ast_transformer"] = build_null_pruning_transform(dialect=sqlglot_dialect)
 
-    return build_statement_config_from_profile(
+    config = build_statement_config_from_profile(
         profile, parameter_overrides=parameter_overrides, statement_overrides=statement_overrides
     )
+    if detected_dialect == "sqlite":
+        return config.replace(
+            parameter_config=config.parameter_config.replace(type_coercion_map=_SQLITE_TYPE_COERCION_MAP)
+        )
+    return config
 
 
 def apply_driver_features(
@@ -1343,23 +1351,23 @@ def enforce_strict_type_coercion(parameters: Any, *, is_many: bool = False) -> N
 
 
 def resolve_column_names(
-    description: "list[Any] | None",
-    cache: "dict[int, tuple[Any, list[str]]]",
-    driver_features: "Mapping[str, Any] | None" = None,
+    description: "list[Any] | None", cache: "dict[Any, Any]", driver_features: "Mapping[str, Any] | None" = None
 ) -> list[str]:
-    """Resolve and cache ADBC cursor description column names."""
+    """Resolve and cache ADBC cursor description column names by column-name tuple."""
     if not description:
         return []
 
-    cache_key = id(description)
+    raw_names = tuple(col[0] for col in description)
+    lowercase_enabled = bool(driver_features and driver_features.get("enable_lowercase_column_names", False))
+    cache_key = (raw_names, lowercase_enabled)
     cached = cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
+    if cached is not None:
+        return cast("list[str]", cached)
 
-    column_names = normalize_column_names([col[0] for col in description], driver_features)
+    column_names = normalize_column_names(list(raw_names), driver_features)
     if len(cache) >= COLUMN_CACHE_MAX_SIZE:
         cache.pop(next(iter(cache)))
-    cache[cache_key] = (description, column_names)
+    cache[cache_key] = column_names
     return column_names
 
 
@@ -1420,9 +1428,13 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    state: "tuple[str | None, dict[str, Any], dict[int, tuple[Any, list[str]]]]",
+    state: "tuple[str | None, dict[str, Any], dict[Any, Any]]",
 ) -> "SQLResult | None":
     """Execute a cached statement on an ADBC connection and build its result.
+
+    Declines for parameterized Db2 non-queries, DuckDB profiling, strict type
+    coercion, PostgreSQL cast-prepared parameters, and cursors without the
+    DB-API execution surface.
 
     Args:
         connection: ADBC connection to execute on.
@@ -1433,20 +1445,33 @@ def execute_cache_hit(
         state: The session's dialect name, driver features, and column-name cache.
 
     Returns:
-        The statement result, or ``None`` for parameterized Db2 statements that return no
-        rows and for cursors without the DB-API execution surface.
+        The statement result, or ``None`` when declined.
 
     Raises:
         SQLSpecError: Mapped from any ADBC error the statement raises.
         DataError: If Arrow cannot convert a parameter or result value.
     """
     dialect_name = state[0]
+    driver_features = state[1]
     returns_rows = cached.operation_profile.returns_rows
     if dialect_name == "db2" and not returns_rows and params:
         return None
+    if dialect_name == "duckdb" and driver_features.get("enable_statement_profiling", False):
+        return None
+    if params and driver_features.get("enable_strict_type_coercion", False):
+        return None
+    if (
+        params
+        and dialect_name
+        and is_postgres_dialect(dialect_name)
+        and driver_features.get("enable_cast_detection", True)
+        and cached.parameter_casts
+    ):
+        return None
+    cursor: Any = None
     try:
         cursor = (
-            _open_snowflake_cache_hit_cursor(connection, state[1])
+            _open_snowflake_cache_hit_cursor(connection, driver_features)
             if dialect_name == "snowflake"
             else connection.cursor()
         )
@@ -1461,23 +1486,42 @@ def execute_cache_hit(
                     execute(cached.compiled_sql, params)
                 else:
                     execute(cached.compiled_sql)
-                return DMLResult(cached.operation_type, resolve_rowcount(cursor))
+                return DMLResult(
+                    cached.operation_type, _resolve_count_result_rowcount(cursor, fallback=resolve_rowcount(cursor))
+                )
+            fetch_arrow_table = getattr(cursor, "fetch_arrow_table", None)
             fetchall = getattr(cursor, "fetchall", None)
-            if fetchall is None:
+            if fetch_arrow_table is None and fetchall is None:
                 return None
             if params:
                 execute(cached.compiled_sql, params)
             else:
                 execute(cached.compiled_sql)
-            fetched_data = fetchall()
-            driver_features = state[1]
-            description = cursor.description
-            data, column_names = collect_rows(
-                fetched_data,
-                description,
-                column_names=resolve_column_names(description, state[2], driver_features),
-                driver_features=driver_features,
-            )
+            if fetch_arrow_table is not None:
+                arrow_table = fetch_arrow_table()
+                raw_column_names = list(arrow_table.column_names)
+                column_names = resolve_column_names(
+                    [(name, None) for name in raw_column_names], state[2], driver_features
+                )
+                if column_names != raw_column_names and hasattr(arrow_table, "rename_columns"):
+                    arrow_table = arrow_table.rename_columns(column_names)
+                data = arrow_table_to_pylist(
+                    arrow_table,
+                    decode_arrow_extension_types=bool(driver_features.get("enable_arrow_extension_types", True)),
+                )
+                column_types = _column_types_from_arrow_schema(getattr(arrow_table, "schema", None), column_names)
+            elif fetchall is not None:
+                fetched_data = fetchall()
+                description = cursor.description
+                data, column_names = collect_rows(
+                    fetched_data,
+                    description,
+                    column_names=resolve_column_names(description, state[2], driver_features),
+                    driver_features=driver_features,
+                )
+                column_types = _column_types_from_description(description, column_names)
+            else:
+                return None
             return SQLResult.create_cached_select(
                 sql,
                 statement_config,
@@ -1489,7 +1533,12 @@ def execute_cache_hit(
                 len(data),
                 resolve_row_format(data),
                 None,
+                column_types,
             )
+        except Exception:
+            if cursor is not None:
+                handle_postgres_rollback(dialect_name or "", cursor, None)
+            raise
         finally:
             _close_cache_hit_cursor(cursor)
     except AdbcNativeError as exc:
@@ -1518,7 +1567,7 @@ def execute_raw_select_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    state: "tuple[str | None, dict[str, Any], dict[int, tuple[Any, list[str]]]]",
+    state: "tuple[str | None, dict[str, Any], dict[Any, Any]]",
 ) -> "tuple[list[Any], list[str], RowFormat] | None":
     """Execute a cached row-returning statement on an ADBC connection and return raw rows.
 
@@ -1558,6 +1607,7 @@ def execute_raw_select_hit(
         and cached.parameter_casts
     ):
         return None
+    cursor: Any = None
     try:
         cursor = (
             _open_snowflake_cache_hit_cursor(connection, driver_features)
@@ -1566,22 +1616,42 @@ def execute_raw_select_hit(
         )
         try:
             execute = getattr(cursor, "execute", None)
+            fetch_arrow_table = getattr(cursor, "fetch_arrow_table", None)
             fetchall = getattr(cursor, "fetchall", None)
-            if execute is None or fetchall is None:
+            if execute is None or (fetch_arrow_table is None and fetchall is None):
                 return None
             if params:
                 execute(cached.compiled_sql, params)
             else:
                 execute(cached.compiled_sql)
-            fetched_data = fetchall()
-            description = cursor.description
-            data, column_names = collect_rows(
-                fetched_data,
-                description,
-                column_names=resolve_column_names(description, state[2], driver_features),
-                driver_features=driver_features,
-            )
+            if fetch_arrow_table is not None:
+                arrow_table = fetch_arrow_table()
+                raw_column_names = list(arrow_table.column_names)
+                column_names = resolve_column_names(
+                    [(name, None) for name in raw_column_names], state[2], driver_features
+                )
+                if column_names != raw_column_names and hasattr(arrow_table, "rename_columns"):
+                    arrow_table = arrow_table.rename_columns(column_names)
+                data = arrow_table_to_pylist(
+                    arrow_table,
+                    decode_arrow_extension_types=bool(driver_features.get("enable_arrow_extension_types", True)),
+                )
+            elif fetchall is not None:
+                fetched_data = fetchall()
+                description = cursor.description
+                data, column_names = collect_rows(
+                    fetched_data,
+                    description,
+                    column_names=resolve_column_names(description, state[2], driver_features),
+                    driver_features=driver_features,
+                )
+            else:
+                return None
             return data, column_names, resolve_row_format(data)
+        except Exception:
+            if cursor is not None:
+                handle_postgres_rollback(dialect_name or "", cursor, None)
+            raise
         finally:
             _close_cache_hit_cursor(cursor)
     except AdbcNativeError as exc:
@@ -1607,13 +1677,13 @@ def execute_many_cache_hit(
     parameter_sets: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    state: "tuple[str | None, dict[str, Any], dict[int, tuple[Any, list[str]]]]",
+    state: "tuple[str | None, dict[str, Any], dict[Any, Any]]",
 ) -> "SQLResult | None":
     """Execute a cached batch statement directly via ADBC ``cursor.executemany``.
 
-    Declines for row-returning batches, empty parameter sets, PostgreSQL dialects,
-    strict type coercion mode, cursors lacking ``executemany``, or drivers that reject
-    multi-row binding.
+    Declines for row-returning batches, empty parameter sets, DuckDB profiling,
+    PostgreSQL dialects, strict type coercion mode, cursors lacking ``executemany``,
+    or drivers that reject multi-row binding.
 
     Args:
         connection: ADBC connection to execute on.
@@ -1635,6 +1705,8 @@ def execute_many_cache_hit(
         return None
     dialect_name = state[0]
     driver_features = state[1]
+    if dialect_name == "duckdb" and driver_features.get("enable_statement_profiling", False):
+        return None
     if (dialect_name and is_postgres_dialect(dialect_name)) or driver_features.get(
         "enable_strict_type_coercion", False
     ):
@@ -1642,6 +1714,7 @@ def execute_many_cache_hit(
     param_list = parameter_sets if isinstance(parameter_sets, list) else list(parameter_sets)
     if not param_list:
         return None
+    cursor: Any = None
     try:
         cursor = (
             _open_snowflake_cache_hit_cursor(connection, driver_features)
@@ -1658,8 +1731,14 @@ def execute_many_cache_hit(
                 if _ADBC_MULTI_ROW_BIND_UNSUPPORTED in str(exc):
                     return None
                 raise
-            affected_rows = resolve_many_rowcount(cursor, param_list, fallback_count=len(param_list))
+            affected_rows = _resolve_count_result_rowcount(
+                cursor, fallback=resolve_many_rowcount(cursor, param_list, fallback_count=len(param_list))
+            )
             return DMLResult(cached.operation_type, affected_rows)
+        except Exception:
+            if cursor is not None:
+                handle_postgres_rollback(dialect_name or "", cursor, None)
+            raise
         finally:
             _close_cache_hit_cursor(cursor)
     except AdbcNativeError as exc:
@@ -1677,35 +1756,6 @@ def execute_many_cache_hit(
             mapped_error.__cause__ = exc
             raise mapped_error from exc
         raise
-
-
-def _open_snowflake_cache_hit_cursor(connection: Any, driver_features: "dict[str, Any]") -> Any:
-    """Open a Snowflake cursor tagged with the configured query tag and active correlation id."""
-    raw_tag = driver_features.get("query_tag")
-    tag = raw_tag.strip() if isinstance(raw_tag, str) else ""
-    correlation = CorrelationContext.get()
-    if correlation and correlation != tag:
-        tag = f"{tag}:{correlation}" if tag else correlation
-    if tag:
-        return connection.cursor(adbc_stmt_kwargs={"adbc.snowflake.statement.query_tag": tag})
-    return connection.cursor()
-
-
-def _close_cache_hit_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
-
-
-def _is_arrow_conversion_error(error: BaseException) -> bool:
-    """Return whether an error is a PyArrow value or type conversion failure."""
-    invalid_error = import_optional_attr("pyarrow", "ArrowInvalid")
-    if isinstance(invalid_error, type) and isinstance(error, invalid_error):
-        return True
-    type_error = import_optional_attr("pyarrow", "ArrowTypeError")
-    return isinstance(type_error, type) and isinstance(error, type_error)
 
 
 def resolve_many_rowcount(cursor: Any, parameter_sets: Any, *, fallback_count: "int | None" = None) -> int:
@@ -2017,6 +2067,13 @@ _BASE_TYPE_COERCION_MAP: Final[dict[type, Any]] = {
     dict: _identity,
     UUID: _identity,
     **build_uuid_coercions(native=True),
+}
+_DECIMAL_TO_STRING = build_decimal_converter(mode="string")
+_SQLITE_TYPE_COERCION_MAP: Final[dict[type, Any]] = {
+    **_BASE_TYPE_COERCION_MAP,
+    dt.time: time_iso_convert,
+    decimal.Decimal: _DECIMAL_TO_STRING,
+    list: to_json,
 }
 
 
@@ -2542,7 +2599,11 @@ def _apply_adbc_json_serializer(
     updated_map = dict(updated_parameter_config.type_coercion_map)
 
     if previous_list_converter is not None:
-        updated_map[list] = previous_list_converter
+        updated_map[list] = (
+            json_serializer
+            if str(statement_config.dialect or "").lower() == "sqlite" and previous_list_converter is to_json
+            else previous_list_converter
+        )
     if effective_tuple_converter is not None:
         updated_map[tuple] = effective_tuple_converter
 
@@ -3436,3 +3497,84 @@ def _split_raw_teradata_segments(table_name: str) -> list[str]:
         raise ImproperConfigurationError(msg)
     segments.append("".join(buf))
     return segments
+
+
+def _open_snowflake_cache_hit_cursor(connection: Any, driver_features: "dict[str, Any]") -> Any:
+    """Open a Snowflake cursor tagged with the configured query tag and active correlation id."""
+    raw_tag = driver_features.get("query_tag")
+    tag = raw_tag.strip() if isinstance(raw_tag, str) else ""
+    correlation = CorrelationContext.get()
+    if correlation and correlation != tag:
+        tag = f"{tag}:{correlation}" if tag else correlation
+    if tag:
+        return connection.cursor(adbc_stmt_kwargs={"adbc.snowflake.statement.query_tag": tag})
+    return connection.cursor()
+
+
+def _close_cache_hit_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
+
+
+def _is_arrow_conversion_error(error: BaseException) -> bool:
+    """Return whether an error is a PyArrow value or type conversion failure."""
+    invalid_error = import_optional_attr("pyarrow", "ArrowInvalid")
+    if isinstance(invalid_error, type) and isinstance(error, invalid_error):
+        return True
+    type_error = import_optional_attr("pyarrow", "ArrowTypeError")
+    return isinstance(type_error, type) and isinstance(error, type_error)
+
+
+def _resolve_count_result_rowcount(cursor: Any, *, fallback: int) -> int:
+    """Consume ADBC count result streams and return their affected row count."""
+    if not getattr(cursor, "description", None):
+        return fallback
+    try:
+        rows = cursor.fetchall()
+    except Exception:
+        return fallback
+    if not rows:
+        return fallback
+
+    first_row = rows[0]
+    if isinstance(first_row, dict):
+        first_value = next(iter(first_row.values()), None)
+    elif isinstance(first_row, (tuple, list)) and first_row:
+        first_value = first_row[0]
+    else:
+        first_value = first_row
+
+    if isinstance(first_value, int):
+        return first_value
+    return fallback
+
+
+def _column_types_from_description(
+    description: "list[Any] | None", column_names: "list[str]"
+) -> "dict[str, str] | None":
+    """Extract a mapping of normalized column names to stringified type codes from cursor metadata."""
+    if not description or len(description) != len(column_names):
+        return None
+    types: dict[str, str] = {}
+    for name, col in zip(column_names, description, strict=True):
+        if len(col) > 1 and col[1] is not None:
+            types[name] = str(col[1])
+    return types or None
+
+
+def _column_types_from_arrow_schema(schema: Any, column_names: "list[str]") -> "dict[str, str] | None":
+    """Extract a mapping of normalized column names to Arrow type strings from a schema."""
+    if schema is None:
+        return None
+    fields = getattr(schema, "__iter__", None)
+    if fields is None:
+        return None
+    types: dict[str, str] = {}
+    for name, field in zip(column_names, schema, strict=False):
+        field_type = getattr(field, "type", None)
+        if field_type is not None:
+            types[name] = str(field_type)
+    return types or None

@@ -95,7 +95,7 @@ class PydrdaDriverMode:
         params: Any,
         cached: "CachedQuery",
         statement_config: "StatementConfig",
-        state: tuple[dict[int, tuple[Any, list[str]]], bool, list[bool]],
+        state: tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool, list[bool]],
         wire_sql: str | None = None,
     ) -> "SQLResult":
         """Invoke the sync or async cache-hit executor matching the active mode."""

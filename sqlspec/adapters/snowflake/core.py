@@ -615,7 +615,7 @@ def _normalize_private_key(params: dict[str, Any]) -> None:
     key = params.pop("private_key", None)
     if isinstance(key, Path) or (isinstance(key, str) and not key.lstrip().startswith("-----BEGIN")):
         params["private_key_file"] = str(key)
-    elif isinstance(key, bytes):
+    elif isinstance(key, bytes) and not key.lstrip().startswith(b"-----BEGIN") and password is None:
         params["private_key"] = key
     elif key is not None:
         serialization = import_optional("cryptography.hazmat.primitives.serialization")
@@ -623,6 +623,11 @@ def _normalize_private_key(params: dict[str, Any]) -> None:
             raise MissingDependencyError(package="cryptography", install_package="snowflake")
         if isinstance(key, str):
             key = serialization.load_pem_private_key(key.encode("utf-8"), password=password)
+        elif isinstance(key, bytes):
+            if key.lstrip().startswith(b"-----BEGIN"):
+                key = serialization.load_pem_private_key(key, password=password)
+            else:
+                key = serialization.load_der_private_key(key, password=password)
         if not callable(getattr(key, "private_bytes", None)):
             msg = "Snowflake private_key must be DER bytes, PEM text, a path, or a private key object"
             raise ImproperConfigurationError(msg)

@@ -25,6 +25,7 @@ from sqlspec.adapters.aiomysql._typing import (
 )
 from sqlspec.adapters.aiomysql.core import (
     AiomysqlStreamSource,
+    _has_unescaped_percent,
     _resolve_column_types,
     build_gtid_wait_query,
     build_insert_statement,
@@ -204,7 +205,7 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
             )
 
         affected_rows = resolve_rowcount(cursor)
-        last_id = normalize_lastrowid(cursor)
+        last_id = normalize_lastrowid(cursor) if statement.operation_type == "INSERT" and affected_rows > 0 else None
         return self.create_execution_result(cursor, rowcount_override=affected_rows, last_inserted_id=last_id)
 
     async def dispatch_execute_many(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
@@ -378,22 +379,9 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
             )
             if use_infile:
                 payload = encode_records_for_local_infile(records)
-                tmp_name = await asyncio.to_thread(_write_local_infile_tempfile, payload)
-                load_error: BaseException | None = None
-                try:
-                    load_sql = build_load_data_statement(table, columns, escape_percent=True)
-                    exc_handler = self.handle_database_exceptions()
-                    await self._run_with_exception_handler(
-                        exc_handler, self._execute_cursor_statement, load_sql, (tmp_name,)
-                    )
-                    self._check_pending_exception(exc_handler)
-                except BaseException as exc:
-                    load_error = exc
-                await asyncio.to_thread(Path(tmp_name).unlink, True)
-                if load_error is not None:
-                    raise load_error
+                await self._load_from_arrow_via_local_infile(table, columns, payload)
             else:
-                insert_sql = build_insert_statement(table, columns)
+                insert_sql = build_insert_statement(table, columns, escape_percent=True)
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
                     if needs_preparation
@@ -425,11 +413,7 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
         self, sql: str, params: "tuple[Any, ...] | list[Any] | dict[str, Any]", cached: "CachedQuery"
     ) -> "SQLResult":
         wire_sql = self._format_wire_sql(cached.compiled_sql)
-        if (
-            "%" in wire_sql
-            and escape_literal_percent(wire_sql, params or (None,), self.statement_config.parameter_validator)
-            != wire_sql
-        ):
+        if _has_unescaped_percent(wire_sql, params, self.statement_config.parameter_validator):
             statement = self._build_cached_statement(
                 sql, params, cached, params, params_are_simple=True, compiled_sql=wire_sql
             )
@@ -459,6 +443,46 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
             cursor_error = exc
         await exit_async_context(cursor_context, cursor_error)
 
+    async def _load_from_arrow_via_local_infile(self, table: str, columns: "list[str]", payload: bytes) -> None:
+        """Write and upload a LOCAL INFILE payload while keeping temp-file cleanup cancel-safe."""
+        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, payload))
+        pending_cancellation: asyncio.CancelledError | None = None
+        while not writer.done():
+            try:
+                await asyncio.shield(writer)
+            except asyncio.CancelledError as exc:
+                pending_cancellation = exc
+            except BaseException:
+                break
+        try:
+            tmp_name = writer.result()
+        except BaseException:
+            if pending_cancellation is not None:
+                raise pending_cancellation
+            raise
+        load_error: BaseException | None = None
+        if pending_cancellation is None:
+            try:
+                load_sql = build_load_data_statement(table, columns, escape_percent=True)
+                exc_handler = self.handle_database_exceptions()
+                await self._run_with_exception_handler(
+                    exc_handler, self._execute_cursor_statement, load_sql, (tmp_name,)
+                )
+                self._check_pending_exception(exc_handler)
+            except BaseException as exc:
+                load_error = exc
+        cleanup = asyncio.create_task(asyncio.to_thread(_unlink_local_infile_tempfile, tmp_name))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                pending_cancellation = exc
+        cleanup.result()
+        if pending_cancellation is not None:
+            raise pending_cancellation
+        if load_error is not None:
+            raise load_error
+
     def _connection_in_transaction(self) -> bool:
         """Check if connection is in transaction.
 
@@ -482,9 +506,18 @@ def _raised_by_mysql_client(error: BaseException) -> bool:
 def _write_local_infile_tempfile(payload: bytes) -> str:
     """Write LOCAL INFILE payload to a temporary file."""
     fd, tmp_name = tempfile.mkstemp(suffix=".tsv")
-    with os.fdopen(fd, "wb") as tmp:
-        tmp.write(payload)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(payload)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return tmp_name
+
+
+def _unlink_local_infile_tempfile(tmp_name: str) -> None:
+    """Remove a temporary LOCAL INFILE payload file if it still exists."""
+    Path(tmp_name).unlink(missing_ok=True)
 
 
 register_driver_profile("aiomysql", driver_profile)

@@ -693,3 +693,25 @@ def test_failed_create_observability_hook_restores_capacity(fake_databricks_sql:
     assert len(runtime.created) == 2
     pool.release(connection)
     pool.close()
+
+
+def test_on_connection_create_hook_wired_into_pool_and_config(fake_databricks_sql: Any) -> None:
+    """on_connection_create runs for pooled connections and closes the handle if the hook raises."""
+    from sqlspec.adapters.databricks import DatabricksConfig
+
+    seen: list[Any] = []
+    config = DatabricksConfig(connection_config=BASE_PARAMS, driver_features={"on_connection_create": seen.append})
+    pool = config._create_pool()
+    connection = pool.acquire()
+    assert seen == [connection]
+    pool.release(connection)
+    pool.close()
+
+    def _fail(_conn: Any) -> None:
+        raise RuntimeError("hook failed")
+
+    failing_pool = DatabricksConnectionPool(BASE_PARAMS, max_size=1, on_connection_create=_fail)
+    with pytest.raises(RuntimeError, match="hook failed"):
+        failing_pool.acquire()
+    assert fake_databricks_sql.created_connections[-1].close_count == 1
+    assert failing_pool.size() == 0

@@ -600,3 +600,136 @@ async def test_disable_di_with_routing_middleware_binds_routing_context_in_handl
     finally:
         Sanic.unregister_app(app)
     assert RoutingContext.current() is None
+
+
+async def test_sanic_release_request_connection_exits_manager_when_stream_close_raises() -> None:
+    """_release_request_connection always exits connection_manager even when _close_open_streams raises."""
+    from types import SimpleNamespace
+
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    plugin = SQLSpecPlugin(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    state = plugin._config_states[0]
+    exited = False
+    session_marked_closed = False
+
+    class _Manager:
+        async def __aenter__(self) -> Any:
+            return object()
+
+        async def __aexit__(self, *_exc: Any) -> bool:
+            nonlocal exited
+            exited = True
+            return False
+
+    async def _fail_streams(*, error: bool = False) -> None:
+        _ = error
+        msg = "stream close failure"
+        raise RuntimeError(msg)
+
+    def _mark_closed() -> None:
+        nonlocal session_marked_closed
+        session_marked_closed = True
+
+    session = SimpleNamespace(
+        observability=SimpleNamespace(is_idle=True), _close_open_streams=_fail_streams, _mark_closed=_mark_closed
+    )
+    ctx = SimpleNamespace()
+    setattr(ctx, state.connection_key, object())
+    setattr(ctx, state.session_instance_key, session)
+    setattr(ctx, state.connection_manager_key, _Manager())
+    request = SimpleNamespace(ctx=ctx)
+
+    with pytest.raises(RuntimeError, match="stream close failure"):
+        await plugin._release_request_connection(request, state)
+
+    assert session_marked_closed is True
+    assert exited is True
+
+
+async def test_sanic_before_server_start_unwinds_opened_pools_on_failure() -> None:
+    """_before_server_start closes already-opened pools if a later config fails startup."""
+    from types import SimpleNamespace
+
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    events: list[str] = []
+
+    class _FirstConfig(AiosqliteConfig):
+        async def create_pool(self) -> Any:
+            events.append("open-1")
+            return object()
+
+        async def close_pool(self) -> None:
+            events.append("close-1")
+
+    class _SecondConfig(AiosqliteConfig):
+        async def create_pool(self) -> Any:
+            events.append("open-2")
+            msg = "second pool failed"
+            raise RuntimeError(msg)
+
+    first = _FirstConfig(
+        bind_key="first",
+        connection_config={"database": ":memory:"},
+        extension_config={"sanic": {"session_key": "s1", "connection_key": "c1", "pool_key": "p1"}},
+    )
+    second = _SecondConfig(
+        bind_key="second",
+        connection_config={"database": ":memory:"},
+        extension_config={"sanic": {"session_key": "s2", "connection_key": "c2", "pool_key": "p2"}},
+    )
+    plugin = SQLSpecPlugin([first, second])
+    app = SimpleNamespace(ctx=SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="second pool failed"):
+        await plugin._before_server_start(app)
+
+    assert events == ["open-1", "open-2", "close-1"]
+    assert not hasattr(app.ctx, "p1")
+
+
+async def test_sanic_finalize_request_rolls_back_remaining_configs_after_commit_failure() -> None:
+    """When one config's commit fails in Sanic _finalize_request, all remaining configs roll back."""
+    from types import SimpleNamespace
+
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    events: list[str] = []
+
+    class _Conn:
+        def __init__(self, name: str, *, fail_commit: bool = False) -> None:
+            self._name = name
+            self._fail_commit = fail_commit
+
+        async def commit(self) -> None:
+            events.append(f"commit:{self._name}")
+            if self._fail_commit:
+                msg = f"commit failed:{self._name}"
+                raise RuntimeError(msg)
+
+        async def rollback(self) -> None:
+            events.append(f"rollback:{self._name}")
+
+        async def close(self) -> None:
+            events.append(f"close:{self._name}")
+
+    first = AiosqliteConfig(
+        bind_key="first",
+        connection_config={"database": ":memory:"},
+        extension_config={"sanic": {"session_key": "s1", "connection_key": "c1", "pool_key": "p1"}},
+    )
+    second = AiosqliteConfig(
+        bind_key="second",
+        connection_config={"database": ":memory:"},
+        extension_config={"sanic": {"session_key": "s2", "connection_key": "c2", "pool_key": "p2"}},
+    )
+    plugin = SQLSpecPlugin([first, second])
+    ctx = SimpleNamespace(c1=_Conn("first"), c2=_Conn("second", fail_commit=True))
+    request = SimpleNamespace(ctx=ctx)
+    response = SimpleNamespace(status=200)
+
+    with pytest.raises(RuntimeError, match="commit failed:second"):
+        await plugin._finalize_request(request, response)
+
+    assert events == ["commit:second", "rollback:second", "close:second", "rollback:first", "close:first"]

@@ -105,6 +105,9 @@ SQLITE_BUSY_CODE = 5
 SQLITE_LOCKED_CODE = 6
 SQLITE_INTERRUPT_CODE = 9
 SQLITE_PERM_CODE = 3
+SQLITE_TOOBIG_CODE = 18
+SQLITE_AUTH_CODE = 23
+SQLITE_RANGE_CODE = 25
 SQLITE_CONNECT_SUPPORTS_AUTOCOMMIT = sys.version_info >= (3, 12)
 SQLITE_DATABASE_LIST_MIN_COLUMNS = 2
 SQLITE_TABLE_LIST_MIN_COLUMNS = 5
@@ -349,28 +352,6 @@ def resolve_lastrowid(
     if not _target_rowid_eligibility(connection, expression, eligibility_cache):
         return None
     return normalize_lastrowid(cursor, operation_type, rowcount)
-
-
-def _target_rowid_eligibility(connection: Any, expression: Any, eligibility_cache: "dict[Any, bool]") -> "bool | None":
-    """Return whether the INSERT target of ``expression`` is a rowid table, or None without a target."""
-    target = _resolve_insert_target(expression)
-    if target is None:
-        return None
-    supports_rowid = eligibility_cache.get(target)
-    if supports_rowid is None:
-        supports_rowid = _target_supports_rowid(connection, target)
-        if len(eligibility_cache) >= _ROWID_ELIGIBILITY_CACHE_SIZE:
-            eligibility_cache.clear()
-        eligibility_cache[target] = supports_rowid
-    return supports_rowid
-
-
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
 
 
 def execute_cache_hit(
@@ -778,6 +759,11 @@ def create_mapped_exception(error: BaseException, *, logger: Any | None = None) 
     if error_code is None and "permission denied" in error_msg:
         return _create_sqlite_error(error, 0, PermissionDeniedError, "permission denied")
 
+    if primary_code == SQLITE_AUTH_CODE or error_name == "SQLITE_AUTH":
+        return _create_sqlite_error(error, error_code, PermissionDeniedError, "authorization denied")
+    if primary_code in (SQLITE_RANGE_CODE, SQLITE_TOOBIG_CODE) or error_name in ("SQLITE_RANGE", "SQLITE_TOOBIG"):
+        return _create_sqlite_error(error, error_code, DataError, "data range or size exceeded")
+
     if primary_code in (SQLITE_CANTOPEN_CODE, SQLITE_NOTADB_CODE) or (
         isinstance(error_name, str) and error_name.startswith(("SQLITE_CANTOPEN", "SQLITE_NOTADB"))
     ):
@@ -867,6 +853,28 @@ def apply_driver_features(
         statement_config = statement_config.replace(parameter_config=parameter_config)
 
     return statement_config, features
+
+
+def _target_rowid_eligibility(connection: Any, expression: Any, eligibility_cache: "dict[Any, bool]") -> "bool | None":
+    """Return whether the INSERT target of ``expression`` is a rowid table, or None without a target."""
+    target = _resolve_insert_target(expression)
+    if target is None:
+        return None
+    supports_rowid = eligibility_cache.get(target)
+    if supports_rowid is None:
+        supports_rowid = _target_supports_rowid(connection, target)
+        if len(eligibility_cache) >= _ROWID_ELIGIBILITY_CACHE_SIZE:
+            eligibility_cache.clear()
+        eligibility_cache[target] = supports_rowid
+    return supports_rowid
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
 
 
 def _filter_connection_params(mapping: Mapping[str, Any]) -> dict[str, Any]:

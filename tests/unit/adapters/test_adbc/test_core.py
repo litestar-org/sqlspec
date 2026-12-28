@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Sequence
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from types import NoneType, SimpleNamespace
@@ -153,10 +154,11 @@ def test_resolve_many_rowcount_uses_precomputed_fallback_count() -> None:
 
 def test_resolve_column_names_reuses_cached_description() -> None:
     description = [("id", object()), ("name", object())]
-    cache: dict[int, tuple[object, list[str]]] = {}
+    same_names = [("id", object()), ("name", object())]
+    cache: dict[tuple[tuple[str, ...], bool], list[str]] = {}
 
     first = resolve_column_names(description, cache)
-    second = resolve_column_names(description, cache)
+    second = resolve_column_names(same_names, cache)
 
     assert first == ["id", "name"]
     assert second is first
@@ -981,7 +983,7 @@ def test_select_stream_chunk_size() -> None:
             return Mock()
 
         def handle_database_exceptions(self) -> Any:
-            return Mock()
+            return nullcontext()
 
         def _check_pending_exception(self, _handler: Any) -> None:
             pass
@@ -1534,3 +1536,26 @@ def test_adbc_validation_patterns_reject_trailing_newlines() -> None:
     assert _GO_DURATION_PATTERN.match("10s\n") is None
     with pytest.raises(ImproperConfigurationError):
         build_connection_config({"driver": "flightsql", "headers": {"X-Key\n": "val"}})
+
+
+def test_sqlite_parameter_coercions_convert_decimal_time_and_list() -> None:
+    """SQLite ADBC converts Decimal, time, and list parameters while keeping _BASE_TYPE_COERCION_MAP intact."""
+    import datetime as dt
+
+    from sqlspec.adapters.adbc.core import apply_driver_features
+
+    amount = Decimal("42.50")
+    t_val = dt.time(13, 45, 30)
+    assert adbc_core._BASE_TYPE_COERCION_MAP[Decimal](amount) is amount  # pyright: ignore[reportPrivateUsage]
+    assert adbc_core._BASE_TYPE_COERCION_MAP[dt.time](t_val) is t_val  # pyright: ignore[reportPrivateUsage]
+
+    config, _ = apply_driver_features(get_statement_config("sqlite"), {})
+    type_map = config.parameter_config.type_coercion_map
+    assert type_map[Decimal](amount) == "42.50"
+    assert type_map[dt.time](t_val) == "13:45:30"
+    assert type_map[list](["a", 1]) == '["a",1]'
+
+    custom_config, _ = apply_driver_features(
+        get_statement_config("sqlite"), {"json_serializer": lambda v: f"custom:{len(v)}"}
+    )
+    assert custom_config.parameter_config.type_coercion_map[list](["a", "b"]) == "custom:2"

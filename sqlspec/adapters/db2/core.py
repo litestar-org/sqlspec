@@ -343,7 +343,7 @@ def normalize_execute_many_parameters(parameters: Any) -> Any:
 
 def resolve_column_names(
     description: Sequence[Any] | None,
-    column_name_cache: dict[int, tuple[Any, list[str]]] | None = None,
+    column_name_cache: dict[tuple[tuple[str, ...], bool], list[str]] | None = None,
     *,
     lowercase: bool,
 ) -> list[str]:
@@ -351,7 +351,7 @@ def resolve_column_names(
 
     Args:
         description: DB-API cursor description.
-        column_name_cache: Optional cache keyed by description identity; it stores normalized names.
+        column_name_cache: Optional cache keyed by column names and lowercase flag; it stores normalized names.
         lowercase: Whether to lowercase names Db2 folded to uppercase.
 
     Returns:
@@ -359,16 +359,17 @@ def resolve_column_names(
     """
     if not description:
         return []
+    raw_names = tuple(str(desc[0]) for desc in description)
     if column_name_cache is None:
-        return _normalize_column_names([str(desc[0]) for desc in description], lowercase)
-    cache_key = id(description)
+        return _normalize_column_names(list(raw_names), lowercase)
+    cache_key = (raw_names, lowercase)
     cached = column_name_cache.get(cache_key)
-    if cached is not None and cached[0] is description:
-        return cached[1]
-    names = _normalize_column_names([str(desc[0]) for desc in description], lowercase)
+    if cached is not None:
+        return cached
+    names = _normalize_column_names(list(raw_names), lowercase)
     if len(column_name_cache) >= _COLUMN_CACHE_MAX_SIZE:
         column_name_cache.pop(next(iter(column_name_cache)))
-    column_name_cache[cache_key] = (description, names)
+    column_name_cache[cache_key] = names
     return names
 
 
@@ -386,7 +387,7 @@ def execute_cache_hit(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    state: "tuple[dict[int, tuple[Any, list[str]]], bool]",
+    state: "tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool]",
     wire_sql: "str | None" = None,
 ) -> "SQLResult":
     """Execute a cached statement on an ``ibm_db_dbi`` connection and build its result.
@@ -444,7 +445,7 @@ async def execute_cache_hit_async(
     params: Any,
     cached: "CachedQuery",
     statement_config: "StatementConfig",
-    state: "tuple[dict[int, tuple[Any, list[str]]], bool]",
+    state: "tuple[dict[tuple[tuple[str, ...], bool], list[str]], bool]",
     wire_sql: "str | None" = None,
 ) -> "SQLResult":
     """Execute a cached statement on an ``ibm_db_dbi`` async connection and build its result.
@@ -505,14 +506,6 @@ async def execute_cache_hit_async(
         return cast("SQLResult", result)
 
 
-def _close_cursor(cursor: Any) -> None:
-    """Close a cursor, ignoring one that can no longer be closed."""
-    try:
-        cursor.close()
-    except Exception:
-        return
-
-
 def resolve_many_rowcount(cursor: Any, parameters: Any) -> int:
     """Resolve a batch rowcount without assuming one affected row per parameter set.
 
@@ -535,7 +528,7 @@ def resolve_many_rowcount(cursor: Any, parameters: Any) -> int:
 def collect_rows(
     fetched_data: "Sequence[Any] | None",
     description: "Sequence[Any] | None" = None,
-    column_name_cache: "dict[int, tuple[Any, list[str]]] | None" = None,
+    column_name_cache: "dict[tuple[tuple[str, ...], bool], list[str]] | None" = None,
     *,
     lowercase: bool,
 ) -> "tuple[list[Any], list[str], Literal['tuple']]":
@@ -596,7 +589,12 @@ def apply_driver_features(
     features.setdefault("enable_events", True)
     features.setdefault("events_backend", "poll_queue")
 
-    if json_serializer is not None:
+    if json_serializer is not None and (
+        json_serializer is not to_json
+        or json_deserializer is not from_json
+        or statement_config.parameter_config.json_serializer is not to_json
+        or statement_config.parameter_config.json_deserializer is not from_json
+    ):
         parameter_config = statement_config.parameter_config.with_json_serializers(
             json_serializer, deserializer=json_deserializer
         )
@@ -704,6 +702,14 @@ def build_dsn_string(config: Mapping[str, Any]) -> str:
         if extra_value is not None:
             parts.append(_format_cli_value(str(extra_keyword), extra_value))
     return "".join(f"{part};" for part in parts)
+
+
+def _close_cursor(cursor: Any) -> None:
+    """Close a cursor, ignoring one that can no longer be closed."""
+    try:
+        cursor.close()
+    except Exception:
+        return
 
 
 def _extract_sqlcode(error: BaseException) -> int | None:

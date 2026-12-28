@@ -348,14 +348,21 @@ class PsycopgSyncListenerHub:
         self._pool_destroying_registered = False
 
     def subscribe(self, channel: str) -> None:
+        """Register the channel and pre-create the calling thread's queue before listening."""
         with self._lock:
             if self._shutting_down:
                 msg = "PsycopgSyncListenerHub is shutting down"
                 raise RuntimeError(msg)
+            thread = threading.current_thread()
             if channel in self._queues:
+                queues = self._queues[channel]
+                if thread not in queues:
+                    queues[thread] = stdlib_queue.Queue(maxsize=self._listener_queue_capacity or 0)
                 return
             self._ensure_connection_locked()
-            self._queues[channel] = WeakKeyDictionary()
+            queues = WeakKeyDictionary()
+            queues[thread] = stdlib_queue.Queue(maxsize=self._listener_queue_capacity or 0)
+            self._queues[channel] = queues
             try:
                 self._submit("listen", channel)
             except Exception:

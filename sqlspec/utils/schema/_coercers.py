@@ -5,14 +5,15 @@ from collections.abc import Callable, Sequence
 from decimal import Decimal, InvalidOperation
 from itertools import islice
 from pathlib import Path, PurePath
-from typing import Any, Final
+from types import UnionType
+from typing import Annotated, Any, Final, Union, cast, get_args, get_origin
 from uuid import UUID
 
 from sqlspec.exceptions import with_cause
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.uuids import uuid_from_bytes, uuid_from_string
 
-__all__ = ("is_sequence_input", "partial_evict_dict", "transform_dict_keys")
+__all__ = ("is_sequence_input", "partial_evict_dict", "resolve_union_leaf_types", "transform_dict_keys")
 
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset({"true", "1", "yes", "y", "t", "on"})
 _BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset({"false", "0", "no", "n", "f", "off", ""})
@@ -82,19 +83,64 @@ def partial_evict_dict(cache: dict[Any, Any], max_size: int) -> dict[Any, Any]:
     return dict(islice(cache.items(), len(cache) - keep, None))
 
 
-def _ensure_json_parsed(value: Any) -> Any:
-    """Parse JSON string if needed, otherwise return as-is.
-
-    This helper is used when converting database values (potentially JSON strings
-    from JSONB columns) to schema types like Pydantic models or dataclasses.
+def resolve_union_leaf_types(
+    annotation: Any,
+    leaf_types: frozenset[type[Any]],
+    *,
+    skip_types: frozenset[type[Any]] = frozenset(),
+    max_depth: int = 8,
+    depth: int = 0,
+) -> tuple[type[Any], ...] | None:
+    """Resolve an annotation made of allowed leaf types and unions into a flat tuple of types.
 
     Args:
-        value: The value to potentially parse. If it's a string, attempts JSON parsing.
+        annotation: Field type annotation to inspect.
+        leaf_types: Exact types permitted for direct tuple hydration.
+        skip_types: Union members ignored when flattening (such as ``UnsetType``).
+        max_depth: Maximum union nesting depth permitted.
+        depth: Current recursion depth.
 
     Returns:
-        Parsed JSON object if value was a valid JSON string, otherwise the original value.
+        Tuple of permitted concrete leaf types, or ``None`` if any member is unsupported.
     """
-    if isinstance(value, str):
+    if depth > max_depth or annotation is None:
+        return None
+    if get_origin(annotation) is Annotated:
+        return None
+    if annotation in leaf_types:
+        return (cast("type[Any]", annotation),)
+    origin = get_origin(annotation)
+    if origin is Union or origin is UnionType:
+        args = get_args(annotation)
+        if not args:
+            return None
+        resolved: list[type[Any]] = []
+        for arg in args:
+            if arg in skip_types:
+                continue
+            sub_types = resolve_union_leaf_types(
+                arg, leaf_types, skip_types=skip_types, max_depth=max_depth, depth=depth + 1
+            )
+            if sub_types is None:
+                return None
+            resolved.extend(sub_types)
+        return tuple(resolved) if resolved else None
+    return None
+
+
+def _ensure_json_parsed(value: Any) -> Any:
+    """Parse JSON string or buffer if needed, otherwise return as-is.
+
+    This helper is used when converting database values (potentially JSON strings
+    or byte buffers from JSONB columns) to schema types like Pydantic models or dataclasses.
+
+    Args:
+        value: The value to potentially parse. If it's a string or buffer, attempts JSON parsing.
+
+    Returns:
+        Parsed JSON object if value was valid JSON, otherwise the original value.
+    """
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
         try:
             return from_json(value)
         except Exception:

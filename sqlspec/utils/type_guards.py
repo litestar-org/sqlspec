@@ -205,14 +205,6 @@ _MSGSPEC_STRUCT_CLS: "type[Any] | None" = None
 _MSGSPEC_STRUCT_META: "type[Any] | None" = None
 
 
-def _warn_deprecated_type_guard(deprecated_name: str, *, alternative: "str | None" = None) -> None:
-    from sqlspec.utils.deprecation import warn_deprecation
-
-    warn_deprecation(
-        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
-    )
-
-
 def is_readable(obj: Any) -> "TypeGuard[ReadableProtocol]":
     """Check if an object is readable (has a read method)."""
     try:
@@ -616,12 +608,6 @@ def is_dataclass(obj: Any) -> "TypeGuard[DataclassProtocol]":
     return hasattr(cls, "__dataclass_fields__")
 
 
-def _is_dataclass_with_field(obj: Any, field_name: str) -> bool:
-    if not is_dataclass(obj):
-        return False
-    return any(field.name == field_name for field in dataclasses_fields(obj))
-
-
 def is_dataclass_with_field(obj: Any, field_name: str) -> "TypeGuard[DataclassProtocol]":
     """Check if an object is a dataclass and has a specific field.
 
@@ -679,18 +665,6 @@ def is_pydantic_model(obj: Any) -> "TypeGuard[BaseModelStub]":
         except TypeError:
             return False
     return isinstance(obj, base_model)
-
-
-def _is_pydantic_model_with_field(obj: Any, field_name: str) -> bool:
-    if not is_pydantic_model(obj):
-        return False
-    target_cls: Any = obj if isinstance(obj, type) else type(obj)
-    fields = getattr(target_cls, "__pydantic_fields__", None)
-    if fields is None:
-        fields = getattr(target_cls, "model_fields", None)
-        if fields is None:
-            return False
-    return field_name in fields
 
 
 def is_pydantic_model_with_field(obj: Any, field_name: str) -> "TypeGuard[BaseModelStub]":
@@ -770,14 +744,6 @@ def is_msgspec_struct(obj: Any) -> "TypeGuard[Struct]":
         return False
     origin = get_origin(obj)
     return isinstance(origin, type) and (type(origin) is struct_meta or isinstance(origin, struct_meta))
-
-
-def _is_msgspec_struct_with_field(obj: Any, field_name: str) -> bool:
-    if not is_msgspec_struct(obj):
-        return False
-    origin = get_origin(obj)
-    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
-    return field_name in getattr(struct_type, "__struct_fields__", ())
 
 
 def is_msgspec_struct_with_field(obj: Any, field_name: str) -> "TypeGuard[Struct]":
@@ -878,12 +844,6 @@ def is_attrs_schema(cls: Any) -> "TypeGuard[type[AttrsInstanceStub]]":
     return isinstance(origin, type) and isinstance(getattr(origin, "__attrs_attrs__", None), tuple)
 
 
-def _is_attrs_instance_with_field(obj: Any, field_name: str) -> bool:
-    if not is_attrs_instance(obj):
-        return False
-    return any(field.name == field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
-
-
 def is_attrs_instance_with_field(obj: Any, field_name: str) -> "TypeGuard[AttrsInstanceStub]":
     """Check if an attrs instance has a specific field.
 
@@ -932,10 +892,6 @@ def is_dict(obj: Any) -> "TypeGuard[dict[str, Any]]":
     return type(obj) is dict
 
 
-def _is_dict_with_field(obj: Any, field_name: str) -> bool:
-    return is_dict(obj) and field_name in obj
-
-
 def is_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any]]":
     """Check if a dictionary has a specific field.
 
@@ -970,16 +926,6 @@ def is_dict_without_field(obj: Any, field_name: str) -> "TypeGuard[dict[str, Any
     return is_dict(obj) and field_name not in obj
 
 
-def _is_schema(obj: Any) -> bool:
-    return (
-        is_msgspec_struct(obj)
-        or is_pydantic_model(obj)
-        or is_attrs_instance(obj)
-        or is_attrs_schema(obj)
-        or is_dataclass(obj)
-    )
-
-
 def is_schema(obj: Any) -> "TypeGuard[SupportedSchemaModel]":
     """Check if a value is a msgspec Struct, Pydantic model, attrs instance, or schema class.
 
@@ -1010,15 +956,6 @@ def is_schema_or_dict(obj: Any) -> "TypeGuard[SupportedSchemaModel | dict[str, A
     """
     _warn_deprecated_type_guard("is_schema_or_dict")
     return _is_schema(obj) or is_dict(obj)
-
-
-def _is_schema_with_field(obj: Any, field_name: str) -> bool:
-    return (
-        _is_msgspec_struct_with_field(obj, field_name)
-        or _is_pydantic_model_with_field(obj, field_name)
-        or _is_dataclass_with_field(obj, field_name)
-        or _is_attrs_instance_with_field(obj, field_name)
-    )
 
 
 def is_schema_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel]":
@@ -1053,10 +990,6 @@ def is_schema_without_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSc
     """
     _warn_deprecated_type_guard("is_schema_without_field")
     return _is_schema(obj) and not _is_schema_with_field(obj, field_name)
-
-
-def _is_schema_or_dict_with_field(obj: Any, field_name: str) -> bool:
-    return _is_schema_with_field(obj, field_name) or _is_dict_with_field(obj, field_name)
 
 
 def is_schema_or_dict_with_field(obj: Any, field_name: str) -> "TypeGuard[SupportedSchemaModel | dict[str, Any]]":
@@ -1137,35 +1070,6 @@ def has_dict_attribute(obj: Any) -> "TypeGuard[DictProtocol]":
     return isinstance(obj, DictProtocol)
 
 
-def _extract_dataclass_fields(
-    obj: "DataclassProtocol",
-    exclude_none: bool = False,
-    exclude_empty: bool = False,
-    include: "AbstractSet[str] | None" = None,
-    exclude: "AbstractSet[str] | None" = None,
-) -> "tuple[Field[Any], ...]":
-    include = include or set()
-    exclude = exclude or set()
-
-    if common := (include & exclude):
-        msg = f"Fields {common} are both included and excluded."
-        raise ValueError(msg)
-
-    dataclass_fields: list[Field[Any]] = list(dataclasses_fields(obj))
-    if exclude_none:
-        dataclass_fields = [field for field in dataclass_fields if object.__getattribute__(obj, field.name) is not None]
-    if exclude_empty:
-        dataclass_fields = [
-            field for field in dataclass_fields if object.__getattribute__(obj, field.name) is not Empty
-        ]
-    if include:
-        dataclass_fields = [field for field in dataclass_fields if field.name in include]
-    if exclude:
-        dataclass_fields = [field for field in dataclass_fields if field.name not in exclude]
-
-    return tuple(dataclass_fields)
-
-
 def extract_dataclass_fields(
     obj: "DataclassProtocol",
     exclude_none: bool = False,
@@ -1241,14 +1145,11 @@ def dataclass_to_dict(
     Returns:
         A dictionary of key/value pairs.
     """
-    ret = {}
+    ret: dict[str, Any] = {}
     for field in _extract_dataclass_fields(obj, exclude_none, exclude_empty, exclude=exclude):
         value = object.__getattribute__(obj, field.name)
-        if is_dataclass_instance(value) and convert_nested:
-            ret[field.name] = dataclass_to_dict(value, exclude_none, exclude_empty)
-        else:
-            ret[field.name] = value
-    return cast("dict[str, Any]", ret)
+        ret[field.name] = _convert_dataclass_value(value, exclude_none, exclude_empty) if convert_nested else value
+    return ret
 
 
 def get_node_this(node: "exp.Expr", default: Any | None = None) -> Any:
@@ -1782,6 +1683,143 @@ class _MsgspecRenameCache:
 
 
 _MSGSPEC_RENAME_CACHE: Final[_MsgspecRenameCache] = _MsgspecRenameCache()
+
+
+def _is_dataclass_with_field(obj: Any, field_name: str) -> bool:
+    if not is_dataclass(obj):
+        return False
+    return any(field.name == field_name for field in dataclasses_fields(obj))
+
+
+def _is_pydantic_model_with_field(obj: Any, field_name: str) -> bool:
+    if not is_pydantic_model(obj):
+        return False
+    target_cls: Any = obj if isinstance(obj, type) else type(obj)
+    fields = getattr(target_cls, "__pydantic_fields__", None)
+    if fields is None:
+        fields = getattr(target_cls, "model_fields", None)
+        if fields is None:
+            return False
+    return field_name in fields
+
+
+def _is_msgspec_struct_with_field(obj: Any, field_name: str) -> bool:
+    if not is_msgspec_struct(obj):
+        return False
+    origin = get_origin(obj)
+    struct_type = origin if isinstance(origin, type) else (obj if isinstance(obj, type) else type(obj))
+    return field_name in getattr(struct_type, "__struct_fields__", ())
+
+
+def _is_attrs_instance_with_field(obj: Any, field_name: str) -> bool:
+    if not is_attrs_instance(obj):
+        return False
+    return any(field.name == field_name for field in getattr(type(obj), "__attrs_attrs__", ()))
+
+
+def _is_dict_with_field(obj: Any, field_name: str) -> bool:
+    return is_dict(obj) and field_name in obj
+
+
+def _is_schema(obj: Any) -> bool:
+    return (
+        is_msgspec_struct(obj)
+        or is_pydantic_model(obj)
+        or is_attrs_instance(obj)
+        or is_attrs_schema(obj)
+        or is_dataclass(obj)
+    )
+
+
+def _is_schema_with_field(obj: Any, field_name: str) -> bool:
+    return (
+        _is_msgspec_struct_with_field(obj, field_name)
+        or _is_pydantic_model_with_field(obj, field_name)
+        or _is_dataclass_with_field(obj, field_name)
+        or _is_attrs_instance_with_field(obj, field_name)
+    )
+
+
+def _is_schema_or_dict_with_field(obj: Any, field_name: str) -> bool:
+    return _is_schema_with_field(obj, field_name) or _is_dict_with_field(obj, field_name)
+
+
+def _extract_dataclass_fields(
+    obj: "DataclassProtocol",
+    exclude_none: bool = False,
+    exclude_empty: bool = False,
+    include: "AbstractSet[str] | None" = None,
+    exclude: "AbstractSet[str] | None" = None,
+) -> "tuple[Field[Any], ...]":
+    include = include or set()
+    exclude = exclude or set()
+
+    if common := (include & exclude):
+        msg = f"Fields {common} are both included and excluded."
+        raise ValueError(msg)
+
+    dataclass_fields: list[Field[Any]] = list(dataclasses_fields(obj))
+    if exclude_none:
+        dataclass_fields = [field for field in dataclass_fields if object.__getattribute__(obj, field.name) is not None]
+    if exclude_empty:
+        dataclass_fields = [
+            field for field in dataclass_fields if object.__getattribute__(obj, field.name) is not Empty
+        ]
+    if include:
+        dataclass_fields = [field for field in dataclass_fields if field.name in include]
+    if exclude:
+        dataclass_fields = [field for field in dataclass_fields if field.name not in exclude]
+
+    return tuple(dataclass_fields)
+
+
+def _convert_dataclass_value(value: Any, exclude_none: bool, exclude_empty: bool) -> Any:
+    """Recursively convert dataclass instances inside exact ``list``, ``tuple``, and ``dict`` containers."""
+    if is_dataclass_instance(value):
+        return dataclass_to_dict(value, exclude_none, exclude_empty)
+    val_type = type(value)
+    if val_type is list:
+        changed = False
+        out_list: list[Any] | None = None
+        for idx, item in enumerate(value):
+            converted = _convert_dataclass_value(item, exclude_none, exclude_empty)
+            if converted is not item:
+                if not changed:
+                    changed = True
+                    out_list = list(value)
+                if out_list is not None:
+                    out_list[idx] = converted
+        return out_list if changed else value
+    if val_type is tuple:
+        changed = False
+        out_items: list[Any] = []
+        for item in value:
+            converted = _convert_dataclass_value(item, exclude_none, exclude_empty)
+            if converted is not item:
+                changed = True
+            out_items.append(converted)
+        return tuple(out_items) if changed else value
+    if val_type is dict:
+        changed = False
+        out_dict: dict[Any, Any] | None = None
+        for key, item in value.items():
+            converted = _convert_dataclass_value(item, exclude_none, exclude_empty)
+            if converted is not item:
+                if not changed:
+                    changed = True
+                    out_dict = dict(value)
+                if out_dict is not None:
+                    out_dict[key] = converted
+        return out_dict if changed else value
+    return value
+
+
+def _warn_deprecated_type_guard(deprecated_name: str, *, alternative: "str | None" = None) -> None:
+    from sqlspec.utils.deprecation import warn_deprecation
+
+    warn_deprecation(
+        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.78.0", alternative=alternative
+    )
 
 
 def _reset_msgspec_rename_caches() -> None:

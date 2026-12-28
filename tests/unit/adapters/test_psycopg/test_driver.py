@@ -799,6 +799,100 @@ def test_declared_json_parameters_preserve_prewrapped_psycopg_values(
     assert bound is wrapped
 
 
+@pytest.mark.parametrize(
+    ("status", "rowcount", "expected"),
+    [
+        (psycopg.pq.ExecStatus.COMMAND_OK, -1, False),
+        (psycopg.pq.ExecStatus.TUPLES_OK, -1, False),
+        (psycopg.pq.ExecStatus.FATAL_ERROR, 0, True),
+        (psycopg.pq.ExecStatus.NONFATAL_ERROR, 0, True),
+        (psycopg.pq.ExecStatus.PIPELINE_ABORTED, -1, True),
+        (psycopg.pq.ExecStatus.BAD_RESPONSE, -1, True),
+        (None, -1, True),
+        (None, 0, False),
+    ],
+)
+def test_pipeline_operation_failed_prefers_pgresult_status(status: Any, rowcount: int, expected: bool) -> None:
+    """pipeline_operation_failed checks cursor.pgresult.status before falling back to rowcount."""
+    from sqlspec.adapters.psycopg.driver import pipeline_operation_failed
+
+    cursor = (
+        SimpleNamespace(pgresult=SimpleNamespace(status=status), rowcount=rowcount)
+        if status is not None
+        else SimpleNamespace(rowcount=rowcount)
+    )
+    stmt = SQL("CREATE TABLE t (id INT)")
+    stmt.compile()
+    assert pipeline_operation_failed(cursor, stmt) is expected
+
+
+def test_pipeline_prepare_operations_declines_copy() -> None:
+    """COPY operations are declined from psycopg pipeline mode so special handling executes them."""
+    driver = PsycopgSyncDriver(connection=MagicMock())
+    stack = StatementStack().push_execute("COPY users TO STDOUT")
+    assert _psycopg_prepare_pipeline_operations(driver, stack) is None
+
+
+def test_sync_execute_stack_pipeline_rolls_back_on_base_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sync pipeline execution rolls back its transaction when a BaseException is raised."""
+    connection = MagicMock()
+    connection.autocommit = False
+    connection.info = SimpleNamespace(transaction_status=0)
+    pipeline_ctx = MagicMock()
+    pipeline_obj = MagicMock()
+    pipeline_obj.sync.side_effect = KeyboardInterrupt("stop")
+    pipeline_ctx.__enter__.return_value = pipeline_obj
+    pipeline_ctx.__exit__.return_value = False
+    connection.pipeline.return_value = pipeline_ctx
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.__exit__.return_value = False
+    connection.cursor.return_value = cursor
+
+    monkeypatch.setattr("sqlspec.adapters.psycopg.driver.pipeline_supported", lambda: True)
+    driver = PsycopgSyncDriver(connection=connection)
+    stack = StatementStack().push_execute("INSERT INTO items (id) VALUES (1)")
+
+    with pytest.raises(KeyboardInterrupt, match="stop"):
+        driver.execute_stack(stack)
+
+    connection.rollback.assert_called_once()
+
+
+def test_psycopg_sync_listener_hub_subscribe_preregisters_thread_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Notifications arriving between subscribe() and first dequeue() are buffered for the calling thread."""
+    from sqlspec.adapters.psycopg.events._hub import PsycopgSyncListenerHub
+
+    config = PsycopgSyncConfig(connection_config={"conninfo": "postgresql://localhost/test"})
+    hub = PsycopgSyncListenerHub(config)
+    monkeypatch.setattr(PsycopgSyncListenerHub, "_ensure_connection_locked", lambda _self: None)
+    monkeypatch.setattr(PsycopgSyncListenerHub, "_submit", lambda _self, _op, _channel, **_kw: None)
+
+    hub.subscribe("events")
+    hub._dispatch("events", '{"event_id": "abc"}')
+
+    assert hub.dequeue("events", poll_interval=0.1) == '{"event_id": "abc"}'
+
+
+@pytest.mark.parametrize("backend_kind", ["native", "hybrid"])
+def test_psycopg_sync_events_backends_expose_subscribe(backend_kind: str) -> None:
+    """PsycopgSyncEventsBackend and PsycopgSyncHybridEventsBackend delegate subscribe() to the hub."""
+    from sqlspec.adapters.psycopg.events.backend import PsycopgSyncEventsBackend, PsycopgSyncHybridEventsBackend
+
+    config = PsycopgSyncConfig(connection_config={"conninfo": "postgresql://localhost/test"})
+    hub = MagicMock()
+    backend: Any = (
+        PsycopgSyncEventsBackend(config)
+        if backend_kind == "native"
+        else PsycopgSyncHybridEventsBackend(config, MagicMock())
+    )
+    backend._hub = hub
+
+    backend.subscribe("orders")
+
+    hub.subscribe.assert_called_once_with("orders")
+
+
 def test_declared_optional_jsonb_missing_binds_none(tmp_path: Any) -> None:
     """Optional declared jsonb? parameter binds None when omitted from mapping."""
     from sqlspec.loader import SQLFileLoader

@@ -6,7 +6,7 @@ compilation to avoid ABI boundary issues.
 
 import contextlib
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 import google.cloud.bigquery as bigquery_module
 from google.api_core import exceptions as bigquery_exceptions
@@ -87,8 +87,8 @@ class BigQueryCursor:
         self.connection = connection
         self.job: BigQueryQueryJob | None = None
 
-    def __enter__(self) -> "BigQueryConnection":
-        return self.connection
+    def __enter__(self) -> Self:
+        return self
 
     def __exit__(self, *_: Any) -> None:
         """Clean up cursor resources including active QueryJobs."""

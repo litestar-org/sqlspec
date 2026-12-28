@@ -952,3 +952,128 @@ def test_numpy_converter_preserves_plain_containers_and_converts_nested_arrays()
     assert isinstance(converted["vector"], list)
     assert converted["nested"] == [{"pair": (1, [4, 5])}]
     assert isinstance(mixed_root["vector"], np.ndarray)
+
+
+def test_attrs_codec_supports_scalar_types_without_mutating_global_converter() -> None:
+    """AttrsCodec structures datetime, date, time, UUID, and Decimal via a copied converter."""
+    import datetime as dt
+    from decimal import Decimal
+    from types import MappingProxyType
+    from uuid import UUID
+
+    import attrs
+    import cattrs
+
+    from sqlspec.utils.schema._attrs import ATTRS_CODEC
+
+    @attrs.define
+    class _TypedAttrs:
+        ts: dt.datetime
+        day: dt.date
+        tod: dt.time
+        uid: UUID
+        amount: Decimal
+
+    uid_str = "550e8400-e29b-41d4-a716-446655440000"
+    payload = MappingProxyType({
+        "ts": "2026-01-02T03:04:05",
+        "day": "2026-01-02",
+        "tod": "03:04:05",
+        "uid": uid_str,
+        "amount": "12.34",
+    })
+    parsed = ATTRS_CODEC.convert(payload, _TypedAttrs)
+    assert parsed == _TypedAttrs(
+        ts=dt.datetime(2026, 1, 2, 3, 4, 5),
+        day=dt.date(2026, 1, 2),
+        tod=dt.time(3, 4, 5),
+        uid=UUID(uid_str),
+        amount=Decimal("12.34"),
+    )
+    with pytest.raises(Exception, match="Unsupported type"):
+        cattrs.structure(uid_str, UUID)
+
+
+def test_attrs_codec_respects_custom_global_converter_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Custom hooks registered on cattrs.global_converter take precedence over default scalar hooks."""
+    import attrs
+    import cattrs
+
+    from sqlspec.utils.schema._attrs import ATTRS_CODEC
+
+    @attrs.define
+    class _WithUuid:
+        uid: str
+
+    custom_converter = cattrs.Converter()
+    custom_converter.register_structure_hook(str, lambda val, _cls: f"custom:{val}")
+    monkeypatch.setattr(cattrs, "global_converter", custom_converter)
+    monkeypatch.setattr(cattrs, "structure", custom_converter.structure)
+    ATTRS_CODEC.reset_cache()
+    try:
+        assert ATTRS_CODEC.convert({"uid": "abc"}, _WithUuid) == _WithUuid(uid="custom:abc")
+    finally:
+        ATTRS_CODEC.reset_cache()
+
+
+def test_dataclass_codec_and_attrs_fallback_accept_mapping_inputs() -> None:
+    """DataclassCodec.convert, convert_typed_dict, and no-cattrs AttrsCodec accept arbitrary Mappings."""
+    from dataclasses import dataclass
+    from types import MappingProxyType
+    from typing import TypedDict
+
+    import attrs
+
+    from sqlspec.utils.schema import _attrs as attrs_module
+    from sqlspec.utils.schema._attrs import ATTRS_CODEC
+    from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
+
+    @dataclass
+    class _Item:
+        id: int
+        name: str
+
+    class _ItemTD(TypedDict):
+        id: int
+        name: str
+
+    @attrs.define
+    class _AttrsItem:
+        id: int
+        name: str
+
+    proxy = MappingProxyType({"id": 1, "name": "alpha"})
+    assert DATACLASS_CODEC.convert(proxy, _Item) == _Item(id=1, name="alpha")
+    assert DATACLASS_CODEC.convert([proxy], _Item) == [_Item(id=1, name="alpha")]
+
+    td_list = DATACLASS_CODEC.convert_typed_dict([proxy], _ItemTD)
+    assert type(td_list[0]) is dict
+    assert td_list == [{"id": 1, "name": "alpha"}]
+
+    orig = attrs_module.sqlspec_typing.CATTRS_INSTALLED
+    attrs_module.sqlspec_typing.CATTRS_INSTALLED = False
+    ATTRS_CODEC.reset_cache()
+    try:
+        assert ATTRS_CODEC.convert(proxy, _AttrsItem) == _AttrsItem(id=1, name="alpha")
+        assert ATTRS_CODEC.convert([proxy], _AttrsItem) == [_AttrsItem(id=1, name="alpha")]
+    finally:
+        attrs_module.sqlspec_typing.CATTRS_INSTALLED = orig
+        ATTRS_CODEC.reset_cache()
+
+
+def test_dataclass_codec_convert_typed_dict_accepts_deque() -> None:
+    """DataclassCodec.convert_typed_dict handles non-sliceable Sequences such as collections.deque."""
+    from collections import deque
+    from types import MappingProxyType
+    from typing import TypedDict
+
+    from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
+
+    class _ItemTD(TypedDict):
+        id: int
+
+    payload = deque([{"id": 1}, MappingProxyType({"id": 2})])
+    result = DATACLASS_CODEC.convert_typed_dict(payload, _ItemTD)
+    assert result == [{"id": 1}, {"id": 2}]
+    assert type(result[0]) is dict
+    assert type(result[1]) is dict

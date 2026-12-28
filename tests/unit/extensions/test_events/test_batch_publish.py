@@ -573,7 +573,7 @@ async def test_async_postgres_hybrid_single_and_batch_preserve_empty_metadata(
     batch_backend = backend_factory(batch_config)
     await batch_backend.publish_many([("events", {"value": 1}, {})])
 
-    expected_single_metadata = {} if config_type is _PsqlpyConfig else to_json({})
+    expected_single_metadata = {} if config_type in {_PsqlpyConfig, _AsyncpgConfig} else to_json({})
     assert single_config.driver.execute_calls[0].parameters["metadata_json"] == expected_single_metadata
     assert batch_config.driver.execute_many_calls[0][1][0]["metadata_json"] == {}
 
