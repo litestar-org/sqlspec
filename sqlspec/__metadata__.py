@@ -3,4 +3,4 @@
 __all__ = ("__project__", "__version__")
 
 __project__ = "sqlspec"
-__version__ = "0.78.0"
+__version__ = "0.79.0"
