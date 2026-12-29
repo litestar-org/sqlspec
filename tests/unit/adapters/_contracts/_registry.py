@@ -1036,9 +1036,9 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "with_cookie_middleware",
             "workload_identity_provider",
         }),
-        alias_groups=(("database", "db"), ("driver_name", "driver"), ("entrypoint", "adbc_driver_manager_entrypoint")),
+        alias_groups=(("database", "db"),),
         dsn_error_samples=(f"teradata://u:x@h:{_CANARY}/db",),
-        pool_only_keys=frozenset({"max_size"}),
+        pool_only_keys=frozenset(),
     ),
     "aiomysql": ConnectionParamContract(
         connection_params_typeddicts=("AiomysqlConnectionParams",),
@@ -1139,7 +1139,7 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
         connection_params_typeddicts=("AsyncpgConnectionConfig",),
         pool_params_typeddicts=("AsyncpgPoolConfig",),
         sqlspec_translated_keys=frozenset({"auth_token_provider", "extra"}),
-        alias_groups=(("timeout", "connect_timeout"),),
+        alias_groups=(("timeout", "connect_timeout"), ("dsn", "url", "connection_string")),
         pool_only_keys=frozenset({"min_size", "max_size", "max_queries", "max_inactive_connection_lifetime"}),
     ),
     "bigquery": ConnectionParamContract(
@@ -1175,7 +1175,7 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "results_buffer_size",
             "statement_timeout",
         }),
-        alias_groups=(("timeout", "connect_timeout"),),
+        alias_groups=(("timeout", "connect_timeout"), ("dsn", "url", "connection_string")),
         pool_only_keys=frozenset({"min_size", "max_size", "max_queries", "max_inactive_connection_lifetime"}),
     ),
     "cockroach_psycopg": ConnectionParamContract(

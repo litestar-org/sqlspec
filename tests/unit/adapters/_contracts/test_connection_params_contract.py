@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import importlib
+import re
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -81,6 +82,7 @@ _KNOWN_GAPS: dict[tuple[str, str, str], str] = {
     ("snowflake", "schema", "socket_timeout"): "#1073",
     ("sybase", "schema", "conv"): "#1071",
     ("teradata", "schema", "sJson"): "#1072",
+    ("adbc-sync", "alias_all", "database/db"): "#1071",
     ("asyncmy-async", "alias_all", "password/passwd"): "#1062",
     ("asyncpg-async", "alias_all", "timeout/connect_timeout"): "#1069",
     ("bigquery-sync", "alias_all", "dataset_id/dataset/database/db"): "#1073",
@@ -126,10 +128,37 @@ _KNOWN_GAPS: dict[tuple[str, str, str], str] = {
     ("sybase-sync", "alias_none", "database/db"): "#1067",
     ("sybase-sync", "alias_none", "user/username"): "#1067",
     ("teradata-sync", "alias_none", "user/username"): "#1072",
+    ("asyncpg-async", "dsn_alias_none", "dsn/url"): "#1069",
+    ("asyncpg-async", "dsn_alias_none", "dsn/connection_string"): "#1069",
+    ("cockroach_asyncpg-async", "dsn_alias_none", "dsn/url"): "#1069",
+    ("cockroach_asyncpg-async", "dsn_alias_none", "dsn/connection_string"): "#1069",
+    ("cockroach_asyncpg-async", "none_unset", "application_name"): "#1069",
+    ("cockroach_asyncpg-async", "none_unset", "default_transaction_use_follower_reads"): "#1069",
+    ("cockroach_asyncpg-async", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
+    ("cockroach_asyncpg-async", "none_unset", "results_buffer_size"): "#1069",
+    ("cockroach_asyncpg-async", "none_unset", "statement_timeout"): "#1069",
+    ("cockroach_psycopg-sync", "none_unset", "default_transaction_use_follower_reads"): "#1069",
+    ("cockroach_psycopg-sync", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
+    ("cockroach_psycopg-sync", "none_unset", "results_buffer_size"): "#1069",
+    ("cockroach_psycopg-sync", "none_unset", "statement_timeout"): "#1069",
+    ("cockroach_psycopg-async", "none_unset", "default_transaction_use_follower_reads"): "#1069",
+    ("cockroach_psycopg-async", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
+    ("cockroach_psycopg-async", "none_unset", "results_buffer_size"): "#1069",
+    ("cockroach_psycopg-async", "none_unset", "statement_timeout"): "#1069",
+    ("duckdb-sync", "none_unset", "memory_ceiling_fraction"): "#1071",
+    ("sqlanywhere-sync", "none_unset", "health_check_interval"): "#1071",
+    ("sqlanywhere-sync", "none_unset", "pool_max_size"): "#1071",
+    ("sqlanywhere-sync", "none_unset", "pool_min_size"): "#1071",
+    ("sqlanywhere-sync", "none_unset", "pool_recycle_seconds"): "#1071",
+    ("sqlanywhere-sync", "none_unset", "pool_timeout"): "#1071",
+    ("sybase-sync", "none_unset", "tds_version"): "#1071",
+    ("teradata-sync", "none_unset", "health_check_interval"): "#1071",
+    ("teradata-sync", "none_unset", "pool_recycle_seconds"): "#1071",
+    ("teradata-sync", "none_unset", "pool_timeout"): "#1071",
 }
 
 _DERIVE_EXTRA_PROBE_BASES: dict[str, tuple[dict[str, Any], str, Any, Any]] = {
-    "adbc": ({"driver_name": "sqlite"}, "max_size", 9, 3),
+    "adbc": ({"driver_name": "sqlite"}, "application", "parent", "child"),
     "aiomysql": ({"host": "w"}, "maxsize", 9, 3),
     "aiosqlite": ({"database": "app.db"}, "timeout", 9.0, 3.0),
     "arrow_odbc": ({"driver": "ODBC Driver 18 for SQL Server", "server": "w"}, "port", 1433, 1434),
@@ -173,17 +202,19 @@ _BASE_CONFIGS: dict[str, dict[str, Any]] = {
 }
 
 _SAMPLE_DSNS: dict[str, str] = {
-    "aiomysql": "mysql://u:p@h:3306/db",
-    "asyncmy": "mysql://u:p@h:3306/db",
-    "cockroach_psycopg": "postgresql://u:p@h:26257/db",
-    "mysqlconnector": "mysql://u:p@h:3306/db",
-    "pg8000": "postgresql://u:p@h:5432/db",
-    "psycopg": "postgresql://u:p@h:5432/db",
-    "pymysql": "mysql://u:p@h:3306/db",
+    "aiomysql": "mysql://du:dp@dh:1234/dd",
+    "asyncmy": "mysql://du:dp@dh:1234/dd",
+    "asyncpg": "postgresql://du:dp@dh:1234/dd",
+    "cockroach_asyncpg": "postgresql://du:dp@dh:1234/dd",
+    "cockroach_psycopg": "postgresql://du:dp@dh:1234/dd",
+    "mysqlconnector": "mysql://du:dp@dh:1234/dd",
+    "pg8000": "postgresql://du:dp@dh:1234/dd",
+    "psycopg": "postgresql://du:dp@dh:1234/dd",
+    "pymysql": "mysql://du:dp@dh:1234/dd",
 }
 
 
-class _RecorderStop(RuntimeError):
+class _RecorderStop(BaseException):
     """Sentinel raised by connect recorders to abort before opening sockets."""
 
 
@@ -452,13 +483,21 @@ def test_translated_keys_are_referenced_in_adapter_source(spec: AdapterSpec) -> 
     assert unreferenced == [], f"{spec.name} sqlspec_translated_keys not referenced in code: {unreferenced}"
 
 
+def _contains_none_string(value: Any) -> bool:
+    if value == "None":
+        return True
+    if isinstance(value, dict):
+        return any(_contains_none_string(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_none_string(item) for item in value)
+    return False
+
+
 def _alias_params(check: str) -> tuple[Any, ...]:
     params: list[Any] = []
     for variant in _ALL_VARIANTS:
         contract = _contract(ADAPTER_SPEC_BY_NAME[variant.adapter])
         for group in contract.alias_groups:
-            if variant.adapter == "adbc" and group[0] in {"database", "driver_name", "entrypoint"}:
-                continue
             if group[0] in {"dsn", "conninfo"}:
                 continue
             group_key = "/".join(group)
@@ -470,8 +509,57 @@ def _alias_params(check: str) -> tuple[Any, ...]:
     return tuple(params)
 
 
+def _dsn_alias_params(*, with_canonical_none: bool) -> tuple[Any, ...]:
+    params: list[Any] = []
+    check = "dsn_alias_none" if with_canonical_none else "dsn_alias"
+    for variant in _ALL_VARIANTS:
+        contract = _contract(ADAPTER_SPEC_BY_NAME[variant.adapter])
+        for group in contract.alias_groups:
+            if group[0] not in {"dsn", "conninfo"}:
+                continue
+            canonical = group[0]
+            candidates = group[1:] if with_canonical_none else group
+            for alias in candidates:
+                issue = _KNOWN_GAPS.get((variant.id, check, f"{canonical}/{alias}"))
+                marks = (
+                    (pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"Tracked by {issue}"),)
+                    if issue
+                    else ()
+                )
+                params.append(pytest.param(variant, group, alias, id=f"{variant.id}:{canonical}/{alias}", marks=marks))
+    return tuple(params)
+
+
+def _none_unset_params() -> tuple[Any, ...]:
+    params: list[Any] = []
+    for variant in _ALL_VARIANTS:
+        spec = ADAPTER_SPEC_BY_NAME[variant.adapter]
+        contract = _contract(spec)
+        base_keys = set(_BASE_CONFIGS.get(variant.adapter, {}))
+        mode = variant.mode if variant.adapter == "mysqlconnector" else None
+        keys = sorted(_modeled_keys_for_target(spec, mode) - base_keys - contract.none_significant_keys - {"extra"})
+        for key in keys:
+            issue = _KNOWN_GAPS.get((variant.id, "none_unset", key))
+            marks = (
+                (
+                    pytest.mark.xfail(
+                        strict=True,
+                        raises=(AssertionError, TypeError, ImproperConfigurationError),
+                        reason=f"Tracked by {issue}",
+                    ),
+                )
+                if issue
+                else ()
+            )
+            params.append(pytest.param(variant, key, id=f"{variant.id}:{key}", marks=marks))
+    return tuple(params)
+
+
 _ALIAS_ALL_PARAMS = _alias_params("alias_all")
 _ALIAS_NONE_PARAMS = _alias_params("alias_none")
+_DSN_ALIAS_PARAMS = _dsn_alias_params(with_canonical_none=False)
+_DSN_ALIAS_NONE_PARAMS = _dsn_alias_params(with_canonical_none=True)
+_NONE_UNSET_PARAMS = _none_unset_params()
 
 
 @pytest.mark.parametrize(("variant", "group"), _ALIAS_ALL_PARAMS)
@@ -489,15 +577,57 @@ def test_alias_group_all_set_canonical_wins_and_aliases_popped(
         return
     effective = _effective_connection(variant, {**base, **values})
     eff_lower = {k.lower(): v for k, v in effective.items()}
-    assert canonical.lower() in eff_lower or variant.adapter in {"mssql_python", "arrow_odbc"}, (
-        f"{variant.id} dropped canonical {canonical!r}: {effective}"
+    expected_key = "uri" if variant.adapter == "adbc" and canonical == "database" else canonical.lower()
+    assert expected_key in eff_lower, f"{variant.id} dropped canonical {canonical!r}: {effective}"
+    assert eff_lower[expected_key] == values[canonical], (
+        f"{variant.id} let alias override {canonical!r}: got {eff_lower[expected_key]!r}"
     )
-    if variant.adapter not in {"mssql_python", "arrow_odbc"}:
-        assert eff_lower[canonical.lower()] == values[canonical], (
-            f"{variant.id} let alias override {canonical!r}: got {eff_lower[canonical.lower()]!r}"
-        )
     leftover = [alias for alias in aliases if alias in effective]
     assert leftover == [], f"{variant.id} left alias key(s) in effective config: {leftover}"
+
+
+@pytest.mark.parametrize(("variant", "group", "alias"), _DSN_ALIAS_PARAMS)
+def test_dsn_alias_single_alias_normalized(variant: AdapterVariantSpec, group: tuple[str, ...], alias: str) -> None:
+    """Supplying one DSN alias normalizes it and leaves no alias keys behind."""
+    canonical = group[0]
+    dsn = _SAMPLE_DSNS[variant.adapter]
+    base = {k: v for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items() if k not in {"host", "user", *group}}
+    effective = _effective_connection(variant, {**base, alias: dsn})
+    if canonical == "conninfo":
+        assert effective.get("conninfo") == dsn, f"{variant.id} dropped {alias!r}: {effective}"
+    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg"}:
+        assert effective.get("dsn") == dsn, f"{variant.id} dropped {alias!r}: {effective}"
+    else:
+        assert effective.get("host") == "dh", f"{variant.id} failed to parse host from {alias!r}: {effective}"
+        assert effective.get("user") == "du", f"{variant.id} failed to parse user from {alias!r}: {effective}"
+    leftover = [name for name in group[1:] if name in effective]
+    assert leftover == [], f"{variant.id} left DSN alias key(s): {leftover}"
+
+
+@pytest.mark.parametrize(("variant", "group", "alias"), _DSN_ALIAS_NONE_PARAMS)
+def test_dsn_alias_canonical_none_uses_alias(variant: AdapterVariantSpec, group: tuple[str, ...], alias: str) -> None:
+    """Explicit None on the canonical DSN key falls back to the supplied alias."""
+    canonical = group[0]
+    dsn = _SAMPLE_DSNS[variant.adapter]
+    base = {k: v for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items() if k not in {"host", "user", *group}}
+    effective = _effective_connection(variant, {**base, canonical: None, alias: dsn})
+    if canonical == "conninfo":
+        assert effective.get("conninfo") == dsn, f"{variant.id} dropped {alias!r} with {canonical}=None: {effective}"
+    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg"}:
+        assert effective.get("dsn") == dsn, f"{variant.id} dropped {alias!r} with {canonical}=None: {effective}"
+    else:
+        assert effective.get("host") == "dh", f"{variant.id} failed host parse for {canonical}=None, {alias}"
+        assert effective.get("user") == "du", f"{variant.id} failed user parse for {canonical}=None, {alias}"
+    leftover = [name for name in group[1:] if name in effective]
+    assert leftover == [], f"{variant.id} left DSN alias key(s): {leftover}"
+
+
+@pytest.mark.parametrize(("variant", "key"), _NONE_UNSET_PARAMS)
+def test_ordinary_key_none_is_unset(variant: AdapterVariantSpec, key: str) -> None:
+    """Setting a non-significant modeled key to None does not raise or stringify 'None'."""
+    base = dict(_BASE_CONFIGS.get(variant.adapter, {}))
+    effective = _effective_connection(variant, {**base, key: None})
+    assert not _contains_none_string(effective), f"{variant.id} stringified {key}=None into 'None': {effective}"
 
 
 @pytest.mark.parametrize(("variant", "group"), _ALIAS_NONE_PARAMS)
@@ -511,7 +641,8 @@ def test_alias_group_canonical_none_uses_first_alias(variant: AdapterVariantSpec
         values[alias] = _sample_alias_value(variant.adapter, alias, idx)
     effective = _effective_connection(variant, {**base, **values})
     eff_lower = {k.lower(): v for k, v in effective.items()}
-    assert eff_lower.get(canonical.lower()) == values[first_alias], (
+    expected_key = "uri" if variant.adapter == "adbc" and canonical == "database" else canonical.lower()
+    assert eff_lower.get(expected_key) == values[first_alias], (
         f"{variant.id} failed canonical=None fallback for {group}: {effective}"
     )
     assert all(value is not None for key, value in effective.items() if key in group)
@@ -593,16 +724,61 @@ _STANDALONE_POOL_STRIPS: tuple[tuple[str, str, str, str, str], ...] = (
     ("asyncpg", "async", "sqlspec.adapters.asyncpg.config", "asyncpg_connect", ""),
     ("cockroach_asyncpg", "async", "sqlspec.adapters.cockroach_asyncpg.config", "asyncpg_connect", ""),
     ("pg8000", "sync", "sqlspec.adapters.pg8000.pool", "pg8000_dbapi", "connect"),
+    ("psycopg", "sync", "psycopg", "Connection", "connect"),
+    ("psycopg", "async", "psycopg", "AsyncConnection", "connect"),
+    (
+        "cockroach_psycopg",
+        "sync",
+        "sqlspec.adapters.cockroach_psycopg.config",
+        "psycopg_crdb",
+        "CrdbConnection.connect",
+    ),
+    (
+        "cockroach_psycopg",
+        "async",
+        "sqlspec.adapters.cockroach_psycopg.config",
+        "psycopg_crdb",
+        "AsyncCrdbConnection.connect",
+    ),
     ("pymysql", "sync", "sqlspec.adapters.pymysql.pool", "_pymysql_connect", ""),
     ("asyncmy", "async", "sqlspec.adapters.asyncmy.config", "asyncmy", "connect"),
     ("aiomysql", "async", "sqlspec.adapters.aiomysql.config", "aiomysql", "connect"),
     ("mysqlconnector", "sync", "sqlspec.adapters.mysqlconnector.config", "mysql", "connector.connect"),
     ("mysqlconnector", "async", "sqlspec.adapters.mysqlconnector.config", "mysqlconnector_aio", "connect"),
+    ("mssql_python", "sync", "sqlspec.adapters.mssql_python.pool", "MSSQL_PYTHON_MODULE", "connect"),
     ("pymssql", "sync", "sqlspec.adapters.pymssql.pool", "pymssql", "connect"),
     ("sybase", "sync", "sqlspec.adapters.sybase.pool", "PYMSSQL_MODULE", "connect"),
     ("sqlanywhere", "sync", "sqlspec.adapters.sqlanywhere.pool", "SQLANYDB_MODULE", "connect"),
-    ("teradata", "sync", "sqlspec.adapters.teradata.pool", "teradatasql", "connect"),
+    ("oracledb", "sync", "oracledb", "connect", ""),
+    ("oracledb", "async", "oracledb", "connect_async", ""),
+    ("db2", "sync", "sqlspec.adapters.db2.pool", "typing_module", "ibm_db_dbi.connect"),
+    ("db2", "async", "sqlspec.adapters.db2.pool", "typing_module", "ibm_db_dbi.AsyncConnection.connect"),
+    ("pydrda", "sync", "sqlspec.adapters.pydrda.pool", "typing_module", "drda.connect"),
+    ("pydrda", "async", "sqlspec.adapters.pydrda.pool", "typing_module", "drda.aio.connect"),
+    ("databricks", "sync", "databricks.sql", "connect", ""),
+    ("snowflake", "sync", "snowflake.connector", "connect", ""),
+    ("teradata", "sync", "teradatasql", "connect", ""),
 )
+
+_STANDALONE_POOL_STRIP_EXEMPTIONS: dict[str, str] = {
+    "adbc": "pool settings live in pool_config, not connection_config",
+    "arrow_odbc": "unpooled adapter with no pool-only keys",
+    "bigquery": "unpooled adapter with no pool-only keys",
+    "psqlpy": "standalone connection is acquired from ConnectionPool",
+    "spanner": "unpooled adapter with no pool-only keys",
+}
+
+
+@pytest.mark.repo_meta
+def test_all_variants_covered_by_standalone_pool_strip_contract() -> None:
+    """Every adapter variant is either tested for standalone pool-key stripping or exempted."""
+    covered = {(adapter, mode) for adapter, mode, *_ in _STANDALONE_POOL_STRIPS}
+    missing = [
+        variant.id
+        for variant in _ALL_VARIANTS
+        if (variant.adapter, variant.mode) not in covered and variant.adapter not in _STANDALONE_POOL_STRIP_EXEMPTIONS
+    ]
+    assert missing == [], f"Uncovered standalone pool-strip variant(s): {missing}"
 
 
 @pytest.mark.parametrize(
@@ -616,30 +792,26 @@ def test_create_connection_strips_pool_only_keys(
     contract = _contract(spec)
     variant = next(v for v in spec.variants if v.mode == mode)
     config_cls = load_adapter_attr(adapter, "config", variant.config_class)
-    captured: list[dict[str, Any]] = []
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
-    def _sync_recorder(*_args: Any, **kwargs: Any) -> Any:
-        captured.append(dict(kwargs))
+    def _sync_recorder(*args: Any, **kwargs: Any) -> Any:
+        captured.append((args, dict(kwargs)))
         raise _RecorderStop
 
-    async def _async_recorder(*_args: Any, **kwargs: Any) -> Any:
-        captured.append(dict(kwargs))
+    async def _async_recorder(*args: Any, **kwargs: Any) -> Any:
+        captured.append((args, dict(kwargs)))
         raise _RecorderStop
 
     recorder: Any = _async_recorder if variant.is_async else _sync_recorder
-    if attr_name == "teradatasql":
-        target_mod = importlib.import_module("teradatasql")
-        monkeypatch.setattr(target_mod, "connect", recorder)
+    mod = importlib.import_module(mod_path)
+    if not nested_attr:
+        monkeypatch.setattr(mod, attr_name, recorder)
     else:
-        mod = importlib.import_module(mod_path)
-        if not nested_attr:
-            monkeypatch.setattr(mod, attr_name, recorder)
-        else:
-            obj = getattr(mod, attr_name)
-            parts = nested_attr.split(".")
-            for part in parts[:-1]:
-                obj = getattr(obj, part)
-            monkeypatch.setattr(obj, parts[-1], recorder)
+        obj = getattr(mod, attr_name)
+        parts = nested_attr.split(".")
+        for part in parts[:-1]:
+            obj = getattr(obj, part)
+        monkeypatch.setattr(obj, parts[-1], recorder)
 
     pool_values = {key: 2 for key in contract.pool_only_keys if key not in {"configure", "conn_recycling_method"}}
     extra_base = {"server_alias": "w", "port": 5000} if adapter == "sybase" else _BASE_CONFIGS.get(adapter, {})
@@ -651,8 +823,26 @@ def test_create_connection_strips_pool_only_keys(
             cfg.create_connection()
 
     assert len(captured) == 1, f"{variant.id} did not invoke connect recorder"
-    leaked = sorted(set(captured[0]) & contract.pool_only_keys)
+    monkeypatch.undo()
+    args, kwargs = captured[0]
+    leaked = sorted(set(kwargs) & contract.pool_only_keys)
     assert leaked == [], f"{variant.id} leaked pool-only key(s) into standalone connect: {leaked}"
+    for arg in args:
+        if isinstance(arg, str):
+            arg_leaks = sorted(
+                key
+                for key in contract.pool_only_keys
+                if re.search(rf"(?:^|[;\s]){re.escape(key)}\s*=", arg, re.IGNORECASE)
+            )
+            assert arg_leaks == [], f"{variant.id} leaked pool-only key(s) in connect string {arg!r}: {arg_leaks}"
+    schema_mode = mode if adapter == "mysqlconnector" else None
+    schema = get_driver_schema(adapter, schema_mode, candidate_keys=set(kwargs))
+    if schema:
+        accepted = schema | {key for key, _ in contract.opaque_driver_keys}
+        unknown_kwargs = sorted(set(kwargs) - accepted)
+        assert unknown_kwargs == [], (
+            f"{variant.id} forwarded unaccepted kwarg(s) in create_connection: {unknown_kwargs}"
+        )
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="Tracked by #1066")
