@@ -70,7 +70,7 @@ Synchronous and asynchronous IBM Db2 LUW adapters built on `ibm_db`. Inherited e
 | `connect_timeout` | `int` | - | Connection establishment timeout in seconds mapped to `CONNECTTIMEOUT`. |
 | `autocommit` | `bool` | - | Initial connection autocommit state applied via `ibm_db_dbi` outside the DSN. |
 | `dsn` | `str` | - | Base `KEY=VALUE;...` string or `db2://` URL overridden by explicit keyword parameters. |
-| `extra` | `dict[str, str or int or bool]` | - | Additional CLI keywords appended verbatim to the compiled DSN string. |
+| `extra` | `dict[str, str or int or bool]` | - | Additional CLI keywords appended verbatim to the compiled DSN string. Keywords with a dedicated parameter are rejected. |
 | `pool_recycle_seconds` | `int` | `86400` | Maximum connection age in seconds before replacement (defaults to `86400`). |
 | `health_check_interval` | `float` | `30.0` | Idle seconds elapsed before a pooled connection is pinged on reuse (defaults to `30.0`). |
 | `max_size` | `int` | `10` | Maximum number of connections checked out or opening concurrently (defaults to `10`). |

@@ -31,6 +31,7 @@ from sqlspec.core.filters import (
 
 __all__ = (
     "check_adapter_reference_parity",
+    "check_config_table_coverage",
     "check_database_matrix_parity",
     "check_tenant_reference_parity",
     "main",
@@ -120,6 +121,12 @@ _ARROW_CAPABILITY_KEYS: Final[tuple[str, ...]] = (
 _ADAPTER_CAPABILITY_KEYS: Final[tuple[str, ...]] = (*_ARROW_CAPABILITY_KEYS, "supports_tenant_strategy")
 _NEGATIVE_CELL_VALUES: Final[frozenset[str]] = frozenset({"-", "—", "none", "no"})
 _NEGATIVE_CELL_PREFIXES: Final[tuple[str, ...]] = ("none ", "none(", "none (", "no ", "no(", "no (")
+_CONFIG_TABLE_REQUIRED_SUFFIXES: Final[tuple[str, ...]] = (
+    "ConnectionParams",
+    "ConnectionConfig",
+    "PoolParams",
+    "PoolConfig",
+)
 _MARKDOWN_SEPARATOR_CELL_PATTERN = re.compile(r"^:?-{1,}:?$")
 _FENCED_CODE_BLOCK_PATTERN = re.compile(r"```.*?```", re.DOTALL)
 
@@ -211,6 +218,53 @@ def sync_markdown_markers(docs_dir: Path = Path("docs"), *, check: bool = False)
                 md_path.write_text(updated, encoding="utf-8")
 
     return issues
+
+
+def check_config_table_coverage(
+    docs_dir: Path = Path("docs"), adapters_dir: Path = Path("sqlspec/adapters")
+) -> list[str]:
+    """Verify every exported adapter connection or pool TypedDict appears in a GENERATED config-table marker.
+
+    Inspects adapter ``config.py`` files using AST parsing only, without importing
+    optional database drivers.
+
+    Args:
+        docs_dir: Root documentation directory containing Markdown files.
+        adapters_dir: Source directory containing ``sqlspec/adapters/<adapter>/config.py``.
+
+    Returns:
+        List of missing config-table coverage violations.
+    """
+    if not adapters_dir.is_dir() or not docs_dir.is_dir():
+        return []
+
+    covered_symbols: set[str] = set()
+    for md_path in sorted(docs_dir.rglob("*.md")):
+        content = md_path.read_text(encoding="utf-8")
+        for match in _MARKER_START_PATTERN.finditer(content):
+            spec = match.group("spec").strip()
+            if not spec.startswith("config-table:"):
+                continue
+            raw_symbols = spec.removeprefix("config-table:").split(",")
+            covered_symbols.update(item.strip() for item in raw_symbols if item.strip())
+
+    errors: list[str] = []
+    for config_file in sorted(adapters_dir.glob("*/config.py")):
+        adapter = config_file.parent.name
+        exports = set(_extract_module_all(config_file))
+        tree = ast.parse(config_file.read_text(encoding="utf-8"), filename=str(config_file))
+        typeddict_names = _collect_local_typeddict_names(tree)
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if node.name not in exports or not node.name.endswith(_CONFIG_TABLE_REQUIRED_SUFFIXES):
+                continue
+            if node.name not in typeddict_names:
+                continue
+            fqn = f"sqlspec.adapters.{adapter}.config.{node.name}"
+            if fqn not in covered_symbols:
+                errors.append(f"{config_file}: {fqn} is missing from GENERATED config-table markers in {docs_dir}")
+    return errors
 
 
 def check_adapter_reference_parity(
@@ -451,6 +505,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_parity:
         parity_issues.extend(check_database_matrix_parity(docs_dir=args.docs_dir))
         parity_issues.extend(check_tenant_reference_parity(docs_dir=args.docs_dir))
+        parity_issues.extend(check_config_table_coverage(docs_dir=args.docs_dir))
     all_issues = [*marker_issues, *parity_issues]
     if all_issues:
         for issue in all_issues:
@@ -932,6 +987,21 @@ def _parse_markdown_tables(text: str) -> list[tuple[list[str], list[list[str]]]]
             idx += 1
         tables.append((headers, body_rows))
     return tables
+
+
+def _collect_local_typeddict_names(tree: ast.Module) -> set[str]:
+    """Return names of classes in ``tree`` inheriting directly or transitively from ``TypedDict``."""
+    typeddict_names: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for base in node.bases:
+            target = base.value if isinstance(base, ast.Subscript) else base
+            base_name = ast.unparse(target).strip()
+            if base_name in _TYPEDDICT_BASE_NAMES or base_name in typeddict_names:
+                typeddict_names.add(node.name)
+                break
+    return typeddict_names
 
 
 def _split_markdown_row(line: str) -> list[str]:

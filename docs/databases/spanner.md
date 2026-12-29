@@ -123,7 +123,7 @@ Pass `SpannerConnectionParams` and `SpannerPoolParams` keys inside `connection_c
 | `enable_drop_protection` | `bool` | - | Flag indicating whether database drop protection is enabled on the handle. |
 | `enable_interceptors_in_tests` | `bool` | - | Enable gRPC client interceptors when running under test harnesses. |
 | `proto_descriptors` | `bytes` | - | Serialized protobuf `FileDescriptorSet` bytes associated with the database. |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments retained in normalized connection configuration. |
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments retained in normalized connection configuration. Explicit options take precedence. |
 | `pool_type` | `type[AbstractSessionPool or AsyncAbstractSessionPool]` | - | Session pool class (`FixedSizePool`, `BurstyPool`, `PingingPool`, or async equivalents). |
 | `size` | `int` | - | Fixed session count pre-allocated by `FixedSizePool` or `PingingPool`. |
 | `target_size` | `int` | - | Target warm session count maintained by `BurstyPool`. |

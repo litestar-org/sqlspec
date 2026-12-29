@@ -78,7 +78,7 @@ Asynchronous CockroachDB adapter built on `asyncpg` with `SQLSTATE 40001` serial
 | `loop` | `AbstractEventLoop` | - | Explicit `asyncio` event loop for pool tasks. |
 | `connection_class` | `type[CockroachAsyncpgConnection]` | - | Custom `asyncpg.Connection` subclass used by the pool. |
 | `record_class` | `type[Record]` | - | Custom `asyncpg.Record` subclass returned by raw queries. |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `asyncpg.create_pool`. |
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `asyncpg.create_pool`. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.cockroach_asyncpg.config.CockroachAsyncpgConnectionConfig,sqlspec.adapters.cockroach_asyncpg.config.CockroachAsyncpgPoolConfig -->
 
 ::: sqlspec.adapters.cockroach_asyncpg.CockroachAsyncpgDriverFeatures

@@ -71,7 +71,7 @@ Synchronous and asynchronous CockroachDB adapters built on `psycopg` v3 with `SQ
 | `cursor_factory` | `type[Any]` | - | Custom Psycopg cursor class used by raw connections. |
 | `context` | `Any` | - | Psycopg `AdaptContext` providing custom type adapters. |
 | `cluster` | `str` | - | CockroachDB Serverless / Cloud routing cluster identifier. |
-| `extra` | `dict[str, Any]` | - | Additional libpq keyword parameters merged into `connect`. |
+| `extra` | `dict[str, Any]` | - | Additional libpq keyword parameters merged into `connect`. Explicit options take precedence. |
 | `min_size` | `int` | - | Minimum number of connections maintained in `ConnectionPool` / `AsyncConnectionPool`. |
 | `max_size` | `int` | - | Maximum number of connections allowed in the pool. |
 | `name` | `str` | - | Diagnostic pool name used in logs and worker threads. |

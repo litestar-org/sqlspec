@@ -10,6 +10,7 @@ from tools.docs.generate_cli_docs import _format_param_type, render_cli_referenc
 from tools.docs.generate_cli_docs import main as cli_docs_main
 from tools.docs.generate_config_tables import (
     check_adapter_reference_parity,
+    check_config_table_coverage,
     check_database_matrix_parity,
     check_tenant_reference_parity,
     render_filter_catalog_table,
@@ -25,6 +26,8 @@ import sqlspec.core.filters as filters_module
 
 __all__ = (
     "test_adapter_capability_parity_checks_do_not_import_optional_drivers",
+    "test_check_config_table_coverage_live_repo_clean",
+    "test_check_config_table_coverage_synthetic_trees",
     "test_check_database_matrix_parity_detects_missing_and_stale_arrow_rows",
     "test_check_tenant_reference_parity_detects_missing_and_unsupported_adapters",
     "test_cli_docs_main_writes_and_checks_staleness",
@@ -561,6 +564,49 @@ def test_check_tenant_reference_parity_detects_missing_and_unsupported_adapters(
     assert any("multi-tenancy-frameworks.md" in err and "unsupported" in err and "spanner" in err for err in errors)
 
 
+def test_check_config_table_coverage_live_repo_clean() -> None:
+    assert check_config_table_coverage() == []
+
+
+def test_check_config_table_coverage_synthetic_trees(tmp_path: Path) -> None:
+    adapters_dir = tmp_path / "adapters"
+    adapter_dir = adapters_dir / "sample"
+    docs_dir = tmp_path / "docs"
+    adapter_dir.mkdir(parents=True)
+    docs_dir.mkdir(parents=True)
+    (adapter_dir / "config.py").write_text(
+        "from typing import TypedDict\n"
+        '__all__ = ("SampleConnectionParams", "SamplePoolParams", "SampleNotTypedDictPoolConfig")\n'
+        "class SampleConnectionParams(TypedDict):\n"
+        "    host: str\n"
+        "class SamplePoolParams(SampleConnectionParams):\n"
+        "    pool_size: int\n"
+        "class SampleNotTypedDictPoolConfig:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    marker_file = docs_dir / "sample.md"
+    marker_file.write_text(
+        "<!-- GENERATED:START config-table:sqlspec.adapters.sample.config.SampleConnectionParams -->\n"
+        "<!-- GENERATED:END config-table:sqlspec.adapters.sample.config.SampleConnectionParams -->\n",
+        encoding="utf-8",
+    )
+    errors = check_config_table_coverage(docs_dir=docs_dir, adapters_dir=adapters_dir)
+    assert len(errors) == 1
+    assert "SamplePoolParams" in errors[0]
+
+    marker_file.write_text(
+        "<!-- GENERATED:START config-table:"
+        "sqlspec.adapters.sample.config.SampleConnectionParams,"
+        "sqlspec.adapters.sample.config.SamplePoolParams -->\n"
+        "<!-- GENERATED:END config-table:"
+        "sqlspec.adapters.sample.config.SampleConnectionParams,"
+        "sqlspec.adapters.sample.config.SamplePoolParams -->\n",
+        encoding="utf-8",
+    )
+    assert check_config_table_coverage(docs_dir=docs_dir, adapters_dir=adapters_dir) == []
+
+
 def test_config_tables_main_check_parity_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     matrix_file, _, _ = _write_synthetic_parity_docs(tmp_path)
 
@@ -615,6 +661,23 @@ def _write_synthetic_parity_docs(docs_dir: Path) -> tuple[Path, Path, Path]:
         "```\n",
         encoding="utf-8",
     )
+    marker_blocks: list[str] = []
+    for md_path in sorted(Path("docs").rglob("*.md")):
+        lines = md_path.read_text(encoding="utf-8").splitlines()
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            if stripped.startswith("<!-- GENERATED:START config-table:sqlspec.adapters."):
+                end_marker = stripped.replace("GENERATED:START", "GENERATED:END")
+                block = [stripped]
+                idx += 1
+                while idx < len(lines) and lines[idx].strip() != end_marker:
+                    block.append(lines[idx].strip())
+                    idx += 1
+                block.append(end_marker)
+                marker_blocks.append("\n".join(block))
+            idx += 1
+    (reference_dir / "coverage.md").write_text("\n\n".join(marker_blocks) + "\n", encoding="utf-8")
     return matrix_file, tenant_ref_file, framework_guide_file
 
 

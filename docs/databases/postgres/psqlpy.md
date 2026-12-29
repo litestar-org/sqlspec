@@ -110,7 +110,7 @@ Pass `PsqlpyConnectionParams` and `PsqlpyPoolParams` keys inside `connection_con
 | `conn_recycling_method` | `str` | - | Pool connection reset strategy (such as `fast` or `verified`). |
 | `max_db_pool_size` | `int` | - | Maximum number of concurrent connections held by `psqlpy.ConnectionPool`. |
 | `configure` | `Callable[..., Any]` | - | Optional pool connection configuration callback. |
-| `extra` | `dict[str, Any]` | - | Additional keyword options passed directly to `psqlpy.ConnectionPool`. |
+| `extra` | `dict[str, Any]` | - | Additional keyword options passed directly to `psqlpy.ConnectionPool`. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.psqlpy.config.PsqlpyConnectionParams,sqlspec.adapters.psqlpy.config.PsqlpyPoolParams -->
 
 ### Driver Features

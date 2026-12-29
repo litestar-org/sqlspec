@@ -198,7 +198,7 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | `pool_name` | `str` | - | Explicit server-side DRCP/PRCP pool name when multiple pools exist. |
     | `on_connect_callback` | `Callable[..., Any]` | - | Driver-level callback invoked by `python-oracledb` immediately on physical connect. |
     | `handle` | `int` | - | Raw OCI service context pointer wrapped in Thick mode. |
-    | `extra` | `dict[str, Any]` | - | Additional keyword arguments merged into `oracledb.connect` or `create_pool`. |
+    | `extra` | `dict[str, Any]` | - | Additional keyword arguments merged into `oracledb.connect` or `create_pool`. Explicit options take precedence. |
     | `topology` | `OracleTopologyConfig or dict[str, Any]` | - | Multi-endpoint RAC/Data Guard topology descriptor compiled into a TNS `DESCRIPTION`. |
     | `wallet_zip` | `str or Path or bytes` | - | Autonomous Database wallet ZIP path, directory, or raw bytes extracted into a secure temporary directory. |
     | `tns_alias` | `str` | - | Alias resolved from `tnsnames.ora` inside `config_dir` or an extracted `wallet_zip`. |

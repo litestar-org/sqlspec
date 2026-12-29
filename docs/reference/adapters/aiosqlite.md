@@ -61,7 +61,7 @@ Asynchronous SQLite adapter built on `aiosqlite`. Inherited execution methods ar
 | `health_check_interval` | `float` | - | Interval in seconds between background or checkout connection health checks. |
 | `enable_optimizations` | `bool` | - | Apply WAL journal mode, `synchronous=NORMAL`, and busy-timeout PRAGMAs on connect. |
 | `enable_foreign_keys` | `bool` | `False` | Execute `PRAGMA foreign_keys = ON` on every pooled connection (defaults to `False`). |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded directly to `aiosqlite.connect`. |
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded directly to `aiosqlite.connect`. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.aiosqlite.config.AiosqliteConnectionParams,sqlspec.adapters.aiosqlite.config.AiosqlitePoolParams -->
 
 ::: sqlspec.adapters.aiosqlite.AiosqliteDriverFeatures

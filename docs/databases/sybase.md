@@ -119,7 +119,7 @@ Pass `SybaseConnectionParams` and `SybasePoolParams` keys inside `connection_con
 | `read_only` | `bool` | - | Native pymssql login intent; does not enforce ASE read-only permissions. |
 | `pool_recycle_seconds` | `int` | - | Maximum age in seconds before a pooled connection is recycled. |
 | `health_check_interval` | `float` | - | Idle duration in seconds before a connection is checked on checkout. |
-| `extra` | `dict[str, Any]` | - | Additional driver connection arguments. |
+| `extra` | `dict[str, Any]` | - | Additional driver connection arguments. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.sybase.config.SybaseConnectionParams,sqlspec.adapters.sybase.config.SybasePoolParams -->
 
 ### Driver Features

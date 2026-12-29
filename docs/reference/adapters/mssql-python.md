@@ -88,7 +88,7 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 | `timeout` | `int` | - | Query execution timeout in seconds assigned on the connection. |
 | `native_uuid` | `bool` | - | Return `UNIQUEIDENTIFIER` columns as `uuid.UUID` objects instead of strings. |
 | `token_provider` | `TokenProvider` | - | Callable or Entra ID credential provider supplying OAuth access tokens. |
-| `extra` | `dict[str, Any]` | - | Additional connection attributes forwarded to `mssql_python.connect`. |
+| `extra` | `dict[str, Any]` | - | Additional connection attributes forwarded to `mssql_python.connect`. Explicit options take precedence. |
 | `pool_size` | `int` | - | Maximum number of connections retained in `MssqlPythonConnectionPool`. |
 | `pool_idle_timeout` | `int` | - | Idle duration in seconds before pooled SQL Server connections are closed. |
 | `pool_enabled` | `bool` | - | Enable `mssql-python` driver-level connection pooling. |

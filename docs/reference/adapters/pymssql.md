@@ -36,7 +36,7 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
       separate_signature: false
       show_signature_annotations: true
 
-<!-- GENERATED:START config-table:sqlspec.adapters.pymssql.config.PymssqlConnectionParams -->
+<!-- GENERATED:START config-table:sqlspec.adapters.pymssql.config.PymssqlConnectionParams,sqlspec.adapters.pymssql.config.PymssqlPoolParams -->
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `server` | `str` | - | SQL Server hostname, `host:port`, or `host\instance` target. |
@@ -62,8 +62,8 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
 | `read_only` | `bool` | - | Set Always On `ApplicationIntent=ReadOnly` during login. |
 | `pool_recycle_seconds` | `int` | - | Maximum connection age in seconds before `PymssqlConnectionPool` recycles connections. |
 | `health_check_interval` | `float` | - | Minimum interval in seconds between connection health checks in `PymssqlConnectionPool`. |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `pymssql.connect`. |
-<!-- GENERATED:END config-table:sqlspec.adapters.pymssql.config.PymssqlConnectionParams -->
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `pymssql.connect`. Explicit options take precedence. |
+<!-- GENERATED:END config-table:sqlspec.adapters.pymssql.config.PymssqlConnectionParams,sqlspec.adapters.pymssql.config.PymssqlPoolParams -->
 
 ::: sqlspec.adapters.pymssql.PymssqlDriverFeatures
     options:
