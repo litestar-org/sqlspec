@@ -18,6 +18,7 @@ from sqlspec.adapters.sqlite.core import (
     create_mapped_exception,
     default_statement_config,
     is_read_only_sqlite_config,
+    normalize_connection_config,
     render_pragmas,
 )
 from sqlspec.adapters.sqlite.driver import SqliteDriver, SqliteExceptionHandler
@@ -27,7 +28,6 @@ from sqlspec.config import ExtensionConfigs, MigrationConfig, SyncDatabaseConfig
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.uuids import uuid4
 
