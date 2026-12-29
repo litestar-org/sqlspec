@@ -94,7 +94,7 @@ class PymssqlConnectionParams(TypedDict):
     health_check_interval: NotRequired[float]
     """Minimum interval in seconds between connection health checks in ``PymssqlConnectionPool``."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``pymssql.connect``."""
+    """Additional keyword arguments forwarded to ``pymssql.connect``. Explicit options take precedence."""
 
 
 class PymssqlPoolParams(PymssqlConnectionParams):

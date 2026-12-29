@@ -38,6 +38,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.routing import RoutingContext
@@ -1122,7 +1123,7 @@ def _convert_json_row_value(value: Any, *, json_deserializer: "Callable[[str], A
 
 def _create_spanner_error(error: Any, error_class: type[SQLSpecError], description: str) -> SQLSpecError:
     """Create a Spanner error instance without raising it."""
-    msg = f"Spanner {description}: {error}"
+    msg = f"Spanner {description}: {redact_connection_secrets(str(error))}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

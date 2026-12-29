@@ -31,6 +31,8 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
+    with_cause,
 )
 from sqlspec.typing import import_optional
 from sqlspec.utils.arrow_helpers import build_empty_arrow_table
@@ -299,7 +301,11 @@ def parse_databricks_dsn(dsn: Any, *, label: str = "Databricks dsn") -> dict[str
     if not isinstance(dsn, str) or not dsn.strip():
         msg = f"{label} must be a non-empty databricks:// URL"
         raise ImproperConfigurationError(msg)
-    parsed = urlsplit(dsn.strip())
+    try:
+        parsed = urlsplit(dsn.strip())
+    except ValueError:
+        msg = f"{label} is not a valid URL"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     if parsed.scheme.lower() != "databricks":
         msg = f"{label} must use the databricks:// scheme, got {parsed.scheme!r}"
         raise ImproperConfigurationError(msg)
@@ -313,7 +319,7 @@ def parse_databricks_dsn(dsn: Any, *, label: str = "Databricks dsn") -> dict[str
     if raw_path:
         raw_segments = raw_path.split("/")
         if any(not segment for segment in raw_segments):
-            msg = f"{label} path contains empty segments: {dsn!r}"
+            msg = f"{label} path contains empty segments"
             raise ImproperConfigurationError(msg)
         if len(raw_segments) > _MAX_DSN_PATH_SEGMENTS:
             msg = f"{label} path supports at most catalog and schema segments"
@@ -517,7 +523,7 @@ def create_mapped_exception(error: BaseException, *, logger: Any = None) -> SQLS
     )
     if query_id and f"[query_id={query_id}]" not in message:
         message = f"{message} [query_id={query_id}]"
-    mapped = exception_type(message)
+    mapped = exception_type(redact_connection_secrets(message))
     mapped.__cause__ = error
     if logger is not None:
         logger.debug(
@@ -1120,7 +1126,11 @@ class _DatabricksM2MCredentialsProvider:
 
 
 def _extract_dsn_query_param(dsn: str, key: str) -> str | None:
-    parsed = urlsplit(dsn.strip())
+    try:
+        parsed = urlsplit(dsn.strip())
+    except ValueError:
+        msg = "Databricks dsn is not a valid URL"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     found: str | None = None
     for query_key, query_value in parse_qsl(parsed.query, keep_blank_values=True):
         if query_key == key:
@@ -1134,7 +1144,7 @@ def _parse_bool_query_value(key: str, value: str, *, label: str = "Databricks DS
         return True
     if lowered in {"0", "false", "no"}:
         return False
-    msg = f"{label} query parameter {key!r} must be a boolean, got {value!r}"
+    msg = f"{label} query parameter {key!r} must be a boolean"
     raise ImproperConfigurationError(msg)
 
 

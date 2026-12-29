@@ -196,7 +196,7 @@ class PsycopgConnectionParams(TypedDict):
     cursor_factory: NotRequired["type[Cursor[Any] | AsyncCursor[Any]] | None"]
     """Custom Psycopg ``Cursor`` or ``AsyncCursor`` class."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional libpq keyword parameters forwarded to ``connect``."""
+    """Additional libpq keyword parameters forwarded to ``connect``. Explicit options take precedence."""
 
 
 class PsycopgPoolParams(PsycopgConnectionParams):
@@ -290,7 +290,7 @@ def build_connection_config(connection_config: "PsycopgPoolParams | Mapping[str,
     (database, db) to dbname, and user aliases (username) to user, while discarding redundant keys
     that libpq rejects.
     """
-    config = normalize_connection_config(connection_config)
+    config = normalize_connection_config(connection_config, none_significant_keys=("prepare_threshold",))
     conninfo = _pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
     if conninfo is not None:
         config["conninfo"] = conninfo

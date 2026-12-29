@@ -79,14 +79,31 @@ def test_build_connection_config_filters_pragma_pool_flags() -> None:
 
 
 def test_build_connection_config_merges_extra_as_driver_kwargs() -> None:
-    """extra should be a normalized escape hatch for sqlite3.connect() keyword arguments."""
+    """extra provides fallback kwargs without overriding explicit top-level keys."""
     connection_config = build_connection_config({
         "database": ":memory:",
         "timeout": 1.0,
         "extra": {"cached_statements": 32, "timeout": 2.0, "uri": None},
     })
 
-    assert connection_config == {"database": ":memory:", "cached_statements": 32, "timeout": 2.0}
+    assert connection_config == {"database": ":memory:", "cached_statements": 32, "timeout": 1.0}
+
+
+def test_sqlite_config_normalizes_extra_database_and_derive_pool_query_only() -> None:
+    """SqliteConfig accepts database/path/query_only via extra and defaults derived read-only pools to DEFERRED."""
+    from_db = SqliteConfig(connection_config={"extra": {"database": "from_extra.db"}})
+    assert from_db.connection_config["database"] == "from_extra.db"
+
+    from_path = SqliteConfig(connection_config={"extra": {"path": "from_extra_path.db"}})
+    assert from_path.connection_config["database"] == "from_extra_path.db"
+    assert "path" not in from_path.connection_config
+
+    parent = SqliteConfig(
+        connection_config={"database": "app.db"}, driver_features={"default_transaction_mode": "IMMEDIATE"}
+    )
+    derived = parent.derive_pool(connection_config_overrides={"extra": {"query_only": True}})
+    assert derived.connection_config["query_only"] is True
+    assert derived.driver_features["default_transaction_mode"] == "DEFERRED"
 
 
 def test_build_connection_config_gates_autocommit_on_python_support(monkeypatch: pytest.MonkeyPatch) -> None:

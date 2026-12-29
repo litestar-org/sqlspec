@@ -3,7 +3,6 @@
 import datetime as dt
 import re
 import secrets
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast, final
 from urllib.parse import urlsplit, urlunsplit
 
@@ -36,6 +35,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
     map_sqlstate_to_exception,
+    redact_connection_secrets,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
 from sqlspec.utils.config_tools import normalize_connection_config
@@ -48,7 +48,7 @@ from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import has_sqlstate
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from sqlspec.core.cache import CachedQuery
     from sqlspec.core.parameters._types import ParameterStyleConfig
@@ -239,11 +239,6 @@ def configure_parameter_serializers(
 def build_connection_config(config: "Mapping[str, Any] | None") -> "dict[str, Any]":
     """Prepare CockroachDB AsyncPG connection config, extracting multi-region server settings."""
     normalized: dict[str, Any] = dict(normalize_connection_config(config))
-    extra = normalized.pop("extra", None)
-    if type(extra) is dict or isinstance(extra, Mapping):
-        for key, value in extra.items():
-            if value is not None:
-                normalized.setdefault(key, value)
     result: dict[str, Any] = dict(normalized)
     _resolve_connection_alias(result, "dsn", ("dsn", "conninfo", "url", "connection_string"))
     _resolve_connection_alias(result, "database", ("database", "dbname", "db"))
@@ -399,7 +394,10 @@ def build_native_import(table: str, uri: str, file_format: str, options: "dict[s
 
 def sanitize_native_storage_uri(uri: str) -> str:
     """Strip userinfo, query parameters, and fragments from a native storage URI for telemetry."""
-    parsed = urlsplit(uri)
+    try:
+        parsed = urlsplit(uri)
+    except ValueError:
+        return redact_connection_secrets(uri)
     if not parsed.scheme and not parsed.netloc:
         return uri
     netloc = parsed.netloc.rsplit("@", 1)[-1] if "@" in parsed.netloc else parsed.netloc
@@ -482,17 +480,17 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         "ReadOnlySqlTransaction",
         "ReadOnlySQLTransactionError",
     }:
-        mapped = ReadOnlyTransactionError(str(error))
+        mapped = ReadOnlyTransactionError(redact_connection_secrets(str(error)))
         mapped.__cause__ = error if isinstance(error, BaseException) else None
         return mapped
 
     if isinstance(error, TimeoutError):
-        timeout_error = QueryTimeoutError(str(error))
+        timeout_error = QueryTimeoutError(redact_connection_secrets(str(error)))
         timeout_error.__cause__ = error
         return timeout_error
 
     if isinstance(error, (OSError, CockroachAsyncpgInterfaceError)):
-        connection_error = DatabaseConnectionError(str(error))
+        connection_error = DatabaseConnectionError(redact_connection_secrets(str(error)))
         connection_error.__cause__ = error if isinstance(error, BaseException) else None
         return connection_error
 
@@ -759,7 +757,8 @@ def _create_postgres_error(
     error: Any, code: "str | None", error_class: type[SQLSpecError], description: str
 ) -> SQLSpecError:
     """Create a SQLSpec exception wrapping a CockroachDB AsyncPG driver exception."""
-    msg = f"PostgreSQL {description} [{code}]: {error}" if code else f"PostgreSQL {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"PostgreSQL {description} [{code}]: {redacted}" if code else f"PostgreSQL {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

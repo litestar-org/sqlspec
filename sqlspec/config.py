@@ -1211,6 +1211,11 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             else:
                 new_conn_cfg[key] = val
                 connection_overrides[key] = val
+        extra_override = connection_overrides.get("extra")
+        if isinstance(extra_override, Mapping):
+            for extra_key in extra_override:
+                if extra_key not in connection_overrides:
+                    new_conn_cfg.pop(extra_key, None)
         new_conn_cfg = self._prepare_derived_connection_config(new_conn_cfg, connection_overrides)
         derived = cast("Callable[..., Self]", type(self))(
             is_replica=is_replica,

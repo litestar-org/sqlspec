@@ -22,7 +22,7 @@ from sqlspec.adapters.duckdb.core import (
     create_duckdb_profile_path,
     create_mapped_exception,
 )
-from sqlspec.exceptions import ImproperConfigurationError, with_cause
+from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets, with_cause
 from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
@@ -860,7 +860,10 @@ def _sanitize_database_uri(database: object) -> str:
     raw = str(database) if database else ""
     if not raw or raw.startswith(":memory:"):
         return ":memory:"
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return redact_connection_secrets(raw)
     if parsed.scheme and len(parsed.scheme) > 1:
         netloc = parsed.netloc
         if "@" in netloc:

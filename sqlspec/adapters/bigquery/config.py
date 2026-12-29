@@ -20,7 +20,7 @@ from sqlspec.adapters.bigquery.driver import BigQueryDriver, BigQueryExceptionHa
 from sqlspec.config import ExtensionConfigs, MigrationConfig, NoPoolSyncConfig
 from sqlspec.core import TypeCoercionCapabilities
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import Empty
 from sqlspec.utils.config_tools import normalize_connection_config
@@ -99,7 +99,7 @@ class BigQueryConnectionParams(TypedDict):
     max_slots: NotRequired[int]
     """Maximum slot concurrency cap applied to individual query jobs."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword metadata retained in normalized connection configuration."""
+    """Additional keyword metadata retained in normalized connection configuration. Explicit options take precedence."""
 
 
 class BigQueryDriverFeatures(TypedDict):
@@ -374,7 +374,10 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
                 self._qualify_default_dataset(connection)
             except Exception as e:
                 project = self.connection_config.get("project", "Unknown")
-                msg = f"Could not configure BigQuery connection for project '{project}'. Error: {e}"
+                msg = (
+                    f"Could not configure BigQuery connection for project '{project}'. "
+                    f"Error: {redact_connection_secrets(str(e))}"
+                )
                 raise ImproperConfigurationError(msg) from e
 
             if self._user_connection_hook is not None:
@@ -481,7 +484,11 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
             msg = "BigQuery replicas require an explicit project or connection configuration"
             raise ImproperConfigurationError(msg)
         if isinstance(spec_input, str):
-            parsed = urlsplit(spec_input)
+            try:
+                parsed = urlsplit(spec_input)
+            except ValueError:
+                msg = "Invalid BigQuery replica specification"
+                raise with_cause(ImproperConfigurationError(msg), None) from None
             if parsed.scheme == "bigquery":
                 return {
                     "connection_config_overrides": {

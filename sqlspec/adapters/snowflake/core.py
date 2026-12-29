@@ -34,6 +34,8 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
+    with_cause,
 )
 from sqlspec.typing import import_optional
 from sqlspec.utils.arrow_helpers import build_empty_arrow_table
@@ -497,7 +499,7 @@ def create_mapped_exception(error: BaseException) -> SQLSpecError:
     query_id = getattr(error, "sfqid", None)
     if query_id:
         message += f" [sfqid={query_id}]"
-    mapped = exception_type(message)
+    mapped = exception_type(redact_connection_secrets(message))
     mapped.__cause__ = error
     return mapped
 
@@ -575,7 +577,11 @@ def connection_paramstyle(connection: Any) -> str:
 
 
 def _normalize_authenticator(value: str) -> str:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        msg = "Unsupported Snowflake authentication type"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     host = parsed.hostname or ""
     if parsed.scheme == "https" and any(
         host.endswith(suffix) for suffix in (".okta.com", ".oktapreview.com", ".okta-emea.com")

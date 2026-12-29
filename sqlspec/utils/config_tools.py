@@ -10,7 +10,7 @@ import inspect
 import os
 import stat
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from types import ModuleType
@@ -29,8 +29,6 @@ from sqlspec.utils.type_guards import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 
 __all__ = (
@@ -199,33 +197,42 @@ def resolve_config_sync(
 
 
 def normalize_connection_config(
-    connection_config: "Mapping[str, Any] | None", *, extra_key: str = "extra"
+    connection_config: "Mapping[str, Any] | None",
+    *,
+    extra_key: str = "extra",
+    none_significant_keys: Collection[str] = (),
 ) -> "dict[str, Any]":
     """Normalize an adapter connection_config dictionary.
 
-    This function:
-        - Copies the provided mapping into a new dict.
-        - Merges any nested dict stored under ``extra_key`` into the top-level config.
-        - Ensures the extra mapping is a dictionary (or None).
+    Copies the provided mapping into a new dict and merges any nested mapping
+    stored under ``extra_key`` as fallback values. Explicit non-``None``
+    top-level keys take precedence over ``extra_key``. Keys listed in
+    ``none_significant_keys`` treat an explicit top-level ``None`` as set.
 
     Args:
         connection_config: Raw connection configuration mapping.
         extra_key: Key holding additional keyword arguments to merge.
+        none_significant_keys: Keys for which an explicit top-level ``None``
+            prevents fallback from ``extra_key``.
 
     Returns:
         Normalized connection configuration.
 
     Raises:
-        ImproperConfigurationError: If ``extra_key`` exists but is not a dictionary.
+        ImproperConfigurationError: If ``extra_key`` exists and is neither a
+            mapping nor ``None``.
     """
     normalized: dict[str, Any] = dict(connection_config) if connection_config else {}
-    extras = normalized.pop(extra_key, {})
+    extras = normalized.pop(extra_key, None)
     if extras is None:
         return normalized
-    if not isinstance(extras, dict):
-        msg = f"The '{extra_key}' field in connection_config must be a dictionary."
+    if not isinstance(extras, Mapping):
+        msg = f"The '{extra_key}' field in connection_config must be a mapping."
         raise ImproperConfigurationError(msg)
-    normalized.update(extras)
+    significant = set(none_significant_keys) if none_significant_keys else set()
+    for key, value in extras.items():
+        if key not in normalized or (normalized[key] is None and key not in significant):
+            normalized[key] = value
     return normalized
 
 
@@ -240,19 +247,28 @@ def parse_odbc_connection_string(conn_str: str) -> list[tuple[str, str]]:
 
     Returns:
         List of key-value tuples preserving occurrence order and brace enclosures.
+
+    Raises:
+        ImproperConfigurationError: If a segment is missing ``=``, has an empty
+            key, contains an unclosed ``{``, or has trailing text after ``}``.
     """
     pairs: list[tuple[str, str]] = []
     i = 0
     n = len(conn_str)
     while i < n:
-        while i < n and conn_str[i] in " ;":
+        while i < n and (conn_str[i] == ";" or conn_str[i].isspace()):
             i += 1
         if i >= n:
             break
+        semi = conn_str.find(";", i)
         eq = conn_str.find("=", i)
-        if eq == -1:
-            break
+        if eq == -1 or (semi != -1 and semi < eq):
+            msg = "ODBC connection string segment is missing '='."
+            raise ImproperConfigurationError(msg)
         key = conn_str[i:eq].strip()
+        if not key:
+            msg = "ODBC connection string segment has an empty key."
+            raise ImproperConfigurationError(msg)
         i = eq + 1
         while i < n and conn_str[i] in " \t":
             i += 1
@@ -262,6 +278,7 @@ def parse_odbc_connection_string(conn_str: str) -> list[tuple[str, str]]:
         if conn_str[i] == "{":
             val_chars = ["{"]
             i += 1
+            closed = False
             while i < n:
                 ch = conn_str[i]
                 if ch == "}":
@@ -271,17 +288,23 @@ def parse_odbc_connection_string(conn_str: str) -> list[tuple[str, str]]:
                     else:
                         val_chars.append("}")
                         i += 1
+                        closed = True
                         break
                 else:
                     val_chars.append(ch)
                     i += 1
+            if not closed:
+                msg = "ODBC connection string contains an unclosed '{' value."
+                raise ImproperConfigurationError(msg)
             pairs.append((key, "".join(val_chars)))
             while i < n and conn_str[i] != ";":
+                if not conn_str[i].isspace():
+                    msg = "ODBC connection string contains unexpected characters after '}'."
+                    raise ImproperConfigurationError(msg)
                 i += 1
             if i < n and conn_str[i] == ";":
                 i += 1
         else:
-            semi = conn_str.find(";", i)
             if semi == -1:
                 pairs.append((key, conn_str[i:].strip()))
                 break
@@ -300,7 +323,12 @@ def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
         Dictionary of connection parameter keyword arguments.
     """
     if "://" in dsn:
-        parsed = urlsplit(dsn)
+        try:
+            parsed = urlsplit(dsn)
+            port = parsed.port
+        except ValueError:
+            msg = "Invalid MySQL DSN"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
         params: dict[str, Any] = {}
         if parsed.username is not None:
             params["user"] = unquote(parsed.username)
@@ -308,8 +336,8 @@ def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
             params["password"] = unquote(parsed.password)
         if parsed.hostname is not None:
             params["host"] = parsed.hostname
-        if parsed.port is not None:
-            params["port"] = parsed.port
+        if port is not None:
+            params["port"] = port
         path = parsed.path.lstrip("/")
         if path:
             params["database"] = unquote(path)

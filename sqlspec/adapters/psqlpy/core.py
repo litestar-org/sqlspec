@@ -61,9 +61,11 @@ from sqlspec.exceptions import (
     SQLSpecError,
     UniqueViolationError,
     _classify_timeout_or_cancellation,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED, Empty
+from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
@@ -213,7 +215,8 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     Returns:
         Dictionary with connection parameters.
     """
-    config = {key: value for key, value in connection_config.items() if value is not None}
+    normalized = normalize_connection_config(connection_config)
+    config = {key: value for key, value in normalized.items() if value is not None}
     dsn = _pop_alias(config, ("dsn", "conninfo", "url", "connection_string"))
     if dsn is not None:
         config["dsn"] = dsn
@@ -1236,7 +1239,7 @@ def _create_postgres_error(error: Any, error_class: type[SQLSpecError], descript
     Returns:
         A new SQLSpec exception instance with the original as its cause
     """
-    msg = f"PostgreSQL {description}: {error}"
+    msg = f"PostgreSQL {description}: {redact_connection_secrets(str(error))}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

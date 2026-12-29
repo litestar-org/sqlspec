@@ -240,7 +240,7 @@ class _MysqlConnectorBaseConnectionParams(TypedDict):
     connection_string: NotRequired[str]
     """Connection string alias parsed identically to ``dsn``."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``mysql.connector.connect``."""
+    """Additional keyword arguments forwarded to ``mysql.connector.connect``. Explicit options take precedence."""
 
 
 class MysqlConnectorSyncConnectionParams(_MysqlConnectorBaseConnectionParams):

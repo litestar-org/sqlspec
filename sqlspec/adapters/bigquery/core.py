@@ -40,6 +40,7 @@ from sqlspec.exceptions import (
     StorageOperationFailedError,
     UniqueViolationError,
     _classify_timeout_or_cancellation,
+    redact_connection_secrets,
 )
 from sqlspec.storage._arrow_payload import write_arrow_table_to_parquet
 from sqlspec.storage._utils import import_pyarrow, import_pyarrow_parquet
@@ -1365,7 +1366,8 @@ def _create_bigquery_error(
         A new SQLSpec exception instance with the original as its cause
     """
     code_str = f"[HTTP {code}]" if code else ""
-    msg = f"BigQuery {description} {code_str}: {error}" if code_str else f"BigQuery {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"BigQuery {description} {code_str}: {redacted}" if code_str else f"BigQuery {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

@@ -40,7 +40,7 @@ from sqlspec.core.config_runtime import (
     resolve_runtime_statement_config,
 )
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
-from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError
+from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, redact_connection_secrets
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
 
@@ -177,7 +177,7 @@ class AdbcConnectionParams(TypedDict):
     headers: NotRequired[dict[str, str]]
     """Custom gRPC metadata headers attached to FlightSQL or GizmoSQL requests."""
     extra: NotRequired[dict[str, Any]]
-    """Additional driver options merged into ``db_kwargs``."""
+    """Additional driver options merged into ``db_kwargs``. Explicit options take precedence."""
 
     region: NotRequired[str]
     """Snowflake cloud region identifier."""
@@ -619,7 +619,10 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
             err_driver_name = (
                 self.connection_config.get("driver_name") or self.connection_config.get("driver") or "Unknown"
             )
-            msg = f"Could not configure connection using driver '{err_driver_name}'. Error: {e}"
+            msg = (
+                f"Could not configure connection using driver '{err_driver_name}'. "
+                f"Error: {redact_connection_secrets(str(e))}"
+            )
             raise ImproperConfigurationError(msg) from e
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> "AdbcConnectionContext":
@@ -912,7 +915,10 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
             return True
         if not normalized.startswith("file:"):
             return False
-        parsed = urlsplit(normalized)
+        try:
+            parsed = urlsplit(normalized)
+        except ValueError:
+            return False
         if not parsed.path and not parsed.netloc:
             return True
         params = dict(parse_qsl(parsed.query, keep_blank_values=True))

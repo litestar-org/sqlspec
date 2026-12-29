@@ -98,7 +98,7 @@ class SybaseConnectionParams(TypedDict):
     health_check_interval: NotRequired[float]
     """Idle duration in seconds before a connection is checked on checkout."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional driver connection arguments."""
+    """Additional driver connection arguments. Explicit options take precedence."""
 
 
 class SybasePoolParams(SybaseConnectionParams):

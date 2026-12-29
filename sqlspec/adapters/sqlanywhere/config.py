@@ -31,6 +31,7 @@ from sqlspec.exceptions import (
     OperationalError,
     ReadOnlyTransactionError,
     SQLSpecError,
+    with_cause,
 )
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
@@ -94,7 +95,7 @@ class SqlanywhereConnectionParams(TypedDict):
     cset: NotRequired[str]
     """Character set used for character data conversion."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional connection parameters passed to the driver."""
+    """Additional connection parameters passed to the driver. Explicit options take precedence."""
 
 
 class SqlanywherePoolParams(SqlanywhereConnectionParams):
@@ -261,7 +262,8 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        merged = merge_sqlanywhere_derive_overrides(self._raw_connection_config, overrides)
+        normalized_overrides = normalize_connection_config(overrides)
+        merged = merge_sqlanywhere_derive_overrides(self._raw_connection_config, normalized_overrides)
         config.update(merged)
         for key in ("uid", "pwd", "dbn", "eng", "host", "port", "links"):
             if key not in merged:
@@ -286,9 +288,9 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
             try:
                 parsed = urlsplit(spec_input if "://" in spec_input else f"sqlanywhere://{spec_input}")
                 hostname, port = parsed.hostname, parsed.port
-            except ValueError as exc:
+            except ValueError:
                 msg = "Invalid SQL Anywhere replica endpoint"
-                raise ImproperConfigurationError(msg) from exc
+                raise with_cause(ImproperConfigurationError(msg), None) from None
             if not hostname or (parsed.scheme and parsed.scheme != "sqlanywhere"):
                 msg = "Invalid SQL Anywhere replica endpoint"
                 raise ImproperConfigurationError(msg)

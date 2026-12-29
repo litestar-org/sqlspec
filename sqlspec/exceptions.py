@@ -1,5 +1,6 @@
 """Exception hierarchy and SQLSTATE error mapping for SQLSpec."""
 
+import re
 from typing import Any, Final, TypeVar
 
 __all__ = (
@@ -53,6 +54,7 @@ __all__ = (
     "TransactionError",
     "UniqueViolationError",
     "map_sqlstate_to_exception",
+    "redact_connection_secrets",
     "with_cause",
 )
 
@@ -487,6 +489,33 @@ class SquashValidationError(MigrationError):
 
 
 SQLSTATE_CLASS_CODE_LEN: Final[int] = 2
+_REDACTED: Final[str] = "<redacted>"
+_MAX_BARE_ODBC_VALUE_LEN: Final[int] = 1024
+_CREDENTIAL_KEY_SUFFIXES: Final[tuple[str, ...]] = (
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "private_key",
+    "token",
+    "secret",
+    "secret_access_key",
+    "secret_key",
+    "accesskey",
+    "account_key",
+    "accountkey",
+    "api_key",
+    "apikey",
+    "passcode",
+    "entra_id",
+    "logdata",
+)
+_NON_WS_RE: Final[re.Pattern[str]] = re.compile(r"\S+")
+_KV_KEY_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])([\w.]+)\s*=\s*")
+_QUOTED_MAP_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![\w.])([\w.]+)(['\"]?\s*:\s*)(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')"
+)
+_BEARER_VALUE_RE: Final[re.Pattern[str]] = re.compile(r"\b(Bearer\s+)[A-Za-z0-9\-._~+/=]{16,}", re.IGNORECASE)
 
 SQLSTATE_EXCEPTION_MAP: Final[dict[str, type[SQLSpecError]]] = {
     "25006": ReadOnlyTransactionError,
@@ -510,6 +539,42 @@ SQLSTATE_EXCEPTION_MAP: Final[dict[str, type[SQLSpecError]]] = {
     "57": OperationalError,
     "58": OperationalError,
 }
+
+
+def redact_connection_secrets(text: str) -> str:
+    """Mask credentials inside connection error messages, DSNs, and headers.
+
+    Masks URI userinfo, Oracle EZConnect ``user/password@`` segments, key-value
+    secret assignments (including braced ODBC values with ``}}`` escapes and
+    bare ODBC values terminated by ``;``), quoted mapping secret values, and
+    long ``Bearer`` tokens. Note that URI passwords containing whitespace are
+    not covered, and mapped exceptions still attach the original driver
+    exception via ``__cause__`` when callers inspect it.
+
+    Args:
+        text: Error message or connection string text to sanitize.
+
+    Returns:
+        Text with matched secret values replaced by ``<redacted>``.
+    """
+    if not text:
+        return text
+    has_at = "@" in text
+    has_eq = "=" in text
+    has_colon = ":" in text
+    has_bearer = "bearer" in text.lower()
+    if not (has_at or has_eq or has_colon or has_bearer):
+        return text
+    redacted = text
+    if has_at:
+        redacted = _NON_WS_RE.sub(_mask_at_token, redacted)
+    if "=" in redacted:
+        redacted = _replace_kv_secrets(redacted)
+    if ":" in redacted:
+        redacted = _QUOTED_MAP_KEY_RE.sub(_replace_quoted_map_secret, redacted)
+    if has_bearer:
+        redacted = _BEARER_VALUE_RE.sub(r"\1<redacted>", redacted)
+    return redacted
 
 
 def with_cause(error: ExceptionT, cause: "BaseException | None") -> ExceptionT:
@@ -555,6 +620,114 @@ def map_sqlstate_to_exception(sqlstate: str | None) -> type[SQLSpecError] | None
         return exc_class
 
     return None
+
+
+def _mask_at_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if "@" not in token:
+        return token
+    head, _, tail = token.rpartition("@")
+    if not tail:
+        return token
+    scheme_sep = head.find("://")
+    if scheme_sep != -1:
+        userinfo = head[scheme_sep + 3 :]
+        colon_idx = userinfo.find(":")
+        slash_idx = userinfo.find("/")
+        if colon_idx != -1 and (slash_idx == -1 or colon_idx < slash_idx) and colon_idx + 1 < len(userinfo):
+            prefix = head[: scheme_sep + 3 + colon_idx + 1]
+            return f"{prefix}{_REDACTED}@{tail}"
+        return token
+    slash_idx = head.find("/")
+    if slash_idx > 0 and slash_idx + 1 < len(head) and (tail[0].isalnum() or tail[0] in "_["):
+        prev = head[slash_idx - 1]
+        if prev.isalnum() or prev in "_.$#":
+            return f"{head[: slash_idx + 1]}{_REDACTED}@{tail}"
+    return token
+
+
+def _scan_braced_value_end(text: str, start: int) -> int:
+    length = len(text)
+    idx = start + 1
+    while idx < length:
+        if text[idx] == "}":
+            if idx + 1 < length and text[idx + 1] == "}":
+                idx += 2
+                continue
+            return idx + 1
+        idx += 1
+    return length
+
+
+def _scan_quoted_value_end(text: str, start: int) -> int:
+    quote = text[start]
+    length = len(text)
+    idx = start + 1
+    while idx < length:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == quote:
+            return idx + 1
+        idx += 1
+    return length
+
+
+def _scan_kv_value_end(text: str, start: int, *, in_query: bool) -> int:
+    length = len(text)
+    if start >= length:
+        return start
+    if in_query:
+        idx = start
+        while idx < length and text[idx] != "&" and not text[idx].isspace():
+            idx += 1
+        return idx
+    first = text[start]
+    if first == "{":
+        return _scan_braced_value_end(text, start)
+    if first in {"'", '"'}:
+        return _scan_quoted_value_end(text, start)
+    semi_limit = min(length, start + _MAX_BARE_ODBC_VALUE_LEN + 1)
+    semi_idx = text.find(";", start, semi_limit)
+    if semi_idx != -1 and "\r" not in text[start:semi_idx] and "\n" not in text[start:semi_idx]:
+        return semi_idx
+    idx = start
+    while idx < length and not text[idx].isspace():
+        idx += 1
+    return idx
+
+
+def _replace_kv_secrets(text: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    while True:
+        match = _KV_KEY_RE.search(text, pos)
+        if match is None:
+            parts.append(text[pos:])
+            return "".join(parts)
+        key = match.group(1)
+        if not key.lower().endswith(_CREDENTIAL_KEY_SUFFIXES):
+            parts.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        val_start = match.end()
+        in_query = match.start() > 0 and text[match.start() - 1] in "?&"
+        val_end = _scan_kv_value_end(text, val_start, in_query=in_query)
+        parts.append(text[pos:val_start])
+        if val_end > val_start:
+            parts.append(_REDACTED)
+        pos = val_end
+
+
+def _replace_quoted_map_secret(match: re.Match[str]) -> str:
+    key = match.group(1)
+    if not key.lower().endswith(_CREDENTIAL_KEY_SUFFIXES):
+        return match.group(0)
+    full = match.group(0)
+    prefix = key + match.group(2)
+    quote = full[len(prefix)]
+    return f"{prefix}{quote}{_REDACTED}{quote}"
 
 
 def _classify_timeout_or_cancellation(message: str) -> "type[OperationalError] | None":

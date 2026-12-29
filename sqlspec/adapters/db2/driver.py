@@ -37,7 +37,7 @@ from sqlspec.driver._common import ExecutionResult, cache_hit_hooks_unchanged, v
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import MissingDependencyError, SQLSpecError
+from sqlspec.exceptions import MissingDependencyError, SQLSpecError, redact_connection_secrets
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -274,7 +274,7 @@ class Db2SyncDriver(SyncDriverAdapterBase):
                 self.connection.set_autocommit(False)
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to begin Db2 transaction: {exc}"
+            msg = f"Failed to begin Db2 transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -291,7 +291,7 @@ class Db2SyncDriver(SyncDriverAdapterBase):
             self.connection.commit()
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to commit Db2 transaction: {exc}"
+            msg = f"Failed to commit Db2 transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -488,7 +488,7 @@ class Db2SyncDriver(SyncDriverAdapterBase):
             self.connection.set_autocommit(True)
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to restore Db2 autocommit: {exc}"
+            msg = f"Failed to restore Db2 autocommit: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -707,7 +707,7 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
                 await self.connection.set_autocommit(False)
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to begin Db2 transaction: {exc}"
+            msg = f"Failed to begin Db2 transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -724,7 +724,7 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
             await self.connection.commit()
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to commit Db2 transaction: {exc}"
+            msg = f"Failed to commit Db2 transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -929,7 +929,7 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
             await self.connection.set_autocommit(True)
         except Db2Error as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to restore Db2 autocommit: {exc}"
+            msg = f"Failed to restore Db2 autocommit: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc

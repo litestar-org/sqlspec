@@ -27,6 +27,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -363,7 +364,7 @@ def create_mapped_exception(error: BaseException, *, logger: Logger | None = Non
         or _READ_ONLY_SQLSTATE_PATTERN.search(raw_message) is not None
         or "read-only transaction" in raw_message.lower()
     ):
-        mapped_readonly = ReadOnlyTransactionError(raw_message)
+        mapped_readonly = ReadOnlyTransactionError(redact_connection_secrets(raw_message))
         mapped_readonly.__cause__ = error
         return mapped_readonly
     code = extract_error_code(error)
@@ -374,12 +375,12 @@ def create_mapped_exception(error: BaseException, *, logger: Logger | None = Non
     else:
         if code is not None and logger is not None:
             logger.debug("Unmapped Teradata error number: %s", code)
-        message = str(error).lower()
+        message = raw_message.lower()
         if any(marker in message for marker in _CONNECTION_ERROR_MARKERS):
             cls = DatabaseConnectionError
         elif type(error).__name__ == "OperationalError":
             cls = OperationalError
-    mapped = cls(str(error))
+    mapped = cls(redact_connection_secrets(raw_message))
     mapped.__cause__ = error
     return mapped
 
@@ -418,9 +419,9 @@ def parse_teradata_replica_endpoint(endpoint: str) -> dict[str, Any]:
     try:
         parsed = urlsplit(endpoint if "://" in endpoint else "//" + endpoint)
         hostname, port = parsed.hostname, parsed.port
-    except ValueError as exc:
+    except ValueError:
         msg = "Invalid teradata replica endpoint"
-        raise with_cause(ImproperConfigurationError(msg), exc) from exc
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     if not hostname or (parsed.scheme and parsed.scheme != "teradata"):
         msg = "Invalid teradata replica endpoint"
         raise ImproperConfigurationError(msg)

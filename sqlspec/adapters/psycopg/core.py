@@ -37,6 +37,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
     map_sqlstate_to_exception,
+    redact_connection_secrets,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -1361,7 +1362,8 @@ def _create_postgres_error(
     Returns:
         A new SQLSpec exception instance with the original as its cause
     """
-    msg = f"PostgreSQL {description} [{code}]: {error}" if code else f"PostgreSQL {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"PostgreSQL {description} [{code}]: {redacted}" if code else f"PostgreSQL {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

@@ -568,6 +568,21 @@ def test_build_connection_config_excludes_max_idle_task_connections() -> None:
     assert built == {"database": ":memory:"}
 
 
+def test_build_connection_config_precedence_nested_config_extra_top_level() -> None:
+    """DuckDB build_connection_config applies config < extra < top-level and routes extra connect keys."""
+    built = build_connection_config({
+        "config": {"threads": 1, "access_mode": "READ_WRITE"},
+        "extra": {"threads": 2, "read_only": True, "database": "extra.duckdb"},
+        "threads": 4,
+    })
+
+    assert built == {
+        "database": "extra.duckdb",
+        "read_only": True,
+        "config": {"threads": 4, "access_mode": "READ_WRITE"},
+    }
+
+
 @pytest.mark.parametrize("limit", [0, 2, 16])
 def test_duckdb_config_forwards_max_idle_task_connections(limit: int) -> None:
     """DuckDBConfig forwards max_idle_task_connections to DuckDBConnectionPool and caps idle task reuse."""

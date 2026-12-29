@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from sqlspec.exceptions import (
@@ -15,6 +17,7 @@ from sqlspec.exceptions import (
     StackExecutionError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
 )
 
 
@@ -219,3 +222,107 @@ def test_read_only_sqlstate_mapping() -> None:
 
     assert map_sqlstate_to_exception("25006") is ReadOnlyTransactionError
     assert map_sqlstate_to_exception("23505") is UniqueViolationError
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "secret"),
+    [
+        (
+            'missing "=" after "cockroachdb://admin:MyS3cr3tP4ss@127.0.0.1:26257/db" in connection info string',
+            'missing "=" after "cockroachdb://admin:<redacted>@127.0.0.1:26257/db" in connection info string',
+            "MyS3cr3tP4ss",
+        ),
+        (
+            "postgresql+psycopg://:OnlySecret@db.internal:5432/app",
+            "postgresql+psycopg://:<redacted>@db.internal:5432/app",
+            "OnlySecret",
+        ),
+        (
+            "postgresql://admin:p@ss/w0rd@db.internal:5432/app",
+            "postgresql://admin:<redacted>@db.internal:5432/app",
+            "p@ss/w0rd",
+        ),
+        (
+            'DPY-4018: cannot parse connect string "user/secretpass@localhost:1521/svc"',
+            'DPY-4018: cannot parse connect string "user/<redacted>@localhost:1521/svc"',
+            "secretpass",
+        ),
+        ("Server=h;PWD={my;sec}}ret};Database=app", "Server=h;PWD=<redacted>;Database=app", "sec}}ret"),
+        ("Server=h;PWD=my secret pass;Database=app", "Server=h;PWD=<redacted>;Database=app", "my secret pass"),
+        (
+            "https://adb.example.com/api?token=dapiSECRET123&other=1",
+            "https://adb.example.com/api?token=<redacted>&other=1",
+            "dapiSECRET123",
+        ),
+        (
+            "connect failed with sslpassword=TlsPass99 and wallet_password='Wal let99'",
+            "connect failed with sslpassword=<redacted> and wallet_password=<redacted>",
+            "TlsPass99",
+        ),
+        (
+            "connect failed with entra_id=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+            "connect failed with entra_id=<redacted>",
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+        ),
+        ("connect failed with logdata=Domain\\User:Secret!", "connect failed with logdata=<redacted>", "Secret!"),
+        (
+            "{'password': 'QuotedSecretValue', 'host': 'db'}",
+            "{'password': '<redacted>', 'host': 'db'}",
+            "QuotedSecretValue",
+        ),
+        ('{"access_token": "Esc\\"apedToken99"}', '{"access_token": "<redacted>"}', "Esc"),
+        (
+            "Authorization: Bearer abcdefghijklmnop123456 failed",
+            "Authorization: Bearer <redacted> failed",
+            "abcdefghijklmnop123456",
+        ),
+        (
+            "oracle.net.wallet_password=NestedSecret;adbc.snowflake.sql.client_option.auth_token=Tok99",
+            "oracle.net.wallet_password=<redacted>;adbc.snowflake.sql.client_option.auth_token=<redacted>",
+            "NestedSecret",
+        ),
+        ("password=a,S host=h", "password=<redacted> host=h", "a,S"),
+        ("password=a&S host=h", "password=<redacted> host=h", "a&S"),
+        ("PWD=ab'S;Server=h", "PWD=<redacted>;Server=h", "ab'S"),
+        ("PWD=a)S;Server=h", "PWD=<redacted>;Server=h", "a)S"),
+        ("PWD=a<S;Server=h", "PWD=<redacted>;Server=h", "a<S"),
+        ("PWD={a;S", "PWD=<redacted>", "a;S"),
+        ("postgresql://u:a'S@h/db", "postgresql://u:<redacted>@h/db", "a'S"),
+        ('cannot parse "u/a\'S@h:1521/s"', 'cannot parse "u/<redacted>@h:1521/s"', "a'S"),
+        ("connect:u/S@h", "connect:u/<redacted>@h", "S"),
+        ("authToken=CanaryTok99", "authToken=<redacted>", "CanaryTok99"),
+        ("dbpassword=CanaryDbPwd99", "dbpassword=<redacted>", "CanaryDbPwd99"),
+        ("SharedAccessKey=CanaryKey99", "SharedAccessKey=<redacted>", "CanaryKey99"),
+        ("secret_access_key=CanarySec99", "secret_access_key=<redacted>", "CanarySec99"),
+        ("AccountKey=CanaryAcct99;EndpointSuffix=core", "AccountKey=<redacted>;EndpointSuffix=core", "CanaryAcct99"),
+        ("passcode=CanaryPin99", "passcode=<redacted>", "CanaryPin99"),
+    ],
+)
+def test_redact_connection_secrets_masks_credentials(raw: str, expected: str, secret: str) -> None:
+    redacted = redact_connection_secrets(raw)
+
+    assert redacted == expected
+    assert secret not in redacted
+    assert redact_connection_secrets(redacted) == redacted
+
+
+@pytest.mark.parametrize("payload", ["a" * 200_000 + " ://", "a/b," * 50_000 + " @", "a=" * 100_000])
+def test_redact_connection_secrets_linear_time(payload: str) -> None:
+    start = time.perf_counter()
+    redact_connection_secrets(payload)
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "postgresql://user@localhost:5432/app",
+        'password authentication failed for user "x"',
+        "Access denied for user 'app'@'10.0.0.1' (using password: YES)",
+        "syntax error at or near 'SELECT'",
+        "Bearer short",
+    ],
+)
+def test_redact_connection_secrets_preserves_non_secret_messages(raw: str) -> None:
+    assert redact_connection_secrets(raw) == raw

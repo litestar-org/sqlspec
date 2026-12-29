@@ -164,7 +164,7 @@ class CockroachPsycopgConnectionConfig(TypedDict):
     cluster: NotRequired[str]
     """CockroachDB Serverless / Cloud routing cluster identifier."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional libpq keyword parameters merged into ``connect``."""
+    """Additional libpq keyword parameters merged into ``connect``. Explicit options take precedence."""
 
 
 class CockroachPsycopgPoolConfig(CockroachPsycopgConnectionConfig):
@@ -614,9 +614,7 @@ class CockroachPsycopgSyncConfig(
 
         conninfo = all_config.pop("conninfo", None)
         kwargs = all_config.pop("kwargs", {})
-        extra = all_config.pop("extra", {})
         all_config.update(kwargs)
-        all_config.update(extra)
         _apply_cluster_option(all_config)
         try:
             return ConnectionPool(
@@ -1023,9 +1021,7 @@ class CockroachPsycopgAsyncConfig(
 
         conninfo = all_config.pop("conninfo", None)
         kwargs = all_config.pop("kwargs", {})
-        extra = all_config.pop("extra", {})
         all_config.update(kwargs)
-        all_config.update(extra)
         _apply_cluster_option(all_config)
         try:
             pool = AsyncConnectionPool(
@@ -1144,7 +1140,6 @@ def _standalone_connection_kwargs(connection_config: "dict[str, Any]") -> "tuple
     all_config = {k: v for k, v in connection_config.items() if k not in _POOL_ONLY_CONFIG_KEYS}
     conninfo = all_config.pop("conninfo", "")
     all_config.update(all_config.pop("kwargs", {}))
-    all_config.update(all_config.pop("extra", {}))
     _apply_cluster_option(all_config)
     return str(conninfo or ""), all_config
 

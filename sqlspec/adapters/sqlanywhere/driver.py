@@ -40,7 +40,7 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import SQLSpecError, TransactionError
+from sqlspec.exceptions import SQLSpecError, TransactionError, redact_connection_secrets
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -246,12 +246,12 @@ class SqlanywhereDriver(SyncDriverAdapterBase):
             self._transaction_active = False
         except SqlanywhereError as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to commit SQL Anywhere transaction: {exc}"
+            msg = f"Failed to commit SQL Anywhere transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         except Exception as exc:
-            msg = f"Failed to commit SQL Anywhere transaction: {exc}"
+            msg = f"Failed to commit SQL Anywhere transaction: {redact_connection_secrets(str(exc))}"
             error = TransactionError(msg)
             error.__cause__ = exc
             raise error from exc
@@ -261,12 +261,12 @@ class SqlanywhereDriver(SyncDriverAdapterBase):
             self.connection.rollback()
         except SqlanywhereError as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to rollback SQL Anywhere transaction: {exc}"
+            msg = f"Failed to rollback SQL Anywhere transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
         except Exception as exc:
-            msg = f"Failed to rollback SQL Anywhere transaction: {exc}"
+            msg = f"Failed to rollback SQL Anywhere transaction: {redact_connection_secrets(str(exc))}"
             error = TransactionError(msg)
             error.__cause__ = exc
             raise error from exc

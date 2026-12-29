@@ -156,7 +156,7 @@ class Pg8000ConnectionParams(TypedDict):
     connection_creator: NotRequired["Callable[[], Pg8000Connection]"]
     """Custom callable returning an opened ``pg8000.dbapi.Connection`` instance."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``pg8000.dbapi.connect``."""
+    """Additional keyword arguments forwarded to ``pg8000.dbapi.connect``. Explicit options take precedence."""
 
 
 class Pg8000PoolParams(Pg8000ConnectionParams):

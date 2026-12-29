@@ -42,7 +42,13 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream
 from sqlspec.driver._wire_arrow import iter_pgcopy_binary_chunks_async
-from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, StackExecutionError, with_cause
+from sqlspec.exceptions import (
+    ImproperConfigurationError,
+    SQLSpecError,
+    StackExecutionError,
+    redact_connection_secrets,
+    with_cause,
+)
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -648,7 +654,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
             await self.connection.execute(f"TRUNCATE TABLE {quoted_target}")
         except Exception as exc:
             mapped = create_mapped_exception(exc)
-            msg = f"Failed to truncate table '{table}': {exc}"
+            msg = f"Failed to truncate table '{table}': {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc

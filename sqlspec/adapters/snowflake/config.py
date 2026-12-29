@@ -23,7 +23,7 @@ from sqlspec.config import ExtensionConfigs, MigrationConfig, SyncDatabaseConfig
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.core.tenant import SyncTenantStrategy, TenantStrategyShorthand
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
-from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
+from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import import_optional
 
@@ -316,7 +316,11 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
         if not isinstance(spec_input, str):
             return super()._build_replica_spec_overrides(spec_input)
         if spec_input.startswith("snowflake://"):
-            parsed = urlsplit(spec_input)
+            try:
+                parsed = urlsplit(spec_input)
+            except ValueError:
+                msg = "Invalid Snowflake replica URL"
+                raise with_cause(ImproperConfigurationError(msg), None) from None
             if not parsed.hostname:
                 msg = "Snowflake replica URLs require an account"
                 raise ImproperConfigurationError(msg)

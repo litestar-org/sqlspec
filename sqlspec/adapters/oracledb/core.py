@@ -58,6 +58,7 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.observability._common import get_trace_context, get_w3c_trace_context
@@ -3959,6 +3960,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         Normalized connection parameters.
     """
     config = {k: v for k, v in connection_config.items() if v is not None}
+    extra_val = config.pop("extra", None)
+    if type(extra_val) is dict or isinstance(extra_val, Mapping):
+        for extra_key, extra_value in extra_val.items():
+            if extra_value is not None:
+                config.setdefault(extra_key, extra_value)
     if "wallet_zip" in config:
         wallet_dir = extract_oracle_wallet_zip(config.pop("wallet_zip"), wallet_password=config.get("wallet_password"))
         config.setdefault("config_dir", str(wallet_dir))
@@ -5787,7 +5793,8 @@ def _create_oracle_error(
     Returns:
         A new SQLSpec exception instance with the original as its cause
     """
-    msg = f"Oracle {description} [ORA-{code:05d}]: {error}" if code else f"Oracle {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"Oracle {description} [ORA-{code:05d}]: {redacted}" if code else f"Oracle {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
