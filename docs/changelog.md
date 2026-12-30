@@ -9,8 +9,15 @@ important operational fixes.
 
 ### Unreleased
 
+**Breaking changes:**
+
+* Removed `rich-click` from base dependencies. The `sqlspec[cli]` extra now installs only `click`.
+* Running `sqlspec` without Click installed raises `MissingDependencyError` telling you to install `sqlspec[cli]`. When `rich` or `rich-click` is already installed, SQLSpec uses it for styled output and falls back to plain text otherwise.
+
 **Changed:**
 
+* Loaded `click`, `rich-click`, `rich`, `sqlspec.config`, and migration modules on demand across `sqlspec.cli`, `sqlspec.migrations`, and `sqlspec.extensions.litestar`. Importing `SQLSpecPlugin` no longer loads CLI packages, and `sqlspec --help` no longer loads `sqlglot`.
+* Added `-y` and `--yes` as aliases for `--no-prompt` on migration commands. Added `--no-package` to `sqlspec init`, hid the deprecated `adk` group from help, and ordered commands by workflow.
 * Explicit connection options now take precedence over the same key in `extra` across adapters, and `extra` accepts any `Mapping`. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `parse_odbc_connection_string()` raises `ImproperConfigurationError` for malformed segments that were previously ignored. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Removed connection options that installed drivers do not accept, including 15 `psqlpy` options, `asyncmy` `write_timeout`, `pymssql` and `sybase` `conv`, and `snowflake` `ocsp_fail_open`, `insecure_mode`, `network_timeout`, and `socket_timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
@@ -20,6 +27,8 @@ important operational fixes.
 
 **Fixed:**
 
+* Fixed alias registration for `make-migration` and `database` on plain Click without modifying `click.Group` globally.
+* Routed CLI configuration errors to stderr and escaped exception text before rendering.
 * Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Aligned connection and pool options with the installed driver across adapters. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))

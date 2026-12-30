@@ -1,6 +1,32 @@
 # CLI
 
-SQLSpec installs a `sqlspec` command-line interface (powered by `rich-click`) for inspecting adapter configurations, managing schema migrations, verifying checksums, exporting schema DDL, and maintaining Google ADK memory tables.
+SQLSpec installs a `sqlspec` command-line interface for inspecting adapter configurations, managing schema migrations, verifying checksums, exporting schema DDL, and maintaining Google ADK memory tables.
+
+Install the `cli` extra to include Click. If `rich-click` and `rich` are already installed in your environment (for example, through `litestar[cli]`), the CLI uses them automatically for boxed help, color output, and formatted tables.
+
+=== "uv"
+
+    ```bash
+    uv add "sqlspec[cli]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "sqlspec[cli]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "sqlspec[cli]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "sqlspec[cli]"
+    ```
 
 See [CLI Reference](../reference/cli.md) for the complete generated option and argument tables across every command.
 
@@ -29,7 +55,7 @@ Comma-separated dotted paths (`--config app.oltp:config,app.analytics:config`) a
 | `--include TEXT` | — | Repeatable allowlist of `bind_key` targets when managing multiple databases. |
 | `--exclude TEXT` | — | Repeatable denylist of `bind_key` targets to skip during multi-database runs. |
 | `--dry-run` | — | Preview pending SQL, version renames, or squash reconciliations without mutating database or file state. |
-| `--no-prompt` | — | Skip interactive confirmation prompts in CI/CD pipelines and automated scripts. |
+| `-y`, `--yes`, `--no-prompt` | — | Skip interactive confirmation prompts in CI/CD pipelines and automated scripts. |
 | `--use-logger` | — | Emit structured Python `logging` records instead of Rich interactive console output. |
 
 ## Core Migration Workflow

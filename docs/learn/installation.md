@@ -43,6 +43,7 @@ Continue to the [Quickstart](quickstart.md) to run your first query.
 Each guide lists its required packages and any platform prerequisites:
 
 - [Databases](../databases/index.md): driver choices, cloud connectors, and native clients.
+- [CLI](cli.md): install `sqlspec[cli]` for the `sqlspec` command-line tool.
 - [Integrations](../integrations/index.md): framework plugins and Google ADK.
 - [Schema Mapping](schema-mapping.md): optional model libraries for typed rows.
 - [Arrow Analytics](arrow-analytics.md) and [Storage Pipelines](storage-pipelines.md): Arrow, DataFrames, and storage backends.

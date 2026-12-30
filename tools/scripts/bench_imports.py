@@ -111,7 +111,7 @@ OPTIONAL = {
     "aiosqlite-query": "aiosqlite",
     "asyncpg-uuid": "asyncpg",
     "litestar-openapi": "litestar",
-    "cli-help": "rich_click",
+    "cli-help": "click",
 }
 
 

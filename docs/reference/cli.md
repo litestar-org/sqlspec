@@ -85,8 +85,8 @@ sqlspec init [OPTIONS] [DIRECTORY]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
-| `--package` | `flag` | `True` | Create `__init__.py` for created folder |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `--package`, `--no-package` | `flag` | `True` | Create `__init__.py` for created folder |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 
 ## Schema Migrations
 
@@ -107,7 +107,7 @@ sqlspec create-migration [OPTIONS]
 | `--from-data` | `text` | - | Bootstrap migration DDL from a data file or existing staging table. Values containing a path separator or ending in a data suffix are files; other values are table names. |
 | `--schema` | `text` | - | Database schema name for --from-schema or --from-data. |
 | `--target-table` | `text` | - | Target table name when bootstrapping from data. |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 
 #### sqlspec upgrade
 
@@ -124,7 +124,7 @@ sqlspec upgrade [OPTIONS] [REVISION]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 | `--include` | `text` | - | Include only specific configurations (can be used multiple times) |
 | `--exclude` | `text` | - | Exclude specific configurations (can be used multiple times) |
 | `--dry-run` | `flag` | `False` | Show what would be executed without making changes |
@@ -150,7 +150,7 @@ sqlspec downgrade [OPTIONS] [REVISION]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 | `--include` | `text` | - | Include only specific configurations (can be used multiple times) |
 | `--exclude` | `text` | - | Exclude specific configurations (can be used multiple times) |
 | `--dry-run` | `flag` | `False` | Show what would be executed without making changes |
@@ -174,7 +174,7 @@ sqlspec stamp [OPTIONS] <REVISION>
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 
 #### sqlspec squash
 
@@ -195,8 +195,7 @@ sqlspec squash [OPTIONS] [VERSION_RANGE]
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
 | `-m`, `--message` | `text` | - | Description for the squashed migration. |
 | `--dry-run` | `flag` | `False` | Show what would be executed without making changes |
-| `-y`, `--yes` | `flag` | `False` | Skip confirmation prompt |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 | `--include` | `text` | - | Include only specific configurations (can be used multiple times) |
 | `--exclude` | `text` | - | Exclude specific configurations (can be used multiple times) |
 | `--use-logger` | `flag` | `False` | Emit migration output via structured logger instead of console output |
@@ -219,8 +218,7 @@ sqlspec fix [OPTIONS]
 | --- | --- | --- | --- |
 | `--bind-key` | `text` | - | Specify which SQLSpec config to use by bind key |
 | `--dry-run` | `flag` | `False` | Show what would be executed without making changes |
-| `-y`, `--yes` | `flag` | `False` | Skip confirmation prompt |
-| `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
+| `-y`, `--yes`, `--no-prompt` | `flag` | `False` | Do not prompt for confirmation before executing the command. |
 | `--include` | `text` | - | Include only specific configurations (can be used multiple times) |
 | `--exclude` | `text` | - | Exclude specific configurations (can be used multiple times) |
 | `--use-logger` | `flag` | `False` | Emit migration output via structured logger instead of console output |
