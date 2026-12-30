@@ -30,6 +30,8 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import ODBC_KEY_PATTERN as _ODBC_KEY_PATTERN
+from sqlspec.utils._config_aliases import format_odbc_value, parse_bool_option
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -109,10 +111,6 @@ _SUPPORTED_CONNECTION_KEYS: Final[frozenset[str]] = frozenset({
 })
 _ASYNC_POOL_KEYS: Final[tuple[str, ...]] = ("max_size", "acquire_timeout")
 _INTEGER_KEYS: Final[tuple[str, ...]] = ("port", "connect_timeout")
-_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
-_FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
-_ODBC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z")
-_ODBC_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({";", "{", "}", "="})
 _BRACED_MIN_LENGTH: Final[int] = 2
 _DEFAULT_PORT: Final[int] = 50000
 _MIN_PORT: Final[int] = 1
@@ -666,7 +664,7 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
 def resolve_connection_overrides(base_config: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve a replacement DSN or endpoint without retaining inherited aliases."""
     result = dict(base_config)
-    if "dsn" in overrides:
+    if "dsn" in overrides and overrides["dsn"] is not None:
         for key, _ in _CLI_KEYWORDS:
             if key not in overrides:
                 result.pop(key, None)
@@ -798,13 +796,7 @@ def _parse_bool(key: str, value: str) -> bool:
     Raises:
         ImproperConfigurationError: When the text is not a recognized boolean.
     """
-    lowered = value.strip().lower()
-    if lowered in _TRUE_VALUES:
-        return True
-    if lowered in _FALSE_VALUES:
-        return False
-    msg = f"Db2 connection parameter {key!r} must be a boolean"
-    raise ImproperConfigurationError(msg)
+    return parse_bool_option(key, value, error_message=f"Db2 connection parameter {key!r} must be a boolean")
 
 
 def _parse_int(key: str, value: Any) -> int:
@@ -897,6 +889,12 @@ def _parse_db2_dsn(dsn: str) -> dict[str, Any]:
         except ValueError:
             msg = "Invalid Db2 DSN"
             raise with_cause(ImproperConfigurationError(msg), None) from None
+        if parsed.scheme.lower() != "db2":
+            msg = "Unsupported Db2 DSN scheme; expected 'db2://'"
+            raise ImproperConfigurationError(msg)
+        if parsed.fragment:
+            msg = "Db2 DSN must not contain a URL fragment; percent-encode '#' in credentials"
+            raise ImproperConfigurationError(msg)
         if parsed.username is not None:
             params["user"] = unquote(parsed.username)
         if parsed.password is not None:
@@ -904,11 +902,17 @@ def _parse_db2_dsn(dsn: str) -> dict[str, Any]:
         if parsed.hostname is not None:
             params["hostname"] = parsed.hostname
         if port is not None:
-            params["port"] = port
+            params["port"] = _parse_int("port", port)
         path = parsed.path.lstrip("/")
         if path:
             params["database"] = unquote(path)
         for keyword, value in parse_qsl(parsed.query, keep_blank_values=True):
+            upper = keyword.upper()
+            if _ODBC_KEY_PATTERN.fullmatch(keyword) is None or (
+                "_" in keyword and upper not in _DEDICATED_EXTRA_KEYWORDS
+            ):
+                msg = f"Unsupported Db2 DSN query parameter: {keyword!r}"
+                raise ImproperConfigurationError(msg)
             _assign_dsn_value(params, extra, keyword, value)
     else:
         for keyword, raw_value in parse_odbc_connection_string(dsn):
@@ -952,18 +956,8 @@ def _format_cli_value(keyword: str, value: Any) -> str:
     Values containing CLI delimiters or edge whitespace are wrapped in braces with ``}`` escaped
     as ``}}``; booleans render as ``1``/``0``.
     """
-    if "\x00" in keyword or "\r" in keyword or "\n" in keyword or _ODBC_KEY_PATTERN.fullmatch(keyword) is None:
-        msg = f"Invalid Db2 connection keyword: {keyword!r}"
-        raise ImproperConfigurationError(msg)
-    if isinstance(value, bool):
-        return f"{keyword}={'1' if value else '0'}"
-    text = str(value)
-    if "\x00" in text or "\r" in text or "\n" in text:
-        msg = f"Db2 connection value for {keyword!r} contains disallowed control characters"
-        raise ImproperConfigurationError(msg)
-    if any(ch in _ODBC_SPECIAL_CHARS for ch in text) or text != text.strip():
-        return f"{keyword}=" + "{" + text.replace("}", "}}") + "}"
-    return f"{keyword}={text}"
+    formatted = format_odbc_value(keyword, value, key_label="Db2 connection keyword", bool_true="1", bool_false="0")
+    return f"{keyword}={formatted}"
 
 
 def _split_db2_raw_parts(name: str) -> list[str]:

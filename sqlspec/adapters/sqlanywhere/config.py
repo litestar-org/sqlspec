@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from sqlspec.adapters.sqlanywhere._typing import (
     SqlanywhereConnection,
@@ -92,8 +92,16 @@ class SqlanywhereConnectionParams(TypedDict):
     """ODBC data source name."""
     links: NotRequired[str]
     """Network communications links protocol configuration."""
-    cset: NotRequired[str]
-    """Character set used for character data conversion."""
+    commlinks: NotRequired[str]
+    """Alias for ``links`` specifying SAP SQL Anywhere communications links."""
+    charset: NotRequired[str]
+    """Character set used for character data conversion (SQL Anywhere ``CharSet``)."""
+    cs: NotRequired[str]
+    """Short alias for ``charset`` (SQL Anywhere ``CS``)."""
+    enc: NotRequired[str]
+    """Transport encryption configuration (SQL Anywhere ``Encryption`` / ``ENC``)."""
+    encryption: NotRequired[str]
+    """Alias for ``enc`` specifying transport encryption settings."""
     extra: NotRequired["dict[str, Any]"]
     """Additional connection parameters passed to the driver. Explicit options take precedence."""
 
@@ -201,11 +209,16 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
         **kwargs: Any,
     ) -> None:
         raw_config = dict(normalize_connection_config(connection_config))
-        self._pool_min_size = int(raw_config.pop("pool_min_size", 1))
-        self._pool_max_size = int(raw_config.pop("pool_max_size", 10))
-        self._pool_timeout = float(raw_config.pop("pool_timeout", 30.0))
-        self._pool_recycle_seconds = int(raw_config.pop("pool_recycle_seconds", 86400))
-        self._health_check_interval = float(raw_config.pop("health_check_interval", 30.0))
+        pool_min_size = raw_config.pop("pool_min_size", None)
+        self._pool_min_size = 1 if pool_min_size is None else int(pool_min_size)
+        pool_max_size = raw_config.pop("pool_max_size", None)
+        self._pool_max_size = 10 if pool_max_size is None else int(pool_max_size)
+        pool_timeout = raw_config.pop("pool_timeout", None)
+        self._pool_timeout = 30.0 if pool_timeout is None else float(pool_timeout)
+        pool_recycle_seconds = raw_config.pop("pool_recycle_seconds", None)
+        self._pool_recycle_seconds = 86400 if pool_recycle_seconds is None else int(pool_recycle_seconds)
+        health_check_interval = raw_config.pop("health_check_interval", None)
+        self._health_check_interval = 30.0 if health_check_interval is None else float(health_check_interval)
         unformatted_config = _normalize_raw_connection_config(raw_config)
         self._raw_connection_config = dict(unformatted_config)
         normalized_connection_config = build_connection_config(unformatted_config)
@@ -265,7 +278,7 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
         normalized_overrides = normalize_connection_config(overrides)
         merged = merge_sqlanywhere_derive_overrides(self._raw_connection_config, normalized_overrides)
         config.update(merged)
-        for key in ("uid", "pwd", "dbn", "eng", "host", "port", "links"):
+        for key in ("uid", "pwd", "dbn", "eng", "dbf", "dsn", "host", "port", "links"):
             if key not in merged:
                 config.pop(key, None)
         for key, value in (
@@ -291,7 +304,7 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
             except ValueError:
                 msg = "Invalid SQL Anywhere replica endpoint"
                 raise with_cause(ImproperConfigurationError(msg), None) from None
-            if not hostname or (parsed.scheme and parsed.scheme != "sqlanywhere"):
+            if not hostname or parsed.fragment or (parsed.scheme and parsed.scheme != "sqlanywhere"):
                 msg = "Invalid SQL Anywhere replica endpoint"
                 raise ImproperConfigurationError(msg)
             connection: dict[str, Any] = {"nodetype": "READONLY", "host": hostname}
@@ -303,6 +316,8 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
                 connection["pwd"] = unquote(parsed.password)
             if parsed.path.strip("/"):
                 connection["dbn"] = unquote(parsed.path.strip("/"))
+            if parsed.query:
+                _apply_sqlanywhere_replica_query(connection, parsed.query)
             return {"connection_config_overrides": connection}
         values = dict(spec_input)
         config_keys = {
@@ -346,6 +361,36 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
         if self.connection_instance:
             self.connection_instance.close()
             self.connection_instance = None
+
+
+def _apply_sqlanywhere_replica_query(connection: dict[str, Any], query: str) -> None:
+    """Validate and apply SQL Anywhere replica URL query parameters."""
+    allowed_keys = {
+        "charset",
+        "commlinks",
+        "cs",
+        "database",
+        "db",
+        "dbf",
+        "dbn",
+        "enc",
+        "encryption",
+        "eng",
+        "engine",
+        "links",
+        "nodetype",
+        "server",
+        "server_name",
+    }
+    for key, values in parse_qs(query, keep_blank_values=False).items():
+        norm_key = key.strip().lower()
+        if len(values) != 1:
+            msg = f"Duplicate query parameter in SQL Anywhere replica endpoint: {key!r}"
+            raise ImproperConfigurationError(msg)
+        if norm_key not in allowed_keys:
+            msg = f"Unsupported query parameter in SQL Anywhere replica endpoint: {key!r}"
+            raise ImproperConfigurationError(msg)
+        connection[norm_key] = values[0]
 
 
 def _raise_mapped_connection_error(exc: Exception) -> None:

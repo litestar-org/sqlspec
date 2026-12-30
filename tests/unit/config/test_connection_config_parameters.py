@@ -100,7 +100,8 @@ def test_asyncpg_config_accepts_connection_parameters() -> None:
     assert config.connection_config["dsn"] == "postgresql://localhost/test"
     assert config.connection_config["min_size"] == 5
     assert config.connection_config["max_size"] == 10
-    assert config.connection_config["connect_timeout"] == 30.0
+    assert config.connection_config["timeout"] == 30.0
+    assert "connect_timeout" not in config.connection_config
     assert config.connection_instance is None
 
 
@@ -316,7 +317,11 @@ def test_connection_config_preserves_all_keys() -> None:
     config = AsyncpgConfig(connection_config=test_config)
 
     for key, value in test_config.items():
-        assert config.connection_config[key] == value
+        if key == "connect_timeout":
+            assert config.connection_config["timeout"] == value
+            assert "connect_timeout" not in config.connection_config
+        else:
+            assert config.connection_config[key] == value
 
 
 def test_multiple_configs_have_independent_connection_configs() -> None:

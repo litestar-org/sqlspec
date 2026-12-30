@@ -3,11 +3,14 @@
 import contextlib
 import datetime as dt
 import math
+import posixpath
 import secrets
+import ssl
 import sys
 from collections.abc import Mapping, Sized
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, final
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from mypy_extensions import mypyc_attr
 
@@ -59,6 +62,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
+from sqlspec.utils._config_aliases import parse_bool_option
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.type_guards import has_rowcount, resolve_row_format
@@ -153,6 +157,43 @@ _ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "sock",
 )
 _CONNECTION_ALIASES: Final[dict[str, tuple[str, ...]]] = {"user": ("username",), "database": ("dbname", "db")}
+_UNSUPPORTED_LIBPQ_QUERY_KEYS: Final[frozenset[str]] = frozenset({
+    "channel_binding",
+    "gssdelegation",
+    "gssencmode",
+    "gsslib",
+    "hostaddr",
+    "keepalives",
+    "keepalives_count",
+    "keepalives_idle",
+    "keepalives_interval",
+    "krbsrvname",
+    "load_balance_hosts",
+    "passfile",
+    "require_auth",
+    "requirepeer",
+    "service",
+    "servicefile",
+    "ssl_max_protocol_version",
+    "ssl_min_protocol_version",
+    "sslcompression",
+    "sslcrl",
+    "sslcrldir",
+    "sslnegotiation",
+    "sslsni",
+    "target_session_attrs",
+    "tcp_user_timeout",
+})
+_SSL_QUERY_KEYS: Final[frozenset[str]] = frozenset({
+    "ssl",
+    "sslcert",
+    "sslkey",
+    "sslmode",
+    "sslpassword",
+    "sslrootcert",
+})
+_UNSET_SSL: Final[object] = object()
+_MAX_PORT: Final[int] = 65535
 _EXACT_SQLSTATE_MAPPINGS: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
     "23505": (UniqueViolationError, "unique constraint violation"),
     "23503": (ForeignKeyViolationError, "foreign key constraint violation"),
@@ -771,10 +812,13 @@ def parse_pg8000_dsn(dsn: str) -> dict[str, Any]:
         params["user"] = unquote(parsed.username)
     if parsed.password is not None:
         params["password"] = unquote(parsed.password)
+    effective_port = port
+    raw_host_dir: str | None = None
+    raw_unix_sock: str | None = None
     if parsed.hostname:
         decoded_host = unquote(parsed.hostname)
         if decoded_host.startswith("/"):
-            params["unix_sock"] = decoded_host
+            raw_host_dir = decoded_host
         else:
             params["host"] = decoded_host
     if port is not None:
@@ -784,28 +828,31 @@ def parse_pg8000_dsn(dsn: str) -> dict[str, Any]:
     if database_path:
         params["database"] = database_path
 
-    startup_params: dict[str, str] = {}
-    if parsed.query:
-        query = parse_qs(parsed.query, keep_blank_values=False)
-        for key, values in query.items():
-            raw_value = values[-1].strip() if values else ""
-            if not raw_value:
-                continue
-            if key == "application_name":
-                params["application_name"] = raw_value
-            elif key in {"timeout", "connect_timeout"}:
-                params["timeout"] = _parse_dsn_timeout(key, raw_value)
-            elif key == "unix_sock":
-                params["unix_sock"] = raw_value
-            elif key == "host":
-                if raw_value.startswith("/"):
-                    params["unix_sock"] = raw_value
-                else:
-                    params["host"] = raw_value
-            elif key == "replication":
-                params["replication"] = raw_value
-            else:
-                startup_params[key] = raw_value
+    startup_params, ssl_params, query_port, query_host_dir, query_unix_sock = _parse_pg8000_query_params(
+        parsed.query, params
+    )
+    if query_port is not None:
+        effective_port = query_port
+    if query_host_dir is not None:
+        raw_host_dir = query_host_dir
+    if query_unix_sock is not None:
+        raw_unix_sock = query_unix_sock
+
+    socket_port = effective_port if effective_port is not None else 5432
+    if raw_unix_sock is not None:
+        params["unix_sock"] = (
+            posixpath.join(raw_unix_sock, f".s.PGSQL.{socket_port}")
+            if ".s.PGSQL." not in raw_unix_sock and Path(raw_unix_sock).is_dir()
+            else raw_unix_sock
+        )
+    elif raw_host_dir is not None:
+        params["unix_sock"] = (
+            raw_host_dir if ".s.PGSQL." in raw_host_dir else posixpath.join(raw_host_dir, f".s.PGSQL.{socket_port}")
+        )
+
+    ssl_context = _build_pg8000_ssl_context(ssl_params)
+    if ssl_context is not _UNSET_SSL:
+        params["ssl_context"] = ssl_context
 
     if startup_params:
         params["startup_params"] = startup_params
@@ -1157,6 +1204,116 @@ def _advance_block_comment(char: str, prev_c: str | None, bq_depth: int) -> "tup
     if char == "*" and prev_c == "/":
         return _SQL_INSIDE_BQ, bq_depth + 1
     return _SQL_INSIDE_BQ, bq_depth
+
+
+def _parse_pg8000_query_port(raw_value: str) -> int:
+    """Validate and parse a ``port`` query parameter from a pg8000 DSN."""
+    try:
+        query_port = int(raw_value)
+    except ValueError:
+        msg = "Invalid port in pg8000 DSN. Port must be between 1 and 65535."
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+    if not 1 <= query_port <= _MAX_PORT:
+        msg = f"Invalid port {query_port} in pg8000 DSN. Port must be between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    return query_port
+
+
+def _parse_pg8000_query_params(
+    raw_query: str, params: dict[str, Any]
+) -> "tuple[dict[str, str], dict[str, str], int | None, str | None, str | None]":
+    """Classify pg8000 DSN query parameters into connect kwargs, startup GUCs, and TLS options."""
+    startup_params: dict[str, str] = {}
+    ssl_params: dict[str, str] = {}
+    query_port: int | None = None
+    raw_host_dir: str | None = None
+    raw_unix_sock: str | None = None
+    if not raw_query:
+        return startup_params, ssl_params, query_port, raw_host_dir, raw_unix_sock
+    for key, raw_item in parse_qsl(raw_query.replace("+", "%2B"), keep_blank_values=True):
+        if key == "password":
+            params["password"] = raw_item
+            continue
+        raw_value = raw_item.strip()
+        if not raw_value:
+            continue
+        if key in _SSL_QUERY_KEYS:
+            ssl_params[key] = raw_value
+        elif key in _UNSUPPORTED_LIBPQ_QUERY_KEYS:
+            msg = f"Unsupported libpq query parameter {key!r} in pg8000 DSN."
+            raise ImproperConfigurationError(msg)
+        elif key in {"timeout", "connect_timeout"}:
+            params["timeout"] = _parse_dsn_timeout(key, raw_value)
+        elif key == "port":
+            query_port = _parse_pg8000_query_port(raw_value)
+            params["port"] = query_port
+        elif key in {"application_name", "user", "replication"}:
+            params[key] = raw_value
+        elif key in {"database", "dbname"}:
+            params["database"] = raw_value
+        elif key == "unix_sock":
+            raw_unix_sock = raw_value
+        elif key == "host":
+            if raw_value.startswith("/"):
+                raw_host_dir = raw_value
+            else:
+                params["host"] = raw_value
+        else:
+            startup_params[key] = raw_value
+    return startup_params, ssl_params, query_port, raw_host_dir, raw_unix_sock
+
+
+def _build_pg8000_ssl_context(ssl_params: dict[str, str]) -> Any:
+    """Translate PostgreSQL TLS DSN query parameters into a pg8000 ``ssl_context`` value."""
+    if not ssl_params:
+        return _UNSET_SSL
+    raw_mode = ssl_params.get("sslmode")
+    if raw_mode is not None:
+        sslmode = raw_mode.strip().lower()
+    elif "ssl" in ssl_params:
+        sslmode = "require" if parse_bool_option("ssl", ssl_params["ssl"]) else "disable"
+    elif "sslrootcert" in ssl_params:
+        sslmode = "verify-ca"
+    else:
+        sslmode = "require"
+
+    sslrootcert = ssl_params.get("sslrootcert")
+    sslcert = ssl_params.get("sslcert")
+    sslkey = ssl_params.get("sslkey")
+    sslpassword = ssl_params.get("sslpassword")
+
+    if sslkey and not sslcert:
+        msg = "sslkey requires sslcert in pg8000 DSN."
+        raise ImproperConfigurationError(msg)
+
+    if sslmode == "disable":
+        return False
+    if sslmode == "prefer" and not (sslrootcert or sslcert or sslkey):
+        return None
+    if sslmode == "require":
+        if sslrootcert:
+            ctx = ssl.create_default_context(cafile=sslrootcert)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        else:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    elif sslmode in {"verify-ca", "prefer"}:
+        ctx = ssl.create_default_context(cafile=sslrootcert)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    elif sslmode == "verify-full":
+        ctx = ssl.create_default_context(cafile=sslrootcert)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    else:
+        msg = f"Unsupported sslmode {sslmode!r} in pg8000 DSN."
+        raise ImproperConfigurationError(msg)
+
+    if sslcert:
+        ctx.load_cert_chain(sslcert, keyfile=sslkey, password=sslpassword)
+    return ctx
 
 
 def _parse_dsn_timeout(param_name: str, raw_value: str) -> float:

@@ -105,6 +105,9 @@ Pass `SpannerConnectionParams` and `SpannerPoolParams` keys inside `connection_c
 | `client_certificate` | `str` | - | PEM client certificate path for mTLS authentication. |
 | `client_key` | `str` | - | PEM client private key path paired with `client_certificate`. |
 | `instance_type` | `str` | - | Spanner instance edition or provisioning type forwarded to the client. |
+| `username` | `str` | - | Username forwarded to `spanner.Client` for authenticated endpoint connections. |
+| `password` | `str` | - | Password forwarded to `spanner.Client` for authenticated endpoint connections. |
+| `emulator_host` | `str` | - | Emulator host address forwarded to `Instance` creation. |
 | `instance_id` | `str` | - | Target Spanner instance identifier. |
 | `instance` | `str` | - | Alias normalized to `instance_id` when `instance_id` is unset. |
 | `configuration_name` | `str` | - | Regional or multi-region Spanner instance configuration resource name. |

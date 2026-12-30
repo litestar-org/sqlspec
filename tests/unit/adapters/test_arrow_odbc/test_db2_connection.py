@@ -115,3 +115,26 @@ def test_db2_aware_datetime_bound_as_naive_utc(dbms_name: str, expected: str) ->
     list(driver.select_stream("SELECT id FROM events WHERE created_at < ?", moment))
 
     assert [parameters for _, parameters in connection.calls] == [[expected, None], [expected], [expected]]
+
+
+def test_db2_strips_inline_user_password_formats_booleans_and_rejects_inline_sql_server_option() -> None:
+    """Db2 strips inline USER/PASSWORD, formats booleans as 1/0, and refuses inline SQL Server keywords."""
+    conn_str, kwargs = build_connection_config(
+        {
+            "connection_string": "Driver={IBM DB2 ODBC DRIVER};Hostname=h;Database=d;USER=old_u;PASSWORD=old_p;",
+            "user": "new_u",
+            "password": "new_p",
+            "extra": {"AllowReadOnly": True, "SkipCheck": False},
+        },
+        dialect="db2",
+    )
+    assert "USER=" not in conn_str
+    assert "PASSWORD=" not in conn_str
+    assert "AllowReadOnly=1;" in conn_str
+    assert "SkipCheck=0;" in conn_str
+    assert kwargs == {"user": "new_u", "password": "new_p"}
+
+    with pytest.raises(ImproperConfigurationError, match="SQL Server option"):
+        build_connection_config(
+            {"connection_string": "Driver={IBM DB2 ODBC DRIVER};Hostname=h;TrustServerCertificate=yes;"}, dialect="db2"
+        )

@@ -48,6 +48,7 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config, parse_mysql_dsn
 
 if TYPE_CHECKING:
@@ -193,16 +194,12 @@ class _MysqlConnectorBaseConnectionParams(TypedDict):
     """Path to the client TLS certificate file."""
     ssl_key: NotRequired[str]
     """Path to the client TLS private key file."""
-    ssl_cipher: NotRequired[str]
-    """Deprecated TLS cipher specification string."""
     ssl_disabled: NotRequired[bool]
     """Disable TLS encryption completely when ``True``."""
     ssl_verify_cert: NotRequired[bool]
     """Validate the server TLS certificate chain against ``ssl_ca``."""
     ssl_verify_identity: NotRequired[bool]
     """Verify that the server TLS certificate subject/SAN matches ``host``."""
-    force_ipv6: NotRequired[bool]
-    """Prefer IPv6 addresses when a hostname resolves to both IPv4 and IPv6."""
     dns_srv: NotRequired[bool]
     """Resolve ``host`` as a DNS SRV record for multi-endpoint discovery."""
     kerberos_auth_mode: NotRequired[Literal["SSPI", "GSSAPI"]]
@@ -246,6 +243,10 @@ class _MysqlConnectorBaseConnectionParams(TypedDict):
 class MysqlConnectorSyncConnectionParams(_MysqlConnectorBaseConnectionParams):
     """MysqlConnector sync connection parameters."""
 
+    force_ipv6: NotRequired[bool]
+    """Prefer IPv6 addresses when a hostname resolves to both IPv4 and IPv6."""
+    ssl_cipher: NotRequired[str]
+    """Deprecated TLS cipher specification string (sync connections only)."""
     pool_name: NotRequired[str]
     """Identifier assigned to the native ``MySQLConnectionPool``."""
     pool_size: NotRequired[int]
@@ -292,27 +293,110 @@ class MysqlConnectorDriverFeatures(TypedDict):
     """Route ``load_from_arrow`` through ``LOAD DATA LOCAL INFILE`` when local infile is enabled."""
 
 
+_MYSQLCONNECTOR_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_local_infile",
+    "allow_local_infile_in_path",
+    "auth_plugin",
+    "autocommit",
+    "buffered",
+    "charset",
+    "client_flags",
+    "collation",
+    "compress",
+    "connect_timeout",
+    "connection_timeout",
+    "consume_results",
+    "converter_str_fallback",
+    "database",
+    "db",
+    "dns_srv",
+    "force_ipv6",
+    "get_warnings",
+    "host",
+    "init_command",
+    "kerberos_auth_mode",
+    "krb_service_principal",
+    "local_infile",
+    "oci_config_file",
+    "oci_config_profile",
+    "openid_token_file",
+    "option_files",
+    "option_groups",
+    "passwd",
+    "password",
+    "password1",
+    "password2",
+    "password3",
+    "pool_name",
+    "pool_reset_session",
+    "pool_size",
+    "port",
+    "raise_on_warnings",
+    "raw",
+    "read_default_file",
+    "read_default_group",
+    "read_timeout",
+    "sql_mode",
+    "ssl_ca",
+    "ssl_cert",
+    "ssl_cipher",
+    "ssl_disabled",
+    "ssl_key",
+    "ssl_verify_cert",
+    "ssl_verify_identity",
+    "time_zone",
+    "tls_ciphersuites",
+    "tls_versions",
+    "unix_socket",
+    "use_pure",
+    "use_unicode",
+    "user",
+    "username",
+    "write_timeout",
+})
+
+
 def build_connection_config(
     connection_config: "MysqlConnectorPoolParams | MysqlConnectorAsyncConnectionParams | Mapping[str, Any] | None",
 ) -> dict[str, Any]:
     """Normalize mysqlconnector connection configuration mapping, parsing any DSN and applying overrides."""
     config = normalize_connection_config(connection_config)
-    dsn = config.pop("dsn", None) or config.pop("url", None) or config.pop("connection_string", None)
-    user_alias = config.pop("username", None)
-    if user_alias is not None and "user" not in config:
-        config["user"] = user_alias
-    db_alias = config.pop("db", None)
-    if db_alias is not None and "database" not in config:
-        config["database"] = db_alias
+    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
+    password = pop_alias(config, ("password", "passwd"))
+    if password is not None:
+        config["password"] = password
+    database = pop_alias(config, ("database", "db"))
+    if database is not None:
+        config["database"] = database
+    connection_timeout = pop_alias(config, ("connection_timeout", "connect_timeout"))
+    if connection_timeout is not None:
+        config["connection_timeout"] = connection_timeout
+    option_files = pop_alias(config, ("option_files", "read_default_file"))
+    if option_files is not None:
+        config["option_files"] = option_files
+    option_groups = pop_alias(config, ("option_groups", "read_default_group"))
+    if option_groups is not None:
+        config["option_groups"] = option_groups
     if dsn is not None and isinstance(dsn, str):
-        dsn_params = parse_mysql_dsn(dsn)
+        dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
-    config.setdefault("host", "localhost")
-    config.setdefault("port", 3306)
-    config.setdefault("charset", "utf8mb4")
-    local_infile = bool(config.pop("local_infile", False))
-    config["allow_local_infile"] = bool(config.get("allow_local_infile", False) or local_infile)
+    has_option_file = bool(config.get("option_files") or config.get("option_groups"))
+    if not has_option_file:
+        config.setdefault("host", "localhost")
+        config.setdefault("port", 3306)
+        config.setdefault("charset", "utf8mb4")
+    has_local_infile_arg = "local_infile" in config or "allow_local_infile" in config
+    raw_local_infile = config.pop("local_infile", None)
+    if has_option_file and not has_local_infile_arg:
+        return config
+    if has_option_file and raw_local_infile is None and config.get("allow_local_infile") is None:
+        config.pop("allow_local_infile", None)
+        return config
+    config["allow_local_infile"] = bool(config.get("allow_local_infile") or raw_local_infile)
     return config
 
 
@@ -802,6 +886,41 @@ def _replica_spec_overrides(spec_input: "str | bool | Mapping[str, Any]") -> dic
     forwarded["driver_features_overrides"] = driver_features_overrides
     forwarded["connection_config_overrides"] = connection
     return forwarded
+
+
+def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
+    """Map supported MySQL DSN query keys and reject unsupported ones for mysql-connector."""
+    normalized = dict(dsn_params)
+    socket_alias = normalized.pop("socket", None)
+    if socket_alias is not None and "unix_socket" not in normalized:
+        normalized["unix_socket"] = socket_alias
+    unsupported = sorted(key for key in normalized if key not in _MYSQLCONNECTOR_SUPPORTED_DSN_KEYS)
+    if unsupported:
+        keys_display = ", ".join(unsupported)
+        msg = f"Unsupported mysql-connector DSN parameter(s): {keys_display}"
+        raise ImproperConfigurationError(msg)
+    user = pop_alias(normalized, ("user", "username"))
+    if user is not None:
+        normalized["user"] = user
+    password = pop_alias(normalized, ("password", "passwd"))
+    if password is not None:
+        normalized["password"] = password
+    database = pop_alias(normalized, ("database", "db"))
+    if database is not None:
+        normalized["database"] = database
+    connection_timeout = pop_alias(normalized, ("connection_timeout", "connect_timeout"))
+    if connection_timeout is not None:
+        normalized["connection_timeout"] = connection_timeout
+    option_files = pop_alias(normalized, ("option_files", "read_default_file"))
+    if option_files is not None:
+        normalized["option_files"] = option_files
+    option_groups = pop_alias(normalized, ("option_groups", "read_default_group"))
+    if option_groups is not None:
+        normalized["option_groups"] = option_groups
+    if "local_infile" in normalized or "allow_local_infile" in normalized:
+        raw_local_infile = normalized.pop("local_infile", None)
+        normalized["allow_local_infile"] = bool(normalized.get("allow_local_infile") or raw_local_infile)
+    return normalized
 
 
 def _disconnect_raw_sync(raw_cnx: Any) -> None:

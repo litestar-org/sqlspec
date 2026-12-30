@@ -58,8 +58,8 @@ class DatabricksConnectionParams(TypedDict):
     """SQL Warehouse HTTP path, such as ``/sql/1.0/warehouses/<id>``."""
     access_token: NotRequired[str]
     """Personal access token or bearer token for Databricks authentication."""
-    auth_type: NotRequired[Literal["databricks-oauth", "oauth-m2m", "pat"]]
-    """Authentication mode shorthand: ``databricks-oauth``, ``oauth-m2m``, or ``pat``."""
+    auth_type: NotRequired[Literal["databricks-oauth", "oauth-m2m", "pat", "azure-oauth", "azure-sp-m2m"]]
+    """Authentication mode shorthand: ``databricks-oauth``, ``oauth-m2m``, ``pat``, ``azure-oauth``, or ``azure-sp-m2m``."""
     client_id: NotRequired[str]
     """Service principal OAuth client identifier for ``oauth-m2m`` authentication."""
     client_secret: NotRequired[str]
@@ -74,15 +74,15 @@ class DatabricksConnectionParams(TypedDict):
     """Additional HTTP headers sent with SQL Warehouse Thrift requests."""
     session_configuration: NotRequired[Mapping[str, Any]]
     """Spark SQL session configuration parameters applied when opening the session."""
-    query_tags: NotRequired[Mapping[str, str]]
-    """Key-value query tags forwarded to Databricks query history."""
+    query_tags: NotRequired[Mapping[str, str | None]]
+    """Key-value query tags forwarded to Databricks query history (``None`` represents a valueless flag tag)."""
     ignore_transactions: NotRequired[bool]
     """Ignore DB-API transaction calls on standard Delta tables; defaults to ``True``."""
     _use_arrow_native_complex_types: NotRequired[bool]
     """Decode Arrow complex types natively in Cloud Fetch results; defaults to ``True``."""
     staging_allowed_local_path: NotRequired[str | Path | Sequence[str | Path]]
     """Allowed local filesystem path or paths for Unity Catalog Volumes ``PUT INTO`` staging."""
-    _user_agent_entry: NotRequired[str]
+    user_agent_entry: NotRequired[str]
     """Custom user-agent product entry reported to Databricks SQL Warehouses."""
     paramstyle: NotRequired[Literal["qmark", "named"]]
     """Connector parameter binding style (``qmark`` or ``named``); defaults to ``qmark``."""
@@ -324,7 +324,7 @@ class DatabricksConfig(SyncDatabaseConfig[DatabricksConnection, DatabricksConnec
             self.connection_instance.close()
 
 
-def _extract_config_query_tags(connection_config: Mapping[str, Any]) -> dict[str, str]:
+def _extract_config_query_tags(connection_config: Mapping[str, Any]) -> dict[str, str | None]:
     try:
         normalized = normalize_connection_params(connection_config, require_endpoint=False)
     except (ImproperConfigurationError, MissingDependencyError):

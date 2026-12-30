@@ -133,8 +133,8 @@ class Pg8000ConnectionParams(TypedDict):
     """Short alias normalized to ``database`` when ``database`` is omitted."""
     unix_sock: NotRequired[str]
     """Filesystem path to a local PostgreSQL Unix domain socket."""
-    ssl_context: NotRequired[ssl.SSLContext | None]
-    """Optional ``ssl.SSLContext`` used to negotiate TLS with PostgreSQL."""
+    ssl_context: NotRequired[ssl.SSLContext | bool | None]
+    """Optional ``ssl.SSLContext`` or boolean flag (``False`` disables TLS negotiation)."""
     timeout: NotRequired[float | None]
     """Socket timeout in seconds for network operations."""
     tcp_keepalive: NotRequired[bool]

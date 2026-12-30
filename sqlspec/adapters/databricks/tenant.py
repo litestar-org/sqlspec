@@ -15,6 +15,7 @@ from sqlspec.exceptions import (
     TenantCleanupError,
     TenantContextError,
 )
+from sqlspec.utils._config_aliases import parse_bool_option
 from sqlspec.utils.text import quote_backtick_identifier
 
 if TYPE_CHECKING:
@@ -353,7 +354,11 @@ def _resolve_lease_ignore_transactions(connection: Any, config: Any) -> bool:
                 extra = connection_config.get("extra")
                 if type(extra) is dict or isinstance(extra, Mapping):
                     raw = extra.get("ignore_transactions")
-            return True if raw is None else bool(raw)
+            if raw is None:
+                return True
+            if isinstance(raw, str):
+                return parse_bool_option("ignore_transactions", raw)
+            return bool(raw)
         return bool(normalized.get("ignore_transactions", True))
     return True
 

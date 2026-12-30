@@ -62,7 +62,7 @@ class PymssqlConnectionParams(TypedDict):
     database: NotRequired[str]
     """Initial SQL Server database selected on connect."""
     port: NotRequired[int | str]
-    """SQL Server TCP port (defaults to ``1433``)."""
+    """SQL Server TCP port (defaults to ``1433`` when ``server`` omits a port, instance, or IPv6 literal)."""
     timeout: NotRequired[PymssqlTimeout]
     """Query response timeout in seconds (``0`` means wait indefinitely)."""
     login_timeout: NotRequired[PymssqlTimeout]
@@ -79,14 +79,12 @@ class PymssqlConnectionParams(TypedDict):
     """Enable autocommit mode on new ``pymssql`` connections."""
     tds_version: NotRequired[str]
     """Explicit FreeTDS protocol version (such as ``'7.4'``)."""
-    encryption: NotRequired[Literal["off", "request", "require"]]
-    """FreeTDS TLS transport encryption requirement (``off``, ``request``, or ``require``)."""
+    encryption: NotRequired[Literal["default", "off", "request", "require"]]
+    """FreeTDS TLS transport encryption requirement (``default``, ``off``, ``request``, or ``require``)."""
     use_datetime2: NotRequired[bool]
     """Bind Python ``datetime`` values using ``DATETIME2`` precision instead of legacy ``DATETIME``."""
     arraysize: NotRequired[int]
     """Default row batch count returned by ``cursor.fetchmany()``."""
-    conv: NotRequired[Mapping[int | type[Any], Callable[..., Any]]]
-    """Custom FreeTDS type serialization/deserialization mapping."""
     read_only: NotRequired[bool]
     """Set Always On ``ApplicationIntent=ReadOnly`` during login."""
     pool_recycle_seconds: NotRequired[int]

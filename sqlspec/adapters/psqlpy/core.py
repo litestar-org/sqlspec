@@ -17,6 +17,7 @@ from sqlglot.errors import ParseError
 
 from sqlspec.adapters.psqlpy._typing import PSQLPY_JSONB as _JSONB_TYPE
 from sqlspec.adapters.psqlpy._typing import (
+    ConnRecyclingMethod,
     LoadBalanceHosts,
     PsqlpyBaseConnectionError,
     PsqlpyBaseConnectionPoolError,
@@ -26,6 +27,7 @@ from sqlspec.adapters.psqlpy._typing import (
     PsqlpyError,
     PsqlpyIntegrityError,
     PsqlpyOperationalError,
+    SslMode,
     TargetSessionAttrs,
 )
 from sqlspec.adapters.psqlpy.type_converter import coerce_pgvector
@@ -65,6 +67,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED, Empty
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -217,16 +220,39 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     """
     normalized = normalize_connection_config(connection_config)
     config = {key: value for key, value in normalized.items() if value is not None}
-    dsn = _pop_alias(config, ("dsn", "conninfo", "url", "connection_string"))
+    dsn = pop_alias(config, ("dsn", "conninfo", "url", "connection_string"))
     if dsn is not None:
         config["dsn"] = dsn
-    db_name = _pop_alias(config, ("db_name", "database", "dbname", "db"))
+    db_name = pop_alias(config, ("db_name", "database", "dbname", "db"))
     if db_name is not None:
         config["db_name"] = db_name
-    username = _pop_alias(config, ("username", "user"))
+    username = pop_alias(config, ("username", "user"))
     if username is not None:
         config["username"] = username
     enum_fields = (
+        (
+            "ssl_mode",
+            SslMode,
+            {
+                "disable": SslMode.Disable,
+                "allow": SslMode.Allow,
+                "prefer": SslMode.Prefer,
+                "require": SslMode.Require,
+                "verify-ca": SslMode.VerifyCa,
+                "verify_ca": SslMode.VerifyCa,
+                "verify-full": SslMode.VerifyFull,
+                "verify_full": SslMode.VerifyFull,
+            },
+        ),
+        (
+            "conn_recycling_method",
+            ConnRecyclingMethod,
+            {
+                "clean": ConnRecyclingMethod.Clean,
+                "fast": ConnRecyclingMethod.Fast,
+                "verified": ConnRecyclingMethod.Verified,
+            },
+        ),
         (
             "target_session_attrs",
             TargetSessionAttrs,
@@ -1295,16 +1321,6 @@ def _decode_arrow_json_column_value(value: Any, *, deserializer: "Callable[[str]
     except Exception:
         return value
     return decoded if isinstance(decoded, (dict, list, tuple)) else value
-
-
-def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
-    """Pop every alias key from config and return the first non-None value."""
-    found = None
-    for alias in aliases:
-        value = config.pop(alias, None)
-        if found is None and value is not None:
-            found = value
-    return found
 
 
 driver_profile: Final = build_profile()

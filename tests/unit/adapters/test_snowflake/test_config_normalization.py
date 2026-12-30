@@ -13,12 +13,12 @@ def test_explicit_username_and_session_settings_override_extra() -> None:
         "username": "explicit",
         "query_tag": "top-level",
         "session_parameters": {"QUERY_TAG": "session"},
-        "extra": {"user": "extra", "query_tag": "extra", "network_timeout": 12},
+        "extra": {"user": "extra", "query_tag": "extra", "request_timeout": 12},
     }
     normalized = normalize_connection_params(options)
     assert normalized == {
         "user": "explicit",
-        "network_timeout": 12,
+        "request_timeout": 12,
         "session_parameters": {"QUERY_TAG": "session"},
         "paramstyle": "qmark",
     }

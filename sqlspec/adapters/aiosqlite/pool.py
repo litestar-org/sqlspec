@@ -353,7 +353,7 @@ class AiosqliteConnectionPool:
             connection = await connect_proxy
         except BaseException as exc:
             self._detach_worker(connect_proxy)
-            if isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            if isinstance(exc, sqlite3.Error) and (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (
                 sqlite3.SQLITE_CANTOPEN,
                 26,
             ):

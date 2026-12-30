@@ -85,9 +85,11 @@ Derived readers keep native aliases, hooks, query bands, and pool bounds. Each s
 | `sslca` | `str` | - | Path to CA certificate bundle file. |
 | `sslcapath` | `str` | - | Path to CA certificate directory. |
 | `lob_support` | `bool or str` | - | Enable LOB streaming support. |
-| `connect_timeout` | `int or float or str` | - | Connection establishment timeout. |
+| `column_name` | `bool or str` | - | Return column names in cursor descriptions. |
+| `teradata_values` | `bool or str` | - | Preserve native Teradata value formatting. |
+| `connect_timeout` | `int or float or str` | - | Connection establishment timeout in milliseconds. |
 | `request_timeout` | `int or float or str` | - | Statement request timeout. |
-| `sJson` | `str` | - | Raw teradatasql JSON connection payload. |
+| `sConnectParams` | `str` | - | Raw teradatasql JSON connection payload passed to `teradatasql.connect(sConnectParams=...)`. |
 | `cop` | `bool or str` | - | Enable COP discovery. |
 | `coplast` | `bool or str` | - | Retry last COP entry. |
 | `https_port` | `int or str` | - | HTTPS port for TLS/OAuth connections. |

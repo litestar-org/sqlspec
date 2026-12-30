@@ -91,6 +91,7 @@ Pass `ArrowOdbcConnectionParams` keys inside `connection_config={...}` on `Arrow
 | `login_timeout` | `int` | - | Connection login timeout in seconds forwarded to `arrow_odbc.connect`. |
 | `login_timeout_sec` | `int` | - | Alias for `login_timeout` in seconds. |
 | `packet_size` | `int` | - | Network packet size in bytes negotiated by the ODBC driver. |
+| `entra_id` | `str` | - | Microsoft Entra ID bearer token forwarded to `arrow_odbc.connect`. |
 | `autocommit` | `bool` | `True` | Initial connection autocommit state (defaults to `True`). |
 | `extra` | `dict[str, Any]` | - | Additional ODBC connection-string attributes merged verbatim. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.arrow_odbc.config.ArrowOdbcConnectionParams -->

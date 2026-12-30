@@ -131,10 +131,11 @@ def test_create_connection_raises_for_malicious_secret_type() -> None:
 
 def test_create_connection_passes_nested_config_without_rewrapping(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_connect_kwargs: dict[str, Any] = {}
+    connection = _FakeDuckDBConnection()
 
     def fake_connect(**kwargs: Any) -> _FakeDuckDBConnection:
         captured_connect_kwargs.update(kwargs)
-        return _FakeDuckDBConnection()
+        return connection
 
     monkeypatch.setattr("sqlspec.adapters.duckdb.pool.duckdb.connect", fake_connect)
     pool = DuckDBConnectionPool({
@@ -148,8 +149,9 @@ def test_create_connection_passes_nested_config_without_rewrapping(monkeypatch: 
     assert captured_connect_kwargs == {
         "database": ":memory:",
         "read_only": False,
-        "config": {"threads": 1, "parquet_metadata_cache": True, "progress_bar_time": 250},
+        "config": {"threads": 1, "parquet_metadata_cache": True},
     }
+    assert ("SET progress_bar_time = 250", None) in connection.executed
 
 
 def test_create_connection_passes_repository_url_to_extension_install(monkeypatch: pytest.MonkeyPatch) -> None:

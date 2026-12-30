@@ -84,30 +84,15 @@ Pass `PsqlpyConnectionParams` and `PsqlpyPoolParams` keys inside `connection_con
 | `keepalives_interval_sec` | `int` | - | Interval in seconds between consecutive unacknowledged TCP keepalive probes. |
 | `keepalives_interval_nanosec` | `int` | - | Nanosecond component of the TCP keepalive probe interval. |
 | `keepalives_retries` | `int` | - | Maximum unacknowledged TCP keepalive probes before dropping the connection. |
-| `ssl_mode` | `str` | - | TLS negotiation policy (`disable`, `prefer`, `require`, `verify-ca`, or `verify-full`). |
+| `ssl_mode` | `Literal['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify_ca', 'verify-full', 'verify_full'] or SslMode` | - | TLS negotiation policy (`disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`) or `SslMode`. |
 | `ca_file` | `str` | - | Path to a PEM root CA bundle used to verify server certificates. |
 | `target_session_attrs` | `Literal['any', 'read-write', 'read-only', 'primary', 'standby', 'prefer-standby'] or TargetSessionAttrs` | - | Required server session state for multi-host routing (such as `read-write`). |
 | `options` | `str` | - | Command-line startup GUC options sent to the PostgreSQL backend. |
 | `application_name` | `str` | - | Application identifier reported in `pg_stat_activity`. |
-| `client_encoding` | `str` | `UTF8` | Client character set encoding (defaults to `UTF8`). |
-| `gssencmode` | `str` | - | GSSAPI transport encryption mode (`disable`, `prefer`, or `require`). |
-| `sslnegotiation` | `str` | - | PostgreSQL 17+ TLS handshake mode (`postgres` or `direct`). |
-| `sslcompression` | `str` | - | TLS compression setting forwarded to `libpq`/Rust TLS configuration. |
-| `sslcert` | `str` | - | Path to the client TLS certificate file. |
-| `sslkey` | `str` | - | Path to the client TLS private key file. |
-| `sslpassword` | `str` | - | Passphrase unlocking an encrypted `sslkey`. |
-| `sslrootcert` | `str` | - | Path to the trusted root certificate authority file. |
-| `sslcrl` | `str` | - | Path to the certificate revocation list file. |
-| `require_auth` | `str` | - | Comma-separated list of acceptable server authentication methods. |
-| `channel_binding` | `str` | - | SCRAM channel binding requirement (`disable`, `prefer`, or `require`). |
-| `krbsrvname` | `str` | - | Kerberos service principal name for GSSAPI authentication. |
-| `gsslib` | `str` | - | GSSAPI library implementation selector. |
-| `gssdelegation` | `str` | - | Whether to delegate GSSAPI credentials to the PostgreSQL server. |
-| `service` | `str` | - | Service profile name defined in `pg_service.conf`. |
 | `load_balance_hosts` | `Literal['disable', 'random'] or LoadBalanceHosts` | - | Host ordering policy across multi-host configurations (`disable` or `random`). |
 | `hosts` | `list[str]` | - | Ordered list of PostgreSQL hostnames for multi-host failover or load balancing. |
 | `ports` | `list[int]` | - | Port numbers corresponding to `hosts`. |
-| `conn_recycling_method` | `str` | - | Pool connection reset strategy (such as `fast` or `verified`). |
+| `conn_recycling_method` | `Literal['clean', 'fast', 'verified'] or ConnRecyclingMethod` | - | Pool connection reset strategy (`clean`, `fast`, or `verified`) or `ConnRecyclingMethod`. |
 | `max_db_pool_size` | `int` | - | Maximum number of concurrent connections held by `psqlpy.ConnectionPool`. |
 | `configure` | `Callable[..., Any]` | - | Optional pool connection configuration callback. |
 | `extra` | `dict[str, Any]` | - | Additional keyword options passed directly to `psqlpy.ConnectionPool`. Explicit options take precedence. |

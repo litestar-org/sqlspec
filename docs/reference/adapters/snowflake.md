@@ -75,12 +75,20 @@ See the [Snowflake setup guide](../../databases/snowflake.md) and [Snowflake cat
 | `query_tag` | `str` | - | Initial `QUERY_TAG`, unless supplied in `session_parameters`. |
 | `session_parameters` | `Mapping[str, Any]` | - | Session settings applied together when connecting. |
 | `login_timeout` | `int or float` | - | Maximum login duration in seconds. |
-| `network_timeout` | `int or float` | - | Maximum network retry duration in seconds. |
-| `socket_timeout` | `int or float` | - | Socket timeout in seconds. |
+| `connect_timeout` | `int` | - | Maximum TCP/TLS connection timeout in seconds. |
+| `request_timeout` | `int` | - | Maximum HTTP request timeout in seconds. |
+| `query_timeout` | `int` | - | Maximum query execution timeout in seconds. |
+| `retry_timeout` | `int` | - | Maximum retry budget duration in seconds. |
 | `application` | `str` | - | Application identifier recorded by Snowflake. |
 | `client_session_keep_alive` | `bool` | - | Keep the session alive while the connection is idle. |
-| `ocsp_fail_open` | `bool` | - | Allow connections when certificate revocation checks are unavailable. |
-| `insecure_mode` | `bool` | - | Disable connector certificate revocation checks. |
+| `tls_skip_verify` | `bool` | - | Skip TLS certificate verification when connecting. |
+| `verify_certificates` | `bool` | - | Verify server TLS certificates against the configured trust store. |
+| `verify_hostname` | `bool` | - | Verify that the server hostname matches the TLS certificate. |
+| `crl_check_mode` | `str` | - | Certificate revocation list verification mode. |
+| `custom_root_store_path` | `str` | - | Filesystem path to a custom root CA certificate bundle. |
+| `min_tls_version` | `str` | - | Minimum TLS protocol version accepted for connections. |
+| `max_tls_version` | `str` | - | Maximum TLS protocol version accepted for connections. |
+| `ssl` | `bool` | - | Enable TLS transport encryption for Snowflake connections. |
 | `validate_default_parameters` | `bool` | - | Validate database, schema, and warehouse names when connecting. |
 | `extra` | `Mapping[str, Any]` | - | Additional connector options, with explicit modeled options taking precedence. |
 | `pool_min_size` | `int` | `0` | Number of physical sessions opened when constructing the pool; defaults to `0`. |

@@ -104,7 +104,7 @@ Pass `SybaseConnectionParams` and `SybasePoolParams` keys inside `connection_con
 | `password` | `str` | - | Authentication password. |
 | `database` | `str` | - | Initial database name to connect to. |
 | `db` | `str` | - | Alias for `database`. |
-| `port` | `int or str` | - | TCP port number; required for section aliases, otherwise defaults to 5000. |
+| `port` | `int or str` | - | TCP port number; required for section aliases, otherwise defaults to 5000 when omitted from `server`. |
 | `timeout` | `SybaseTimeout` | - | Query execution timeout in seconds. |
 | `login_timeout` | `SybaseTimeout` | - | Login and connection timeout in seconds. |
 | `charset` | `str` | - | Client character set encoding. |
@@ -112,10 +112,9 @@ Pass `SybaseConnectionParams` and `SybasePoolParams` keys inside `connection_con
 | `appname` | `str` | - | Application name sent to the server for connection identification. |
 | `conn_properties` | `str` | - | Session initialization SQL; replaces the default connection properties when supplied. |
 | `autocommit` | `bool` | - | Enable autocommit mode for transactions. |
-| `tds_version` | `str` | - | TDS protocol version (such as `'5.0'` or `'7.4'`). |
-| `encryption` | `Literal['off', 'request', 'require']` | - | TDS connection encryption level. |
+| `tds_version` | `str` | - | TDS protocol version (only `'5.0'` is supported for Sybase ASE; FreeTDS negotiates via `TDSVER=5.0` or a server alias). |
+| `encryption` | `Literal['default', 'off', 'request', 'require']` | - | TDS connection encryption level (`default`, `off`, `request`, or `require`). |
 | `arraysize` | `int` | - | Default cursor fetch array size. |
-| `conv` | `Mapping[int or type[Any], Callable[..., Any]]` | - | Custom datatype conversion dictionary mapping TDS types to python types. |
 | `read_only` | `bool` | - | Native pymssql login intent; does not enforce ASE read-only permissions. |
 | `pool_recycle_seconds` | `int` | - | Maximum age in seconds before a pooled connection is recycled. |
 | `health_check_interval` | `float` | - | Idle duration in seconds before a connection is checked on checkout. |

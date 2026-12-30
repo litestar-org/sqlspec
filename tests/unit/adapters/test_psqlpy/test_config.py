@@ -1006,3 +1006,77 @@ def test_psqlpy_derive_dsn_and_direct_dsn_clear_inherited_endpoint_fields() -> N
     assert direct.connection_config["dsn"] == "postgresql://du:dp@direct:5439/direct_db"
     for stale_key in ("host", "port", "db_name", "username", "password"):
         assert stale_key not in direct.connection_config
+
+
+def test_psqlpy_connection_params_removed_unsupported_libpq_keys_and_coerces_enums() -> None:
+    """PsqlpyConnectionParams omits unsupported libpq keys and coerces ssl_mode and conn_recycling_method."""
+    from psqlpy import ConnRecyclingMethod, SslMode
+
+    from sqlspec.adapters.psqlpy.config import PsqlpyConnectionParams
+
+    removed = {
+        "client_encoding",
+        "gssencmode",
+        "sslnegotiation",
+        "sslcompression",
+        "sslcert",
+        "sslkey",
+        "sslpassword",
+        "sslrootcert",
+        "sslcrl",
+        "require_auth",
+        "channel_binding",
+        "krbsrvname",
+        "gsslib",
+        "gssdelegation",
+        "service",
+    }
+    assert removed.isdisjoint(PsqlpyConnectionParams.__annotations__)
+
+    cfg = build_connection_config({"ssl_mode": "require", "conn_recycling_method": "fast"})
+    assert cfg["ssl_mode"] == SslMode.Require
+    assert cfg["conn_recycling_method"] == ConnRecyclingMethod.Fast
+
+    pool = PsqlpyConnectionPool(
+        dsn="postgresql://u:p@localhost:5432/db",
+        ssl_mode=cfg["ssl_mode"],
+        conn_recycling_method=cfg["conn_recycling_method"],
+    )
+    pool.close()
+
+
+async def test_psqlpy_configure_callback_popped_and_invoked() -> None:
+    """configure is popped before ConnectionPool construction and invoked once per connection."""
+    seen: list[object] = []
+
+    def configure_cb(conn: Any) -> None:
+        seen.append(conn)
+
+    config = PsqlpyConfig(
+        connection_config={"dsn": "postgresql://u:p@localhost:5432/db", "configure": configure_cb},
+        driver_features={"enable_pgvector": False, "enable_paradedb": False, "enable_pg_textsearch": False},
+    )
+    assert "configure" not in config.connection_config
+    pool = await config.create_pool()
+    pool.close()
+
+    conn = AsyncMock()
+    await config._ensure_connection(cast("PsqlpyConnection", conn))  # pyright: ignore[reportPrivateUsage]
+    await config._ensure_connection(cast("PsqlpyConnection", conn))  # pyright: ignore[reportPrivateUsage]
+    assert seen == [conn]
+
+
+def test_psqlpy_merge_derived_dsn_scheme_case_none_overrides_and_socket_port() -> None:
+    """_merge_derived_dsn handles uppercase schemes, explicit None deletions, and empty-authority socket URIs."""
+    primary = PsqlpyConfig(connection_config={"dsn": "POSTGRESQL://u:secret@h1:5433/mydb?sslmode=require"})
+    derived = primary.derive_pool(host="h2", password=None, port=None)
+    assert "host='h2'" in derived.connection_config["dsn"]
+    assert "password=" not in derived.connection_config["dsn"]
+    assert "port=" not in derived.connection_config["dsn"]
+    assert "sslmode='require'" in derived.connection_config["dsn"]
+
+    sock_primary = PsqlpyConfig(connection_config={"dsn": "postgresql:///mydb?host=/var/run/postgresql"})
+    sock_derived = sock_primary.derive_pool(database="other")
+    assert "host='/var/run/postgresql'" in sock_derived.connection_config["dsn"]
+    assert "dbname='other'" in sock_derived.connection_config["dsn"]
+    assert "port=" not in sock_derived.connection_config["dsn"]

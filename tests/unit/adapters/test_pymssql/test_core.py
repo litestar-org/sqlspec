@@ -620,3 +620,53 @@ def test_pymssql_resolve_column_names_hits_cache_across_distinct_descriptions() 
     second = resolve_column_names([("id",), ("name",)], cache)
     assert first == ["id", "name"]
     assert second is first
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_server", "expected_port"),
+    [
+        ({"server": "sql\\SQLEXPRESS"}, "sql\\SQLEXPRESS", None),
+        ({"server": "sql.example.com,14330"}, "sql.example.com", 14330),
+        ({"server": "sql.example.com:14330"}, "sql.example.com", 14330),
+        ({"server": "::1"}, "::1", None),
+        ({"server": "::1", "port": 14330}, "[::1]:14330", 14330),
+        ({"server": "[::1]", "port": 14330}, "[::1]:14330", 14330),
+        ({"server": "[::1]:14330"}, "[::1]:14330", 14330),
+        ({"server": "sql.example.com"}, "sql.example.com", 1433),
+    ],
+)
+def test_build_connection_config_normalizes_server_and_port(
+    raw_config: dict[str, Any], expected_server: str, expected_port: int | None
+) -> None:
+    """build_connection_config normalizes host,port, IPv6, and named-instance targets without spurious defaults."""
+    cfg = build_connection_config(raw_config)
+    assert cfg["server"] == expected_server
+    assert cfg.get("port") == expected_port
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        {"server": "host\\a\\b"},
+        {"server": "sql.example.com", "port": True},
+        {"server": "sql.example.com", "port": 0},
+        {"server": "sql.example.com", "port": 70000},
+        {"server": "[::1"},
+    ],
+)
+def test_build_connection_config_rejects_invalid_server_or_port(bad_config: dict[str, Any]) -> None:
+    """Malformed instance strings and invalid ports fail fast with ImproperConfigurationError."""
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    with pytest.raises(ImproperConfigurationError):
+        build_connection_config(bad_config)
+
+
+def test_build_connection_config_deterministic_alias_precedence_and_none_handling() -> None:
+    """Canonical aliases win regardless of insertion order and None never overwrites valid aliases."""
+    assert build_connection_config({"server": "canonical", "host": "alias"})["server"] == "canonical"
+    assert build_connection_config({"host": "alias", "server": "canonical"})["server"] == "canonical"
+    assert build_connection_config({"server": "real", "host": None})["server"] == "real"
+    assert build_connection_config({"server": None, "host": "fallback"})["server"] == "fallback"
+    assert build_connection_config({"db": "alias_db", "database": "real_db"})["database"] == "real_db"
+    assert build_connection_config({"username": "alias_u", "user": "real_u"})["user"] == "real_u"

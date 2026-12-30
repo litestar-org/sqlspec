@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from sqlspec.adapters.snowflake._typing import SnowflakeConnection, SnowflakeCursor, SnowflakeSessionContext
@@ -26,12 +26,63 @@ from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import import_optional
+from sqlspec.utils._config_aliases import parse_bool_option
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
     from sqlspec.observability import ObservabilityConfig
 
 __all__ = ("SnowflakeConfig", "SnowflakeConnectionParams", "SnowflakeDriverFeatures", "SnowflakePoolParams")
+
+_MIN_PORT: Final[int] = 1
+_MAX_PORT: Final[int] = 65535
+_REPLICA_AUTHORITY_KEYS: Final[frozenset[str]] = frozenset({
+    "account",
+    "database",
+    "password",
+    "port",
+    "schema",
+    "user",
+    "username",
+})
+_REPLICA_BOOL_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_empty_proxy",
+    "arrow_number_to_decimal",
+    "auto_cleanup",
+    "autocommit",
+    "client_session_keep_alive",
+    "disable_query_context_cache",
+    "enable_dpop_bound_session",
+    "include_retry_reason",
+    "numpy",
+    "passcode_in_password",
+    "preserve_underscores_in_hostname",
+    "reuse_results",
+    "server_session_keep_alive",
+    "ssl",
+    "tls_prefer_post_quantum",
+    "tls_skip_verify",
+    "use_core_arrow",
+    "use_proxy_env",
+    "use_s3_regional_url",
+    "validate_default_parameters",
+    "verify_certificates",
+    "verify_hostname",
+})
+_REPLICA_INT_KEYS: Final[frozenset[str]] = frozenset({
+    "authentication_timeout",
+    "chunk_download_read_timeout",
+    "client_prefetch_threads",
+    "connect_timeout",
+    "jwt_timeout",
+    "login_timeout",
+    "port",
+    "proxy_port",
+    "query_timeout",
+    "request_timeout",
+    "retry_timeout",
+})
+_REPLICA_PORT_KEYS: Final[frozenset[str]] = frozenset({"port", "proxy_port"})
 
 
 class SnowflakeConnectionParams(TypedDict):
@@ -99,18 +150,34 @@ class SnowflakeConnectionParams(TypedDict):
     """Session settings applied together when connecting."""
     login_timeout: NotRequired[int | float]
     """Maximum login duration in seconds."""
-    network_timeout: NotRequired[int | float]
-    """Maximum network retry duration in seconds."""
-    socket_timeout: NotRequired[int | float]
-    """Socket timeout in seconds."""
+    connect_timeout: NotRequired[int]
+    """Maximum TCP/TLS connection timeout in seconds."""
+    request_timeout: NotRequired[int]
+    """Maximum HTTP request timeout in seconds."""
+    query_timeout: NotRequired[int]
+    """Maximum query execution timeout in seconds."""
+    retry_timeout: NotRequired[int]
+    """Maximum retry budget duration in seconds."""
     application: NotRequired[str]
     """Application identifier recorded by Snowflake."""
     client_session_keep_alive: NotRequired[bool]
     """Keep the session alive while the connection is idle."""
-    ocsp_fail_open: NotRequired[bool]
-    """Allow connections when certificate revocation checks are unavailable."""
-    insecure_mode: NotRequired[bool]
-    """Disable connector certificate revocation checks."""
+    tls_skip_verify: NotRequired[bool]
+    """Skip TLS certificate verification when connecting."""
+    verify_certificates: NotRequired[bool]
+    """Verify server TLS certificates against the configured trust store."""
+    verify_hostname: NotRequired[bool]
+    """Verify that the server hostname matches the TLS certificate."""
+    crl_check_mode: NotRequired[str]
+    """Certificate revocation list verification mode."""
+    custom_root_store_path: NotRequired[str]
+    """Filesystem path to a custom root CA certificate bundle."""
+    min_tls_version: NotRequired[str]
+    """Minimum TLS protocol version accepted for connections."""
+    max_tls_version: NotRequired[str]
+    """Maximum TLS protocol version accepted for connections."""
+    ssl: NotRequired[bool]
+    """Enable TLS transport encryption for Snowflake connections."""
     validate_default_parameters: NotRequired[bool]
     """Validate database, schema, and warehouse names when connecting."""
     extra: NotRequired[Mapping[str, Any]]
@@ -330,13 +397,32 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
             if parsed.password is not None:
                 options["password"] = unquote(parsed.password)
                 options["auth_type"] = "password"
+            try:
+                port = parsed.port
+            except ValueError:
+                msg = "Invalid Snowflake replica URL port"
+                raise with_cause(ImproperConfigurationError(msg), None) from None
+            if port is not None:
+                if not (_MIN_PORT <= port <= _MAX_PORT):
+                    msg = f"Snowflake replica URL port must be between {_MIN_PORT} and {_MAX_PORT}"
+                    raise ImproperConfigurationError(msg)
+                options["port"] = port
             parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
             path_keys = ("database", "schema")
             if len(parts) > len(path_keys):
                 msg = "Snowflake replica URLs support database and schema path segments"
                 raise ImproperConfigurationError(msg)
             options.update(dict(zip(path_keys, parts, strict=False)))
-            options.update(parse_qsl(parsed.query))
+            for query_key, query_value in parse_qsl(parsed.query):
+                coerced_value = _coerce_replica_query_param(query_key, query_value)
+                if query_key in _REPLICA_AUTHORITY_KEYS:
+                    compare_key = "user" if query_key == "username" else query_key
+                    if compare_key in options and options[compare_key] != coerced_value:
+                        msg = f"Snowflake replica URL query parameter {query_key!r} conflicts with URL authority"
+                        raise ImproperConfigurationError(msg)
+                    if compare_key in options:
+                        continue
+                options[query_key] = coerced_value
         else:
             if not spec_input or "://" in spec_input:
                 msg = "Snowflake replicas require a warehouse name or snowflake:// URL"
@@ -359,3 +445,19 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
     def _close_pool(self) -> None:
         if self.connection_instance is not None:
             self.connection_instance.close()
+
+
+def _coerce_replica_query_param(key: str, value: str) -> Any:
+    if key in _REPLICA_BOOL_KEYS:
+        return parse_bool_option(key, value, error_message=f"Snowflake replica URL parameter {key!r} must be a boolean")
+    if key in _REPLICA_INT_KEYS:
+        try:
+            parsed = int(value.strip(), 10)
+        except ValueError:
+            msg = f"Snowflake replica URL parameter {key!r} must be an integer"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
+        if key in _REPLICA_PORT_KEYS and not (_MIN_PORT <= parsed <= _MAX_PORT):
+            msg = f"Snowflake replica URL parameter {key!r} must be between {_MIN_PORT} and {_MAX_PORT}"
+            raise ImproperConfigurationError(msg)
+        return parsed
+    return value

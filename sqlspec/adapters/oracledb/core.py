@@ -64,6 +64,7 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, get_w3c_trace_context
 from sqlspec.storage._utils import import_pyarrow
 from sqlspec.typing import NUMPY_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.arrow_helpers import build_record_batch_reader, coerce_arrow_stream_or_table
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import import_optional
@@ -588,6 +589,7 @@ class OracleTopologyConfig:
         "sdu",
         "server",
         "service_name",
+        "sid",
         "source_route",
         "transport_connect_timeout",
     )
@@ -597,6 +599,7 @@ class OracleTopologyConfig:
         endpoints: "Sequence[OracleEndpoint | Mapping[str, Any]] | None" = None,
         service_name: str = "",
         *,
+        sid: str | None = None,
         address_lists: "Sequence[Sequence[OracleEndpoint | Mapping[str, Any]]] | None" = None,
         connect_timeout: int | None = None,
         load_balance: bool | None = True,
@@ -617,11 +620,18 @@ class OracleTopologyConfig:
         if bool(endpoints) == bool(address_lists):
             msg = "OracleTopologyConfig requires at least one endpoint"
             raise ImproperConfigurationError(msg)
-        if not service_name or not service_name.strip():
+        cleaned_service_name = service_name.strip() if service_name else ""
+        cleaned_sid = sid.strip() if sid else ""
+        if cleaned_service_name and cleaned_sid:
+            msg = "OracleTopologyConfig accepts either service_name or sid, not both"
+            raise ImproperConfigurationError(msg)
+        if not cleaned_service_name and not cleaned_sid:
             msg = "OracleTopologyConfig service_name must be non-empty"
             raise ImproperConfigurationError(msg)
-        cleaned_service_name = service_name.strip()
-        _validate_tns_token(cleaned_service_name, "service_name")
+        if cleaned_service_name:
+            _validate_tns_token(cleaned_service_name, "service_name")
+        if cleaned_sid:
+            _validate_tns_token(cleaned_sid, "sid")
         normalized_endpoints: list[OracleEndpoint] = []
         for ep in endpoints or ():
             if isinstance(ep, OracleEndpoint):
@@ -655,12 +665,16 @@ class OracleTopologyConfig:
             raise ImproperConfigurationError(msg)
         self.connect_timeout = connect_timeout
         self.address_lists: tuple[tuple[OracleEndpoint, ...], ...] = (
-            tuple(OracleTopologyConfig(group, service_name).endpoints for group in address_lists)
+            tuple(
+                OracleTopologyConfig(group, service_name=cleaned_service_name, sid=cleaned_sid or None).endpoints
+                for group in address_lists
+            )
             if address_lists
             else ()
         )
         self.endpoints: tuple[OracleEndpoint, ...] = tuple(normalized_endpoints)
         self.service_name: str = cleaned_service_name
+        self.sid: str | None = cleaned_sid or None
         self.load_balance: bool | None = None if load_balance is None else bool(load_balance)
         self.failover: bool | None = None if failover is None else bool(failover)
         self.retry_count: int | None = retry_count
@@ -696,8 +710,9 @@ class OracleTopologyConfig:
         )
 
     def __repr__(self) -> str:
+        target = f"sid={self.sid!r}" if self.sid is not None else f"service_name={self.service_name!r}"
         return (
-            f"OracleTopologyConfig(endpoints={self.endpoints!r}, service_name={self.service_name!r}, "
+            f"OracleTopologyConfig(endpoints={self.endpoints!r}, {target}, "
             f"load_balance={self.load_balance!r}, failover={self.failover!r})"
         )
 
@@ -709,6 +724,7 @@ class OracleTopologyConfig:
             self.connect_timeout,
             self.endpoints,
             self.service_name,
+            self.sid,
             self.load_balance,
             self.failover,
             self.retry_count,
@@ -726,6 +742,7 @@ class OracleTopologyConfig:
             other.connect_timeout,
             other.endpoints,
             other.service_name,
+            other.sid,
             other.load_balance,
             other.failover,
             other.retry_count,
@@ -746,6 +763,7 @@ class OracleTopologyConfig:
             self.connect_timeout,
             self.endpoints,
             self.service_name,
+            self.sid,
             self.load_balance,
             self.failover,
             self.retry_count,
@@ -3202,6 +3220,8 @@ def release_extracted_wallet_dir(wallet_dir: Path) -> None:
 def parse_tnsnames_ora(source: "str | Path") -> "dict[str, str]":
     """Parse an Oracle ``tnsnames.ora`` file, directory, or text payload.
 
+    Follows ``IFILE=`` include directives recursively with cycle guards.
+
     Args:
         source: Path to ``tnsnames.ora``, path to a directory containing
             ``tnsnames.ora``, or raw ``tnsnames.ora`` file contents.
@@ -3210,40 +3230,13 @@ def parse_tnsnames_ora(source: "str | Path") -> "dict[str, str]":
         Mapping of lowercase TNS service alias to normalized ``(DESCRIPTION=...)``
         connect descriptor string.
     """
-    text = _read_ora_config_text(source, "tnsnames.ora")
-    if not text:
-        return {}
-    cleaned_lines = [stripped.rstrip() for raw in text.splitlines() if (stripped := _strip_ora_comment(raw)).strip()]
-    content = "\n".join(cleaned_lines)
-    entries: dict[str, str] = {}
-    idx = 0
-    length = len(content)
-    while idx < length:
-        eq_pos = content.find("=", idx)
-        if eq_pos == -1:
-            break
-        lhs = content[idx:eq_pos].strip()
-        rhs_start = eq_pos + 1
-        while rhs_start < length and content[rhs_start].isspace():
-            rhs_start += 1
-        if rhs_start >= length:
-            break
-        if content[rhs_start] != "(":
-            line_end = content.find("\n", rhs_start)
-            idx = length if line_end == -1 else line_end + 1
-            continue
-        pos = _scan_balanced_ora_parens(content, rhs_start)
-        descriptor = " ".join(content[rhs_start:pos].split())
-        for raw_alias in lhs.replace("\n", " ").split(","):
-            alias = raw_alias.strip().lower()
-            if alias:
-                entries[alias] = descriptor
-        idx = pos
-    return entries
+    return _parse_tnsnames_ora(source, set())
 
 
 def parse_sqlnet_ora(source: "str | Path") -> "dict[str, str]":
     """Parse an Oracle ``sqlnet.ora`` file, directory, or text payload.
+
+    Follows ``IFILE=`` include directives recursively with cycle guards.
 
     Args:
         source: Path to ``sqlnet.ora``, path to a directory containing
@@ -3252,37 +3245,7 @@ def parse_sqlnet_ora(source: "str | Path") -> "dict[str, str]":
     Returns:
         Mapping of uppercase parameter name to string value.
     """
-    text = _read_ora_config_text(source, "sqlnet.ora")
-    if not text:
-        return {}
-    cleaned_lines = [stripped.rstrip() for raw in text.splitlines() if (stripped := _strip_ora_comment(raw)).strip()]
-    content = "\n".join(cleaned_lines)
-    settings: dict[str, str] = {}
-    idx = 0
-    length = len(content)
-    while idx < length:
-        eq_pos = content.find("=", idx)
-        if eq_pos == -1:
-            break
-        raw_lhs = content[idx:eq_pos].strip()
-        norm_key = raw_lhs.splitlines()[-1].strip().upper() if raw_lhs else ""
-        rhs_start = eq_pos + 1
-        while rhs_start < length and content[rhs_start].isspace():
-            rhs_start += 1
-        if rhs_start >= length:
-            break
-        if content[rhs_start] == "(":
-            pos = _scan_balanced_ora_parens(content, rhs_start)
-            norm_val = " ".join(content[rhs_start:pos].split())
-            idx = pos
-        else:
-            line_end = content.find("\n", rhs_start)
-            pos = length if line_end == -1 else line_end
-            norm_val = content[rhs_start:pos].strip().strip('"').strip("'")
-            idx = pos + 1
-        if norm_key:
-            settings[norm_key] = norm_val
-    return settings
+    return _parse_sqlnet_ora(source, set())
 
 
 def build_tns_description(topology: "OracleTopologyConfig | Mapping[str, Any]") -> str:
@@ -3300,7 +3263,12 @@ def build_tns_description(topology: "OracleTopologyConfig | Mapping[str, Any]") 
     if not resolved.endpoints and not resolved.address_lists:
         msg = "OracleTopologyConfig requires at least one endpoint"
         raise ImproperConfigurationError(msg)
-    _validate_tns_token(resolved.service_name, "service_name")
+    if resolved.sid is not None:
+        _validate_tns_token(resolved.sid, "sid")
+        connect_target = f"(SID={resolved.sid})"
+    else:
+        _validate_tns_token(resolved.service_name, "service_name")
+        connect_target = f"(SERVICE_NAME={resolved.service_name})"
     all_endpoints = list(resolved.endpoints)
     for group in resolved.address_lists:
         all_endpoints.extend(group)
@@ -3336,7 +3304,7 @@ def build_tns_description(topology: "OracleTopologyConfig | Mapping[str, Any]") 
             f"(ADDRESS=(PROTOCOL={ep.protocol.upper()})(HOST={ep.host})(PORT={ep.port}))" for ep in endpoints
         )
         desc_parts.append(f"(ADDRESS_LIST={''.join(addr_parts)})")
-    connect_parts: list[str] = [f"(SERVICE_NAME={resolved.service_name})"]
+    connect_parts: list[str] = [connect_target]
     if resolved.server is not None:
         _validate_tns_token(resolved.server, "server")
         connect_parts.append(f"(SERVER={resolved.server})")
@@ -3983,16 +3951,12 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             config["retry_count"] = resolved_topology.retry_count
         if resolved_topology.retry_delay is not None and "retry_delay" not in config:
             config["retry_delay"] = resolved_topology.retry_delay
-    if "dsn" not in config:
-        dsn = config.pop("url", None) or config.pop("connection_string", None)
-        if dsn is not None:
-            config["dsn"] = dsn
-    else:
-        config.pop("url", None)
-        config.pop("connection_string", None)
-    user_alias = config.pop("username", None)
-    if "user" not in config and user_alias is not None:
-        config["user"] = user_alias
+    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    if dsn is not None:
+        config["dsn"] = dsn
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
     if isinstance(config.get("dsn"), str):
         config["dsn"] = normalize_oracle_config_dsn(config["dsn"])
     shard = config.pop("sharding_key", None)
@@ -4012,19 +3976,19 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         config["transaction_priority"] = normalize_oracle_transaction_priority(config["transaction_priority"])
     if "appcontext" in config:
         config["appcontext"] = normalize_oracle_appcontext(config["appcontext"])
-    _apply_ora_directory_resolution(config, tns_alias=tns_alias)
+    is_thick = (
+        bool(config.get("thick_mode"))
+        or config.get("lib_dir") is not None
+        or bool(config.get("soda_metadata_cache"))
+        or not oracledb_module.is_thin_mode()
+    )
+    raw_passthrough = config.get("thick_mode_dsn_passthrough")
+    passthrough = True if raw_passthrough is None else bool(raw_passthrough)
+    _apply_ora_directory_resolution(
+        config, tns_alias=tns_alias, is_thick=is_thick, thick_mode_dsn_passthrough=passthrough
+    )
     dsn = config.get("dsn", "")
-    if (
-        isinstance(dsn, str)
-        and dsn.startswith("config-")
-        and "://" in dsn
-        and (
-            bool(config.get("thick_mode"))
-            or config.get("lib_dir") is not None
-            or bool(config.get("soda_metadata_cache"))
-            or not oracledb_module.is_thin_mode()
-        )
-    ):
+    if isinstance(dsn, str) and dsn.startswith("config-") and "://" in dsn and is_thick:
         config.setdefault("thick_mode_dsn_passthrough", False)
     return config
 
@@ -4200,7 +4164,10 @@ def apply_wallet_ssl_context(config: dict[str, Any]) -> None:
         config: Connection configuration dictionary.
     """
     if oracledb_module.is_thin_mode() and "ssl_context" not in config:
-        wallet_loc = config.get("wallet_location") or config.get("config_dir")
+        explicit_wallet = config.get("wallet_location")
+        if isinstance(explicit_wallet, str) and explicit_wallet.strip().upper() == "SYSTEM":
+            return
+        wallet_loc: Any = _resolve_ora_dir(config.get("config_dir"), explicit_wallet)
         wallet_ssl_ctx = build_wallet_ssl_context_if_needed(wallet_loc)
         if wallet_ssl_ctx is not None:
             config["ssl_context"] = wallet_ssl_ctx
@@ -4257,6 +4224,81 @@ def read_oracle_lob_sync(value: Any) -> Any:
     if is_readable(value):
         return value.read()
     return value
+
+
+def _parse_tnsnames_ora(source: "str | Path", seen: "set[Path]") -> "dict[str, str]":
+    text, base_dir = _read_ora_config_text_and_dir(source, "tnsnames.ora", seen)
+    if not text:
+        return {}
+    cleaned_lines = [stripped.rstrip() for raw in text.splitlines() if (stripped := _strip_ora_comment(raw)).strip()]
+    content = "\n".join(cleaned_lines)
+    entries: dict[str, str] = {}
+    idx = 0
+    length = len(content)
+    while idx < length:
+        eq_pos = content.find("=", idx)
+        if eq_pos == -1:
+            break
+        lhs = content[idx:eq_pos].strip()
+        rhs_start = eq_pos + 1
+        while rhs_start < length and content[rhs_start].isspace():
+            rhs_start += 1
+        if rhs_start >= length:
+            break
+        if content[rhs_start] != "(":
+            line_end = content.find("\n", rhs_start)
+            raw_val = content[rhs_start : length if line_end == -1 else line_end].strip()
+            norm_lhs = lhs.splitlines()[-1].strip().upper() if lhs else ""
+            if norm_lhs == "IFILE" and raw_val:
+                include_path = _resolve_ora_ifile_path(raw_val, base_dir)
+                entries.update(_parse_tnsnames_ora(include_path, seen))
+            idx = length if line_end == -1 else line_end + 1
+            continue
+        pos = _scan_balanced_ora_parens(content, rhs_start)
+        descriptor = " ".join(content[rhs_start:pos].split())
+        for raw_alias in lhs.replace("\n", " ").split(","):
+            alias = raw_alias.strip().lower()
+            if alias:
+                entries[alias] = descriptor
+        idx = pos
+    return entries
+
+
+def _parse_sqlnet_ora(source: "str | Path", seen: "set[Path]") -> "dict[str, str]":
+    text, base_dir = _read_ora_config_text_and_dir(source, "sqlnet.ora", seen)
+    if not text:
+        return {}
+    cleaned_lines = [stripped.rstrip() for raw in text.splitlines() if (stripped := _strip_ora_comment(raw)).strip()]
+    content = "\n".join(cleaned_lines)
+    settings: dict[str, str] = {}
+    idx = 0
+    length = len(content)
+    while idx < length:
+        eq_pos = content.find("=", idx)
+        if eq_pos == -1:
+            break
+        raw_lhs = content[idx:eq_pos].strip()
+        norm_key = raw_lhs.splitlines()[-1].strip().upper() if raw_lhs else ""
+        rhs_start = eq_pos + 1
+        while rhs_start < length and content[rhs_start].isspace():
+            rhs_start += 1
+        if rhs_start >= length:
+            break
+        if content[rhs_start] == "(":
+            pos = _scan_balanced_ora_parens(content, rhs_start)
+            norm_val = " ".join(content[rhs_start:pos].split())
+            idx = pos
+        else:
+            line_end = content.find("\n", rhs_start)
+            pos = length if line_end == -1 else line_end
+            norm_val = content[rhs_start:pos].strip().strip('"').strip("'")
+            idx = pos + 1
+        if norm_key == "IFILE" and norm_val:
+            include_path = _resolve_ora_ifile_path(norm_val, base_dir)
+            settings.update(_parse_sqlnet_ora(include_path, seen))
+        elif norm_key:
+            settings[norm_key] = norm_val
+    return settings
 
 
 def _coerce_declared_json(value: Any, declared_type: str) -> Any:
@@ -5121,23 +5163,69 @@ def _extract_wallet_bytes_into(
         raise ImproperConfigurationError(msg)
 
 
-def _read_ora_config_text(source: "str | Path", default_filename: str) -> str:
+def _resolve_ora_dir(config_dir: Any, wallet_location: Any) -> Path | None:
+    """Resolve the Oracle Net config directory, skipping ``SYSTEM`` and checking env vars."""
+    for candidate in (config_dir, wallet_location, os.environ.get("TNS_ADMIN")):
+        if candidate is None:
+            continue
+        cleaned = str(candidate).strip()
+        if cleaned and cleaned.upper() != "SYSTEM":
+            return Path(cleaned)
+    oracle_home = os.environ.get("ORACLE_HOME", "").strip()
+    if oracle_home:
+        return Path(oracle_home) / "network" / "admin"
+    return None
+
+
+def _resolve_ora_ifile_path(raw_value: str, base_dir: Path | None) -> Path:
+    """Resolve an ``IFILE=`` target path relative to the including directory."""
+    cleaned = raw_value.strip().strip('"').strip("'")
+    path_obj = Path(cleaned)
+    if not path_obj.is_absolute() and base_dir is not None:
+        return base_dir / path_obj
+    return path_obj
+
+
+def _read_ora_config_text_and_dir(
+    source: "str | Path", default_filename: str, seen: "set[Path]"
+) -> "tuple[str, Path | None]":
     if isinstance(source, Path):
         with contextlib.suppress(OSError):
             candidate = source / default_filename if source.is_dir() else source
-            return candidate.read_text(encoding="utf-8") if candidate.is_file() else ""
-        return ""
+            if not candidate.is_file():
+                return "", None
+            resolved = candidate.resolve()
+            if resolved in seen:
+                return "", None
+            seen.add(resolved)
+            return candidate.read_text(encoding="utf-8"), resolved.parent
+        return "", None
     if "\n" not in source and "\r" not in source:
         with contextlib.suppress(OSError):
             path_obj = Path(source)
             if path_obj.is_dir():
                 candidate = path_obj / default_filename
-                return candidate.read_text(encoding="utf-8") if candidate.is_file() else ""
+                if not candidate.is_file():
+                    return "", None
+                resolved = candidate.resolve()
+                if resolved in seen:
+                    return "", None
+                seen.add(resolved)
+                return candidate.read_text(encoding="utf-8"), resolved.parent
             if path_obj.is_file():
-                return path_obj.read_text(encoding="utf-8")
+                resolved = path_obj.resolve()
+                if resolved in seen:
+                    return "", None
+                seen.add(resolved)
+                return path_obj.read_text(encoding="utf-8"), resolved.parent
         if "=" not in source:
-            return ""
-    return source
+            return "", None
+    return source, None
+
+
+def _read_ora_config_text(source: "str | Path", default_filename: str) -> str:
+    text, _ = _read_ora_config_text_and_dir(source, default_filename, set())
+    return text
 
 
 def _normalize_oracle_dbms_cloud_part(raw_part: str, *, full_identifier: str) -> str:
@@ -5222,14 +5310,23 @@ def _scan_balanced_ora_parens(content: str, start: int) -> int:
     return pos
 
 
-def _apply_ora_directory_resolution(config: "dict[str, Any]", *, tns_alias: Any) -> None:
-    ora_dir_val = config.get("config_dir") or config.get("wallet_location")
-    ora_dir = Path(str(ora_dir_val)) if ora_dir_val is not None else None
-
+def _apply_ora_directory_resolution(
+    config: "dict[str, Any]", *, tns_alias: Any, is_thick: bool = False, thick_mode_dsn_passthrough: bool = True
+) -> None:
+    preserve_thick_alias = is_thick and thick_mode_dsn_passthrough
     if tns_alias is not None:
         if not isinstance(tns_alias, str) or not tns_alias.strip():
             msg = f"Invalid Oracle tns_alias: {tns_alias!r}"
             raise ImproperConfigurationError(msg)
+        if preserve_thick_alias:
+            config["dsn"] = tns_alias.strip()
+            return
+    elif preserve_thick_alias:
+        return
+
+    ora_dir = _resolve_ora_dir(config.get("config_dir"), config.get("wallet_location"))
+
+    if tns_alias is not None:
         if ora_dir is None or not (ora_dir / "tnsnames.ora").is_file():
             msg = f"Cannot resolve Oracle tns_alias {tns_alias!r}: tnsnames.ora not found in config_dir or wallet_location"
             raise ImproperConfigurationError(msg)

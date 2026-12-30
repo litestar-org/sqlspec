@@ -49,6 +49,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
 )
 from sqlspec.typing import import_optional_attr
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.routing import RoutingContext
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -225,13 +226,17 @@ def build_connection_config(
     config: dict[str, Any] = dict(
         normalize_connection_config(connection_config, none_significant_keys=("prepare_threshold",))
     )
-    conninfo = _pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
+    conninfo = pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
     if conninfo is not None:
+        if isinstance(conninfo, str):
+            raw_conninfo = conninfo.strip()
+            if raw_conninfo.lower().startswith("cockroachdb://"):
+                conninfo = "postgresql://" + raw_conninfo[len("cockroachdb://") :]
         config["conninfo"] = conninfo
-    dbname = _pop_alias(config, ("dbname", "database", "db"))
+    dbname = pop_alias(config, ("dbname", "database", "db"))
     if dbname is not None:
         config["dbname"] = dbname
-    user = _pop_alias(config, ("user", "username"))
+    user = pop_alias(config, ("user", "username"))
     if user is not None:
         config["user"] = user
 
@@ -245,14 +250,17 @@ def build_connection_config(
     remaining = pattern.sub("", existing).strip()
     if "default_transaction_use_follower_reads" in config:
         value = config.pop("default_transaction_use_follower_reads")
-        if not isinstance(value, bool):
-            msg = "default_transaction_use_follower_reads must be a boolean"
-            raise ImproperConfigurationError(msg)
-        managed["default_transaction_use_follower_reads"] = "on" if value else "off"
+        if value is not None:
+            if not isinstance(value, bool):
+                msg = "default_transaction_use_follower_reads must be a boolean"
+                raise ImproperConfigurationError(msg)
+            managed["default_transaction_use_follower_reads"] = "on" if value else "off"
     for key in ("results_buffer_size", "statement_timeout", "idle_in_transaction_session_timeout"):
         if key not in config:
             continue
         value = config.pop(key)
+        if value is None:
+            continue
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             msg = f"{key} must be a non-negative integer"
             raise ImproperConfigurationError(msg)
@@ -605,16 +613,6 @@ def _escape_export_percent(sql: str, *, has_parameters: bool) -> str:
         return sql
     segments.append(sql[copied:])
     return "".join(segments)
-
-
-def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
-    """Pop every alias key from config and return the first non-None value."""
-    found = None
-    for alias in aliases:
-        value = config.pop(alias, None)
-        if found is None and value is not None:
-            found = value
-    return found
 
 
 def _compose_table_identifier(table: str) -> "CockroachPsycopgComposed":

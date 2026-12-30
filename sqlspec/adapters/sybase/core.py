@@ -3,7 +3,7 @@
 import re
 from collections.abc import Callable, Mapping, Sized
 from typing import TYPE_CHECKING, Any, Final, Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from sqlspec.adapters.sybase._typing import SybaseError
 from sqlspec.core.parameters._registry import build_statement_config_from_profile
@@ -31,6 +31,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import parse_bool_option, pop_alias
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -86,7 +87,19 @@ _READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 _IMPLICIT_UPPER_COLUMN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?!\d)(?:[A-Z0-9_]+)\Z")
 _MIN_QUOTED_LEN: Final[int] = 2
+_MAX_TCP_PORT: Final[int] = 65535
 _SYBASE_CONSTRAINT_547: Final[int] = 547
+_SYBASE_QUERY_BOOL_KEYS: Final[frozenset[str]] = frozenset({"as_dict", "autocommit", "read_only"})
+_SYBASE_QUERY_NUMBER_KEYS: Final[frozenset[str]] = frozenset({"arraysize", "login_timeout", "port", "timeout"})
+_SYBASE_QUERY_STR_KEYS: Final[frozenset[str]] = frozenset({
+    "appname",
+    "charset",
+    "conn_properties",
+    "database",
+    "encryption",
+    "tds_version",
+})
+_SYBASE_VALID_ENCRYPTION: Final[frozenset[str]] = frozenset({"default", "off", "request", "require"})
 _SYBASE_READ_ONLY: Final[int] = 3906
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
 _TYPE_CODE_STRING: Final[int] = 1
@@ -572,7 +585,8 @@ def extract_error_number(exc: BaseException | None) -> int | None:
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build a normalized Sybase ASE connection configuration dictionary.
 
-    Host connections default to port 5000. FreeTDS section aliases retain an
+    Host connections default to port 5000 when no port, instance, or IPv6
+    literal is encoded in ``server``. FreeTDS section aliases retain an
     explicit port and a private marker for pool validation. Session properties,
     autocommit and charset receive ASE defaults unless supplied by the caller.
     The pool validates protocol configuration without modifying ``TDSVER``.
@@ -583,35 +597,41 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     Returns:
         Normalized connection parameters.
     """
-    config = dict(connection_config)
-    extra = config.pop("extra", None)
+    config = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
+    extra = connection_config.get("extra")
     if type(extra) is dict or isinstance(extra, Mapping):
         for extra_key, extra_value in extra.items():
             if extra_value is not None:
                 config.setdefault(str(extra_key), extra_value)
-    freetds_server = config.pop("freetds_server", None)
-    server_alias = config.pop("server_alias", None)
+    freetds_server = _validate_server_alias(config.pop("freetds_server", None))
+    server_alias = _validate_server_alias(config.pop("server_alias", None))
     alias_flag = config.pop("is_server_alias", False)
     is_server_alias = bool(config.pop("_sybase_server_alias", False) or alias_flag)
-    alias = freetds_server or server_alias
-    if alias:
+    server = pop_alias(config, ("server", "host"))
+    alias = freetds_server if freetds_server is not None else server_alias
+    if alias is not None:
         config["server"] = alias
         is_server_alias = True
-    config.setdefault("server", config.pop("host", "localhost"))
+    else:
+        config["server"] = "localhost" if server is None else server
     if is_server_alias:
         config["_sybase_server_alias"] = True
     else:
-        config.setdefault("port", 5000)
+        _normalize_server_and_port(config, default_port=5000)
     config.setdefault("charset", "UTF-8")
     config.setdefault("autocommit", True)
     config.setdefault("conn_properties", DEFAULT_SYBASE_CONN_PROPERTIES)
-    db_alias = config.pop("db", None)
-    if "database" not in config and db_alias is not None:
-        config["database"] = db_alias
-    user_alias = config.pop("username", None)
-    if "user" not in config and user_alias is not None:
-        config["user"] = user_alias
-    tds_version = str(config.pop("tds_version", config.pop("_sybase_tds_version", DEFAULT_SYBASE_TDS_VERSION)))
+    database = pop_alias(config, ("database", "db"))
+    if database is not None:
+        config["database"] = database
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
+    tds_raw = pop_alias(config, ("tds_version", "_sybase_tds_version"))
+    tds_version = DEFAULT_SYBASE_TDS_VERSION if tds_raw is None else str(tds_raw).strip()
+    if tds_version != DEFAULT_SYBASE_TDS_VERSION:
+        msg = f"Sybase ASE only supports TDS version '5.0', got {tds_version!r}."
+        raise ImproperConfigurationError(msg)
     config["_sybase_tds_version"] = tds_version
     return config
 
@@ -626,25 +646,38 @@ def merge_sybase_derive_overrides(base_config: Mapping[str, Any], overrides: Map
         config.update(explicit)
         config.pop("url", None)
     for canonical, alias in (("user", "username"), ("database", "db")):
-        if alias in explicit and canonical not in explicit:
-            config[canonical] = explicit[alias]
+        if alias in explicit:
             config.pop(alias, None)
-    freetds_server = explicit.get("freetds_server")
-    server_alias = explicit.get("server_alias")
-    alias_name = freetds_server or server_alias
+            if explicit.get(canonical) is None and explicit.get(alias) is not None:
+                config[canonical] = explicit[alias]
+    freetds_server = _validate_server_alias(explicit.get("freetds_server"))
+    server_alias = _validate_server_alias(explicit.get("server_alias"))
+    alias_name = freetds_server if freetds_server is not None else server_alias
     has_alias_flag = "is_server_alias" in explicit or "_sybase_server_alias" in explicit
     explicit_alias_flag = bool(explicit.get("is_server_alias") or explicit.get("_sybase_server_alias"))
     for key in ("freetds_server", "server_alias", "is_server_alias"):
         config.pop(key, None)
-    if alias_name:
+    if alias_name is not None:
         config["server"] = alias_name
         config["_sybase_server_alias"] = True
         config.pop("host", None)
-    elif "host" in explicit:
-        config.pop("_sybase_server_alias", None)
-        if "server" not in explicit:
-            config["server"] = explicit["host"]
-            config.pop("host", None)
+    elif "server" in explicit or "host" in explicit:
+        if explicit_alias_flag:
+            config["_sybase_server_alias"] = True
+        else:
+            config.pop("_sybase_server_alias", None)
+        chosen_server = explicit.get("server")
+        if chosen_server is None:
+            chosen_server = explicit.get("host")
+        if chosen_server is not None:
+            config["server"] = chosen_server
+            if (
+                isinstance(chosen_server, str)
+                and "port" not in explicit
+                and _server_has_endpoint_qualifier(chosen_server)
+            ):
+                config.pop("port", None)
+        config.pop("host", None)
     elif has_alias_flag:
         if explicit_alias_flag:
             config["_sybase_server_alias"] = True
@@ -661,7 +694,7 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
     except ValueError:
         msg = "Invalid sybase replica endpoint"
         raise with_cause(ImproperConfigurationError(msg), None) from None
-    if not hostname or (parsed.scheme and parsed.scheme != "sybase"):
+    if not hostname or parsed.fragment or (parsed.scheme and parsed.scheme not in {"sybase", "ase"}):
         msg = "Invalid sybase replica endpoint"
         raise ImproperConfigurationError(msg)
     config: dict[str, Any] = {"host": hostname}
@@ -673,7 +706,160 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
         config["password"] = unquote(parsed.password)
     if parsed.path.strip("/"):
         config["database"] = unquote(parsed.path.strip("/"))
+    if parsed.query:
+        for key, values in parse_qs(parsed.query, keep_blank_values=False).items():
+            if len(values) != 1:
+                msg = f"Duplicate query parameter in sybase replica endpoint: {key!r}"
+                raise ImproperConfigurationError(msg)
+            norm_key = key.strip().lower()
+            raw_val = values[0]
+            if norm_key in _SYBASE_QUERY_BOOL_KEYS:
+                config[norm_key] = parse_bool_option(
+                    norm_key,
+                    raw_val,
+                    error_message=f"Invalid boolean query parameter {norm_key!r} in sybase replica endpoint",
+                )
+            elif norm_key in _SYBASE_QUERY_NUMBER_KEYS:
+                config[norm_key] = _parse_query_number(norm_key, raw_val)
+            elif norm_key in _SYBASE_QUERY_STR_KEYS:
+                if norm_key == "encryption" and raw_val.lower() not in _SYBASE_VALID_ENCRYPTION:
+                    msg = f"Invalid encryption value in sybase replica endpoint: {raw_val!r}"
+                    raise ImproperConfigurationError(msg)
+                if norm_key == "tds_version" and raw_val.strip() != DEFAULT_SYBASE_TDS_VERSION:
+                    msg = f"Sybase ASE only supports TDS version '5.0', got {raw_val!r}."
+                    raise ImproperConfigurationError(msg)
+                config[norm_key] = raw_val.lower() if norm_key == "encryption" else raw_val
+            else:
+                msg = f"Unsupported query parameter in sybase replica endpoint: {key!r}"
+                raise ImproperConfigurationError(msg)
     return config
+
+
+def _validate_server_alias(value: Any) -> str | None:
+    """Validate a FreeTDS server alias, rejecting blank or whitespace-only values."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        msg = "Sybase FreeTDS server alias must be a non-empty string."
+        raise ImproperConfigurationError(msg)
+    cleaned = value.strip()
+    if not cleaned:
+        msg = "Sybase FreeTDS server alias must be a non-empty string."
+        raise ImproperConfigurationError(msg)
+    return cleaned
+
+
+def _server_has_endpoint_qualifier(server: str) -> bool:
+    """Return True when ``server`` already includes a port, instance, or IPv6 literal."""
+    cleaned = server.strip()
+    return "\\" in cleaned or "," in cleaned or ":" in cleaned or cleaned.startswith("[")
+
+
+def _parse_tcp_port(port: Any) -> int:
+    """Validate a TCP port value as an integer in ``1..65535``."""
+    if isinstance(port, bool):
+        msg = "Sybase port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if isinstance(port, int):
+        parsed = port
+    elif isinstance(port, str):
+        stripped = port.strip()
+        if not stripped or not stripped.isdigit():
+            msg = "Sybase port must be an integer between 1 and 65535."
+            raise ImproperConfigurationError(msg)
+        parsed = int(stripped)
+    else:
+        msg = "Sybase port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if not 1 <= parsed <= _MAX_TCP_PORT:
+        msg = "Sybase port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _parse_query_number(key: str, raw_value: str) -> int | float:
+    """Parse a numeric URL query parameter for Sybase replica endpoints."""
+    if key == "port":
+        return _parse_tcp_port(raw_value)
+    if key == "arraysize":
+        try:
+            parsed_int = int(raw_value)
+        except ValueError:
+            msg = f"Invalid integer query parameter {key!r} in sybase replica endpoint"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
+        if parsed_int < 1:
+            msg = f"Query parameter {key!r} in sybase replica endpoint must be positive"
+            raise ImproperConfigurationError(msg)
+        return parsed_int
+    try:
+        parsed_float = float(raw_value)
+    except ValueError:
+        msg = f"Invalid numeric query parameter {key!r} in sybase replica endpoint"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+    return int(parsed_float) if parsed_float.is_integer() else parsed_float
+
+
+def _normalize_server_and_port(config: "dict[str, Any]", *, default_port: int) -> None:
+    """Normalize ``host,port``, ``host:port``, IPv6, and named-instance server strings."""
+    raw_port = config.pop("port", None)
+    explicit_port = _parse_tcp_port(raw_port) if raw_port is not None else None
+    server = config.get("server")
+    if not isinstance(server, str):
+        config["port"] = explicit_port if explicit_port is not None else default_port
+        return
+    cleaned = server.strip()
+    if cleaned.count("\\") > 1:
+        msg = "Invalid Sybase server instance syntax: expected at most one backslash."
+        raise ImproperConfigurationError(msg)
+    if "\\" in cleaned:
+        config["server"] = cleaned
+        if explicit_port is not None:
+            config["port"] = explicit_port
+        return
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx <= 1:
+            msg = "Invalid IPv6 Sybase endpoint."
+            raise ImproperConfigurationError(msg)
+        host = cleaned[1:close_idx]
+        suffix = cleaned[close_idx + 1 :].strip()
+        embedded_port: int | None = None
+        if suffix:
+            if suffix[0] not in {":", ","}:
+                msg = "Invalid IPv6 Sybase endpoint."
+                raise ImproperConfigurationError(msg)
+            embedded_port = _parse_tcp_port(suffix[1:])
+        effective_port = explicit_port if explicit_port is not None else embedded_port
+        if effective_port is not None:
+            config["server"] = f"[{host}]:{effective_port}"
+            config["port"] = effective_port
+        else:
+            config["server"] = f"[{host}]"
+        return
+    if cleaned.count(":") > 1:
+        if explicit_port is not None:
+            config["server"] = f"[{cleaned}]:{explicit_port}"
+            config["port"] = explicit_port
+        else:
+            config["server"] = cleaned
+        return
+    if "," in cleaned:
+        if cleaned.count(",") > 1:
+            msg = "Invalid Sybase host,port syntax."
+            raise ImproperConfigurationError(msg)
+        host_part, port_part = cleaned.split(",", 1)
+        embedded_port = _parse_tcp_port(port_part)
+        config["server"] = host_part.strip()
+        config["port"] = explicit_port if explicit_port is not None else embedded_port
+        return
+    if ":" in cleaned:
+        host_part, port_part = cleaned.split(":", 1)
+        embedded_port = _parse_tcp_port(port_part)
+        config["server"] = host_part.strip()
+        config["port"] = explicit_port if explicit_port is not None else embedded_port
+        return
+    config["server"] = cleaned
+    config["port"] = explicit_port if explicit_port is not None else default_port
 
 
 def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":

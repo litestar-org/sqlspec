@@ -80,12 +80,17 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 | `ipaddresspreference` | `str` | - | ODBC keyword alias for `ip_address_preference`. |
 | `packet_size` | `int` | - | TDS network packet size in bytes. |
 | `packetsize` | `int` | - | ODBC keyword alias for `packet_size`. |
-| `connection_timeout` | `int` | - | Connection establishment timeout in seconds. |
-| `login_timeout` | `int` | - | Login handshake timeout in seconds. |
-| `command_timeout` | `int` | - | Default SQL statement execution timeout in seconds. |
+| `connection_timeout` | `int` | - | Alias for `timeout` (login and connection-attempt timeout in seconds). |
+| `login_timeout` | `int` | - | Alias for `timeout` (login and connection-attempt timeout in seconds). |
+| `command_timeout` | `int` | - | Default SQL statement execution timeout in seconds assigned to `connection.timeout`. |
+| `app` | `str` | - | Application name forwarded as ODBC `APP` (prefixed with `MSSQL-Python or ` by the driver). |
+| `application_name` | `str` | - | Alias normalized to ODBC `APP`. |
+| `vector_type_support` | `Literal['off', 'v1', 'v2']` | - | SQL Server native vector protocol support level (`off`, `v1`, or `v2`). |
+| `vectortypesupport` | `Literal['off', 'v1', 'v2']` | - | ODBC keyword alias for `vector_type_support`. |
+| `retry_policy` | `Any` | - | Optional `mssql_python.retry.RetryPolicy` forwarded to `mssql_python.connect`. |
 | `autocommit` | `bool` | - | Enable autocommit mode on new `mssql-python` connections. |
 | `attrs_before` | `dict[int, int or str or bytes]` | - | Pre-connect SQL_ATTR_* ODBC connection attributes dictionary (such as access tokens). |
-| `timeout` | `int` | - | Query execution timeout in seconds assigned on the connection. |
+| `timeout` | `int` | - | Login and connection-attempt timeout in seconds passed to `mssql_python.connect(timeout=...)`. |
 | `native_uuid` | `bool` | - | Return `UNIQUEIDENTIFIER` columns as `uuid.UUID` objects instead of strings. |
 | `token_provider` | `TokenProvider` | - | Callable or Entra ID credential provider supplying OAuth access tokens. |
 | `extra` | `dict[str, Any]` | - | Additional connection attributes forwarded to `mssql_python.connect`. Explicit options take precedence. |

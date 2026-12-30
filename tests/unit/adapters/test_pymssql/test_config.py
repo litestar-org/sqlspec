@@ -49,6 +49,8 @@ def test_connection_params_cover_common_pymssql_keywords() -> None:
     }
 
     assert expected_keys <= set(annotations)
+    assert "conv" not in annotations
+    assert "default" in str(annotations["encryption"])
 
 
 def test_config_defaults_server_port_and_features() -> None:

@@ -83,7 +83,12 @@ class TeradataConnectionPool(SyncBoundedConnectionPool):
         if module is None:
             raise MissingDependencyError(package="teradatasql", install_package="teradata")
         try:
-            connection = module.connect(**self._connection_config)
+            params = dict(self._connection_config)
+            connect_params = params.pop("sConnectParams", None)
+            if connect_params is not None:
+                connection = module.connect(sConnectParams=connect_params, **params)
+            else:
+                connection = module.connect(**params)
         except Exception as exc:
             error_base = getattr(module, "Error", None)
             if (isinstance(error_base, type) and isinstance(exc, error_base)) or type(exc).__name__ in {

@@ -13,11 +13,13 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.psqlpy._typing import (
+    ConnRecyclingMethod,
     LoadBalanceHosts,
     PsqlpyConnection,
     PsqlpyCursor,
     PsqlpyError,
     PsqlpySessionContext,
+    SslMode,
     TargetSessionAttrs,
 )
 from sqlspec.adapters.psqlpy._typing import PsqlpyConnectionPool as ConnectionPool
@@ -119,8 +121,11 @@ class PsqlpyConnectionParams(TypedDict):
     """Nanosecond component of the TCP keepalive probe interval."""
     keepalives_retries: NotRequired[int]
     """Maximum unacknowledged TCP keepalive probes before dropping the connection."""
-    ssl_mode: NotRequired[str]
-    """TLS negotiation policy (``disable``, ``prefer``, ``require``, ``verify-ca``, or ``verify-full``)."""
+    ssl_mode: NotRequired[
+        Literal["disable", "allow", "prefer", "require", "verify-ca", "verify_ca", "verify-full", "verify_full"]
+        | SslMode
+    ]
+    """TLS negotiation policy (``disable``, ``allow``, ``prefer``, ``require``, ``verify-ca``, or ``verify-full``) or ``SslMode``."""
     ca_file: NotRequired[str]
     """Path to a PEM root CA bundle used to verify server certificates."""
     target_session_attrs: NotRequired[
@@ -131,36 +136,6 @@ class PsqlpyConnectionParams(TypedDict):
     """Command-line startup GUC options sent to the PostgreSQL backend."""
     application_name: NotRequired[str]
     """Application identifier reported in ``pg_stat_activity``."""
-    client_encoding: NotRequired[str]
-    """Client character set encoding (defaults to ``UTF8``)."""
-    gssencmode: NotRequired[str]
-    """GSSAPI transport encryption mode (``disable``, ``prefer``, or ``require``)."""
-    sslnegotiation: NotRequired[str]
-    """PostgreSQL 17+ TLS handshake mode (``postgres`` or ``direct``)."""
-    sslcompression: NotRequired[str]
-    """TLS compression setting forwarded to ``libpq``/Rust TLS configuration."""
-    sslcert: NotRequired[str]
-    """Path to the client TLS certificate file."""
-    sslkey: NotRequired[str]
-    """Path to the client TLS private key file."""
-    sslpassword: NotRequired[str]
-    """Passphrase unlocking an encrypted ``sslkey``."""
-    sslrootcert: NotRequired[str]
-    """Path to the trusted root certificate authority file."""
-    sslcrl: NotRequired[str]
-    """Path to the certificate revocation list file."""
-    require_auth: NotRequired[str]
-    """Comma-separated list of acceptable server authentication methods."""
-    channel_binding: NotRequired[str]
-    """SCRAM channel binding requirement (``disable``, ``prefer``, or ``require``)."""
-    krbsrvname: NotRequired[str]
-    """Kerberos service principal name for GSSAPI authentication."""
-    gsslib: NotRequired[str]
-    """GSSAPI library implementation selector."""
-    gssdelegation: NotRequired[str]
-    """Whether to delegate GSSAPI credentials to the PostgreSQL server."""
-    service: NotRequired[str]
-    """Service profile name defined in ``pg_service.conf``."""
     load_balance_hosts: NotRequired[Literal["disable", "random"] | LoadBalanceHosts]
     """Host ordering policy across multi-host configurations (``disable`` or ``random``)."""
 
@@ -172,8 +147,8 @@ class PsqlpyPoolParams(PsqlpyConnectionParams):
     """Ordered list of PostgreSQL hostnames for multi-host failover or load balancing."""
     ports: NotRequired[list[int]]
     """Port numbers corresponding to ``hosts``."""
-    conn_recycling_method: NotRequired[str]
-    """Pool connection reset strategy (such as ``fast`` or ``verified``)."""
+    conn_recycling_method: NotRequired[Literal["clean", "fast", "verified"] | ConnRecyclingMethod]
+    """Pool connection reset strategy (``clean``, ``fast``, or ``verified``) or ``ConnRecyclingMethod``."""
     max_db_pool_size: NotRequired[int]
     """Maximum number of concurrent connections held by ``psqlpy.ConnectionPool``."""
     configure: NotRequired["Callable[..., Any]"]
@@ -394,6 +369,10 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         raw_conn_cfg = normalize_connection_config(connection_config)
         raw_options = raw_conn_cfg.get("options")
         self._explicit_options: str | None = raw_options if isinstance(raw_options, str) else None
+        raw_configure = raw_conn_cfg.pop("configure", None)
+        self._user_configure: Callable[[PsqlpyConnection], Any] | None = (
+            raw_configure if callable(raw_configure) else None
+        )
         connection_config = build_connection_config(raw_conn_cfg)
 
         raw_strategy = (driver_features or {}).get("tenant_strategy")
@@ -602,7 +581,7 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
         aliases = ("dsn", "conninfo", "url", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if key in overrides), None)
+        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
         if any(key in overrides for key in aliases):
             for key in _PSQLPY_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
@@ -637,6 +616,14 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         }
         if isinstance(config.get("dsn"), str) and identity_fields.intersection(overrides):
             normalized_overrides = build_connection_config(overrides)
+            for key in identity_fields:
+                if key in overrides and overrides[key] is None:
+                    normalized_overrides[key] = None
+            for canonical, aliases_for_field in (("db_name", ("database", "dbname", "db")), ("username", ("user",))):
+                if canonical not in normalized_overrides and any(
+                    alias in overrides and overrides[alias] is None for alias in aliases_for_field
+                ):
+                    normalized_overrides[canonical] = None
             config["dsn"] = self._merge_derived_dsn(config["dsn"], normalized_overrides)
         if "options" not in overrides:
             if self._explicit_options is None:
@@ -658,45 +645,7 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
     @staticmethod
     def _merge_derived_dsn(dsn: str, overrides: Mapping[str, Any]) -> str:
         """Merge explicit connection identity overrides without losing DSN security settings."""
-        fields: dict[str, str] = {}
-        if dsn.startswith(("postgres://", "postgresql://")):
-            try:
-                parsed = urlsplit(dsn)
-            except ValueError:
-                message = "Invalid PostgreSQL DSN endpoint"
-                raise with_cause(ImproperConfigurationError(message), None) from None
-            authority = parsed.netloc.rsplit("@", 1)[-1]
-            hosts = []
-            ports = []
-            for endpoint in authority.split(","):
-                match = re.fullmatch(r"(?:\[([^]]+)\]|([^:]*))(?::([0-9]+))?", endpoint)
-                if match is None:
-                    message = "Invalid PostgreSQL DSN endpoint"
-                    raise ImproperConfigurationError(message)
-                hosts.append(unquote(match.group(1) or match.group(2) or ""))
-                ports.append(match.group(3) or "5432")
-            fields["host"] = ",".join(hosts)
-            fields["port"] = ",".join(ports)
-            if parsed.username is not None:
-                fields["user"] = unquote(parsed.username)
-            if parsed.password is not None:
-                fields["password"] = unquote(parsed.password)
-            if parsed.path[1:]:
-                fields["dbname"] = unquote(parsed.path[1:])
-            fields.update(parse_qsl(parsed.query.replace("+", "%2B"), keep_blank_values=True))
-        else:
-            pattern = r"([a-zA-Z_][a-zA-Z_0-9]*)\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s\\]|\\.)*)"
-            position = 0
-            for match in re.finditer(pattern, dsn):
-                if dsn[position : match.start()].strip():
-                    message = "Invalid PostgreSQL connection string"
-                    raise ImproperConfigurationError(message)
-                raw = match.group(2)
-                fields[match.group(1)] = re.sub(r"\\(.)", r"\1", raw[1:-1] if raw.startswith("'") else raw)
-                position = match.end()
-            if dsn[position:].strip():
-                message = "Invalid PostgreSQL connection string"
-                raise ImproperConfigurationError(message)
+        fields = _parse_derived_dsn_fields(dsn)
         for source, target in (
             ("host", "host"),
             ("hosts", "host"),
@@ -708,9 +657,12 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         ):
             if source in overrides:
                 value = overrides[source]
-                fields[target] = (
-                    ",".join(str(item) for item in value) if isinstance(value, (list, tuple)) else str(value)
-                )
+                if value is None:
+                    fields.pop(target, None)
+                else:
+                    fields[target] = (
+                        ",".join(str(item) for item in value) if isinstance(value, (list, tuple)) else str(value)
+                    )
         host_overridden = "host" in overrides or "hosts" in overrides
         port_overridden = "port" in overrides or "ports" in overrides
         if "host" in fields and "port" in fields:
@@ -727,11 +679,14 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
                         fields.pop("port", None)
         if "target_session_attrs" in overrides:
             attrs = overrides["target_session_attrs"]
-            fields["target_session_attrs"] = (
-                "any"
-                if attrs == TargetSessionAttrs.Any
-                else ("read-write" if attrs == TargetSessionAttrs.ReadWrite else "read-only")
-            )
+            if attrs is None:
+                fields.pop("target_session_attrs", None)
+            else:
+                fields["target_session_attrs"] = (
+                    "any"
+                    if attrs == TargetSessionAttrs.Any
+                    else ("read-write" if attrs == TargetSessionAttrs.ReadWrite else "read-only")
+                )
         parts = []
         for key, value in fields.items():
             escaped = value.replace("\\", "\\\\").replace("'", "\\'")
@@ -784,6 +739,10 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             else id(connection) in self._initialized_connection_ids
         )
         if not already_initialized:
+            if self._user_configure is not None:
+                configure_res = self._user_configure(connection)
+                if inspect.isawaitable(configure_res):
+                    await configure_res
             if self._user_connection_hook is not None:
                 hook_res = self._user_connection_hook(connection)
                 if inspect.isawaitable(hook_res):
@@ -805,6 +764,7 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         """Create the actual async connection pool."""
         raw_cfg = dict(self.connection_config)
         auth_token_provider = raw_cfg.pop("auth_token_provider", None)
+        raw_cfg.pop("configure", None)
         pool_cfg = build_connection_config(raw_cfg)
         if callable(auth_token_provider):
             token_result = auth_token_provider()
@@ -825,6 +785,59 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         self.connection_instance = None
         self._initialized_connections.clear()
         self._initialized_connection_ids.clear()
+
+
+def _parse_derived_dsn_fields(dsn: str) -> dict[str, str]:
+    """Parse a PostgreSQL URI or libpq keyword string into unescaped key-value fields."""
+    fields: dict[str, str] = {}
+    cleaned_dsn = dsn.strip()
+    if cleaned_dsn.lower().startswith(("postgres://", "postgresql://")):
+        try:
+            parsed = urlsplit(cleaned_dsn)
+        except ValueError:
+            message = "Invalid PostgreSQL DSN endpoint"
+            raise with_cause(ImproperConfigurationError(message), None) from None
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        if authority:
+            hosts: list[str] = []
+            ports: list[str] = []
+            has_explicit_port = False
+            for endpoint in authority.split(","):
+                match = re.fullmatch(r"(?:\[([^]]+)\]|([^:]*))(?::([0-9]+))?", endpoint)
+                if match is None:
+                    message = "Invalid PostgreSQL DSN endpoint"
+                    raise ImproperConfigurationError(message)
+                hosts.append(unquote(match.group(1) or match.group(2) or ""))
+                if match.group(3) is not None:
+                    has_explicit_port = True
+                    ports.append(match.group(3))
+                else:
+                    ports.append("")
+            if any(hosts):
+                fields["host"] = ",".join(hosts)
+            if has_explicit_port:
+                fields["port"] = ",".join(p or "5432" for p in ports)
+        if parsed.username is not None:
+            fields["user"] = unquote(parsed.username)
+        if parsed.password is not None:
+            fields["password"] = unquote(parsed.password)
+        if parsed.path[1:]:
+            fields["dbname"] = unquote(parsed.path[1:])
+        fields.update(parse_qsl(parsed.query.replace("+", "%2B"), keep_blank_values=True))
+        return fields
+    pattern = r"([a-zA-Z_][a-zA-Z_0-9]*)\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s\\]|\\.)*)"
+    position = 0
+    for match in re.finditer(pattern, dsn):
+        if dsn[position : match.start()].strip():
+            message = "Invalid PostgreSQL connection string"
+            raise ImproperConfigurationError(message)
+        raw = match.group(2)
+        fields[match.group(1)] = re.sub(r"\\(.)", r"\1", raw[1:-1] if raw.startswith("'") else raw)
+        position = match.end()
+    if dsn[position:].strip():
+        message = "Invalid PostgreSQL connection string"
+        raise ImproperConfigurationError(message)
+    return fields
 
 
 async def _is_in_transaction(connection: Any) -> bool:

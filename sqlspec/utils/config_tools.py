@@ -7,6 +7,7 @@ This module consolidates configuration-related helpers:
 """
 
 import inspect
+import math
 import os
 import stat
 import tomllib
@@ -15,9 +16,10 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from sqlspec.exceptions import ConfigResolverError, ImproperConfigurationError, with_cause
+from sqlspec.utils._config_aliases import parse_bool_option
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import import_string
 from sqlspec.utils.sync_tools import async_, await_
@@ -45,6 +47,48 @@ __all__ = (
 )
 
 logger: Final = get_logger("sqlspec.utils.config_tools")
+_MYSQL_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
+_MYSQL_BOOL_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_local_infile",
+    "autocommit",
+    "binary_prefix",
+    "buffered",
+    "compress",
+    "consume_results",
+    "converter_str_fallback",
+    "defer_connect",
+    "dns_srv",
+    "echo",
+    "force_ipv6",
+    "get_warnings",
+    "local_infile",
+    "pool_reset_session",
+    "raise_on_warnings",
+    "raw",
+    "ssl_disabled",
+    "ssl_verify_cert",
+    "ssl_verify_identity",
+    "use_pure",
+    "use_unicode",
+})
+_MYSQL_INT_KEYS: Final[frozenset[str]] = frozenset({
+    "client_flag",
+    "max_allowed_packet",
+    "maxsize",
+    "minsize",
+    "pool_recycle",
+    "pool_recycle_seconds",
+    "pool_size",
+    "port",
+    "stmt_cache_size",
+})
+_MYSQL_FLOAT_KEYS: Final[frozenset[str]] = frozenset({
+    "connect_timeout",
+    "connection_timeout",
+    "health_check_interval",
+    "read_timeout",
+    "write_timeout",
+})
 
 
 def discover_config_from_pyproject() -> str | None:
@@ -314,21 +358,34 @@ def parse_odbc_connection_string(conn_str: str) -> list[tuple[str, str]]:
 
 
 def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
-    """Parse a MySQL connection DSN or URL into keyword arguments.
+    """Parse a MySQL or MariaDB connection DSN or URL into keyword arguments.
+
+    Validates URI schemes (``mysql`` or ``mariadb``, case-insensitive), preserves
+    literal ``+`` and blank query values, and performs key-aware value coercion
+    so credentials and string options are never coerced into booleans or integers.
 
     Args:
-        dsn: Connection string formatted as URL or key-value pairs.
+        dsn: Connection string formatted as URL or semicolon-delimited key-value pairs.
 
     Returns:
         Dictionary of connection parameter keyword arguments.
+
+    Raises:
+        ImproperConfigurationError: If the URI scheme, port, syntax, or a typed
+            boolean option value is invalid.
     """
-    if "://" in dsn:
+    cleaned = dsn.strip()
+    if "://" in cleaned:
         try:
-            parsed = urlsplit(dsn)
+            parsed = urlsplit(cleaned)
             port = parsed.port
         except ValueError:
             msg = "Invalid MySQL DSN"
             raise with_cause(ImproperConfigurationError(msg), None) from None
+        scheme = parsed.scheme.lower()
+        if scheme not in _MYSQL_ALLOWED_SCHEMES:
+            msg = f"Unsupported MySQL DSN scheme {parsed.scheme!r}. Expected 'mysql' or 'mariadb'."
+            raise ImproperConfigurationError(msg)
         params: dict[str, Any] = {}
         if parsed.username is not None:
             params["user"] = unquote(parsed.username)
@@ -342,16 +399,15 @@ def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
         if path:
             params["database"] = unquote(path)
         if parsed.query:
-            query = parse_qs(parsed.query)
-            for k, v in query.items():
-                if v:
-                    params[k] = _coerce_dsn_value(v[-1])
+            for k, v in parse_qsl(parsed.query.replace("+", "%2B"), keep_blank_values=True):
+                params[k] = _coerce_dsn_value(k, v)
         return params
     key_value_params: dict[str, Any] = {}
     for item in dsn.split(";"):
         if "=" in item:
             param_key, param_val = item.split("=", 1)
-            key_value_params[param_key.strip()] = _coerce_dsn_value(param_val.strip())
+            stripped_key = param_key.strip()
+            key_value_params[stripped_key] = _coerce_dsn_value(stripped_key, param_val.strip())
     return key_value_params
 
 
@@ -458,15 +514,23 @@ def _config_from_pyproject_data(data: "dict[str, Any]", pyproject_path: "Path") 
     raise ValueError(msg)
 
 
-def _coerce_dsn_value(val: str) -> Any:
-    """Coerce a raw DSN string value to bool, int, or str."""
-    lower = val.lower()
-    if lower == "true":
-        return True
-    if lower == "false":
-        return False
-    if val.isdecimal() and val.isascii():
-        return int(val)
+def _coerce_dsn_value(key: str, val: str) -> Any:
+    """Coerce a raw MySQL DSN option value according to its parameter key."""
+    norm_key = key.strip().lower()
+    if norm_key in _MYSQL_BOOL_KEYS:
+        return parse_bool_option(norm_key, val)
+    if norm_key in _MYSQL_INT_KEYS:
+        if val.isdecimal() and val.isascii():
+            return int(val)
+        return val
+    if norm_key in _MYSQL_FLOAT_KEYS:
+        if val.isdecimal() and val.isascii():
+            return int(val)
+        try:
+            parsed_float = float(val)
+        except ValueError:
+            return val
+        return parsed_float if math.isfinite(parsed_float) else val
     return val
 
 

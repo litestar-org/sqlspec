@@ -1066,11 +1066,11 @@ def test_uuid_from_string_accepts_braced_and_urn_formats() -> None:
 def test_parse_mysql_dsn_coerces_semicolon_values_and_preserves_non_ascii_digits() -> None:
     """parse_mysql_dsn coerces booleans/ints in semicolon DSNs and does not crash on non-ASCII superscript digits."""
     semi = parse_mysql_dsn("host=localhost;port=3306;ssl=true;autocommit=false;label=²")
-    assert semi == {"host": "localhost", "port": 3306, "ssl": True, "autocommit": False, "label": "²"}
+    assert semi == {"host": "localhost", "port": 3306, "ssl": "true", "autocommit": False, "label": "²"}
 
     url = parse_mysql_dsn("mysql://user:pass@localhost:3306/db?connect_timeout=10&ssl=true&tag=%C2%B2")
     assert url["connect_timeout"] == 10
-    assert url["ssl"] is True
+    assert url["ssl"] == "true"
     assert url["tag"] == "²"
 
 

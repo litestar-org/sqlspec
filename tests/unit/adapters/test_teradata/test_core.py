@@ -49,10 +49,26 @@ def test_native_parameter_types() -> None:
     )
 
 
-@pytest.mark.parametrize("port", [0, 70000, True, "bad"])
-def test_connection_rejects_invalid_port(port) -> None:
+@pytest.mark.parametrize("port", [0, 70000, True, "bad", 1025.9, " 1025 "])
+def test_connection_rejects_invalid_port(port: Any) -> None:
     with pytest.raises(ImproperConfigurationError):
         build_connection_config({"host": "td.local", "port": port})
+
+
+def test_connection_extra_non_mapping_and_port_precedence_and_user_alias() -> None:
+    with pytest.raises(ImproperConfigurationError, match="must be a mapping"):
+        build_connection_config({"host": "td.local", "extra": "bad"})
+
+    resolved = build_connection_config({
+        "host": "td.local",
+        "port": 1026,
+        "dbs_port": "1025",
+        "user": None,
+        "username": "dbc",
+    })
+    assert resolved["dbs_port"] == "1026"
+    assert resolved["user"] == "dbc"
+    assert "username" not in resolved
 
 
 @pytest.mark.parametrize("size", [0, -1, True, "10"])
@@ -209,7 +225,13 @@ def test_connection_options_merge_extra_without_overwriting_explicit_values() ->
 
 
 def test_connection_raw_json_preserved_without_implicit_options() -> None:
-    assert build_connection_config({"sJson": '{"host":"td.local"}'}) == {"sJson": '{"host":"td.local"}'}
+    assert build_connection_config({"sConnectParams": '{"host":"td.local"}'}) == {
+        "sConnectParams": '{"host":"td.local"}'
+    }
+    assert build_connection_config({"sConnectParams": '{"host":"td.local"}', "autocommit": False}) == {
+        "sConnectParams": '{"host":"td.local"}',
+        "autocommit": False,
+    }
     assert build_connection_config({"host": "td.local", "dbs_port": "2048"})["dbs_port"] == "2048"
 
 

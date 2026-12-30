@@ -100,9 +100,9 @@ class PydrdaConnectionParams(TypedDict):
     password: NotRequired[str]
     """Authentication password."""
     use_ssl: NotRequired[bool]
-    """Enable TLS transport encryption (defaults to ``False``)."""
+    """Enable TLS transport encryption (defaults to ``False``). Note that ``drda`` does not call ``load_default_certs()``."""
     ssl_client_cert_path: NotRequired[str]
-    """Optional TLS client certificate path forwarded to ``pydrda``."""
+    """Server CA certificate file path passed to ``ssl.SSLContext.load_verify_locations()`` (not an mTLS client certificate)."""
     timeout: NotRequired[float]
     """Socket timeout in seconds."""
     current_schema: NotRequired[str]

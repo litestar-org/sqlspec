@@ -2,6 +2,7 @@
 
 import contextlib
 import inspect
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 from weakref import WeakSet
 
@@ -36,12 +37,13 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config, parse_mysql_dsn
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
     import ssl
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable
     from types import TracebackType
 
     from sqlspec.core import StatementConfig
@@ -63,6 +65,41 @@ __all__ = (
 _ASYNCMY_POOL_ONLY_KEYS: Final = frozenset(("minsize", "maxsize", "pool_recycle"))
 _ASYNCMY_POOL_KEYS = _ASYNCMY_POOL_ONLY_KEYS | {"echo"}
 _ASYNCMY_SHARED_POOL_KEYS: Final = frozenset(("echo",))
+_ASYNCMY_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_local_infile",
+    "autocommit",
+    "binary_prefix",
+    "charset",
+    "client_flag",
+    "connect_timeout",
+    "cursor_class",
+    "cursor_cls",
+    "database",
+    "db",
+    "echo",
+    "host",
+    "init_command",
+    "local_infile",
+    "max_allowed_packet",
+    "maxsize",
+    "minsize",
+    "passwd",
+    "password",
+    "pool_recycle",
+    "port",
+    "program_name",
+    "read_default_file",
+    "read_default_group",
+    "read_timeout",
+    "server_public_key",
+    "sql_mode",
+    "ssl",
+    "stmt_cache_size",
+    "unix_socket",
+    "use_unicode",
+    "user",
+    "username",
+})
 asyncmy: "AsyncmyModule" = cast("AsyncmyModule", AsyncmyModule)
 
 
@@ -154,8 +191,6 @@ class AsyncmyConnectionParams(TypedDict):
     """Maximum prepared statements cached per ``asyncmy`` connection."""
     use_unicode: NotRequired[bool]
     """Decode string columns into Python ``str`` values (defaults to ``True``)."""
-    write_timeout: NotRequired[int | float]
-    """Socket write timeout in seconds for outgoing packets."""
     extra: NotRequired["dict[str, Any]"]
     """Additional keyword arguments forwarded to ``asyncmy.connect`` / ``create_pool``. Explicit options take precedence."""
 
@@ -178,21 +213,24 @@ def build_connection_config(
 ) -> dict[str, Any]:
     """Normalize asyncmy connection configuration, parsing DSN and mapping aliases."""
     config = _normalize_connection_config(connection_config)
-    dsn = config.pop("dsn", None) or config.pop("url", None) or config.pop("connection_string", None)
-    user_alias = config.pop("username", None)
-    if user_alias is not None and "user" not in config:
-        config["user"] = user_alias
-    if "database" in config and "db" in config:
-        config.pop("db", None)
+    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
+    password = pop_alias(config, ("password", "passwd"))
+    if password is not None:
+        config["password"] = password
+    database = pop_alias(config, ("database", "db"))
+    if database is not None:
+        config["database"] = database
     if dsn is not None and isinstance(dsn, str):
-        dsn_params = parse_mysql_dsn(dsn)
+        dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
-            if key == "database" and "db" in config:
-                continue
             config.setdefault(key, value)
-    config.setdefault("host", "localhost")
-    config.setdefault("port", 3306)
-    config.setdefault("charset", "utf8mb4")
+    if not (config.get("read_default_file") or config.get("read_default_group")):
+        config.setdefault("host", "localhost")
+        config.setdefault("port", 3306)
+        config.setdefault("charset", "utf8mb4")
     return config
 
 
@@ -547,47 +585,38 @@ _COM_SET_OPTION: Final[int] = 0x1B
 _MYSQL_OPTION_MULTI_STATEMENTS_OFF: Final[bytes] = b"\x01\x00"
 _CLIENT_MULTI_STATEMENTS: Final[int] = 1 << 16
 _COM_RESET_CONNECTION: Final[int] = 0x1F
-_FALLBACK_ASYNCMY_CONNECT_PARAMS: Final[frozenset[str]] = frozenset({
-    "host",
-    "user",
-    "password",
-    "database",
-    "db",
-    "port",
-    "unix_socket",
-    "charset",
-    "sql_mode",
-    "read_default_file",
-    "conv",
-    "use_unicode",
-    "client_flag",
-    "cursor_cls",
-    "init_command",
-    "connect_timeout",
-    "read_default_group",
-    "autocommit",
-    "local_infile",
-    "max_allowed_packet",
-    "auth_plugin_map",
-    "read_timeout",
-    "binary_prefix",
-    "program_name",
-    "server_public_key",
-    "ssl",
-    "stmt_cache_size",
-    "echo",
-})
 
 
-def _connect_parameter_names() -> "frozenset[str]":
-    try:
-        names = frozenset(inspect.signature(asyncmy.connect).parameters)
-    except (TypeError, ValueError):
-        return _FALLBACK_ASYNCMY_CONNECT_PARAMS
-    return names or _FALLBACK_ASYNCMY_CONNECT_PARAMS
-
-
-_ASYNCMY_CONNECT_PARAMETER_NAMES: Final = _connect_parameter_names()
+def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
+    """Map supported MySQL DSN query keys and reject unsupported ones for asyncmy."""
+    normalized = dict(dsn_params)
+    socket_alias = normalized.pop("socket", None)
+    if socket_alias is not None and "unix_socket" not in normalized:
+        normalized["unix_socket"] = socket_alias
+    if "ssl" in normalized and not isinstance(normalized["ssl"], Mapping):
+        msg = "asyncmy DSN parameter 'ssl' is not supported as a scalar value; pass an ssl.SSLContext or mapping via connection_config."
+        raise ImproperConfigurationError(msg)
+    unsupported = sorted(key for key in normalized if key not in _ASYNCMY_SUPPORTED_DSN_KEYS)
+    if unsupported:
+        keys_display = ", ".join(unsupported)
+        msg = f"Unsupported asyncmy DSN parameter(s): {keys_display}"
+        raise ImproperConfigurationError(msg)
+    user = pop_alias(normalized, ("user", "username"))
+    if user is not None:
+        normalized["user"] = user
+    password = pop_alias(normalized, ("password", "passwd"))
+    if password is not None:
+        normalized["password"] = password
+    database = pop_alias(normalized, ("database", "db"))
+    if database is not None:
+        normalized["database"] = database
+    cursor_cls = pop_alias(normalized, ("cursor_cls", "cursor_class"))
+    if cursor_cls is not None:
+        normalized["cursor_cls"] = cursor_cls
+    if "allow_local_infile" in normalized or "local_infile" in normalized:
+        allow_local_infile = bool(normalized.pop("allow_local_infile", False))
+        normalized["local_infile"] = bool(normalized.get("local_infile", False) or allow_local_infile)
+    return normalized
 
 
 def _normalize_connection_config(connection_config: "Mapping[str, Any] | None") -> "dict[str, Any]":
@@ -618,8 +647,6 @@ def _split_pool_config(connection_config: "Mapping[str, Any]") -> "tuple[dict[st
             continue
         if key in _ASYNCMY_POOL_KEYS:
             pool_kwargs[key] = value
-            continue
-        if key == "write_timeout" and key not in _ASYNCMY_CONNECT_PARAMETER_NAMES:
             continue
         connection_kwargs[key] = value
 

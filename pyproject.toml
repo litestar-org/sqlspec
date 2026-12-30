@@ -349,6 +349,7 @@ include = [
   "sqlspec/utils/module_loader.py",                # Optional dependency loader helpers
   "sqlspec/utils/type_guards.py",                  # Type guard utilities
   "sqlspec/utils/fixtures.py",                     # File fixture loading
+  "sqlspec/utils/_config_aliases.py",              # Lightweight connection alias and option normalization helpers
   "sqlspec/utils/config_tools.py",                 # Configuration utilities
   "sqlspec/utils/deprecation.py",                  # Deprecation helpers
   "sqlspec/utils/dispatch.py",                     # Dispatch helpers

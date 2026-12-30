@@ -1283,7 +1283,7 @@ def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
 def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize derived CockroachDB connection overrides without stale endpoint leakage."""
     aliases = ("conninfo", "dsn", "url", "connection_string")
-    explicit_dsn = next((overrides[key] for key in aliases if key in overrides), None)
+    explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
     if any(key in overrides for key in aliases):
         _strip_endpoint_identity(config)
         for key, value in overrides.items():
@@ -1292,10 +1292,14 @@ def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Ma
         if explicit_dsn is not None:
             config["conninfo"] = explicit_dsn
     if "dbname" not in overrides and ("database" in overrides or "db" in overrides):
-        config["dbname"] = overrides.get("database", overrides.get("db"))
+        db_override = overrides.get("database")
+        if db_override is None:
+            db_override = overrides.get("db")
+        if db_override is not None:
+            config["dbname"] = db_override
     config.pop("database", None)
     config.pop("db", None)
-    if "user" not in overrides and "username" in overrides:
+    if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
         config["user"] = overrides["username"]
     config.pop("username", None)
     return config

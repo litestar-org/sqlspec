@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
+from urllib.parse import urlsplit
 
 from mypy_extensions import mypyc_attr
 
@@ -85,6 +87,7 @@ __all__ = (
 
 _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "init",
+    "init_size",
     "max_inactive_connection_lifetime",
     "max_queries",
     "max_size",
@@ -691,7 +694,7 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             else:
                 config["server_settings"] = dict(self._explicit_server_settings)
         aliases = ("dsn", "url", "conninfo", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if key in overrides), None)
+        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
         if any(key in overrides for key in aliases):
             for key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
@@ -702,11 +705,19 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             })
             if explicit_dsn is not None:
                 config["dsn"] = explicit_dsn
+        elif "host" in overrides and "port" not in overrides and isinstance(config.get("dsn"), str):
+            dsn_port = _extract_dsn_port(config["dsn"])
+            if dsn_port is not None:
+                config["port"] = dsn_port
         if "database" not in overrides and ("dbname" in overrides or "db" in overrides):
-            config["database"] = overrides.get("dbname", overrides.get("db"))
+            db_override = overrides.get("dbname")
+            if db_override is None:
+                db_override = overrides.get("db")
+            if db_override is not None:
+                config["database"] = db_override
         config.pop("dbname", None)
         config.pop("db", None)
-        if "user" not in overrides and "username" in overrides:
+        if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
             config["user"] = overrides["username"]
         config.pop("username", None)
         return config
@@ -984,6 +995,18 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
         if self._alloydb_connector is not None:
             await self._alloydb_connector.close()
             self._alloydb_connector = None
+
+
+def _extract_dsn_port(dsn: str) -> int | None:
+    """Extract an explicit TCP port from a PostgreSQL URL or conninfo DSN."""
+    cleaned = dsn.strip()
+    if "://" in cleaned:
+        try:
+            return urlsplit(cleaned).port
+        except ValueError:
+            return None
+    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9]+)'?(?:\s|$)", cleaned)
+    return int(match.group(1)) if match else None
 
 
 def _filter_connector_connect_kwargs(kwargs: "Mapping[str, Any]") -> "dict[str, Any]":

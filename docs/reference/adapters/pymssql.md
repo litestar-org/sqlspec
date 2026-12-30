@@ -46,7 +46,7 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
 | `db` | `str` | - | Alias for the target database. |
 | `username` | `str` | - | Alias for the authentication user. |
 | `database` | `str` | - | Initial SQL Server database selected on connect. |
-| `port` | `int or str` | `1433` | SQL Server TCP port (defaults to `1433`). |
+| `port` | `int or str` | `1433` | SQL Server TCP port (defaults to `1433` when `server` omits a port, instance, or IPv6 literal). |
 | `timeout` | `PymssqlTimeout` | - | Query response timeout in seconds (`0` means wait indefinitely). |
 | `login_timeout` | `PymssqlTimeout` | `60` | Connection and authentication timeout in seconds (defaults to `60`). |
 | `charset` | `str` | `'UTF-8'` | Character encoding communicated over FreeTDS (defaults to `'UTF-8'`). |
@@ -55,10 +55,9 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
 | `conn_properties` | `str` | - | Semicolon-separated `SET` session statements run immediately upon connect. |
 | `autocommit` | `bool` | - | Enable autocommit mode on new `pymssql` connections. |
 | `tds_version` | `str` | - | Explicit FreeTDS protocol version (such as `'7.4'`). |
-| `encryption` | `Literal['off', 'request', 'require']` | - | FreeTDS TLS transport encryption requirement (`off`, `request`, or `require`). |
+| `encryption` | `Literal['default', 'off', 'request', 'require']` | - | FreeTDS TLS transport encryption requirement (`default`, `off`, `request`, or `require`). |
 | `use_datetime2` | `bool` | - | Bind Python `datetime` values using `DATETIME2` precision instead of legacy `DATETIME`. |
 | `arraysize` | `int` | - | Default row batch count returned by `cursor.fetchmany()`. |
-| `conv` | `Mapping[int or type[Any], Callable[..., Any]]` | - | Custom FreeTDS type serialization/deserialization mapping. |
 | `read_only` | `bool` | - | Set Always On `ApplicationIntent=ReadOnly` during login. |
 | `pool_recycle_seconds` | `int` | - | Maximum connection age in seconds before `PymssqlConnectionPool` recycles connections. |
 | `health_check_interval` | `float` | - | Minimum interval in seconds between connection health checks in `PymssqlConnectionPool`. |

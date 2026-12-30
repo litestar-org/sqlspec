@@ -68,6 +68,7 @@ from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.storage.pipeline import ResolvedStorageTarget
 from sqlspec.typing import PYARROW_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -85,7 +86,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "ARROW_MIN_ROWS",
+    "POST_CONNECT_CONFIG_KEYS",
     "apply_driver_features",
+    "apply_post_connect_config",
     "build_connection_config",
     "build_profile",
     "build_statement_config",
@@ -101,6 +104,7 @@ __all__ = (
     "execute_cache_hit",
     "execute_many_cache_hit",
     "execute_raw_select_hit",
+    "extract_post_connect_config",
     "format_identifier",
     "normalize_execute_parameters",
     "read_duckdb_profile_json",
@@ -113,6 +117,15 @@ __all__ = (
 logger = get_logger("sqlspec.adapters.duckdb.core")
 
 ARROW_MIN_ROWS: Final[int] = 64
+POST_CONNECT_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
+    "enable_logging",
+    "enable_progress_bar",
+    "log_query_path",
+    "logging_level",
+    "progress_bar_time",
+})
+_POST_CONNECT_BOOL_KEYS: Final[frozenset[str]] = frozenset({"enable_logging", "enable_progress_bar"})
+_POST_CONNECT_STR_KEYS: Final[frozenset[str]] = frozenset({"log_query_path", "logging_level"})
 _VERSION_COMPONENTS: Final[int] = 3
 _CGROUP_UNBOUNDED_THRESHOLD: Final[int] = 1 << 60
 _DUCKDB_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -325,8 +338,66 @@ def validate_duckdb_temp_directory(
     return True
 
 
+def extract_post_connect_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
+    """Extract session and post-startup DuckDB settings applied via ``SET`` after connect.
+
+    Follows ``config < extra < top-level`` precedence while leaving the input
+    mapping unmutated.
+
+    Args:
+        connection_config: Raw DuckDB connection configuration mapping.
+
+    Returns:
+        Mapping of post-connect DuckDB setting names to configured values.
+    """
+    settings: dict[str, Any] = {}
+    nested_config = connection_config.get("config")
+    if isinstance(nested_config, Mapping):
+        settings.update({
+            key: value for key, value in nested_config.items() if value is not None and key in POST_CONNECT_CONFIG_KEYS
+        })
+    flattened = normalize_connection_config(connection_config)
+    settings.update({
+        key: value for key, value in flattened.items() if value is not None and key in POST_CONNECT_CONFIG_KEYS
+    })
+    return settings
+
+
+def apply_post_connect_config(connection: Any, settings: "Mapping[str, Any]") -> None:
+    """Apply DuckDB session and post-startup settings via ``SET`` after opening a connection.
+
+    Args:
+        connection: Open DuckDB connection handle.
+        settings: Post-connect option mapping extracted from configuration.
+
+    Raises:
+        ImproperConfigurationError: If a setting name or value has an invalid type or NUL byte.
+    """
+    for key, value in settings.items():
+        if key in _POST_CONNECT_BOOL_KEYS:
+            if not isinstance(value, bool):
+                msg = f"DuckDB option {key!r} must be a boolean"
+                raise ImproperConfigurationError(msg)
+            rendered = "true" if value else "false"
+            connection.execute(f"SET {key} = {rendered}")
+        elif key == "progress_bar_time":
+            if isinstance(value, bool) or not isinstance(value, int):
+                msg = f"DuckDB option {key!r} must be an integer"
+                raise ImproperConfigurationError(msg)
+            connection.execute(f"SET {key} = {value}")
+        elif key in _POST_CONNECT_STR_KEYS:
+            if not isinstance(value, str) or "\x00" in value:
+                msg = f"DuckDB option {key!r} must be a string without NUL bytes"
+                raise ImproperConfigurationError(msg)
+            escaped = value.replace("'", "''")
+            connection.execute(f"SET {key} = '{escaped}'")
+
+
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build connection configuration for pool creation.
+
+    Excludes pool-only keys, database aliases, and DuckDB options that must be
+    applied post-connect via ``SET``.
 
     Args:
         connection_config: Raw connection configuration mapping.
@@ -344,22 +415,25 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         "memory_ceiling_fraction",
         "reject_tmpfs_temp_directory",
     }
-    alias_keys = {"db", "path", "file"}
     connect_parameters: dict[str, Any] = {}
     duckdb_config: dict[str, Any] = {}
 
     nested_config = connection_config.get("config")
     if isinstance(nested_config, Mapping):
-        duckdb_config.update({key: value for key, value in nested_config.items() if value is not None})
+        duckdb_config.update({
+            key: value
+            for key, value in nested_config.items()
+            if value is not None and key not in POST_CONNECT_CONFIG_KEYS
+        })
 
     flattened = normalize_connection_config(connection_config)
 
-    database = flattened.get("database") or flattened.get("db") or flattened.get("path") or flattened.get("file")
+    database = pop_alias(flattened, ("database", "db", "path", "file"))
     if database is not None:
         connect_parameters["database"] = database
 
     for key, value in flattened.items():
-        if value is None or key in pool_only_keys or key in alias_keys or key in {"database", "config"}:
+        if value is None or key in pool_only_keys or key in POST_CONNECT_CONFIG_KEYS or key == "config":
             continue
         if key == "read_only":
             connect_parameters[key] = value
@@ -371,8 +445,9 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             duckdb_config["temp_directory"], reject_tmpfs=bool(flattened.get("reject_tmpfs_temp_directory", False))
         )
 
-    if "memory_ceiling_fraction" in flattened or "memory_limit" in duckdb_config:
-        fraction = float(flattened.get("memory_ceiling_fraction", 0.8))
+    raw_fraction = flattened.get("memory_ceiling_fraction")
+    if raw_fraction is not None or "memory_limit" in duckdb_config:
+        fraction = 0.8 if raw_fraction is None else float(raw_fraction)
         resolved_limit = resolve_duckdb_memory_limit(
             cast("str | None", duckdb_config.get("memory_limit")), memory_ceiling_fraction=fraction
         )

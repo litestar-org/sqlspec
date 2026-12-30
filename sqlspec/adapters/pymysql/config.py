@@ -1,11 +1,14 @@
 """PyMySQL database configuration."""
 
+import configparser
 import contextlib
 import logging
 import math
 import ssl
+import sys
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.adapters.pymysql._typing import PyMysqlCloudSqlConnector as Connector
@@ -45,6 +48,7 @@ from sqlspec.exceptions import (
 )
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import CLOUD_SQL_CONNECTOR_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config, parse_mysql_dsn
 from sqlspec.utils.logging import get_logger, log_with_context
 
@@ -249,6 +253,56 @@ _CLOUD_SQL_DIRECT_CONNECTION_KEYS: Final = frozenset((
     "unix_socket",
     "user",
 ))
+_PYMYSQL_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_local_infile",
+    "autocommit",
+    "binary_prefix",
+    "bind_address",
+    "charset",
+    "client_flag",
+    "collation",
+    "connect_timeout",
+    "database",
+    "db",
+    "defer_connect",
+    "health_check_interval",
+    "host",
+    "init_command",
+    "local_infile",
+    "max_allowed_packet",
+    "passwd",
+    "password",
+    "pool_recycle_seconds",
+    "port",
+    "program_name",
+    "read_default_file",
+    "read_default_group",
+    "read_timeout",
+    "server_public_key",
+    "sql_mode",
+    "ssl",
+    "ssl_ca",
+    "ssl_cert",
+    "ssl_disabled",
+    "ssl_key",
+    "ssl_key_password",
+    "ssl_verify_cert",
+    "ssl_verify_identity",
+    "unix_socket",
+    "use_unicode",
+    "user",
+    "username",
+    "write_timeout",
+})
+_PYMYSQL_FLAT_SSL_KEYS: Final[tuple[str, ...]] = (
+    "ssl_ca",
+    "ssl_cert",
+    "ssl_key",
+    "ssl_key_password",
+    "ssl_verify_cert",
+    "ssl_verify_identity",
+)
+_PYMYSQL_OPTION_FILE_SSL_KEYS: Final[tuple[str, ...]] = ("ca", "capath", "cert", "key", "password", "cipher")
 
 
 def build_connection_config(
@@ -256,21 +310,25 @@ def build_connection_config(
 ) -> dict[str, Any]:
     """Normalize pymysql connection configuration, parsing DSN and mapping aliases."""
     config = normalize_connection_config(connection_config)
-    dsn = config.pop("dsn", None) or config.pop("url", None) or config.pop("connection_string", None)
-    user_alias = config.pop("username", None)
-    if user_alias is not None and "user" not in config:
-        config["user"] = user_alias
-    db_alias = config.pop("db", None)
-    if db_alias is not None and "database" not in config:
-        config["database"] = db_alias
+    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
+    password = pop_alias(config, ("password", "passwd"))
+    if password is not None:
+        config["password"] = password
+    database = pop_alias(config, ("database", "db"))
+    if database is not None:
+        config["database"] = database
     if dsn is not None and isinstance(dsn, str):
-        dsn_params = parse_mysql_dsn(dsn)
+        dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
-    config.setdefault("host", "localhost")
-    config.setdefault("port", 3306)
-    config.setdefault("charset", "utf8mb4")
-    return _normalize_local_infile(config)
+    if not (config.get("read_default_file") or config.get("read_default_group")):
+        config.setdefault("host", "localhost")
+        config.setdefault("port", 3306)
+        config.setdefault("charset", "utf8mb4")
+    return _normalize_pymysql_tls(_normalize_local_infile(config))
 
 
 class _PyMysqlCloudSqlConnector:
@@ -589,6 +647,111 @@ class PyMysqlConfig(SyncDatabaseConfig[PyMysqlConnection, PyMysqlConnectionPool,
         if self._cloud_sql_connector is not None:
             self._cloud_sql_connector.close()
             self._cloud_sql_connector = None
+
+
+def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
+    """Map supported MySQL DSN query keys and reject unsupported ones for PyMySQL."""
+    normalized = dict(dsn_params)
+    socket_alias = normalized.pop("socket", None)
+    if socket_alias is not None and "unix_socket" not in normalized:
+        normalized["unix_socket"] = socket_alias
+    if "ssl" in normalized and not isinstance(normalized["ssl"], Mapping):
+        msg = (
+            "PyMySQL DSN parameter 'ssl' is not supported as a scalar value; configure TLS using "
+            "'ssl_disabled', 'ssl_ca', 'ssl_verify_cert', 'ssl_verify_identity', or an ssl.SSLContext."
+        )
+        raise ImproperConfigurationError(msg)
+    unsupported = sorted(key for key in normalized if key not in _PYMYSQL_SUPPORTED_DSN_KEYS)
+    if unsupported:
+        keys_display = ", ".join(unsupported)
+        msg = f"Unsupported PyMySQL DSN parameter(s): {keys_display}"
+        raise ImproperConfigurationError(msg)
+    user = pop_alias(normalized, ("user", "username"))
+    if user is not None:
+        normalized["user"] = user
+    password = pop_alias(normalized, ("password", "passwd"))
+    if password is not None:
+        normalized["password"] = password
+    database = pop_alias(normalized, ("database", "db"))
+    if database is not None:
+        normalized["database"] = database
+    return normalized
+
+
+def _read_option_file_ssl_params(read_default_file: str | None, read_default_group: str | None) -> dict[str, str]:
+    """Load ``ssl-*`` settings from a MySQL option file when present."""
+    if not read_default_file and not read_default_group:
+        return {}
+    default_file = read_default_file or ("c:\\my.ini" if sys.platform.startswith("win") else "/etc/my.cnf")
+    group = read_default_group or "client"
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(Path(default_file).expanduser())
+    if not parser.has_section(group):
+        return {}
+    values: dict[str, str] = {}
+    for key in _PYMYSQL_OPTION_FILE_SSL_KEYS:
+        option_name = f"ssl-{key}"
+        if parser.has_option(group, option_name):
+            raw_value = parser.get(group, option_name).strip()
+            if raw_value:
+                values[key] = raw_value
+    return values
+
+
+def _normalize_pymysql_tls(config: dict[str, Any]) -> dict[str, Any]:
+    """Build a verifying ``SSLContext`` when PyMySQL would silently weaken TLS or drop option-file TLS."""
+    if config.get("ssl_disabled") or isinstance(config.get("ssl"), ssl.SSLContext):
+        return config
+    ssl_verify_cert = config.get("ssl_verify_cert")
+    ssl_verify_identity = config.get("ssl_verify_identity")
+    if ssl_verify_identity is True and ssl_verify_cert is False:
+        msg = "ssl_verify_identity=True requires certificate verification and cannot be combined with ssl_verify_cert=False."
+        raise ImproperConfigurationError(msg)
+    has_flat_ssl = any(config.get(key) for key in _PYMYSQL_FLAT_SSL_KEYS)
+    existing_ssl = config.get("ssl")
+    ssl_mapping = dict(existing_ssl) if isinstance(existing_ssl, Mapping) else {}
+    option_file_ssl = (
+        _read_option_file_ssl_params(config.get("read_default_file"), config.get("read_default_group"))
+        if has_flat_ssl
+        else {}
+    )
+    has_ca = bool(config.get("ssl_ca") or ssl_mapping.get("ca") or ssl_mapping.get("capath"))
+    needs_verifying_context = bool((ssl_verify_cert is True or ssl_verify_identity is True) and not has_ca)
+    needs_option_merge = bool(has_flat_ssl and option_file_ssl)
+    needs_mapping_merge = bool(has_flat_ssl and ssl_mapping and not config.get("ssl_ca"))
+    if not (needs_verifying_context or needs_option_merge or needs_mapping_merge):
+        return config
+    merged: dict[str, Any] = {**option_file_ssl, **ssl_mapping}
+    if config.get("ssl_ca"):
+        merged["ca"] = config["ssl_ca"]
+    if config.get("ssl_cert") is not None:
+        merged["cert"] = config["ssl_cert"]
+    if config.get("ssl_key") is not None:
+        merged["key"] = config["ssl_key"]
+    if config.get("ssl_key_password") is not None:
+        merged["password"] = config["ssl_key_password"]
+    ctx = ssl.create_default_context(cafile=merged.get("ca"), capath=merged.get("capath"))
+    verify_cert = bool(
+        ssl_verify_cert is True or ssl_verify_identity is True or merged.get("ca") or merged.get("capath")
+    )
+    if ssl_verify_cert is False and ssl_verify_identity is not True:
+        verify_cert = False
+    default_check_hostname = False if (ssl_verify_cert is True and ssl_verify_identity is None) else verify_cert
+    ctx.check_hostname = (
+        bool(ssl_verify_identity)
+        if ssl_verify_identity is not None
+        else bool(merged.get("check_hostname", default_check_hostname))
+    )
+    ctx.verify_mode = ssl.CERT_REQUIRED if (verify_cert or ctx.check_hostname) else ssl.CERT_NONE
+    if merged.get("cert"):
+        ctx.load_cert_chain(merged["cert"], keyfile=merged.get("key"), password=merged.get("password"))
+    if merged.get("cipher"):
+        ctx.set_ciphers(merged["cipher"])
+    ctx.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3
+    config["ssl"] = ctx
+    for key in _PYMYSQL_FLAT_SSL_KEYS:
+        config.pop(key, None)
+    return config
 
 
 def _normalize_local_infile(connection_config: Mapping[str, Any]) -> dict[str, Any]:

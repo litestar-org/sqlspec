@@ -14,6 +14,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.adbc._typing import AdbcCursor, AdbcNativeError, AdbcNotSupportedError, AdbcSessionContext
 from sqlspec.adapters.adbc.core import (
+    _get_adbc_driver_info,
     _transform_duckdb_copy_parameters,
     apply_driver_features,
     cleanup_duckdb_profile_path,
@@ -1290,7 +1291,7 @@ class AdbcDriver(SyncDriverAdapterBase):
         """Return True when the DBAPI connection holds an uncommitted non-autocommit session."""
         if self._transaction_active:
             return True
-        if bool(self.driver_features.get("autocommit", False)):
+        if bool(self.driver_features.get("_connection_autocommit", self.driver_features.get("autocommit", False))):
             return False
         conn = self.connection
         commit_supported = getattr(conn, "_commit_supported", None)
@@ -1317,7 +1318,7 @@ class AdbcDriver(SyncDriverAdapterBase):
     @staticmethod
     def _detect_flightsql_connection(connection: "AdbcConnection") -> bool:
         try:
-            driver_info = connection.adbc_get_info()
+            driver_info = _get_adbc_driver_info(connection)
         except Exception:
             return False
         driver_name = str(driver_info.get("driver_name", "")).lower()

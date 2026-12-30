@@ -1,6 +1,7 @@
 """Unit tests for mssql_python adapter core helpers."""
 
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from mssql_python import Error as MssqlPythonError
@@ -515,3 +516,57 @@ def test_mssql_python_resolve_column_names_hits_cache_across_distinct_descriptio
     second = mssql_core.resolve_column_names([("id",), ("name",)], cache)
     assert first == ["id", "name"]
     assert second is first
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_server"),
+    [
+        ({"server": "::1", "port": 14330}, "Server=::1,14330;"),
+        ({"server": "[::1]", "port": 14330}, "Server=[::1],14330;"),
+        ({"server": "tcp:sql.example.com", "port": 14330}, "Server=tcp:sql.example.com,14330;"),
+        ({"connection_string": "Server={db.example.com};Database=app;", "port": 14330}, "Server=db.example.com,14330;"),
+    ],
+)
+def test_build_connection_config_appends_port_for_ipv6_tcp_and_braced_server(
+    params: dict[str, Any], expected_server: str
+) -> None:
+    """build_connection_config handles IPv6, tcp: prefixes, and braced Server values without double bracing."""
+    conn_str, _ = build_connection_config(params)
+    assert expected_server in conn_str
+
+
+@pytest.mark.parametrize("bad_port", [True, False, 0, 70000, "abc"])
+def test_build_connection_config_rejects_invalid_port(bad_port: Any) -> None:
+    """Invalid port values fail validation instead of being appended verbatim."""
+    with pytest.raises(ImproperConfigurationError):
+        build_connection_config({"server": "sql.example.com", "port": bad_port})
+
+
+def test_build_connection_config_separates_command_timeout_and_forwards_retry_policy() -> None:
+    """command_timeout stays out of connect_kwargs and retry_policy forwards as a connect kwarg."""
+    sentinel = object()
+    conn_str, connect_kwargs = build_connection_config({
+        "server": "sql.example.com",
+        "timeout": 10,
+        "command_timeout": 30,
+        "retry_policy": sentinel,
+        "app": "my service",
+        "vector_type_support": "V1",
+    })
+    assert connect_kwargs == {"timeout": 10, "retry_policy": sentinel}
+    assert "command_timeout" not in conn_str
+    assert "APP={my service};" in conn_str
+    assert "VectorTypeSupport=v1;" in conn_str
+
+
+def test_build_connection_config_command_timeout_does_not_become_login_timeout() -> None:
+    """Supplying only command_timeout leaves connect(timeout=...) unset."""
+    conn_str, connect_kwargs = build_connection_config({"server": "sql.example.com", "command_timeout": 45})
+    assert "timeout" not in connect_kwargs
+    assert "command_timeout" not in conn_str
+
+
+def test_build_connection_config_rejects_invalid_vector_type_support() -> None:
+    """Invalid VectorTypeSupport values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="VectorTypeSupport"):
+        build_connection_config({"server": "sql.example.com", "vector_type_support": "v9"})

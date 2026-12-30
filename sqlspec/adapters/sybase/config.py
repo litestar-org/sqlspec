@@ -68,7 +68,7 @@ class SybaseConnectionParams(TypedDict):
     db: NotRequired[str]
     """Alias for ``database``."""
     port: NotRequired[int | str]
-    """TCP port number; required for section aliases, otherwise defaults to 5000."""
+    """TCP port number; required for section aliases, otherwise defaults to 5000 when omitted from ``server``."""
     timeout: NotRequired[SybaseTimeout]
     """Query execution timeout in seconds."""
     login_timeout: NotRequired[SybaseTimeout]
@@ -84,13 +84,11 @@ class SybaseConnectionParams(TypedDict):
     autocommit: NotRequired[bool]
     """Enable autocommit mode for transactions."""
     tds_version: NotRequired[str]
-    """TDS protocol version (such as ``'5.0'`` or ``'7.4'``)."""
-    encryption: NotRequired[Literal["off", "request", "require"]]
-    """TDS connection encryption level."""
+    """TDS protocol version (only ``'5.0'`` is supported for Sybase ASE; FreeTDS negotiates via ``TDSVER=5.0`` or a server alias)."""
+    encryption: NotRequired[Literal["default", "off", "request", "require"]]
+    """TDS connection encryption level (``default``, ``off``, ``request``, or ``require``)."""
     arraysize: NotRequired[int]
     """Default cursor fetch array size."""
-    conv: NotRequired[Mapping[int | type[Any], Callable[..., Any]]]
-    """Custom datatype conversion dictionary mapping TDS types to python types."""
     read_only: NotRequired[bool]
     """Native pymssql login intent; does not enforce ASE read-only permissions."""
     pool_recycle_seconds: NotRequired[int]

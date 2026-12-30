@@ -317,7 +317,7 @@ class Db2SyncDriver(SyncDriverAdapterBase):
                 self._restore_autocommit = False
             if isinstance(rollback_error, Db2Error):
                 mapped = create_mapped_exception(rollback_error, logger=logger)
-                msg = f"Failed to rollback Db2 transaction: {rollback_error}"
+                msg = f"Failed to rollback Db2 transaction: {redact_connection_secrets(str(rollback_error))}"
                 error = type(mapped)(msg)
                 error.__cause__ = rollback_error
                 raise error from rollback_error
@@ -750,7 +750,7 @@ class Db2AsyncDriver(AsyncDriverAdapterBase):
                 self._restore_autocommit = False
             if isinstance(rollback_error, Db2Error):
                 mapped = create_mapped_exception(rollback_error, logger=logger)
-                msg = f"Failed to rollback Db2 transaction: {rollback_error}"
+                msg = f"Failed to rollback Db2 transaction: {redact_connection_secrets(str(rollback_error))}"
                 error = type(mapped)(msg)
                 error.__cause__ = rollback_error
                 raise error from rollback_error

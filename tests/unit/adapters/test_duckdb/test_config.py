@@ -132,13 +132,37 @@ def test_build_connection_config_preserves_nested_config_and_extra() -> None:
     assert build_connection_config(connection_config) == {
         "database": "analytics.duckdb",
         "read_only": True,
-        "config": {
-            "threads": 1,
-            "parquet_metadata_cache": True,
-            "custom_user_agent": "sqlspec-tests",
-            "progress_bar_time": 250,
-        },
+        "config": {"threads": 1, "parquet_metadata_cache": True, "custom_user_agent": "sqlspec-tests"},
     }
+
+
+def test_duckdb_post_connect_options_apply_via_set(tmp_path: Path) -> None:
+    """Session and post-startup DuckDB options run via SET after connect instead of crashing startup."""
+    log_path = tmp_path / "duckdb_queries.log"
+    config = DuckDBConfig(
+        connection_config={
+            "database": ":memory:",
+            "enable_progress_bar": False,
+            "progress_bar_time": 250,
+            "enable_logging": True,
+            "logging_level": "WARNING",
+            "log_query_path": str(log_path),
+        }
+    )
+    try:
+        with config.provide_session() as session:
+            rows = session.select(
+                "SELECT name, value FROM duckdb_settings() "
+                "WHERE name IN ('enable_logging', 'logging_level', 'log_query_path', 'progress_bar_time') "
+                "ORDER BY name"
+            )
+            values = {row["name"]: row["value"] for row in rows}
+            assert values["enable_logging"] == "1"
+            assert values["logging_level"] == "WARNING"
+            assert values["log_query_path"] == str(log_path)
+            assert values["progress_bar_time"] == "250"
+    finally:
+        config.close_pool()
 
 
 def test_build_connection_config_resolves_database_aliases() -> None:

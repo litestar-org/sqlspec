@@ -98,6 +98,7 @@ def test_build_connection_config_resolves_database_aliases() -> None:
     assert build_connection_config({"path": "app.db"}) == {"database": "app.db"}
     assert build_connection_config({"db": "app.db"}) == {"database": "app.db"}
     assert build_connection_config({"file": "app.db"}) == {"database": "app.db"}
+    assert build_connection_config({"extra": {"path": "extra.db"}}) == {"database": "extra.db"}
 
 
 def test_aiosqlite_config_resolves_database_aliases() -> None:
@@ -442,6 +443,11 @@ async def test_aiosqlite_preserves_explicit_uri_false_on_file_prefix_database(
     assert build_connection_config({"database": db_name, "uri": False})["uri"] is False
     assert is_read_only_sqlite_config({"database": db_name, "uri": False}) is False
     assert is_read_only_sqlite_config({"database": db_name, "extra": {"uri": False}}) is False
+    assert is_read_only_sqlite_config({"database": ":memory:", "extra": {"query_only": True}}) is True
+    assert (
+        is_read_only_sqlite_config({"database": ":memory:", "query_only": False, "extra": {"query_only": True}})
+        is False
+    )
 
     try:
         async with config.provide_session() as session:
@@ -478,6 +484,12 @@ def test_aiosqlite_config_normalizes_extra_database_and_derive_pool_query_only()
     from_path = AiosqliteConfig(connection_config={"extra": {"path": "from_extra_path.db"}})
     assert from_path.connection_config["database"] == "from_extra_path.db"
     assert "path" not in from_path.connection_config
+    assert "uri" not in from_path.connection_config
+    assert "uri" not in from_db.connection_config
+
+    derived_path = from_db.derive_pool(path="derived.db")
+    assert derived_path.connection_config["database"] == "derived.db"
+    assert "path" not in derived_path.connection_config
 
     parent = AiosqliteConfig(
         connection_config={"database": "app.db"}, driver_features={"default_transaction_mode": "IMMEDIATE"}

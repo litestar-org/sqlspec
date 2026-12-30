@@ -39,6 +39,7 @@ class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
     """Small SQLSpec pool facade over mssql-python's driver-level pooling."""
 
     __slots__ = (
+        "command_timeout",
         "connect_kwargs",
         "connection_string",
         "enabled",
@@ -57,6 +58,7 @@ class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
         idle_timeout: int = 600,
         enabled: bool = True,
         require_unpooled: bool = False,
+        command_timeout: int | None = None,
         on_connection_create: "Callable[[MssqlPythonConnection], None] | None" = None,
     ) -> None:
         """Initialize the pool facade and synchronize process-global mssql-python pooling state.
@@ -82,6 +84,7 @@ class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
         self.idle_timeout = idle_timeout
         self.enabled = enabled
         self.require_unpooled = require_unpooled
+        self.command_timeout = command_timeout
         self.on_connection_create = on_connection_create
         global _POOLING_PARAMS
         new_params = (max_size, idle_timeout, True) if enabled else (0, 0, False)
@@ -124,6 +127,13 @@ class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
         except Exception as error:
             _raise_mapped_connection_error(error)
             raise
+        if self.command_timeout is not None:
+            try:
+                connection.timeout = self.command_timeout
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    connection.close()
+                raise
         if self.on_connection_create is not None and not getattr(connection, "_sqlspec_initialized", False):
             try:
                 self.on_connection_create(connection)

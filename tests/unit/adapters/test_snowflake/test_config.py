@@ -18,6 +18,7 @@ from sqlspec.utils.correlation import CorrelationContext
     ("auth_type", "expected"),
     [
         ("snowflake", "snowflake"),
+        ("password", "snowflake"),
         ("jwt", "SNOWFLAKE_JWT"),
         ("keypair", "SNOWFLAKE_JWT"),
         ("pat", "PROGRAMMATIC_ACCESS_TOKEN"),
@@ -292,6 +293,27 @@ def test_replica_warehouse_and_url_shorthands() -> None:
     assert second.connection_config["warehouse"] == "WH2"
     assert second.connection_config["role"] == "ANALYST"
     assert second.connection_config["user"] == "reader"
+    with pytest.raises(ImproperConfigurationError):
+        SnowflakeConfig(
+            connection_config={"account": "acct", "user": "writer"},
+            replicas=["snowflake://reader:pw@acct/db/public?account=evil"],
+        )
+    with pytest.raises(ImproperConfigurationError):
+        SnowflakeConfig(
+            connection_config={"account": "acct", "user": "writer"},
+            replicas=["snowflake://reader:pw@acct/db/public?port=notanint"],
+        )
+    typed = (
+        SnowflakeConfig(
+            connection_config={"account": "acct", "user": "writer"},
+            replicas=["snowflake://reader:pw@acct/db/public?port=8443&ssl=true&validate_default_parameters=false"],
+        )
+        .replica_groups["default"]
+        .configs[0]
+    )
+    assert typed.connection_config["port"] == 8443
+    assert typed.connection_config["ssl"] is True
+    assert typed.connection_config["validate_default_parameters"] is False
     with pytest.raises(ImproperConfigurationError):
         SnowflakeConfig(replicas=True)
 

@@ -432,3 +432,24 @@ async def test_db2_rollback_does_not_mask_rollback_error_when_restore_autocommit
         await db2_mode.call(driver.rollback)
     assert driver._transaction_active is False
     assert driver._restore_autocommit is False
+
+
+async def test_db2_rollback_redacts_connection_secrets(
+    fake_ibm_db: FakeModules, db2_mode: DriverMode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync and async rollback redact DSN secrets from raised error messages."""
+    from sqlspec.exceptions import DatabaseConnectionError
+
+    connection = _registered_connection(fake_ibm_db)
+    driver = db2_mode.driver(connection)
+    await db2_mode.call(driver.begin)
+
+    def failing_rollback() -> None:
+        raise FakeDb2OperationalError("SQL30081N  DATABASE=SAMPLE;PWD=SecretCanary99; failed")
+
+    monkeypatch.setattr(connection, "rollback", failing_rollback)
+
+    with pytest.raises(DatabaseConnectionError) as exc_info:
+        await db2_mode.call(driver.rollback)
+    assert "SecretCanary99" not in str(exc_info.value)
+    assert "PWD=" in str(exc_info.value)

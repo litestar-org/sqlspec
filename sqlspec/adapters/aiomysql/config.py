@@ -2,6 +2,7 @@
 
 import contextlib
 import inspect
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
 from weakref import WeakSet
 
@@ -36,10 +37,11 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config, parse_mysql_dsn
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable
     from ssl import SSLContext
     from types import TracebackType
 
@@ -60,6 +62,38 @@ _MYSQL_OPTION_MULTI_STATEMENTS_OFF: Final[bytes] = b"\x01\x00"
 _CLIENT_MULTI_STATEMENTS: Final[int] = 1 << 16
 _COM_RESET_CONNECTION: Final[int] = 0x1F
 _POOL_ONLY_CONFIG_KEYS: Final = frozenset({"maxsize", "minsize", "pool_recycle"})
+_AIOMYSQL_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
+    "allow_local_infile",
+    "auth_plugin",
+    "autocommit",
+    "charset",
+    "client_flag",
+    "connect_timeout",
+    "cursor_class",
+    "cursorclass",
+    "database",
+    "db",
+    "echo",
+    "host",
+    "init_command",
+    "local_infile",
+    "maxsize",
+    "minsize",
+    "passwd",
+    "password",
+    "pool_recycle",
+    "port",
+    "program_name",
+    "read_default_file",
+    "read_default_group",
+    "server_public_key",
+    "sql_mode",
+    "ssl",
+    "unix_socket",
+    "use_unicode",
+    "user",
+    "username",
+})
 aiomysql: "AiomysqlModule" = cast("AiomysqlModule", AiomysqlModule)
 
 
@@ -171,22 +205,24 @@ def build_connection_config(
 ) -> dict[str, Any]:
     """Normalize aiomysql connection configuration, parsing DSN and mapping aliases."""
     config = normalize_connection_config(connection_config)
-    dsn = config.pop("dsn", None) or config.pop("url", None) or config.pop("connection_string", None)
-    user_alias = config.pop("username", None)
-    if user_alias is not None and "user" not in config:
-        config["user"] = user_alias
-    db_alias = config.pop("database", None)
-    if db_alias is not None and "db" not in config:
-        config["db"] = db_alias
+    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    user = pop_alias(config, ("user", "username"))
+    if user is not None:
+        config["user"] = user
+    password = pop_alias(config, ("password", "passwd"))
+    if password is not None:
+        config["password"] = password
+    db = pop_alias(config, ("db", "database"))
+    if db is not None:
+        config["db"] = db
     if dsn is not None and isinstance(dsn, str):
-        dsn_params = parse_mysql_dsn(dsn)
-        if "database" in dsn_params and "db" not in dsn_params:
-            dsn_params["db"] = dsn_params.pop("database")
+        dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
-    config.setdefault("host", "localhost")
-    config.setdefault("port", 3306)
-    config.setdefault("charset", "utf8mb4")
+    if not (config.get("read_default_file") or config.get("read_default_group")):
+        config.setdefault("host", "localhost")
+        config.setdefault("port", 3306)
+        config.setdefault("charset", "utf8mb4")
     return _normalize_local_infile(config)
 
 
@@ -526,6 +562,35 @@ class AiomysqlConfig(AsyncDatabaseConfig[AiomysqlConnection, "AiomysqlPool", Aio
             self.connection_instance = None
 
 
+def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
+    """Map supported MySQL DSN query keys and reject unsupported ones for aiomysql."""
+    normalized = dict(dsn_params)
+    socket_alias = normalized.pop("socket", None)
+    if socket_alias is not None and "unix_socket" not in normalized:
+        normalized["unix_socket"] = socket_alias
+    if "ssl" in normalized and not isinstance(normalized["ssl"], Mapping):
+        msg = "aiomysql DSN parameter 'ssl' is not supported as a scalar value; pass an ssl.SSLContext via connection_config."
+        raise ImproperConfigurationError(msg)
+    unsupported = sorted(key for key in normalized if key not in _AIOMYSQL_SUPPORTED_DSN_KEYS)
+    if unsupported:
+        keys_display = ", ".join(unsupported)
+        msg = f"Unsupported aiomysql DSN parameter(s): {keys_display}"
+        raise ImproperConfigurationError(msg)
+    user = pop_alias(normalized, ("user", "username"))
+    if user is not None:
+        normalized["user"] = user
+    password = pop_alias(normalized, ("password", "passwd"))
+    if password is not None:
+        normalized["password"] = password
+    db = pop_alias(normalized, ("db", "database"))
+    if db is not None:
+        normalized["db"] = db
+    cursorclass = pop_alias(normalized, ("cursorclass", "cursor_class"))
+    if cursorclass is not None:
+        normalized["cursorclass"] = cursorclass
+    return normalized
+
+
 def _normalize_local_infile(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Normalize aiomysql local-infile aliases to the native connection flag."""
     config = dict(connection_config)
@@ -543,17 +608,17 @@ def _normalize_connection_kwargs(connection_config: "Mapping[str, Any]") -> "dic
     for key in _POOL_ONLY_CONFIG_KEYS:
         config.pop(key, None)
 
-    if "cursor_class" in config and "cursorclass" not in config:
-        config["cursorclass"] = config["cursor_class"]
-    config.pop("cursor_class", None)
+    cursorclass = pop_alias(config, ("cursorclass", "cursor_class"))
+    if cursorclass is not None:
+        config["cursorclass"] = cursorclass
 
-    if "database" in config and "db" not in config:
-        config["db"] = config["database"]
-    config.pop("database", None)
+    db = pop_alias(config, ("db", "database"))
+    if db is not None:
+        config["db"] = db
 
-    if "passwd" in config and "password" not in config:
-        config["password"] = config["passwd"]
-    config.pop("passwd", None)
+    password = pop_alias(config, ("password", "passwd"))
+    if password is not None:
+        config["password"] = password
 
     return config
 

@@ -30,6 +30,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     redact_connection_secrets,
 )
+from sqlspec.utils._config_aliases import ODBC_KEY_PATTERN, format_odbc_value, pop_alias
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -72,11 +73,12 @@ __all__ = (
 
 logger: Final = get_logger("sqlspec.adapters.mssql_python")
 
-_ODBC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z")
-_ODBC_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({";", "{", "}", "="})
+_ODBC_KEY_PATTERN: Final[re.Pattern[str]] = ODBC_KEY_PATTERN
 _UNQUOTED_TSQL_IDENTIFIER_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z_@#][A-Za-z0-9_@#$]*\Z")
 _MAX_BULK_QUALIFIED_PARTS: Final[int] = 2
+_MAX_TCP_PORT: Final[int] = 65535
 _MIN_QUOTED_LEN: Final[int] = 2
+_VALID_VECTOR_TYPE_SUPPORT: Final[frozenset[str]] = frozenset({"off", "v1", "v2"})
 
 _ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:\(([-]?\d+)(?:,|\))|\bMsg\s+([-]?\d+)\b)")
 _ODBC_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -106,6 +108,8 @@ _CONNECTION_STRING_KEYS: Final[tuple[tuple[tuple[str, ...], str, bool], ...]] = 
     (("keep_alive_interval", "keepaliveinterval"), "KeepAliveInterval", False),
     (("ip_address_preference", "ipaddresspreference"), "IpAddressPreference", False),
     (("packet_size", "packetsize", "packet size"), "PacketSize", False),
+    (("app", "application_name", "application name"), "APP", False),
+    (("vector_type_support", "vectortypesupport"), "VectorTypeSupport", False),
 )
 _CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
     "address": "Server",
@@ -113,8 +117,8 @@ _CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
     **{alias.lower(): opt for aliases, opt, _ in _CONNECTION_STRING_KEYS for alias in aliases},
     **{opt.lower(): opt for _, opt, _ in _CONNECTION_STRING_KEYS},
 }
-_CONNECT_KWARG_KEYS: Final[set[str]] = {"autocommit", "attrs_before", "native_uuid", "token_provider"}
-_CONNECT_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("timeout", "connection_timeout", "login_timeout", "command_timeout")
+_CONNECT_KWARG_KEYS: Final[set[str]] = {"autocommit", "attrs_before", "native_uuid", "token_provider", "retry_policy"}
+_LOGIN_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("timeout", "connection_timeout", "login_timeout")
 _POOL_CONFIG_KEYS: Final[set[str]] = {
     "pool_size",
     "pool_idle_timeout",
@@ -125,13 +129,7 @@ _POOL_CONFIG_KEYS: Final[set[str]] = {
     "max_size",
     "pool_timeout",
 }
-_IGNORED_CONNECTION_CONFIG_KEYS: Final[set[str]] = {
-    "application_name",
-    "app",
-    "driver",
-    "multiple_active_result_sets",
-    "workstation_id",
-}
+_IGNORED_CONNECTION_CONFIG_KEYS: Final[set[str]] = {"driver", "multiple_active_result_sets", "workstation_id"}
 _ODBC_SQLSTATE_MAP: Final[dict[str, tuple[type[SQLSpecError], str]]] = {
     "25006": (ReadOnlyTransactionError, "read-only transaction"),
     "08S01": (DatabaseConnectionError, "communication link failure"),
@@ -563,7 +561,14 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
                 if extra_value is not None:
                     present_canonical.add(canonical)
     connect_kwargs = {key: config.pop(key) for key in tuple(config) if key in _CONNECT_KWARG_KEYS}
-    timeout = _pop_alias(config, _CONNECT_TIMEOUT_KEYS, "timeout", strict=False)
+    config.pop("command_timeout", None)
+    timeout = pop_alias(
+        config,
+        _LOGIN_TIMEOUT_KEYS,
+        option_name="timeout",
+        strict=False,
+        error_prefix="Conflicting mssql-python connection aliases",
+    )
     if timeout is not None:
         connect_kwargs["timeout"] = timeout
     for key in _POOL_CONFIG_KEYS:
@@ -575,7 +580,13 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
     if connection_string is not None:
         return _merge_connection_string(str(connection_string), config), connect_kwargs
 
-    server = _pop_alias(config, _SERVER_ALIASES, "server")
+    server = pop_alias(
+        config,
+        _SERVER_ALIASES,
+        option_name="server",
+        strict=True,
+        error_prefix="Conflicting mssql-python connection aliases",
+    )
     if not server:
         msg = "mssql-python connection_config requires 'server' or 'connection_string'."
         raise ValueError(msg)
@@ -583,14 +594,22 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
 
     parts: list[str] = []
     for keys, option_name, strict in _CONNECTION_STRING_KEYS:
-        value = _pop_alias(config, keys, option_name, strict=strict)
+        value = pop_alias(
+            config,
+            keys,
+            option_name=option_name,
+            strict=strict,
+            error_prefix="Conflicting mssql-python connection aliases",
+        )
         if value is None:
             continue
+        value = _normalize_option_value(option_name, value)
         parts.append(f"{option_name}={_format_connection_value(option_name, value)}")
 
     for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
+            value = _normalize_option_value(canonical_key, value)
             parts.append(f"{canonical_key}={_format_connection_value(canonical_key, value)}")
 
     return ";".join(parts) + ";", connect_kwargs
@@ -724,7 +743,13 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
         canonical_key = _CANONICAL_KEY_LOOKUP.get(raw_key.lower(), raw_key)
         options[canonical_key.lower()] = (canonical_key, raw_value)
 
-    server = _pop_alias(config, _SERVER_ALIASES, "server")
+    server = pop_alias(
+        config,
+        _SERVER_ALIASES,
+        option_name="server",
+        strict=True,
+        error_prefix="Conflicting mssql-python connection aliases",
+    )
     port = config.pop("port", None)
     if server is not None:
         options["server"] = ("Server", _format_connection_value("Server", _append_port(str(server), port)))
@@ -735,32 +760,40 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
     for keys, option_name, strict in _CONNECTION_STRING_KEYS:
         if option_name == "Server":
             continue
-        value = _pop_alias(config, keys, option_name, strict=strict)
+        value = pop_alias(
+            config,
+            keys,
+            option_name=option_name,
+            strict=strict,
+            error_prefix="Conflicting mssql-python connection aliases",
+        )
         if value is not None:
+            value = _normalize_option_value(option_name, value)
             options[option_name.lower()] = (option_name, _format_connection_value(option_name, value))
 
     for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
+            value = _normalize_option_value(canonical_key, value)
             options[canonical_key.lower()] = (canonical_key, _format_connection_value(canonical_key, value))
 
     return ";".join(f"{name}={val}" for name, val in options.values()) + ";"
 
 
+def _normalize_option_value(option_name: str, value: Any) -> Any:
+    """Validate option-specific constraints before ODBC serialization."""
+    if option_name == "VectorTypeSupport":
+        normalized = str(value).strip().lower()
+        if normalized not in _VALID_VECTOR_TYPE_SUPPORT:
+            msg = f"Invalid VectorTypeSupport value {value!r}; expected 'off', 'v1', or 'v2'."
+            raise ImproperConfigurationError(msg)
+        return normalized
+    return value
+
+
 def _format_connection_value(key: str, value: Any) -> str:
     """Validate an ODBC keyword and format its value using MS-ODBCSTR brace escaping."""
-    if "\x00" in key or "\r" in key or "\n" in key or _ODBC_KEY_PATTERN.fullmatch(key) is None:
-        msg = f"Invalid ODBC connection parameter key: {key!r}."
-        raise ImproperConfigurationError(msg)
-    text = ("yes" if value else "no") if isinstance(value, bool) else str(value)
-    if "\x00" in text or "\r" in text or "\n" in text:
-        msg = f"ODBC connection parameter {key!r} contains disallowed control characters."
-        raise ImproperConfigurationError(msg)
-    if not text:
-        return ""
-    if any(ch in _ODBC_SPECIAL_CHARS for ch in text) or text != text.strip():
-        return "{" + text.replace("}", "}}") + "}"
-    return text
+    return format_odbc_value(key, value, key_label="ODBC connection parameter", extra_special=" \t\v\f")
 
 
 def _split_validated_tsql_parts(cleaned: str, *, raw_identifier: str) -> list[str]:
@@ -833,26 +866,68 @@ def _validate_tsql_segment(raw_segment: str, *, raw_identifier: str) -> str:
     return segment
 
 
-def _pop_alias(config: dict[str, Any], aliases: tuple[str, ...], option_name: str, *, strict: bool = True) -> Any:
-    found: list[tuple[str, Any]] = [(key, config[key]) for key in aliases if key in config and config[key] is not None]
-    if not found:
-        return None
-    if strict:
-        first_key, first_value = found[0]
-        for key, value in found[1:]:
-            if value != first_value:
-                msg = f"Conflicting mssql-python connection aliases for {option_name}: {first_key} and {key}."
-                raise ValueError(msg)
-    _, value = found[0]
-    for key, _ in found:
-        config.pop(key, None)
+def _unbrace_odbc_value(value: str) -> str:
+    """Unwrap one matching pair of MS-ODBCSTR outer braces and unescape doubled closing braces."""
+    cleaned = value.strip()
+    if len(cleaned) >= _MIN_QUOTED_LEN and cleaned[0] == "{" and cleaned[-1] == "}":
+        inner = cleaned[1:-1]
+        if "}" not in inner.replace("}}", ""):
+            return inner.replace("}}", "}")
     return value
 
 
+def _parse_tcp_port(port: Any) -> int:
+    """Validate a TCP port value as an integer in ``1..65535``."""
+    if isinstance(port, bool):
+        msg = "mssql-python port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if isinstance(port, int):
+        parsed = port
+    elif isinstance(port, str):
+        stripped = port.strip()
+        if not stripped or not stripped.isdigit():
+            msg = "mssql-python port must be an integer between 1 and 65535."
+            raise ImproperConfigurationError(msg)
+        parsed = int(stripped)
+    else:
+        msg = "mssql-python port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if not 1 <= parsed <= _MAX_TCP_PORT:
+        msg = "mssql-python port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
 def _append_port(server: str, port: Any) -> str:
-    if not port or "," in server or ":" in server:
-        return server
-    return f"{server},{port}"
+    """Append ``,port`` to a SQL Server host while handling braced, ``tcp:``, and IPv6 endpoints."""
+    unbraced = _unbrace_odbc_value(server)
+    if port is None:
+        return unbraced
+    parsed_port = _parse_tcp_port(port)
+    lowered = unbraced.lower()
+    if lowered.startswith(("np:", "lpc:")):
+        return unbraced
+    prefix = ""
+    body = unbraced
+    if lowered.startswith("tcp:"):
+        prefix = unbraced[:4]
+        body = unbraced[4:]
+    if "," in body or "\\" in body:
+        return unbraced
+    if body.startswith("["):
+        close_idx = body.find("]")
+        if close_idx <= 1:
+            msg = "Invalid IPv6 SQL Server endpoint."
+            raise ImproperConfigurationError(msg)
+        suffix = body[close_idx + 1 :].strip()
+        if suffix:
+            return unbraced
+        return f"{prefix}{body},{parsed_port}"
+    if body.count(":") > 1:
+        return f"{prefix}{body},{parsed_port}"
+    if ":" in body:
+        return unbraced
+    return f"{prefix}{body},{parsed_port}"
 
 
 driver_profile: Final = build_profile()

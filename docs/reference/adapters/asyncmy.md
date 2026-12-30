@@ -71,7 +71,6 @@ Asynchronous MySQL and MariaDB adapter built on `asyncmy`. Inherited execution m
 | `server_public_key` | `str or bytes` | - | RSA public key PEM used for `caching_sha2_password` / `sha256_password` exchange. |
 | `stmt_cache_size` | `int` | - | Maximum prepared statements cached per `asyncmy` connection. |
 | `use_unicode` | `bool` | `True` | Decode string columns into Python `str` values (defaults to `True`). |
-| `write_timeout` | `int or float` | - | Socket write timeout in seconds for outgoing packets. |
 | `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `asyncmy.connect` / `create_pool`. Explicit options take precedence. |
 | `minsize` | `int` | - | Minimum number of open connections maintained in `asyncmy.Pool`. |
 | `maxsize` | `int` | - | Maximum number of concurrent connections allowed in `asyncmy.Pool`. |

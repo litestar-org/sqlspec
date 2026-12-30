@@ -162,6 +162,16 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | `externalauth` | `bool` | - | Authenticate via OS credentials or an Oracle external password store wallet. |
     | `mode` | `AuthMode` | - | Administrative privilege mode such as `AUTH_MODE_SYSDBA` or `AUTH_MODE_SYSOPER`. |
     | `wallet_location` | `str` | - | Directory path containing `ewallet.pem` or `ewallet.p12` for mTLS. |
+    | `token_auth` | `str` | - | Token authentication plugin name (such as `'OCI_TOKEN'` or `'AZURE_TOKEN'`). |
+    | `token_location` | `str` | - | Directory path containing token files for file-based token authentication. |
+    | `oci_config_file` | `str` | - | Filesystem path to an OCI SDK configuration file used for IAM token auth. |
+    | `oci_profile` | `str` | - | Profile section name read from `oci_config_file`. |
+    | `oci_compartment` | `str` | - | OCI compartment OCID for database token generation. |
+    | `oci_database` | `str` | - | OCI database OCID for database token generation. |
+    | `azure_db_app_id_uri` | `str` | - | Microsoft Entra ID application ID URI for Azure Oracle token authentication. |
+    | `tenant_id` | `str` | - | Microsoft Entra ID tenant identifier for token authentication. |
+    | `client_id` | `str` | - | OAuth client identifier for cloud token authentication. |
+    | `client_secret` | `str` | - | OAuth client secret for cloud token authentication. |
     | `config_dir` | `str` | - | Directory path containing `tnsnames.ora` and `sqlnet.ora` configuration files. |
     | `tcp_connect_timeout` | `float` | - | Maximum seconds to wait when establishing the initial TCP socket. |
     | `retry_count` | `int` | - | Number of connection-level retry attempts across listener endpoints. |
@@ -197,6 +207,9 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | `extra_auth_params` | `dict[str, Any]` | - | Additional provider parameters passed to cloud token authentication plugins. |
     | `pool_name` | `str` | - | Explicit server-side DRCP/PRCP pool name when multiple pools exist. |
     | `on_connect_callback` | `Callable[..., Any]` | - | Driver-level callback invoked by `python-oracledb` immediately on physical connect. |
+    | `operation_callback` | `Callable[..., Any]` | - | Driver-level callback invoked before and after database operations. |
+    | `round_trip_callback` | `Callable[..., Any]` | - | Driver-level callback invoked around database network round-trips. |
+    | `use_eztls` | `bool` | - | Enable Oracle EZTLS simplified TLS configuration in Thin mode. |
     | `handle` | `int` | - | Raw OCI service context pointer wrapped in Thick mode. |
     | `extra` | `dict[str, Any]` | - | Additional keyword arguments merged into `oracledb.connect` or `create_pool`. Explicit options take precedence. |
     | `topology` | `OracleTopologyConfig or dict[str, Any]` | - | Multi-endpoint RAC/Data Guard topology descriptor compiled into a TNS `DESCRIPTION`. |

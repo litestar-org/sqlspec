@@ -31,6 +31,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -81,6 +82,7 @@ _SQLANY_LINKS_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\A[A-Za-z0-9_]+(?:\([^()'\";{}]+=(?:[^()'\";{}]+)(?:;[^()'\";{}]+=[^()'\";{}]+)*\))?"
     r"(?:,[A-Za-z0-9_]+(?:\([^()'\";{}]+=(?:[^()'\";{}]+)(?:;[^()'\";{}]+=[^()'\";{}]+)*\))?)*\Z"
 )
+_SQLANY_TCPIP_BLOCK_PATTERN: Final[re.Pattern[str]] = re.compile(r"tcpip\(([^()]*)\)", re.IGNORECASE)
 _SQLANY_QUOTE_CHARS: Final[frozenset[str]] = frozenset({";", "'", '"', "{", "}", "="})
 _POOL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "pool_min_size",
@@ -259,27 +261,49 @@ def merge_sqlanywhere_derive_overrides(base_config: Mapping[str, Any], overrides
         ("pwd", ("password",)),
         ("dbn", ("database", "db")),
         ("eng", ("server", "engine", "server_name")),
+        ("dbf", ("database_file",)),
     ):
-        if canonical not in overrides and any(key in overrides for key in aliases):
+        if overrides.get(canonical) is None and any(overrides.get(key) is not None for key in aliases):
             config.pop(canonical, None)
+    if "links" in overrides or "host" in overrides or "port" in overrides:
+        if "dbf" not in overrides and "database_file" not in overrides:
+            config.pop("dbf", None)
+        if "dsn" not in overrides:
+            config.pop("dsn", None)
     if "links" in overrides:
         config.pop("host", None)
         config.pop("port", None)
     elif "host" in overrides or "port" in overrides:
-        inherited_host = str(base_config.get("host", "localhost"))
-        inherited_parts = inherited_host.rsplit(":", 1)
-        host = str(overrides.get("host", inherited_parts[0]))
-        host_parts = host.rsplit(":", 1)
-        if host_parts[1:] and host_parts[1].isdigit():
-            host = host_parts[0]
-            inherited_port = int(host_parts[1])
-        else:
-            inherited_port = (
-                int(inherited_parts[1])
-                if inherited_parts[1:] and inherited_parts[1].isdigit()
-                else DEFAULT_SQLANYWHERE_PORT
+        base_links = base_config.get("links")
+        if base_links is None:
+            base_links = next(
+                (val for key, val in base_config.items() if str(key).lower() == "commlinks" and val is not None), None
             )
-        port = overrides.get("port", inherited_port)
+        links_host, links_port = (
+            _parse_tcpip_links_host_port(str(base_links)) if isinstance(base_links, str) else (None, None)
+        )
+        base_host_raw = base_config.get("host")
+        if isinstance(base_host_raw, str) and base_host_raw:
+            base_host, base_port = _split_host_and_port(base_host_raw)
+        else:
+            base_host, base_port = None, None
+        raw_override_host = overrides.get("host")
+        if isinstance(raw_override_host, str) and raw_override_host:
+            host, embedded_port = _split_host_and_port(raw_override_host)
+        else:
+            host = links_host or base_host or "localhost"
+            embedded_port = None
+        raw_override_port = overrides.get("port")
+        if raw_override_port is not None:
+            port = _parse_sqlanywhere_port(raw_override_port)
+        elif embedded_port is not None:
+            port = embedded_port
+        elif links_port is not None:
+            port = links_port
+        elif base_port is not None:
+            port = base_port
+        else:
+            port = DEFAULT_SQLANYWHERE_PORT
         config.pop("host", None)
         config.pop("port", None)
         config["links"] = f"tcpip(host={host};port={port})"
@@ -481,11 +505,73 @@ def _close_cursor(cursor: Any) -> None:
         return
 
 
+def _parse_sqlanywhere_port(port_val: Any) -> int:
+    """Validate a SQL Anywhere TCP port as an integer in ``1..65535``."""
+    if isinstance(port_val, bool):
+        msg = "SQL Anywhere port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    try:
+        parsed_port = int(port_val)
+    except (TypeError, ValueError) as exc:
+        msg = "SQL Anywhere port must be an integer between 1 and 65535."
+        raise with_cause(ImproperConfigurationError(msg), exc) from exc
+    if not 1 <= parsed_port <= _MAX_SQLANYWHERE_PORT:
+        msg = "SQL Anywhere port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    return parsed_port
+
+
+def _split_host_and_port(raw_host: str) -> "tuple[str, int | None]":
+    """Split a hostname, ``host:port``, bare IPv6, or ``[ipv6]:port`` value."""
+    cleaned = raw_host.strip()
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx <= 1:
+            msg = "Invalid IPv6 SQL Anywhere endpoint."
+            raise ImproperConfigurationError(msg)
+        host = cleaned[1:close_idx]
+        suffix = cleaned[close_idx + 1 :].strip()
+        if not suffix:
+            return host, None
+        if not suffix.startswith(":"):
+            msg = "Invalid IPv6 SQL Anywhere endpoint."
+            raise ImproperConfigurationError(msg)
+        return host, _parse_sqlanywhere_port(suffix[1:])
+    if cleaned.count(":") > 1:
+        return cleaned, None
+    if ":" in cleaned:
+        host_part, port_part = cleaned.rsplit(":", 1)
+        return host_part.strip(), _parse_sqlanywhere_port(port_part)
+    return cleaned, None
+
+
+def _parse_tcpip_links_host_port(links: str) -> "tuple[str | None, int | None]":
+    """Extract ``host`` and ``port`` from a ``tcpip(...)`` links clause."""
+    match = _SQLANY_TCPIP_BLOCK_PATTERN.search(links)
+    if match is None:
+        return None, None
+    extracted_host: str | None = None
+    extracted_port: int | None = None
+    for part in match.group(1).split(";"):
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        norm_key = key.strip().lower()
+        cleaned_val = val.strip()
+        if norm_key == "host" and cleaned_val:
+            extracted_host = cleaned_val
+        elif norm_key == "port" and cleaned_val.isdigit():
+            parsed = int(cleaned_val)
+            if 1 <= parsed <= _MAX_SQLANYWHERE_PORT:
+                extracted_port = parsed
+    return extracted_host, extracted_port
+
+
 def _normalize_raw_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Resolve SQL Anywhere aliases, extra params, and host:port defaults before quoting values."""
-    normalized: dict[str, Any] = dict(connection_config)
+    normalized: dict[str, Any] = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
 
-    extra = normalized.pop("extra", None)
+    extra = connection_config.get("extra")
     if type(extra) is dict or isinstance(extra, Mapping):
         for key, value in extra.items():
             if value is not None:
@@ -494,73 +580,53 @@ def _normalize_raw_connection_config(connection_config: "Mapping[str, Any]") -> 
     for pool_key in _POOL_CONFIG_KEYS:
         normalized.pop(pool_key, None)
 
-    for alias_key in ("user", "username"):
-        alias_val = normalized.pop(alias_key, None)
-        if alias_val is not None and "uid" not in normalized:
-            normalized["uid"] = alias_val
-
-    password_val = normalized.pop("password", None)
-    if password_val is not None and "pwd" not in normalized:
-        normalized["pwd"] = password_val
-
-    for db_key in ("database", "db"):
-        db_val = normalized.pop(db_key, None)
-        if db_val is not None and "dbn" not in normalized:
-            normalized["dbn"] = db_val
-
-    for eng_key in ("server", "engine", "server_name"):
-        eng_val = normalized.pop(eng_key, None)
-        if eng_val is not None and "eng" not in normalized:
-            normalized["eng"] = eng_val
-
-    dbf_val = normalized.pop("database_file", None)
-    if dbf_val is not None and "dbf" not in normalized:
-        normalized["dbf"] = dbf_val
+    for canonical, aliases in (
+        ("uid", ("uid", "user", "username")),
+        ("pwd", ("pwd", "password")),
+        ("dbn", ("dbn", "database", "db")),
+        ("eng", ("eng", "server", "engine", "server_name")),
+        ("dbf", ("dbf", "database_file")),
+    ):
+        resolved = pop_alias(normalized, aliases)
+        if resolved is not None:
+            normalized[canonical] = resolved
 
     port_val = normalized.pop("port", None)
-    if port_val is not None:
-        if isinstance(port_val, bool):
-            msg = "SQL Anywhere port must be an integer between 1 and 65535."
-            raise ImproperConfigurationError(msg)
-        try:
-            parsed_port = int(port_val)
-        except (TypeError, ValueError) as exc:
-            msg = "SQL Anywhere port must be an integer between 1 and 65535."
-            raise with_cause(ImproperConfigurationError(msg), exc) from exc
-        if not 1 <= parsed_port <= _MAX_SQLANYWHERE_PORT:
-            msg = "SQL Anywhere port must be an integer between 1 and 65535."
-            raise ImproperConfigurationError(msg)
-    else:
-        parsed_port = DEFAULT_SQLANYWHERE_PORT
+    explicit_port = _parse_sqlanywhere_port(port_val) if port_val is not None else None
 
+    has_links = any(str(key).lower() in {"links", "commlinks"} and bool(val) for key, val in normalized.items())
     host_val = normalized.get("host")
-    if isinstance(host_val, str) and host_val and ":" not in host_val:
-        normalized["host"] = f"{host_val}:{parsed_port}"
+    if not has_links and isinstance(host_val, str) and host_val.strip():
+        host_only, embedded_port = _split_host_and_port(host_val)
+        effective_port = (
+            explicit_port
+            if explicit_port is not None
+            else (embedded_port if embedded_port is not None else DEFAULT_SQLANYWHERE_PORT)
+        )
+        if ":" in host_only:
+            normalized["host"] = f"[{host_only}]:{effective_port}"
+        else:
+            normalized["host"] = f"{host_only}:{effective_port}"
 
     return normalized
 
 
-def _format_connection_value(key: str, value: Any) -> Any:
-    """Validate a SQL Anywhere connection key and single-quote delimiter-bearing strings."""
+def _format_connection_value(key: str, value: Any) -> str:
+    """Validate a SQL Anywhere connection key, stringify non-strings, and quote delimiters."""
     if "\x00" in key or "\r" in key or "\n" in key or _SQLANY_KEY_PATTERN.fullmatch(key) is None:
         msg = f"Invalid SQL Anywhere connection parameter key: {key!r}."
         raise ImproperConfigurationError(msg)
-    if isinstance(value, str):
-        if "\x00" in value or "\r" in value or "\n" in value:
-            msg = f"SQL Anywhere connection parameter {key!r} contains disallowed control characters."
-            raise ImproperConfigurationError(msg)
-        if not value:
-            return ""
-        if key.lower() in {"links", "commlinks"} and _SQLANY_LINKS_PATTERN.fullmatch(value) is not None:
-            return value
-        if any(ch in _SQLANY_QUOTE_CHARS for ch in value) or value != value.strip():
-            return "'" + value.replace("'", "''") + "'"
-        return value
-    text = str(value)
+    text = ("yes" if value else "no") if isinstance(value, bool) else str(value)
     if "\x00" in text or "\r" in text or "\n" in text:
         msg = f"SQL Anywhere connection parameter {key!r} contains disallowed control characters."
         raise ImproperConfigurationError(msg)
-    return value
+    if not text:
+        return ""
+    if key.lower() in {"links", "commlinks"} and _SQLANY_LINKS_PATTERN.fullmatch(text) is not None:
+        return text
+    if any(ch in _SQLANY_QUOTE_CHARS for ch in text) or text != text.strip():
+        return "'" + text.replace("'", "''") + "'"
+    return text
 
 
 def _bool_to_int(value: bool) -> int:

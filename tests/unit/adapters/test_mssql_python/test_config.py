@@ -175,12 +175,17 @@ def test_connection_params_include_current_mssql_python_odbc_keywords() -> None:
         "timeout",
         "connection_timeout",
         "login_timeout",
+        "command_timeout",
+        "app",
+        "application_name",
+        "vector_type_support",
+        "vectortypesupport",
+        "retry_policy",
         "native_uuid",
     }
 
     assert expected_keys <= set(annotations)
     assert "driver" not in annotations
-    assert "application_name" not in annotations
     assert "workstation_id" not in annotations
 
 
@@ -218,7 +223,8 @@ def test_config_create_pool_normalizes_current_odbc_aliases(monkeypatch: pytest.
             "packet_size": 32767,
             "connection_timeout": 15,
             "driver": "ODBC Driver 17 for SQL Server",
-            "application_name": "ignored",
+            "application_name": "analytics app",
+            "vector_type_support": "v2",
         }
     )
 
@@ -230,11 +236,10 @@ def test_config_create_pool_normalizes_current_odbc_aliases(monkeypatch: pytest.
         "HostnameInCertificate=*.database.windows.net;ServerCertificate=/certs/server.pem;"
         "ServerSPN=MSSQLSvc/sql.example.test:1433;MultiSubnetFailover=yes;ApplicationIntent=ReadOnly;"
         "ConnectRetryCount=3;ConnectRetryInterval=5;KeepAlive=30;KeepAliveInterval=10;"
-        "IpAddressPreference=IPv4First;PacketSize=32767;"
+        "IpAddressPreference=IPv4First;PacketSize=32767;APP={analytics app};VectorTypeSupport=v2;"
     )
     assert pool.connect_kwargs == {"timeout": 15}
     assert "Driver=" not in pool.connection_string
-    assert "APP=" not in pool.connection_string
     assert "Application Name=" not in pool.connection_string
     assert pooling_calls == [{"max_size": 100, "idle_timeout": 600, "enabled": True}]
 
@@ -1200,3 +1205,30 @@ def test_mssql_python_contexts_and_tenant_lease_release_to_captured_pool(monkeyp
     lease._pool = pool
     lease._release(conn)
     pool.release.assert_called_once_with(conn)
+
+
+def test_config_create_pool_applies_command_timeout_to_acquired_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """command_timeout is applied to connection.timeout rather than connect(timeout=...)."""
+    conn = DummyConnection()
+    connect_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(_mssql_pool, "_POOLING_PARAMS", None)
+    monkeypatch.setattr("sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.pooling", lambda **_: None)
+    monkeypatch.setattr(
+        "sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.connect",
+        lambda *args, **kwargs: (connect_calls.append((args, dict(kwargs))), conn)[1],
+    )
+    config = MssqlPythonConfig(connection_config={"server": "localhost", "timeout": 5, "command_timeout": 42})
+    pool = config.create_pool()
+    acquired = pool.acquire()
+    assert acquired is conn
+    assert getattr(conn, "timeout") == 42
+    assert connect_calls == [(("Server=localhost;",), {"timeout": 5})]
+    pool.close()
+
+
+@pytest.mark.parametrize("bad_timeout", [True, False, -1, "10"])
+def test_config_create_pool_rejects_invalid_command_timeout(bad_timeout: Any) -> None:
+    """Invalid command_timeout values raise ImproperConfigurationError before pool creation."""
+    config = MssqlPythonConfig(connection_config={"server": "localhost", "command_timeout": bad_timeout})
+    with pytest.raises(ImproperConfigurationError, match="command_timeout"):
+        config.create_pool()

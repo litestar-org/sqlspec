@@ -258,6 +258,36 @@ def test_driver_feature_session_labels_are_routed_to_pool() -> None:
     assert "session_labels" not in config.driver_features
 
 
+def test_spanner_session_labels_none_falls_back_to_labels() -> None:
+    """Explicit session_labels=None falls back to labels when building session pools."""
+    labels = {"env": "staging"}
+    config = SpannerSyncConfig(
+        connection_config={
+            "project": "p",
+            "instance_id": "i",
+            "database_id": "d",
+            "session_labels": None,
+            "labels": labels,
+        }
+    )
+    pool = config.provide_pool()
+    assert pool.labels == labels
+
+
+def test_spanner_rejects_plain_text_with_tls_certs() -> None:
+    """Spanner rejects combining use_plain_text=True with TLS certificate options."""
+    with pytest.raises(ImproperConfigurationError, match="use_plain_text"):
+        SpannerSyncConfig(
+            connection_config={
+                "project": "p",
+                "instance_id": "i",
+                "database_id": "d",
+                "use_plain_text": True,
+                "ca_certificate": "/path/to/ca.pem",
+            }
+        )
+
+
 def test_fixed_size_pool_routes_current_session_controls() -> None:
     """FixedSizePool should receive the declared Spanner session pool settings."""
     labels = {"service": "api"}
@@ -365,11 +395,14 @@ def test_get_database_routes_client_instance_and_database_settings(monkeypatch: 
             "default_transaction_options": default_transaction_options,
             "disable_builtin_metrics": True,
             "client_context": client_context,
-            "use_plain_text": True,
+            "use_plain_text": False,
             "ca_certificate": "ca",
             "client_certificate": "cert",
             "client_key": "key",
             "instance_type": "cloud",
+            "username": "svc",
+            "password": "pw",
+            "emulator_host": "localhost:9010",
             "instance_id": "instance",
             "configuration_name": "regional-us-central1",
             "display_name": "Instance",
@@ -401,11 +434,13 @@ def test_get_database_routes_client_instance_and_database_settings(monkeypatch: 
         "default_transaction_options": default_transaction_options,
         "disable_builtin_metrics": True,
         "client_context": client_context,
-        "use_plain_text": True,
+        "use_plain_text": False,
         "ca_certificate": "ca",
         "client_certificate": "cert",
         "client_key": "key",
         "instance_type": "cloud",
+        "username": "svc",
+        "password": "pw",
     }
     instance = client.instances[0]
     assert instance.instance_id == "instance"
@@ -414,6 +449,7 @@ def test_get_database_routes_client_instance_and_database_settings(monkeypatch: 
         "display_name": "Instance",
         "node_count": 1,
         "labels": {"env": "test"},
+        "emulator_host": "localhost:9010",
     }
     assert database.database_id == "database"
     assert database.kwargs == {

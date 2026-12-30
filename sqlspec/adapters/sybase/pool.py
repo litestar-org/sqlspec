@@ -57,9 +57,11 @@ class SybaseConnectionPool(SyncTaskConnectionPool):
                 "or set the environment variable TDSVER=5.0 before process startup."
             )
             raise ImproperConfigurationError(msg)
-        self._tds_version = str(
-            params.pop("_sybase_tds_version", params.pop("tds_version", DEFAULT_SYBASE_TDS_VERSION))
-        )
+        tds_version = str(params.pop("_sybase_tds_version", params.pop("tds_version", DEFAULT_SYBASE_TDS_VERSION)))
+        if tds_version != DEFAULT_SYBASE_TDS_VERSION:
+            msg = f"Sybase ASE only supports TDS version '5.0', got {tds_version!r}."
+            raise ImproperConfigurationError(msg)
+        self._tds_version = tds_version
         super().__init__(
             params,
             adapter_name=_ADAPTER_NAME,
