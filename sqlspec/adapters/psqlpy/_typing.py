@@ -19,19 +19,22 @@ from psqlpy.exceptions import DatabaseError as PsqlpyDatabaseError
 from psqlpy.exceptions import DataError as PsqlpyDataError
 from psqlpy.exceptions import Error as PsqlpyError
 from psqlpy.exceptions import IntegrityError as PsqlpyIntegrityError
-from psqlpy.exceptions import NotSupportedError as PsqlpyNotSupportedError
+from psqlpy.exceptions import NotSupportedError as _PsqlpyNotSupportedError
 from psqlpy.exceptions import OperationalError as PsqlpyOperationalError
 from psqlpy.extra_types import JSONB as PSQLPY_JSONB
 
 from sqlspec.driver._session import AsyncDriverSessionContext
-
-RustPSQLDriverPyBaseError = PsqlpyError
+from sqlspec.utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from psqlpy.exceptions import NotSupportedError as PsqlpyNotSupportedError
+
     from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
     from sqlspec.core import StatementConfig
+
+    RustPSQLDriverPyBaseError = PsqlpyError
 
 __all__ = (
     "PSQLPY_JSONB",
@@ -130,6 +133,18 @@ class PsqlpySessionContext(AsyncDriverSessionContext):
         if getattr(driver, "_transaction_active", False):
             with contextlib.suppress(Exception):
                 await driver.rollback()
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve deprecated psqlpy typing exports with a deprecation warning."""
+    if name == "RustPSQLDriverPyBaseError":
+        warn_deprecation("0.80.0", name, "import", removal_in="0.81.0", alternative="PsqlpyError")
+        return PsqlpyError
+    if name == "PsqlpyNotSupportedError":
+        warn_deprecation("0.80.0", name, "import", removal_in="0.81.0")
+        return _PsqlpyNotSupportedError
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 _CACHED_PSQLPY_DRIVER_CLS: "type[PsqlpyDriver] | None" = None

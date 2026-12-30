@@ -19,7 +19,22 @@ if TYPE_CHECKING:
     from sqlspec.extensions.events._store import BaseEventQueueStore
     from sqlspec.migrations.context import MigrationContext
 
-__all__ = ("down", "downgrade", "reconcile")
+__all__ = ("down", "downgrade", "preview", "reconcile")
+
+
+def preview(context: "MigrationContext") -> "Awaitable[list[str]] | list[str]":
+    """Return planned DDL statements for the durable event queue without mutating the database.
+
+    Args:
+        context: Active migration execution context supplying config and driver.
+
+    Returns:
+        List of planned SQL statements for sync drivers, or an awaitable returning them for async drivers.
+    """
+    store, is_async, backend_name, needs_table = _resolve_store(context)
+    if is_async:
+        return _preview_async(context.driver, store, backend_name, needs_table)
+    return _preview_sync(context.driver, store, backend_name, needs_table)
 
 
 def reconcile(context: "MigrationContext") -> "Awaitable[None] | None":
@@ -89,6 +104,62 @@ def _resolve_store(context: "MigrationContext") -> "tuple[BaseEventQueueStore[An
         raise MigrationError(str(exc)) from exc
     backend_name, needs_table = _resolve_backend(context.config, store.settings, adapter_name)
     return store, is_async, backend_name, needs_table
+
+
+def _preview_sync(driver: Any, store: "BaseEventQueueStore[Any]", backend_name: str, needs_table: bool) -> "list[str]":
+    """Collect planned events queue DDL on a synchronous driver without mutating the database."""
+    if not needs_table:
+        return []
+    manage_schema, create_schema = store._schema_management_flags()
+    if not manage_schema:
+        return []
+    store.native_backend_targets(backend_name)
+    result = ensure_schema_sync(
+        driver,
+        store.get_schema_targets(),
+        manage_schema=True,
+        create_schema=create_schema,
+        commit=False,
+        strict=True,
+        dry_run=True,
+    )
+    planned = list(result.planned_statements)
+    for statement in store.preview_companion_objects_sync(driver):
+        if not _statement_present(statement, planned):
+            planned.append(statement)
+    return planned
+
+
+async def _preview_async(
+    driver: Any, store: "BaseEventQueueStore[Any]", backend_name: str, needs_table: bool
+) -> "list[str]":
+    """Collect planned events queue DDL on an asynchronous driver without mutating the database."""
+    if not needs_table:
+        return []
+    manage_schema, create_schema = store._schema_management_flags()
+    if not manage_schema:
+        return []
+    store.native_backend_targets(backend_name)
+    result = await ensure_schema_async(
+        driver,
+        store.get_schema_targets(),
+        manage_schema=True,
+        create_schema=create_schema,
+        commit=False,
+        strict=True,
+        dry_run=True,
+    )
+    planned = list(result.planned_statements)
+    for statement in await store.preview_companion_objects_async(driver):
+        if not _statement_present(statement, planned):
+            planned.append(statement)
+    return planned
+
+
+def _statement_present(candidate: str, existing: "list[str]") -> bool:
+    """Return True when candidate SQL is already contained inside an existing planned statement."""
+    normalized = " ".join(candidate.strip().rstrip(";").split()).casefold()
+    return any(normalized in " ".join(stmt.split()).casefold() for stmt in existing)
 
 
 def _reconcile_sync(driver: Any, store: "BaseEventQueueStore[Any]", backend_name: str, needs_table: bool) -> None:

@@ -3,6 +3,9 @@
 import pytest
 
 from sqlspec.data_dictionary import DataDictionaryLoader, VersionInfo, get_dialect_config
+from sqlspec.data_dictionary._capabilities import merge_catalog_table_lists
+from sqlspec.data_dictionary.dialects.db2.config import merge_db2_table_lists
+from sqlspec.data_dictionary.dialects.teradata.config import merge_teradata_table_lists
 
 
 def test_teradata_config_and_versions() -> None:
@@ -151,3 +154,18 @@ def test_teradata_columns_deduplicates_unique_single_cols(query_name: str) -> No
     query_text = DataDictionaryLoader().get_domain_query_text("teradata", "columns", query_name) or ""
 
     assert "unique_single_cols AS (SELECT DISTINCT " in query_text
+
+
+@pytest.mark.parametrize(
+    ("deprecated_fn", "expected_name"),
+    [(merge_db2_table_lists, "merge_db2_table_lists"), (merge_teradata_table_lists, "merge_teradata_table_lists")],
+)
+def test_merge_dialect_table_lists_warn_and_delegate(deprecated_fn: object, expected_name: str) -> None:
+    """Deprecated Db2 and Teradata table merge helpers warn and delegate to merge_catalog_table_lists."""
+    ordered = [{"table_name": "a"}]
+    all_tables = [{"table_name": "a"}, {"table_name": "b"}]
+
+    with pytest.warns(DeprecationWarning, match=expected_name):
+        result = deprecated_fn(ordered, all_tables)  # type: ignore[operator]
+
+    assert result == merge_catalog_table_lists(ordered, all_tables)  # type: ignore[arg-type]

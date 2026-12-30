@@ -534,9 +534,10 @@ def test_format_and_append_wire_sqlcomment_refreshes_dynamic_context() -> None:
         SQLCommenterContext.scope({"route": "/two"}),
     ):
         second = format_wire_sqlcomment(first, config)
-        direct = append_wire_sqlcomment(
-            first, attributes={"db_driver": "sqlite"}, enable_traceparent=True, enable_context=True
-        )
+        with pytest.warns(DeprecationWarning, match=r"append_wire_sqlcomment.*0\.80\.0.*0\.81\.0"):
+            direct = append_wire_sqlcomment(
+                first, attributes={"db_driver": "sqlite"}, enable_traceparent=True, enable_context=True
+            )
 
     assert "1111111111111111" in first
     assert "route='%2Fone'" in first
@@ -586,7 +587,7 @@ def test_rebind_cached_parameters_refreshes_sqlcommenter_comment() -> None:
 def test_sqlcommenter_reads_ambient_correlation_context() -> None:
     """CorrelationContext.get() populates correlation_id when enable_correlation_id or enable_context is True."""
     with CorrelationContext.context("req-123"):
-        commented = append_wire_sqlcomment("SELECT 1", attributes={"db_driver": "sqlite"}, enable_correlation_id=True)
+        commented = format_wire_sqlcomment("SELECT 1", attributes={"db_driver": "sqlite"}, enable_correlation_id=True)
     assert "correlation_id='req-123'" in commented
 
 

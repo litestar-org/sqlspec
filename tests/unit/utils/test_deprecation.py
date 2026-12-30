@@ -9,13 +9,23 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
-import msgspec
 import pytest
 
-from sqlspec.core.cache import create_cache_key
+import sqlspec.core as core_pkg
+import sqlspec.core.cache as core_cache
+import sqlspec.core.sqlcommenter as sqlcommenter_mod
+import sqlspec.utils.schema as schema_pkg
+import sqlspec.utils.schema._hydration as schema_hydration
+from sqlspec.builder._ddl import CreateMaterializedView
+from sqlspec.core.result._base import SQLResult
+from sqlspec.core.sqlcommenter import append_wire_sqlcomment
+from sqlspec.core.statement import SQL
+from sqlspec.core.type_converter import BaseInputConverter
+from sqlspec.driver._common import DataDictionaryMixin
 from sqlspec.utils import type_guards
+from sqlspec.utils.arrow_helpers import ensure_arrow_table
+from sqlspec.utils.concurrency._portal import PortalManager
 from sqlspec.utils.deprecation import deprecated, warn_deprecation
-from sqlspec.utils.schema import try_hydrate_tuple_row_to_msgspec, try_hydrate_tuple_rows_to_msgspec
 
 
 def test_warn_deprecation_basic() -> None:
@@ -171,112 +181,166 @@ class _DeprecatedTestDataclass:
     age: int
 
 
-class _DeprecatedTestStruct(msgspec.Struct):
-    id: int
-    name: str
+class _MinimalDataDictionary(DataDictionaryMixin):
+    dialect = "generic"
 
-
-def test_create_cache_key_emits_0780_deprecation_warning() -> None:
-    """create_cache_key emits a 0.80.0 DeprecationWarning while returning the formatted key."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        default_key = create_cache_key("statement", "abc")
-        dialect_key = create_cache_key("statement", "abc", "postgres")
-
-    assert default_key == "statement:default:abc"
-    assert dialect_key == "statement:postgres:abc"
-    deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
-    assert len(deprecations) == 2
-    for warning in deprecations:
-        message = str(warning.message)
-        assert "create_cache_key" in message
-        assert "0.77.0" in message
-        assert "0.80.0" in message
-
-
-def test_msgspec_tuple_hydrator_wrappers_emit_0780_deprecation_warning() -> None:
-    """try_hydrate_tuple_row*_to_msgspec emit 0.80.0 DeprecationWarnings while hydrating rows."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        single = try_hydrate_tuple_row_to_msgspec((1, "Ada"), ["id", "name"], _DeprecatedTestStruct)
-        batch = try_hydrate_tuple_rows_to_msgspec([(1, "Ada")], ["id", "name"], _DeprecatedTestStruct)
-
-    assert single == _DeprecatedTestStruct(1, "Ada")
-    assert batch == [_DeprecatedTestStruct(1, "Ada")]
-    deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
-    assert len(deprecations) == 2
-    messages = [str(item.message) for item in deprecations]
-    assert "try_hydrate_tuple_row_to_msgspec" in messages[0]
-    assert "try_hydrate_tuple_row" in messages[0]
-    assert "0.80.0" in messages[0]
-    assert "try_hydrate_tuple_rows_to_msgspec" in messages[1]
-    assert "try_hydrate_tuple_rows" in messages[1]
-    assert "0.80.0" in messages[1]
+    def __init__(self) -> None:
+        self._version_cache: dict[int, Any] = {}
+        self._version_fetch_attempted: set[int] = set()
+        self._connection_version_cache: Any = None
+        self._fallback_connection_versions: dict[int, tuple[object, Any]] = {}
+        self._fallback_driver_versions: Any = None
 
 
 @pytest.mark.parametrize(
-    ("name", "args", "expected"),
+    ("module", "name"),
     [
-        ("expression_has_limit", (None,), False),
-        ("extract_dataclass_fields", (_DeprecatedTestDataclass("a", 1),), None),
-        ("extract_dataclass_items", (_DeprecatedTestDataclass("a", 1),), (("name", "a"), ("age", 1))),
-        ("get_initial_expression", (SimpleNamespace(initial_expression="init"),), "init"),
-        ("get_literal_parent", (SimpleNamespace(parent="p"),), "p"),
-        ("get_msgspec_rename_config", (_DeprecatedTestStruct,), None),
-        ("get_node_expressions", (SimpleNamespace(expressions=[1]),), [1]),
-        ("get_node_this", (SimpleNamespace(this="x"),), "x"),
-        ("get_param_style_and_name", (SimpleNamespace(style="qmark", name="id"),), ("qmark", "id")),
-        ("has_array_interface", (SimpleNamespace(__array__=lambda: None),), True),
-        ("has_dtype_str", (SimpleNamespace(str="<i8"),), True),
-        ("has_expressions_attribute", (SimpleNamespace(expressions=[]),), True),
-        ("has_parent_attribute", (SimpleNamespace(parent=None),), True),
-        ("has_this_attribute", (SimpleNamespace(this=None),), True),
-        ("has_typecode", (SimpleNamespace(typecode="i"),), True),
-        ("has_typecode_and_len", (SimpleNamespace(typecode="i", __len__=lambda: 0),), True),
-        ("has_with_method", (object(),), False),
-        ("is_attrs_instance_with_field", (object(), "x"), False),
-        ("is_attrs_instance_without_field", (object(), "x"), False),
-        ("is_copy_statement", (None,), False),
-        ("is_dataclass_with_field", (_DeprecatedTestDataclass("a", 1), "name"), True),
-        ("is_dataclass_without_field", (_DeprecatedTestDataclass("a", 1), "missing"), True),
-        ("is_dict_with_field", ({"name": "a"}, "name"), True),
-        ("is_dict_without_field", ({"name": "a"}, "missing"), True),
-        ("is_dto_data", (object(),), False),
-        ("is_msgspec_struct_with_field", (_DeprecatedTestStruct, "name"), True),
-        ("is_msgspec_struct_without_field", (_DeprecatedTestStruct, "missing"), True),
-        ("is_number_literal", (SimpleNamespace(is_number=True),), True),
-        ("is_pydantic_model_with_field", (object(), "name"), False),
-        ("is_pydantic_model_without_field", (object(), "name"), False),
-        ("is_schema", (_DeprecatedTestDataclass("a", 1),), True),
-        ("is_schema_or_dict", ({"name": "a"},), True),
-        ("is_schema_or_dict_with_field", ({"name": "a"}, "name"), True),
-        ("is_schema_or_dict_without_field", ({"name": "a"}, "missing"), True),
-        ("is_schema_with_field", (_DeprecatedTestDataclass("a", 1), "name"), True),
-        ("is_schema_without_field", (_DeprecatedTestDataclass("a", 1), "missing"), True),
-        ("is_string_literal", (SimpleNamespace(is_string=True),), True),
-        ("is_typed_parameter", (object(),), False),
-        ("supports_arrow_results", (object(),), False),
-        ("supports_async_delete", (object(),), False),
+        (core_pkg, "create_cache_key"),
+        (core_cache, "create_cache_key"),
+        (sqlcommenter_mod, "SQLCommenterAttributes"),
+        (schema_pkg, "try_hydrate_tuple_row_to_msgspec"),
+        (schema_pkg, "try_hydrate_tuple_rows_to_msgspec"),
+        (schema_hydration, "try_hydrate_tuple_row_to_msgspec"),
+        (schema_hydration, "try_hydrate_tuple_rows_to_msgspec"),
+        (schema_hydration, "_warn_deprecated_msgspec_hydrator"),
+        (type_guards, "_warn_deprecated_type_guard"),
+        (type_guards, "expression_has_limit"),
+        (type_guards, "extract_dataclass_fields"),
+        (type_guards, "extract_dataclass_items"),
+        (type_guards, "get_initial_expression"),
+        (type_guards, "get_literal_parent"),
+        (type_guards, "get_msgspec_rename_config"),
+        (type_guards, "get_node_expressions"),
+        (type_guards, "get_node_this"),
+        (type_guards, "get_param_style_and_name"),
+        (type_guards, "has_array_interface"),
+        (type_guards, "has_dtype_str"),
+        (type_guards, "has_expressions_attribute"),
+        (type_guards, "has_parent_attribute"),
+        (type_guards, "has_this_attribute"),
+        (type_guards, "has_typecode"),
+        (type_guards, "has_typecode_and_len"),
+        (type_guards, "has_with_method"),
+        (type_guards, "is_attrs_instance_with_field"),
+        (type_guards, "is_attrs_instance_without_field"),
+        (type_guards, "is_copy_statement"),
+        (type_guards, "is_dataclass_with_field"),
+        (type_guards, "is_dataclass_without_field"),
+        (type_guards, "is_dict_with_field"),
+        (type_guards, "is_dict_without_field"),
+        (type_guards, "is_dto_data"),
+        (type_guards, "is_msgspec_struct_with_field"),
+        (type_guards, "is_msgspec_struct_without_field"),
+        (type_guards, "is_number_literal"),
+        (type_guards, "is_pydantic_model_with_field"),
+        (type_guards, "is_pydantic_model_without_field"),
+        (type_guards, "is_schema"),
+        (type_guards, "is_schema_or_dict"),
+        (type_guards, "is_schema_or_dict_with_field"),
+        (type_guards, "is_schema_or_dict_without_field"),
+        (type_guards, "is_schema_with_field"),
+        (type_guards, "is_schema_without_field"),
+        (type_guards, "is_string_literal"),
+        (type_guards, "is_typed_parameter"),
+        (type_guards, "supports_arrow_results"),
+        (type_guards, "supports_async_delete"),
     ],
 )
-def test_deprecated_type_guards_emit_single_0780_warning(name: str, args: tuple[Any, ...], expected: Any) -> None:
-    """Every deprecated type_guards helper emits a single 0.80.0 warning and preserves behavior."""
-    func = getattr(type_guards, name)
+def test_removed_080_symbols_are_absent(module: Any, name: str) -> None:
+    """Symbols removed in SQLSpec 0.80.0 are absent from module attributes and __all__."""
+    assert not hasattr(module, name)
+    if hasattr(module, "__all__"):
+        assert name not in module.__all__
+
+
+def _call_append_wire_sqlcomment() -> str:
+    return append_wire_sqlcomment("SELECT 1", attributes={"db_driver": "sqlite"})
+
+
+def _call_base_input_converter_init() -> BaseInputConverter:
+    return BaseInputConverter()
+
+
+def _call_base_input_converter_convert_params() -> dict[str, Any] | None:
+    class _SubConverter(BaseInputConverter):
+        pass
+
+    return _SubConverter().convert_params({"id": 1})
+
+
+def _call_ensure_arrow_table() -> None:
+    with pytest.raises(TypeError, match="Expected an Arrow Table"):
+        ensure_arrow_table("not-a-table")
+
+
+def _call_sql_result_add_statement_result() -> int:
+    parent = SQLResult(statement=SQL("SELECT 1"), operation_type="SCRIPT")
+    child = SQLResult(statement=SQL("SELECT 1"), rows_affected=1)
+    parent.add_statement_result(child)
+    return parent.total_statements
+
+
+def _call_data_dictionary_get_cached_version() -> tuple[bool, Any]:
+    return _MinimalDataDictionary().get_cached_version(123)
+
+
+def _call_create_materialized_view_refresh_mode() -> str | None:
+    builder = CreateMaterializedView("mv_items").as_select("SELECT 1")
+    assert builder.refresh_mode("FAST") is builder
+    return builder._refresh_mode
+
+
+def _call_portal_manager_get_instance() -> PortalManager:
+    return PortalManager.get_instance()
+
+
+@pytest.mark.parametrize(
+    ("invoker", "expected_name", "expected_alternative"),
+    [
+        (_call_append_wire_sqlcomment, "append_wire_sqlcomment", "format_wire_sqlcomment"),
+        (_call_base_input_converter_init, "BaseInputConverter", None),
+        (_call_base_input_converter_convert_params, "BaseInputConverter.convert_params", None),
+        (_call_ensure_arrow_table, "ensure_arrow_table", None),
+        (_call_sql_result_add_statement_result, "SQLResult.add_statement_result", None),
+        (_call_data_dictionary_get_cached_version, "DataDictionaryMixin.get_cached_version", None),
+        (_call_create_materialized_view_refresh_mode, "CreateMaterializedView.refresh_mode", None),
+        (_call_portal_manager_get_instance, "PortalManager.get_instance", "PortalManager()"),
+    ],
+)
+def test_new_080_deprecations_warn_removal_in_081(
+    invoker: Any, expected_name: str, expected_alternative: str | None
+) -> None:
+    """Newly deprecated APIs emit DeprecationWarning naming 0.80.0 and 0.81.0."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        result = func(*args)
-
-    if name == "extract_dataclass_fields":
-        assert tuple(field.name for field in result) == ("name", "age")
-    else:
-        assert result == expected
+        invoker()
 
     deprecations = [item for item in caught if issubclass(item.category, DeprecationWarning)]
     assert len(deprecations) == 1
     message = str(deprecations[0].message)
-    assert f"'{name}'" in message
-    assert "0.77.0" in message
+    assert f"'{expected_name}'" in message
     assert "0.80.0" in message
+    assert "0.81.0" in message
+    if expected_alternative is not None:
+        assert expected_alternative in message
+
+
+def test_base_input_converter_subclass_init_and_dd_internal_fallback_stay_quiet() -> None:
+    """Subclassing BaseInputConverter and internal DataDictionaryMixin cache fallback emit no warnings."""
+
+    class _SubConverter(BaseInputConverter):
+        pass
+
+    dd = _MinimalDataDictionary()
+    plain_driver = SimpleNamespace()
+    dd.cache_version(id(plain_driver), None)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert isinstance(_SubConverter(), BaseInputConverter)
+        assert dd._get_driver_cached_version(plain_driver) == (True, None)
+
+    assert [item for item in caught if issubclass(item.category, DeprecationWarning)] == []
 
 
 def test_active_type_guards_emit_zero_deprecation_warnings() -> None:
@@ -288,7 +352,6 @@ def test_active_type_guards_emit_zero_deprecation_warnings() -> None:
         assert type_guards.is_dict({"k": 1}) is True
         assert type_guards.is_dataclass(sample) is True
         assert type_guards.is_dataclass_instance(sample) is True
-        assert type_guards.is_msgspec_struct(_DeprecatedTestStruct) is True
         assert type_guards.resolve_row_format([(1,)]) == "tuple"
         assert type_guards.has_rowcount(SimpleNamespace(rowcount=1)) is True
         assert type_guards.has_sqlstate(SimpleNamespace(sqlstate="23505")) is True

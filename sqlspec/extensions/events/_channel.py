@@ -21,6 +21,7 @@ from sqlspec.extensions.events._names import normalize_event_channel_name
 from sqlspec.extensions.events._protocols import AsyncEventBackendProtocol, SyncEventBackendProtocol
 from sqlspec.extensions.events._queue import SyncTableEventQueue, build_queue_backend
 from sqlspec.extensions.events._store import BaseEventQueueStore
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import has_span_attribute
 from sqlspec.utils.uuids import uuid4
@@ -92,7 +93,14 @@ class SyncEventListener:
 
 
 def resolve_poll_interval(poll_interval: "float | None", default: float) -> float:
-    """Resolve poll interval with validation."""
+    """Resolve poll interval with validation.
+
+    Deprecated in SQLSpec 0.80.0 and scheduled for removal in 0.81.0. Use
+    :func:`resolve_event_poll_interval` instead.
+    """
+    warn_deprecation(
+        "0.80.0", "resolve_poll_interval", "function", removal_in="0.81.0", alternative="resolve_event_poll_interval"
+    )
     if poll_interval is None:
         return default
     if poll_interval <= 0:

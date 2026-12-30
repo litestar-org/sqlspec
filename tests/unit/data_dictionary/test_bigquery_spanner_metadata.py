@@ -607,3 +607,17 @@ def test_select_spanner_ddl_matches_quoted_special_schema_names_and_caches_patte
     first_pattern = _compile_spanner_ddl_pattern(object_name, object_type)
     second_pattern = _compile_spanner_ddl_pattern(object_name, object_type)
     assert first_pattern is second_pattern
+
+
+@pytest.mark.parametrize(
+    ("project", "dataset", "expected"),
+    [(None, None, ""), (None, "events", "`events`."), ("analytics", "events", "`analytics.events`.")],
+)
+def test_bigquery_metadata_scope_dataset_prefix_warns(project: str | None, dataset: str | None, expected: str) -> None:
+    """BigQueryMetadataScope.dataset_prefix warns while preserving its formatted output."""
+    scope = bigquery_data_dictionary.BigQueryMetadataScope(project=project, dataset=dataset)
+
+    with pytest.warns(DeprecationWarning, match="BigQueryMetadataScope.dataset_prefix"):
+        prefix = scope.dataset_prefix()
+
+    assert prefix == expected

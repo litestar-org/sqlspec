@@ -1137,7 +1137,7 @@ def test_adbc_reconcile_refuses_flightsql_before_store_hooks(driver_name: str) -
     driver = MagicMock()
     context = MigrationContext.from_config(config)
     context.driver = driver
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match="application migration"):
         reconcile(context)
     assert driver.execute.call_count == 0
 

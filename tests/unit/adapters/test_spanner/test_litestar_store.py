@@ -361,7 +361,7 @@ def test_spanner_litestar_sharded_schema_target_and_strict_refusal() -> None:
         {"column_name": "created_at", "data_type": "TIMESTAMP", "nullable": False},
         {"column_name": "updated_at", "data_type": "TIMESTAMP", "nullable": False},
     ]
-    with pytest.raises(MigrationError, match=r'shard_id.*migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"shard_id.*ALTER TABLE"):
         ensure_schema_sync(drv, [target], manage_schema=True, create_schema=True, commit=False, strict=True)
 
 

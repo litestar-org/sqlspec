@@ -227,19 +227,33 @@ class BaseSQLSpecStore(Store, Generic[ConfigT]):
             ]
         return []
 
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create any missing companion indexes using the active sync driver."""
+    def preview_companion_objects_sync(self, driver: Any) -> list[str]:
+        """Return DDL for missing companion indexes without executing statements."""
+        planned: list[str] = []
         for index in self.get_companion_indexes():
             rows = driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
             if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                driver.execute_script(index.ddl)
+                planned.append(index.ddl)
+        return planned
 
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create any missing companion indexes using the active async driver."""
+    async def preview_companion_objects_async(self, driver: Any) -> list[str]:
+        """Return DDL for missing companion indexes on an async driver without executing statements."""
+        planned: list[str] = []
         for index in self.get_companion_indexes():
             rows = await driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
             if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                await driver.execute_script(index.ddl)
+                planned.append(index.ddl)
+        return planned
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """Create any missing companion indexes using the active sync driver."""
+        for statement in self.preview_companion_objects_sync(driver):
+            driver.execute_script(statement)
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """Create any missing companion indexes using the active async driver."""
+        for statement in await self.preview_companion_objects_async(driver):
+            await driver.execute_script(statement)
 
     async def reconcile_schema(self, *, assume_existing: bool = False) -> None:
         """Apply additive session-table changes from the canonical store DDL.

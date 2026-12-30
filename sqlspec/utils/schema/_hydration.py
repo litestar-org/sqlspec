@@ -50,9 +50,7 @@ __all__ = (
     "to_schema",
     "to_value_type",
     "try_hydrate_tuple_row",
-    "try_hydrate_tuple_row_to_msgspec",
     "try_hydrate_tuple_rows",
-    "try_hydrate_tuple_rows_to_msgspec",
 )
 
 DataT = TypeVar("DataT", default=dict[str, Any])
@@ -400,51 +398,6 @@ def try_hydrate_tuple_row(row: Any, column_names: "list[str]", schema_type: Any)
         Hydrated schema instance, or ``_TUPLE_HYDRATE_FALLBACK``.
     """
     return TUPLE_HYDRATOR.hydrate_row(row, column_names, schema_type)
-
-
-def try_hydrate_tuple_rows_to_msgspec(
-    rows: "list[Any]", column_names: "list[str]", schema_type: Any
-) -> "list[Any] | None":
-    """Directly hydrate tuple rows into flat ``msgspec.Struct`` instances without temporary dicts.
-
-    .. deprecated:: 0.77.0
-        Use :func:`try_hydrate_tuple_rows` instead. Will be removed in SQLSpec 0.80.0.
-
-    Returns ``None`` when direct hydration is not applicable or structural preconditions fail
-    so the caller falls back to :func:`to_schema`.
-    """
-    _warn_deprecated_msgspec_hydrator("try_hydrate_tuple_rows_to_msgspec", "try_hydrate_tuple_rows")
-    if not MSGSPEC_INSTALLED:
-        return None
-    conv = SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
-    if conv is not _MSGSPEC_CONVERT and conv != _MSGSPEC_CONVERT:
-        return None
-    return MSGSPEC_CODEC.hydrate_rows(rows, column_names, schema_type)
-
-
-def try_hydrate_tuple_row_to_msgspec(row: Any, column_names: "list[str]", schema_type: Any) -> Any:
-    """Directly hydrate one tuple row into a flat ``msgspec.Struct`` instance.
-
-    .. deprecated:: 0.77.0
-        Use :func:`try_hydrate_tuple_row` instead. Will be removed in SQLSpec 0.80.0.
-
-    Returns ``_TUPLE_HYDRATE_FALLBACK`` when direct hydration is not applicable or fails validation.
-    """
-    _warn_deprecated_msgspec_hydrator("try_hydrate_tuple_row_to_msgspec", "try_hydrate_tuple_row")
-    if not MSGSPEC_INSTALLED:
-        return _TUPLE_HYDRATE_FALLBACK
-    conv = SCHEMA_CONVERTER_REGISTRY.get_converter(schema_type)
-    if conv is not _MSGSPEC_CONVERT and conv != _MSGSPEC_CONVERT:
-        return _TUPLE_HYDRATE_FALLBACK
-    return MSGSPEC_CODEC.hydrate_row(row, column_names, schema_type)
-
-
-def _warn_deprecated_msgspec_hydrator(deprecated_name: str, alternative: str) -> None:
-    from sqlspec.utils.deprecation import warn_deprecation
-
-    warn_deprecation(
-        version="0.77.0", deprecated_name=deprecated_name, kind="function", removal_in="0.80.0", alternative=alternative
-    )
 
 
 def _reset_schema_caches() -> None:

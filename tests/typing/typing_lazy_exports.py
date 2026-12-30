@@ -127,7 +127,7 @@ async def async_storage_encoder_typing(table: ArrowTable, async_sink: AsyncWrita
 def extension_migration_mode_exports() -> ExtensionMigrationMode:
     adk_cfg: ADKConfig = {"migration_mode": "reconcile"}
     litestar_cfg: LitestarConfig = {"session_table": True, "migration_mode": "reconcile"}
-    events_cfg: EventsConfig = {"migration_mode": "versioned"}
+    events_cfg: EventsConfig = {"migration_mode": "reconcile"}
     config = SqliteConfig(extension_config={"adk": adk_cfg, "litestar": litestar_cfg, "events": events_cfg})
     config.add_extension_migrations("ext_demo", Path("migrations"), migration_mode="reconcile")
     return "reconcile"

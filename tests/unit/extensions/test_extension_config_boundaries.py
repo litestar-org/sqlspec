@@ -1,6 +1,7 @@
 """Runtime boundaries for shared and adapter-specific extension settings."""
 
-import importlib
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -10,6 +11,7 @@ from sqlspec.adapters.sqlite.config import SqliteConfig
 from sqlspec.adapters.sqlite.events.store import SqliteEventQueueStore
 from sqlspec.adapters.sqlite.litestar.store import SqliteStore
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions.litestar.migrations.reconcile import _resolve_store
 from sqlspec.migrations.context import MigrationContext
 
 
@@ -53,25 +55,36 @@ def test_sqlite_adk_rejects_qualified_table_names(option: str) -> None:
         store_type(config)
 
 
-async def test_litestar_migration_resolves_external_spanner_and_subclass_configs() -> None:
-    """Litestar session migration resolves external configs via adapter_name, MRO, and litestar_store_class."""
-    litestar_migration = importlib.import_module("sqlspec.extensions.litestar.migrations.0001_create_session_table")
+def test_litestar_reconciler_resolves_external_spanner_and_subclass_configs() -> None:
+    """Litestar session reconciler resolves external configs via adapter_name, MRO, and litestar_store_class."""
 
     class ExternalSpannerConfig(SpannerSyncConfig):
         adapter_name = "spanner"
 
     ExternalSpannerConfig.__module__ = "myapp.database.config"
     spanner_config = ExternalSpannerConfig(connection_config={"project": "p", "instance_id": "i", "database_id": "d"})
-    spanner_up = await litestar_migration.up(MigrationContext(config=spanner_config, dialect="spanner"))
-    assert any("CREATE TABLE IF NOT EXISTS litestar_session" in stmt for stmt in spanner_up)
+    spanner_store, _is_async = _resolve_store(
+        MigrationContext(
+            config=spanner_config,
+            dialect="spanner",
+            driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+        )
+    )
+    assert "CREATE TABLE IF NOT EXISTS litestar_session" in spanner_store._table_ddl()
 
     class SubclassedSqliteConfig(SqliteConfig):
         pass
 
     SubclassedSqliteConfig.__module__ = "myapp.database.config"
     sqlite_config = SubclassedSqliteConfig(connection_config={"database": ":memory:"})
-    sqlite_up = await litestar_migration.up(MigrationContext(config=sqlite_config, dialect="sqlite"))
-    assert any("CREATE TABLE IF NOT EXISTS litestar_session" in stmt for stmt in sqlite_up)
+    sqlite_store, _is_async = _resolve_store(
+        MigrationContext(
+            config=sqlite_config,
+            dialect="sqlite",
+            driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+        )
+    )
+    assert "CREATE TABLE IF NOT EXISTS litestar_session" in sqlite_store._table_ddl()
 
 
 def test_custom_stores_in_short_module_paths_report_adapter_name_on_invalid_config() -> None:

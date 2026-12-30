@@ -3,9 +3,8 @@
 DDL behaviors run against the sync and async stores through ``db2_mode``.
 """
 
-import importlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlglot
@@ -13,6 +12,8 @@ import sqlglot
 import sqlspec.dialects.db2  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from sqlspec.adapters.db2.config import Db2AsyncConfig, Db2SyncConfig
 from sqlspec.adapters.db2.events import Db2AsyncEventQueueStore, Db2SyncEventQueueStore
+from sqlspec.extensions.events.migrations.reconcile import _resolve_store
+from sqlspec.migrations.context import MigrationContext
 from tests.unit.adapters.test_db2._fakes import DriverMode
 
 
@@ -64,8 +65,11 @@ def test_index_existence_target_uses_normalized_table(
     [(Db2SyncConfig, Db2SyncEventQueueStore), (Db2AsyncConfig, Db2AsyncEventQueueStore)],
 )
 def test_event_store_resolves_by_config_name(config_class: Any, store_class: Any) -> None:
-    """The events migration loads the queue store matching each Db2 config."""
-    migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
-    context = SimpleNamespace(config=config_class(connection_config={"database": "d"}))
+    """The events reconciler loads the queue store matching each Db2 config."""
+    context = MigrationContext(
+        config=config_class(connection_config={"database": "d"}),
+        driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+    )
+    store, _is_async, _backend_name, _needs_table = _resolve_store(context)
 
-    assert type(migration._load_store(context)) is store_class
+    assert type(store) is store_class

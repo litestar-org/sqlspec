@@ -82,7 +82,8 @@ def test_bigquery_litestar_reconcile_refuses_not_null_and_defaulted_columns() ->
     ]
     with pytest.raises(MigrationError, match="data") as data_exc:
         litestar_reconcile(MigrationContext(config=config, dialect="bigquery", driver=missing_data_driver))
-    assert 'migration_mode="versioned"' in str(data_exc.value)
+    assert "ALTER TABLE" in str(data_exc.value)
+    assert "application migration" in str(data_exc.value)
 
     missing_default_driver = MagicMock()
     missing_default_driver.data_dictionary.get_tables.return_value = [{"table_name": "sess"}]
@@ -93,7 +94,8 @@ def test_bigquery_litestar_reconcile_refuses_not_null_and_defaulted_columns() ->
     ]
     with pytest.raises(MigrationError, match="created_at") as created_exc:
         litestar_reconcile(MigrationContext(config=config, dialect="bigquery", driver=missing_default_driver))
-    assert 'migration_mode="versioned"' in str(created_exc.value)
+    assert "ALTER TABLE" in str(created_exc.value)
+    assert "application migration" in str(created_exc.value)
 
 
 def test_bigquery_store_cache_misses_use_select_one_or_none() -> None:

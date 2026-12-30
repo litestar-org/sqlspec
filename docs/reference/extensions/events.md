@@ -163,5 +163,5 @@ Configure `extension_config["events"]` using [`EventsConfig`](../config.md#sqlsp
 | `select_for_update` | `bool` | `False` | Use SELECT FOR UPDATE locking when claiming events. Defaults to False. |
 | `skip_locked` | `bool` | `False` | Use SKIP LOCKED for non-blocking event claims. Defaults to False. |
 | `shard_count` | `int` | `1` | Number of hash shards for queue table and index prefixing (e.g. Cloud Spanner). Defaults to 1. |
-| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Extension migration strategy (`'versioned'` or `'reconcile'`). Default: `'reconcile'`. |
+| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Deprecated in 0.80.0 for the built-in `events` extension; only `'reconcile'` is supported. Default: `'reconcile'`. |
 <!-- GENERATED:END config-table:sqlspec.config.EventsConfig -->

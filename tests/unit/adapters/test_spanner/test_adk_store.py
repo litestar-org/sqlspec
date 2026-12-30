@@ -959,7 +959,8 @@ def test_spanner_adk_reconcile_refuses_missing_generated_columns() -> None:
 
     with pytest.raises(MigrationError, match="content_tokens") as exc_info:
         ensure_schema_sync(driver, targets, manage_schema=True, create_schema=True, commit=False, strict=True)
-    assert 'migration_mode="versioned"' in str(exc_info.value)
+    assert "application migration" in str(exc_info.value)
+    assert "ALTER TABLE" in str(exc_info.value)
 
     missing_shard_columns = [
         *(row for row in base_columns if row["column_name"] != "shard_id"),
@@ -968,7 +969,8 @@ def test_spanner_adk_reconcile_refuses_missing_generated_columns() -> None:
     driver.data_dictionary.get_columns.return_value = missing_shard_columns
     with pytest.raises(MigrationError, match="shard_id") as shard_exc:
         ensure_schema_sync(driver, targets, manage_schema=True, create_schema=True, commit=False, strict=True)
-    assert 'migration_mode="versioned"' in str(shard_exc.value)
+    assert "application migration" in str(shard_exc.value)
+    assert "ALTER TABLE" in str(shard_exc.value)
 
 
 def test_spanner_adk_reconcile_memory_companions_search_vector_and_graph() -> None:

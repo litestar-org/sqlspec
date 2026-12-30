@@ -40,6 +40,10 @@ from sqlspec.adapters.oracledb.core import (
     apply_wallet_ssl_context,
     build_duality_etag_update_sql,
     build_insert_statement,
+    build_session_checkout_plsql,
+    build_session_context_plsql,
+    build_session_release_plsql,
+    build_session_reset_plsql,
     build_tns_description,
     build_truncate_statement,
     create_mapped_exception,
@@ -319,9 +323,11 @@ def test_sanitize_oracle_text_query_near_and_boolean_operators() -> None:
 
 def test_duality_view_etag_helpers_extract_inject_and_build_update_sql() -> None:
     doc = {"_metadata": {"etag": "etag-abc-123"}, "id": 42, "name": "Order"}
-    assert extract_duality_etag(doc) == "etag-abc-123"
+    with pytest.warns(DeprecationWarning, match="extract_duality_view_etag"):
+        assert extract_duality_etag(doc) == "etag-abc-123"
     assert extract_duality_view_etag(doc) == "etag-abc-123"
-    assert extract_duality_etag({"id": 42}) is None
+    with pytest.warns(DeprecationWarning, match="extract_duality_view_etag"):
+        assert extract_duality_etag({"id": 42}) is None
 
     injected = inject_duality_view_etag({"id": 42}, "etag-999")
     assert injected["_metadata"]["etag"] == "etag-999"
@@ -1002,3 +1008,22 @@ def test_create_mapped_exception_maps_dpi_version_errors_to_operational_error(er
     mapped = create_mapped_exception(oracledb.DatabaseError(payload))
     assert isinstance(mapped, OperationalError)
     assert error_code in str(mapped)
+
+
+@pytest.mark.parametrize(
+    ("deprecated_fn", "canonical_fn", "alternative_name"),
+    [
+        (build_session_context_plsql, build_session_checkout_plsql, "build_session_checkout_plsql"),
+        (build_session_reset_plsql, build_session_release_plsql, "build_session_release_plsql"),
+    ],
+)
+def test_deprecated_session_plsql_aliases_warn_and_delegate(
+    deprecated_fn: Any, canonical_fn: Any, alternative_name: str
+) -> None:
+    """Deprecated Oracle PL/SQL builder aliases emit DeprecationWarning and match canonical output."""
+    session_config = {"client_identifier": "test-user"}
+
+    with pytest.warns(DeprecationWarning, match=alternative_name):
+        result = deprecated_fn(session_config)
+
+    assert result == canonical_fn(session_config)

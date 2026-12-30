@@ -32,9 +32,7 @@ from sqlspec.utils.schema import (
     _reset_schema_caches,
     to_schema,
     try_hydrate_tuple_row,
-    try_hydrate_tuple_row_to_msgspec,
     try_hydrate_tuple_rows,
-    try_hydrate_tuple_rows_to_msgspec,
 )
 from sqlspec.utils.schema._attrs import ATTRS_CODEC, AttrsCodec, _is_unmodified_global_converter
 from sqlspec.utils.schema._dataclass import DATACLASS_CODEC
@@ -375,9 +373,7 @@ def test_schema_barrel_exports_and_compiled_codec_slots() -> None:
         "to_value_type",
         "transform_dict_keys",
         "try_hydrate_tuple_row",
-        "try_hydrate_tuple_row_to_msgspec",
         "try_hydrate_tuple_rows",
-        "try_hydrate_tuple_rows_to_msgspec",
     }
     assert expected_exports.issubset(set(schema_utils.__all__))
     if not is_compiled():
@@ -458,21 +454,6 @@ def test_try_hydrate_tuple_unsupported_schema_types_fall_back(unsupported_type: 
     assert try_hydrate_tuple_rows([], ["id", "name"], unsupported_type) is None
     assert try_hydrate_tuple_rows([(1, "Alice")], ["id", "name"], unsupported_type) is None
     assert try_hydrate_tuple_row((1, "Alice"), ["id", "name"], unsupported_type) is _TUPLE_HYDRATE_FALLBACK
-
-
-def test_msgspec_legacy_helpers_stay_msgspec_only() -> None:
-    """Legacy msgspec-specific hydration wrappers still accept msgspec and reject other libraries."""
-    assert try_hydrate_tuple_rows_to_msgspec([(1, "Ada", None)], ["id", "name", "score"], _FlatMsgspec) == [
-        _FlatMsgspec(1, "Ada", None)
-    ]
-    assert try_hydrate_tuple_row_to_msgspec((1, "Ada", None), ["id", "name", "score"], _FlatMsgspec) == _FlatMsgspec(
-        1, "Ada", None
-    )
-    assert try_hydrate_tuple_rows_to_msgspec([(1, "Ada", None)], ["id", "name", "score"], _FlatPydantic) is None
-    assert (
-        try_hydrate_tuple_row_to_msgspec((1, "Ada", None), ["id", "name", "score"], _FlatPydantic)
-        is _TUPLE_HYDRATE_FALLBACK
-    )
 
 
 @pytest.mark.parametrize(

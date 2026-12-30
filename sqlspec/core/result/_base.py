@@ -33,6 +33,7 @@ from sqlspec.utils.arrow_helpers import (
     coerce_arrow_table,
     convert_dict_to_arrow,
 )
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import ensure_pandas, ensure_polars
 from sqlspec.utils.schema import _TUPLE_HYDRATE_FALLBACK, to_schema, try_hydrate_tuple_row, try_hydrate_tuple_rows
 from sqlspec.utils.type_guards import has_arrow_table_stats
@@ -541,9 +542,13 @@ class SQLResult(StatementResult):
     def add_statement_result(self, result: "SQLResult") -> None:
         """Add a statement result to the script execution results.
 
+        .. deprecated:: 0.80.0
+            Will be removed in SQLSpec 0.81.0.
+
         Args:
             result: Statement result to add.
         """
+        warn_deprecation("0.80.0", "SQLResult.add_statement_result", "method", removal_in="0.81.0")
         self.statement_results.append(result)
         self.total_statements += 1
         if result.is_success():

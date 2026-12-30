@@ -51,7 +51,7 @@ from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
-from sqlspec.utils.deprecation import deprecated
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
@@ -739,14 +739,6 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
 
         return ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
 
-    @deprecated("0.72.0", removal_in="0.74.0", alternative="provide_replica_session", kind="method")
-    def provide_read_session(self, *args: Any, **kwargs: Any) -> "AbstractContextManager[SpannerSyncDriver]":
-        """Provide a read-only Snapshot Spanner session.
-
-        Deprecated alias of :meth:`provide_replica_session`.
-        """
-        return self.provide_replica_session(*args, **kwargs)
-
     def run_in_transaction(self, fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
         """Execute a callable inside Spanner's retryable transaction runner.
 
@@ -1319,14 +1311,6 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
 
         return ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
 
-    @deprecated("0.72.0", removal_in="0.74.0", alternative="provide_replica_session", kind="method")
-    def provide_read_session(self, *args: Any, **kwargs: Any) -> "AbstractAsyncContextManager[SpannerAsyncDriver]":
-        """Provide a read-only Snapshot Spanner session.
-
-        Deprecated alias of :meth:`provide_replica_session`.
-        """
-        return self.provide_replica_session(*args, **kwargs)
-
     async def run_in_transaction(self, fn: "Callable[..., Awaitable[Any]]", *args: Any, **kwargs: Any) -> Any:
         """Execute a coroutine function inside Spanner's async retryable transaction runner.
 
@@ -1487,6 +1471,14 @@ def _prepare_settings(
         raise ImproperConfigurationError(msg)
 
     raw_driver_features: dict[str, Any] = dict(driver_features) if driver_features else {}
+    if "session_labels" in raw_driver_features:
+        warn_deprecation(
+            "0.80.0",
+            "session_labels",
+            "parameter",
+            removal_in="0.81.0",
+            alternative='connection_config["session_labels"]',
+        )
     legacy_session_labels = raw_driver_features.pop("session_labels", None)
     if legacy_session_labels is not None and "session_labels" not in config and "labels" not in config:
         config["session_labels"] = legacy_session_labels

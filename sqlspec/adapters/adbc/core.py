@@ -59,6 +59,7 @@ from sqlspec.typing import PGVECTOR_INSTALLED, Empty, import_optional_attr
 from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.arrow_helpers import arrow_table_to_pylist
 from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import import_optional, import_string
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, split_qualified_identifier
@@ -985,6 +986,10 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     if isinstance(uri, str) and driver_kind == "db2" and not uri.lower().startswith("db2://"):
         _normalize_db2_cli_dsn(config, uri)
 
+    if "adbc_driver_manager_entrypoint" in config:
+        warn_deprecation(
+            "0.80.0", "adbc_driver_manager_entrypoint", "parameter", removal_in="0.81.0", alternative="entrypoint"
+        )
     legacy_entrypoint = config.pop("adbc_driver_manager_entrypoint", None)
     if legacy_entrypoint is not None:
         config.setdefault("entrypoint", legacy_entrypoint)

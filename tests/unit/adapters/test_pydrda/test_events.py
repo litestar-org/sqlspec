@@ -1,8 +1,7 @@
 """Unit tests for the pyDRDA event queue stores."""
 
-import importlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlglot
@@ -11,7 +10,9 @@ import sqlspec.dialects.db2  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from sqlspec.adapters.pydrda.config import PydrdaAsyncConfig, PydrdaSyncConfig
 from sqlspec.adapters.pydrda.events import PydrdaAsyncEventQueueStore, PydrdaSyncEventQueueStore
 from sqlspec.adapters.pydrda.migrations import TABLE_EXISTS_SQL
+from sqlspec.extensions.events.migrations.reconcile import _resolve_store
 from sqlspec.extensions.events.primitives import lock_clause, row_limit_clause
+from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.adapters import resolve_extension_store_class
 
 STORE_CASES = [
@@ -131,16 +132,16 @@ def test_index_existence_target_uses_normalized_table(
 
 @pytest.mark.parametrize(("config_class", "store_class"), STORE_CASES)
 def test_extension_store_resolution(config_class: type[Any], store_class: type[Any]) -> None:
-    """Both resolve_extension_store_class and events migration resolve the pyDRDA stores."""
+    """Both resolve_extension_store_class and events reconciler resolve the pyDRDA stores."""
     config = _make_config(config_class)
     resolved = resolve_extension_store_class(
         config, extension="events", store_attr="events_store_class", store_suffix="EventQueueStore"
     )
-    migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
-    context = SimpleNamespace(config=config)
+    context = MigrationContext(config=config, driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)))
+    store, _is_async, _backend_name, _needs_table = _resolve_store(context)
 
     assert resolved is store_class
-    assert type(migration._load_store(context)) is store_class
+    assert type(store) is store_class
 
 
 @pytest.mark.parametrize(

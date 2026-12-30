@@ -13,6 +13,7 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlspec.exceptions import ImproperConfigurationError, SQLBuilderError
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pandas, ensure_polars, ensure_pyarrow, import_optional_attr
 from sqlspec.utils.type_guards import has_arrow_table_stats, has_get_data
@@ -730,7 +731,12 @@ def arrow_batch_to_rows(batch: "ArrowRecordBatch", columns: "list[str] | None" =
 
 
 def ensure_arrow_table(data: Any) -> "ArrowTable":
-    """Ensure data is a PyArrow Table."""
+    """Ensure data is a PyArrow Table.
+
+    .. deprecated:: 0.80.0
+        Will be removed in SQLSpec 0.81.0.
+    """
+    warn_deprecation("0.80.0", "ensure_arrow_table", "function", removal_in="0.81.0")
     ensure_pyarrow()
     import pyarrow as pa
 

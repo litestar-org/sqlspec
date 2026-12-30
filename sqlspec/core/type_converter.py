@@ -8,6 +8,7 @@ from uuid import UUID
 from mypy_extensions import mypyc_attr
 
 from sqlspec._typing import msgspec_json_decode
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import import_optional_attr
 from sqlspec.utils.uuids import uuid_from_int, uuid_from_string
 
@@ -40,12 +41,24 @@ DEFAULT_DECIMAL_MODE: Final[str] = "preserve"
 
 @mypyc_attr(allow_interpreted_subclasses=True)
 class BaseInputConverter:
-    """Base class for converting Python params to database format."""
+    """Base class for converting Python params to database format.
+
+    .. deprecated:: 0.80.0
+        Will be removed in SQLSpec 0.81.0.
+    """
 
     __slots__ = ()
 
+    def __init__(self) -> None:
+        """Initialize the base input converter."""
+        if type(self) is BaseInputConverter:
+            warn_deprecation("0.80.0", "BaseInputConverter", "class", removal_in="0.81.0")
+
     def convert_params(self, params: "dict[str, Any] | None") -> "dict[str, Any] | None":
         """Convert parameters for database execution.
+
+        .. deprecated:: 0.80.0
+            Will be removed in SQLSpec 0.81.0.
 
         Args:
             params: Dictionary of parameters to convert.
@@ -53,6 +66,7 @@ class BaseInputConverter:
         Returns:
             Converted parameters dictionary, or None if input was None.
         """
+        warn_deprecation("0.80.0", "BaseInputConverter.convert_params", "method", removal_in="0.81.0")
         return params
 
 

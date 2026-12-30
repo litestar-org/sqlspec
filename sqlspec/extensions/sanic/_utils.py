@@ -6,7 +6,6 @@ from uuid import UUID
 
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions._web_common import build_tenant_receipt_payload, lookup_tenant_receipt, tenant_receipt_key
-from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
 
 if TYPE_CHECKING:
@@ -17,7 +16,6 @@ __all__ = (
     "get_context_value",
     "get_or_create_db_session",
     "get_or_create_db_session_async",
-    "get_or_create_session",
     "get_request_tenant",
     "has_context_value",
     "pop_context_value",
@@ -178,15 +176,6 @@ def get_request_tenant(request: Any, config_state: "SanicConfigState") -> Any:
     """Return any explicit tenant receipt stored for ``config_state`` on ``request.ctx``."""
     ctx = getattr(request, "ctx", request)
     return lookup_tenant_receipt(config_state.tenant_receipt_keys, lambda key: get_context_value(ctx, key, None))
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
-def get_or_create_session(request: Any, config_state: "SanicConfigState") -> Any:
-    """Return the request's database session.
-
-    Deprecated alias of :func:`get_or_create_db_session`.
-    """
-    return get_or_create_db_session(request, config_state)
 
 
 def _resolve_or_build_db_session(request: Any, config_state: "SanicConfigState") -> tuple[Any, bool]:

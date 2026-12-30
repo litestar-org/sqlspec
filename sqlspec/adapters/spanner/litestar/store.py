@@ -84,7 +84,6 @@ class _SpannerLitestarStoreCommonMixin:
     extension_config_options: ClassVar[frozenset[str]] = BaseSQLSpecStore.extension_config_options | frozenset({
         "enable_row_deletion_policy",
         "index_options",
-        "row_deletion_policy",
         "shard_count",
         "table_options",
     })
@@ -379,7 +378,5 @@ def _extract_spanner_litestar_options(config: Any) -> "tuple[int, str | None, st
     shard_count = int(litestar_cfg.get("shard_count", 0)) if litestar_cfg.get("shard_count") else 0
     table_options = cast("str | None", litestar_cfg.get("table_options"))
     index_options = cast("str | None", litestar_cfg.get("index_options"))
-    enable_row_deletion_policy = bool(
-        litestar_cfg.get("enable_row_deletion_policy", False) or litestar_cfg.get("row_deletion_policy", False)
-    )
+    enable_row_deletion_policy = bool(litestar_cfg.get("enable_row_deletion_policy", False))
     return shard_count, table_options, index_options, enable_row_deletion_policy

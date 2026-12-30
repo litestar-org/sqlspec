@@ -3,10 +3,9 @@
 Store behaviors run against ``Db2SyncStore`` and ``Db2AsyncStore`` through ``db2_mode``.
 """
 
-import importlib
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlglot
@@ -16,6 +15,8 @@ from sqlspec.adapters.db2.config import Db2AsyncConfig, Db2SyncConfig
 from sqlspec.adapters.db2.core import TABLE_EXISTS_SQL, to_db_timestamp, utc_now
 from sqlspec.adapters.db2.litestar import Db2AsyncStore, Db2SyncStore
 from sqlspec.adapters.db2.litestar.store import session_index_ddl
+from sqlspec.extensions.litestar.migrations.reconcile import _resolve_store
+from sqlspec.migrations.context import MigrationContext
 from tests.unit.adapters.test_db2._fakes import DriverMode, FakeDb2Cursor, db2_description
 
 
@@ -262,11 +263,14 @@ def test_utc_now_is_naive_utc() -> None:
     ("config_class", "store_class"), [(Db2SyncConfig, Db2SyncStore), (Db2AsyncConfig, Db2AsyncStore)]
 )
 def test_store_resolves_by_config_name(config_class: Any, store_class: Any) -> None:
-    """The Litestar session migration resolves the store matching each Db2 config."""
-    migration = importlib.import_module("sqlspec.extensions.litestar.migrations.0001_create_session_table")
-    context = SimpleNamespace(config=config_class(connection_config={"database": "d"}))
+    """The Litestar session reconciler resolves the store matching each Db2 config."""
+    context = MigrationContext(
+        config=config_class(connection_config={"database": "d"}),
+        driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+    )
+    store, _is_async = _resolve_store(context)
 
-    assert migration._get_store_class(context) is store_class
+    assert type(store) is store_class
 
 
 def test_session_index_ddl_qualifies_schema() -> None:

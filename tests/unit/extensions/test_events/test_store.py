@@ -351,7 +351,7 @@ def test_events_reconcile_refuses_unresolvable_adapter_and_unclassified_flightsq
 
     fake_driver = MagicMock()
     unresolvable = SimpleNamespace(extension_config={"events": {"migration_mode": "reconcile"}})
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"reconcile\.py"):
         events_reconcile(MigrationContext(config=unresolvable, driver=fake_driver))
     fake_driver.execute_script.assert_not_called()
 
@@ -359,6 +359,6 @@ def test_events_reconcile_refuses_unresolvable_adapter_and_unclassified_flightsq
         connection_config={"driver_name": "adbc_driver_flightsql", "uri": "grpc://localhost:8815"},
         extension_config={"events": {"migration_mode": "reconcile"}},
     )
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"reconcile\.py"):
         events_reconcile(MigrationContext(config=flightsql_cfg, driver=fake_driver))
     fake_driver.execute_script.assert_not_called()

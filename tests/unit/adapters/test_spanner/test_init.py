@@ -4,6 +4,7 @@ import importlib
 import subprocess
 import sys
 
+import pytest
 from sqlglot.dialects.dialect import Dialect
 
 
@@ -58,3 +59,25 @@ def test_entry_point_resolution_preserves_in_process_dialect_identities() -> Non
     assert Dialect.classes["spangres"] is spanner_dialects.Spangres
     assert Dialect.classes["pgvector"] is postgres_dialects.PGVector
     assert Dialect.classes["paradedb"] is postgres_dialects.ParadeDB
+
+
+@pytest.mark.parametrize(
+    ("export_name", "expected_module", "expected_attr"),
+    [
+        ("SpannerMutationGroups", "google.cloud.spanner_v1.batch", "MutationGroups"),
+        ("SpannerAsyncMutationGroups", "google.cloud.spanner_v1._async.batch", "MutationGroups"),
+        ("SpannerTransactionPingingPool", "google.cloud.spanner_v1.pool", "TransactionPingingPool"),
+        ("SpannerAsyncTransactionPingingPool", "google.cloud.spanner_v1._async.pool", "TransactionPingingPool"),
+        ("SpannerAsyncSession", "google.cloud.spanner_v1._async.session", "Session"),
+        ("SpannerAsyncStreamedResultSet", "google.cloud.spanner_v1._async.streamed", "StreamedResultSet"),
+    ],
+)
+def test_deprecated_spanner_typing_exports_warn(export_name: str, expected_module: str, expected_attr: str) -> None:
+    """Deprecated Spanner typing re-exports emit DeprecationWarning and return the SDK symbol."""
+    typing_module = importlib.import_module("sqlspec.adapters.spanner._typing")
+    expected = getattr(importlib.import_module(expected_module), expected_attr)
+
+    with pytest.warns(DeprecationWarning, match=export_name):
+        resolved = getattr(typing_module, export_name)
+
+    assert resolved is expected

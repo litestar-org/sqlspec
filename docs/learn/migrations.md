@@ -138,7 +138,7 @@ When `upgrade()` runs against downstream environments after a squash has been co
 
 ## Unversioned Extension Schema Reconciliation
 
-Built-in extensions (`adk`, `litestar`, and `events`) and external packages default to idempotent unversioned schema reconciliation (`migration_mode="reconcile"`) instead of recording synthetic `ext_<name>_*` rows in `ddl_migrations` (automatically falling back to `"versioned"` when an unconfigured external extension directory provides only numbered `0001_*` revisions and no `reconcile.py`):
+Built-in extensions (`litestar` and `events`) use automatic schema reconciliation only (`migration_mode="reconcile"` is the default and passing `migration_mode="versioned"` raises `MigrationError`). External packages default to reconciliation and fall back to `"versioned"` when an unconfigured directory provides only numbered `0001_*` revisions and no `reconcile.py`:
 
 ```{ .python title="docs/examples/quickstart_migrations.py" }
 --8<-- "docs/examples/quickstart_migrations.py:reconcile"
@@ -148,7 +148,7 @@ Built-in extensions (`adk`, `litestar`, and `events`) and external packages defa
 
 `"reconcile"` (`from sqlspec.config import ExtensionMigrationMode`) is the default mode for extensions:
 
-- **Built-in extensions**: `adk`, `litestar` (when `session_table` is enabled), and `events` reconcile automatically; pass `"migration_mode": "versioned"` inside `extension_config[name]` only if you need numbered `ext_<name>_*` revision rows.
+- **Built-in extensions**: `litestar` (when `session_table` is enabled) and `events` reconcile automatically and no longer support `migration_mode="versioned"`. Remove `migration_mode="versioned"` from `extension_config["litestar"]` or `extension_config["events"]` when upgrading to `0.80.0`.
 - **External extensions**: Call `config.add_extension_migrations(name, migrations_path, settings=None, *, migration_mode="reconcile")` (which mutates `config` in place and returns `None`), or pass `settings={"migration_mode": "versioned"}` when targeting numbered files.
 
 ### Authoring an Extension Reconciler Callback
@@ -162,7 +162,8 @@ Place a `reconcile.py` module inside `<migrations_path>` exporting a sync or asy
 
 - **Upgrade execution order**: Reconcilers run in `include_extensions` order before pending numbered revisions on every `upgrade(revision)`—even when no numbered migrations are pending—while skipping co-located numbered files and writing zero `ext_<name>_*` rows.
 - **Drop-at-base downgrade**: Partial rollbacks (`0002 -> 0001`) preserve reconciled extension tables. Rolling back to `base` (`downgrade("base")` or `downgrade("-1")` clearing `ddl_migrations`) calls each reconciler's `downgrade(context)` in reverse `include_extensions` order and cleans up any retained `ext_<name>_*` rows (`--dry-run` previews without DDL).
-- **Retained ledger & versioned ordering**: Pre-existing `ext_<name>_*` rows in `ddl_migrations` pass `sqlspec verify --strict` without orphan warnings. Extensions configured with `migration_mode="versioned"` sort before core migrations in `include_extensions` order and skip out-of-order and auto-sync checksum warnings.
+- **Dry-run preview**: `sqlspec upgrade --dry-run` evaluates read-only `preview(context)` hooks (provided by built-in `events` and `litestar` reconcilers) to print planned `CREATE`, `ALTER`, and `DROP INDEX` statements without mutating the database. Custom reconcilers without `preview(context)` are not imported during dry runs.
+- **Retained ledger & versioned ordering**: Pre-existing `ext_<name>_*` rows in `ddl_migrations` (including `ext_events_0001` and `ext_litestar_0001`) pass `sqlspec verify --strict` without orphan warnings. External extensions configured with `migration_mode="versioned"` sort before core migrations in `include_extensions` order and skip out-of-order and auto-sync checksum warnings.
 - **Serialized upgrades**: Mutating commands (`upgrade`, `downgrade`, `stamp`, and the ledger phases of `squash` and `fix`) acquire a backend-specific lock so concurrent migrators wait or fail with `MigrationError` after timeout:
 
   | Backend | Lock |
@@ -192,8 +193,8 @@ Built-in reconcilers (`litestar`, `events`, and `adk`) run across:
 
 Remaining built-in refusals and their remedies:
 
-- **ADBC over FlightSQL without a dialect**: Configure an explicit `statement_config` dialect or `gizmosql_backend` (`"duckdb"` or `"sqlite"`), or set `migration_mode="versioned"`.
-- **Arrow ODBC outside SQL Server or Db2, or unresolvable/external adapters**: Register a custom `reconcile.py` via `add_extension_migrations(..., migration_mode="reconcile")` (custom callbacks control their own dialect checks) or keep `migration_mode="versioned"`.
+- **ADBC over FlightSQL without a dialect**: Configure an explicit `statement_config` dialect or `gizmosql_backend` (`"duckdb"` or `"sqlite"`), or register a custom `reconcile.py` via `add_extension_migrations`.
+- **Arrow ODBC outside SQL Server or Db2, or unresolvable/external adapters**: Register a custom `reconcile.py` via `add_extension_migrations(..., migration_mode="reconcile")` (custom callbacks control their own dialect checks) or manage the schema with an application migration (`migration_mode="versioned"` remains supported for external extensions).
 - **Constrained or unsafe column additions, or BigQuery `NOT NULL`/defaulted columns on existing tables**: Author an explicit numbered `.sql` or `.py` revision for non-additive or backfilled schema transitions.
 
 ## Schema Snapshots, Verification, and Data Bootstrap

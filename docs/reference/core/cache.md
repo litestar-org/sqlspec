@@ -12,7 +12,6 @@ from sqlspec.core import (
     QueryCache,
     StatementCacheHolder,
     clear_all_caches,
-    create_cache_key,
     get_cache,
     get_cache_config,
     get_cache_statistics,
@@ -92,10 +91,6 @@ Coordinated L1/L2 LRU caching (`StatementCacheHolder`, `QueryCache`, `Namespaced
 ## Cache Management & Hashing Functions
 
 ::: sqlspec.core.cache.get_cache
-    options:
-      heading_level: 4
-
-::: sqlspec.core.cache.create_cache_key
     options:
       heading_level: 4
 

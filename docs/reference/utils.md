@@ -22,7 +22,6 @@ from sqlspec.utils.text import camelize, snake_case
 from sqlspec.utils.type_guards import (
     is_msgspec_struct,
     is_pydantic_model,
-    is_schema,
 )
 from sqlspec.utils.uuids import nanoid, uuid4, uuid6, uuid7
 ```
@@ -160,12 +159,6 @@ For model-library choices, see [Schema Mapping](../learn/schema-mapping.md).
       show_docstring_parameters: false
 
 ::: sqlspec.utils.type_guards.is_pydantic_model
-    options:
-      heading_level: 4
-      separate_signature: false
-      show_docstring_parameters: false
-
-::: sqlspec.utils.type_guards.is_schema
     options:
       heading_level: 4
       separate_signature: false

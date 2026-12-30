@@ -41,7 +41,6 @@ from sqlspec.extensions.litestar._utils import (
     set_sqlspec_scope_state,
 )
 from sqlspec.utils.config_tools import normalize_extension_status_codes
-from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.sync_tools import ensure_async_, with_ensure_async_
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 
@@ -58,7 +57,6 @@ if TYPE_CHECKING:
 __all__ = (
     "autocommit_handler_maker",
     "build_db_session",
-    "connection_provider_maker",
     "db_connection_provider_maker",
     "db_pool_provider_maker",
     "db_replica_connection_provider_maker",
@@ -69,9 +67,7 @@ __all__ = (
     "has_tenant_strategy",
     "lifespan_handler_maker",
     "manual_handler_maker",
-    "pool_provider_maker",
     "record_request_exception",
-    "session_provider_maker",
     "tenant_payload_key",
 )
 
@@ -478,45 +474,6 @@ def db_routing_session_provider_maker(
 ) -> "Callable[[State, Scope], AsyncGenerator[Any, None]]":
     """Build an opt-in lazy routing facade provider with explicit DI parameters."""
     return _request_resource_provider_maker(config, routing_session_key, "routing")
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="db_pool_provider_maker")
-def pool_provider_maker(
-    config: "DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]", pool_key: str
-) -> "Callable[[State, Scope], Awaitable[PoolT]]":
-    """Create provider for injecting the application-level database pool.
-
-    Deprecated alias of :func:`db_pool_provider_maker`.
-    """
-    return db_pool_provider_maker(config, pool_key)
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="db_connection_provider_maker")
-def connection_provider_maker(
-    config: "DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]", pool_key: str, connection_key: str
-) -> "Callable[[State, Scope], AsyncGenerator[ConnectionT, None]]":
-    """Create provider for database connections with proper lifecycle management.
-
-    Deprecated alias of :func:`db_connection_provider_maker`.
-    """
-    return db_connection_provider_maker(config, pool_key, connection_key)
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="db_session_provider_maker")
-def session_provider_maker(
-    config: "DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]",
-    connection_dependency_key: str,
-    *,
-    session_scope_key: str | None = None,
-    commit_mode: "CommitMode" = "autocommit",
-) -> "Callable[..., AsyncGenerator[DriverT, None]]":
-    """Create a Litestar dependency provider yielding a configured SQLSpec database session.
-
-    Deprecated alias of :func:`db_session_provider_maker`.
-    """
-    return db_session_provider_maker(
-        config, connection_dependency_key, session_scope_key=session_scope_key, commit_mode=commit_mode
-    )
 
 
 def _derive_deferred_scope_key(session_scope_key: str | None) -> str | None:

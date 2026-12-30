@@ -241,7 +241,7 @@ async def test_bigquery_emulator_reconcile_convergence_crud_and_strict_refusal(
             )
             with pytest.raises(MigrationError, match="update_time") as exc_info:
                 adk_reconcile(MigrationContext(config=bad_config, dialect="bigquery", driver=driver))
-            assert 'migration_mode="versioned"' in str(exc_info.value)
+            assert "ALTER TABLE" in str(exc_info.value)
 
         litestar_store = BigQueryStore(config)
         assert await litestar_store.exists("ls-1") is True

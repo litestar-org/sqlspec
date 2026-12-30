@@ -8,6 +8,7 @@ from sqlglot import Dialect, TokenType, exp, parse, parse_one
 from sqlglot.errors import ParseError, TokenError
 
 from sqlspec.builder._ddl import AlterTable, ColumnDefinition, CreateTable, _parse_ddl_identifier, _parse_ddl_table
+from sqlspec.data_dictionary._index_ddl import build_drop_index_sql
 from sqlspec.exceptions import AmbiguousIdentifierError, MigrationError, with_cause
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.text import resolve_catalog_identifier
@@ -51,12 +52,8 @@ _UNSAFE_INLINE_CONSTRAINT_CLASSES: Final[tuple[type[exp.Expr], ...]] = (
     exp.AutoIncrementColumnConstraint,
     exp.CollateColumnConstraint,
 )
-_ADD_COLUMN_REMEDY: Final[str] = (
-    'Add the column with an application migration, or set migration_mode="versioned" for this extension.'
-)
-_ALIGN_COLUMN_REMEDY: Final[str] = (
-    'Align the column with an application migration, or set migration_mode="versioned" for this extension.'
-)
+_ADD_COLUMN_REMEDY: Final[str] = "Add the column with an application migration:"
+_ALIGN_COLUMN_REMEDY: Final[str] = "Align the column with an application migration:"
 
 _TYPE_FAMILIES: Final[dict[str, str]] = {
     "tinyint": "numeric",
@@ -237,9 +234,18 @@ class SchemaTarget:
         create_statement: Optional raw DDL or CreateTable executed on creation.
         constraint_columns: Extra case-folded column names governed by constraints.
         unsafe_add_columns: Extra case-folded column names unsafe for additive ALTER TABLE.
+        retired_indexes: Optional index names to drop when present in the live catalog.
     """
 
-    __slots__ = ("constraint_columns", "create_statement", "create_table", "schema", "table_name", "unsafe_add_columns")
+    __slots__ = (
+        "constraint_columns",
+        "create_statement",
+        "create_table",
+        "retired_indexes",
+        "schema",
+        "table_name",
+        "unsafe_add_columns",
+    )
 
     def __init__(
         self,
@@ -250,6 +256,7 @@ class SchemaTarget:
         *,
         constraint_columns: frozenset[str] | None = None,
         unsafe_add_columns: frozenset[str] | None = None,
+        retired_indexes: "Sequence[str]" = (),
     ) -> None:
         parsed_table = _parse_ddl_table(table_name, schema=schema, dialect=create_table.dialect)
         self.table_name = parsed_table.name or table_name
@@ -270,6 +277,7 @@ class SchemaTarget:
         extra_unsafe = frozenset(name.casefold() for name in unsafe_add_columns) if unsafe_add_columns else frozenset()
         self.constraint_columns: frozenset[str] = derived_constraints.union(extra_constraints)
         self.unsafe_add_columns: frozenset[str] = derived_unsafe.union(extra_unsafe)
+        self.retired_indexes: tuple[str, ...] = tuple(retired_indexes)
 
     @property
     def identity(self) -> str:
@@ -280,7 +288,13 @@ class SchemaTarget:
 
     @classmethod
     def from_ddl(
-        cls, table_name: str, create_statement: str, *, schema: str | None = None, dialect: Any = None
+        cls,
+        table_name: str,
+        create_statement: str,
+        *,
+        schema: str | None = None,
+        dialect: Any = None,
+        retired_indexes: "Sequence[str]" = (),
     ) -> "SchemaTarget":
         """Build a target descriptor from an adapter's canonical CREATE TABLE DDL.
 
@@ -289,6 +303,7 @@ class SchemaTarget:
             create_statement: Canonical adapter DDL, including any companion statements.
             schema: Optional schema containing the table.
             dialect: SQLGlot dialect used to parse column definitions.
+            retired_indexes: Optional index names to drop when present in the live catalog.
 
         Returns:
             Target descriptor that executes the original DDL while deriving
@@ -371,33 +386,49 @@ class SchemaTarget:
             create_statement,
             constraint_columns=frozenset(derived_constraints),
             unsafe_add_columns=frozenset(derived_unsafe),
+            retired_indexes=retired_indexes,
         )
 
 
 class SchemaEnsureResult:
-    """Summarize changes made by an ensure operation."""
+    """Summarize changes made or planned by an ensure operation."""
 
-    __slots__ = ("added_columns", "created_tables", "deferred_tables", "migrations_run")
+    __slots__ = (
+        "added_columns",
+        "created_tables",
+        "deferred_tables",
+        "dropped_indexes",
+        "migrations_run",
+        "planned_statements",
+    )
 
     def __init__(self) -> None:
         self.created_tables: list[str] = []
         self.added_columns: dict[str, list[str]] = {}
         self.deferred_tables: list[str] = []
+        self.dropped_indexes: dict[str, list[str]] = {}
+        self.planned_statements: list[str] = []
         self.migrations_run = False
 
 
 class _TargetPlan:
     """Internal planned schema action produced during preflight introspection."""
 
-    __slots__ = ("action", "existing_tables", "statements", "target")
+    __slots__ = ("action", "drop_indexes", "existing_tables", "statements", "target")
 
     def __init__(
-        self, action: str, target: SchemaTarget, existing_tables: set[str], statements: "list[tuple[str, AlterTable]]"
+        self,
+        action: str,
+        target: SchemaTarget,
+        existing_tables: set[str],
+        statements: "list[tuple[str, AlterTable]]",
+        drop_indexes: "list[tuple[str, str]] | None" = None,
     ) -> None:
         self.action = action
         self.target = target
         self.existing_tables = existing_tables
         self.statements = statements
+        self.drop_indexes: list[tuple[str, str]] = drop_indexes if drop_indexes is not None else []
 
 
 def metadata_has_index(
@@ -414,22 +445,7 @@ def metadata_has_index(
     Returns:
         ``True`` if a matching index exists, ``False`` otherwise.
     """
-    folded_index = index_name.casefold()
-    folded_table = table_name.casefold()
-    folded_schema = schema_name.casefold() if schema_name is not None else None
-    for row in metadata_rows:
-        row_index = _metadata_value(row, ("index_name", "name"))
-        if row_index is None or str(row_index).casefold() != folded_index:
-            continue
-        row_table = _metadata_value(row, ("table_name", "table"))
-        if row_table is not None and str(row_table).casefold() != folded_table:
-            continue
-        if folded_schema is not None:
-            row_schema = _metadata_value(row, ("schema_name", "table_schema", "schema"))
-            if row_schema is not None and str(row_schema).casefold() != folded_schema:
-                continue
-        return True
-    return False
+    return _find_matching_index_row(metadata_rows, table_name, index_name, schema_name=schema_name) is not None
 
 
 def ensure_schema_sync(
@@ -443,8 +459,9 @@ def ensure_schema_sync(
     assume_existing: bool = False,
     commit: bool = True,
     strict: bool = False,
+    dry_run: bool = False,
 ) -> SchemaEnsureResult:
-    """Apply additive target-schema changes with a synchronous driver.
+    """Apply or preview additive target-schema changes with a synchronous driver.
 
     Explicit migrations remain independent of automatic schema currency. When
     requested, ``migration_runner`` runs before schema introspection and owns
@@ -460,9 +477,10 @@ def ensure_schema_sync(
         assume_existing: Skip table discovery when the caller already ensured the tables.
         commit: Commit schema changes on the driver when changes occur.
         strict: Preflight-refuse unsafe missing columns and incompatible existing-column drift.
+        dry_run: Inspect the catalog and populate ``result.planned_statements`` without executing DDL or committing.
 
     Returns:
-        Summary of created tables, added columns, and deferred targets.
+        Summary of created tables, added columns, dropped indexes, deferred targets, and planned statements.
 
     Raises:
         ValueError: If explicit migrations are enabled without a runner.
@@ -503,11 +521,8 @@ def ensure_schema_sync(
             if create_schema:
                 plans.append(_TargetPlan("create", target, existing_tables, []))
             elif strict:
-                msg = (
-                    f"Cannot reconcile missing table {target.identity!r} when create_schema=False. "
-                    'Create the table with an application migration, or set migration_mode="versioned" '
-                    "for this extension."
-                )
+                manual_sql = _render_create_sql(target)
+                msg = f"Cannot reconcile missing table {target.identity!r} when create_schema=False. Create the table with an application migration: {manual_sql}"
                 raise MigrationError(msg)
             else:
                 plans.append(_TargetPlan("defer", target, existing_tables, []))
@@ -528,8 +543,16 @@ def ensure_schema_sync(
         statements, deferred = _add_column_statements(target, existing_names, strict=strict)
         if deferred:
             plans.append(_TargetPlan("defer", target, existing_tables, []))
-        else:
-            plans.append(_TargetPlan("alter", target, existing_tables, statements))
+            continue
+        drop_indexes: list[tuple[str, str]] = []
+        if target.retired_indexes:
+            indexes_data = (
+                driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=target.schema)
+                if target.schema
+                else driver.data_dictionary.get_indexes(driver, table=target.table_name)
+            )
+            drop_indexes = _plan_retired_index_drops(target, indexes_data, driver)
+        plans.append(_TargetPlan("alter", target, existing_tables, statements, drop_indexes))
 
     changed = False
     for plan in plans:
@@ -537,19 +560,36 @@ def ensure_schema_sync(
             result.deferred_tables.append(plan.target.identity)
         elif plan.action == "create":
             if plan.target.table_name.casefold() not in plan.existing_tables:
-                _execute_create_sync(driver, plan.target)
+                if dry_run:
+                    result.planned_statements.append(_render_create_sql(plan.target))
+                else:
+                    _execute_create_sync(driver, plan.target)
                 result.created_tables.append(plan.target.identity)
                 plan.existing_tables.add(plan.target.table_name.casefold())
                 changed = True
-        elif plan.statements:
-            added: list[str] = []
-            for column_name, statement in plan.statements:
-                driver.execute(statement)
-                added.append(column_name)
-            result.added_columns[plan.target.identity] = added
-            changed = True
+        else:
+            if plan.statements:
+                added: list[str] = []
+                for column_name, statement in plan.statements:
+                    if dry_run:
+                        result.planned_statements.append(_render_alter_sql(statement, plan.target.create_table.dialect))
+                    else:
+                        driver.execute(statement)
+                    added.append(column_name)
+                result.added_columns[plan.target.identity] = added
+                changed = True
+            if plan.drop_indexes:
+                dropped: list[str] = []
+                for index_name, drop_sql in plan.drop_indexes:
+                    if dry_run:
+                        result.planned_statements.append(drop_sql)
+                    else:
+                        driver.execute_script(drop_sql)
+                    dropped.append(index_name)
+                result.dropped_indexes[plan.target.identity] = dropped
+                changed = True
 
-    if changed and commit:
+    if changed and commit and not dry_run:
         _commit_schema_sync(driver)
     return result
 
@@ -565,8 +605,9 @@ async def ensure_schema_async(
     assume_existing: bool = False,
     commit: bool = True,
     strict: bool = False,
+    dry_run: bool = False,
 ) -> SchemaEnsureResult:
-    """Apply additive target-schema changes with an asynchronous driver.
+    """Apply or preview additive target-schema changes with an asynchronous driver.
 
     Args:
         driver: Asynchronous driver used for introspection and DDL.
@@ -578,9 +619,10 @@ async def ensure_schema_async(
         assume_existing: Skip table discovery when the caller already ensured the tables.
         commit: Commit schema changes on the driver when changes occur.
         strict: Preflight-refuse unsafe missing columns and incompatible existing-column drift.
+        dry_run: Inspect the catalog and populate ``result.planned_statements`` without executing DDL or committing.
 
     Returns:
-        Summary of created tables, added columns, and deferred targets.
+        Summary of created tables, added columns, dropped indexes, deferred targets, and planned statements.
 
     Raises:
         ValueError: If explicit migrations are enabled without a runner.
@@ -621,11 +663,8 @@ async def ensure_schema_async(
             if create_schema:
                 plans.append(_TargetPlan("create", target, existing_tables, []))
             elif strict:
-                msg = (
-                    f"Cannot reconcile missing table {target.identity!r} when create_schema=False. "
-                    'Create the table with an application migration, or set migration_mode="versioned" '
-                    "for this extension."
-                )
+                manual_sql = _render_create_sql(target)
+                msg = f"Cannot reconcile missing table {target.identity!r} when create_schema=False. Create the table with an application migration: {manual_sql}"
                 raise MigrationError(msg)
             else:
                 plans.append(_TargetPlan("defer", target, existing_tables, []))
@@ -646,8 +685,16 @@ async def ensure_schema_async(
         statements, deferred = _add_column_statements(target, existing_names, strict=strict)
         if deferred:
             plans.append(_TargetPlan("defer", target, existing_tables, []))
-        else:
-            plans.append(_TargetPlan("alter", target, existing_tables, statements))
+            continue
+        drop_indexes: list[tuple[str, str]] = []
+        if target.retired_indexes:
+            indexes_data = (
+                await driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=target.schema)
+                if target.schema
+                else await driver.data_dictionary.get_indexes(driver, table=target.table_name)
+            )
+            drop_indexes = _plan_retired_index_drops(target, indexes_data, driver)
+        plans.append(_TargetPlan("alter", target, existing_tables, statements, drop_indexes))
 
     changed = False
     for plan in plans:
@@ -655,19 +702,36 @@ async def ensure_schema_async(
             result.deferred_tables.append(plan.target.identity)
         elif plan.action == "create":
             if plan.target.table_name.casefold() not in plan.existing_tables:
-                await _execute_create_async(driver, plan.target)
+                if dry_run:
+                    result.planned_statements.append(_render_create_sql(plan.target))
+                else:
+                    await _execute_create_async(driver, plan.target)
                 result.created_tables.append(plan.target.identity)
                 plan.existing_tables.add(plan.target.table_name.casefold())
                 changed = True
-        elif plan.statements:
-            added: list[str] = []
-            for column_name, statement in plan.statements:
-                await driver.execute(statement)
-                added.append(column_name)
-            result.added_columns[plan.target.identity] = added
-            changed = True
+        else:
+            if plan.statements:
+                added: list[str] = []
+                for column_name, statement in plan.statements:
+                    if dry_run:
+                        result.planned_statements.append(_render_alter_sql(statement, plan.target.create_table.dialect))
+                    else:
+                        await driver.execute(statement)
+                    added.append(column_name)
+                result.added_columns[plan.target.identity] = added
+                changed = True
+            if plan.drop_indexes:
+                dropped: list[str] = []
+                for index_name, drop_sql in plan.drop_indexes:
+                    if dry_run:
+                        result.planned_statements.append(drop_sql)
+                    else:
+                        await driver.execute_script(drop_sql)
+                    dropped.append(index_name)
+                result.dropped_indexes[plan.target.identity] = dropped
+                changed = True
 
-    if changed and commit:
+    if changed and commit and not dry_run:
         await _commit_schema_async(driver)
     return result
 
@@ -714,6 +778,107 @@ async def _execute_create_async(driver: Any, target: SchemaTarget) -> None:
     await driver.execute(target.create_statement)
 
 
+def _format_alter_table_name(target: SchemaTarget) -> str:
+    """Format the target table name for ALTER TABLE statements."""
+    target_table = _parse_ddl_table(
+        target.create_table._table_name, schema=target.create_table._schema, dialect=target.create_table.dialect
+    )
+    if not target_table.args.get("db") and target.schema:
+        target_table.set("db", _parse_ddl_identifier(target.schema, dialect=target.create_table.dialect))
+    return target_table.sql(dialect=target.create_table.dialect, copy=False)
+
+
+def _render_create_sql(target: SchemaTarget) -> str:
+    """Render a target's CREATE TABLE DDL as a SQL string."""
+    if isinstance(target.create_statement, str):
+        return target.create_statement.strip()
+    return target.create_statement.build(dialect=target.create_table.dialect).sql
+
+
+def _render_alter_sql(statement: AlterTable, dialect: Any) -> str:
+    """Render an AlterTable statement as a SQL string."""
+    return statement.build(dialect=dialect).sql
+
+
+def _manual_add_column_sql(target: SchemaTarget, column: ColumnDefinition) -> str:
+    """Build manual ALTER TABLE ... ADD COLUMN SQL for refusal error messages."""
+    statement = AlterTable(_format_alter_table_name(target), dialect=target.create_table.dialect)
+    statement.add_column(
+        name=column.name,
+        dtype=column.dtype,
+        default=column.default,
+        not_null=column.not_null,
+        unique=column.unique,
+        comment=column.comment,
+    )
+    return _render_alter_sql(statement, target.create_table.dialect)
+
+
+def _manual_alter_column_sql(target: SchemaTarget, column: ColumnDefinition, *, change: str) -> str:
+    """Build manual ALTER TABLE ... ALTER COLUMN SQL for refusal error messages."""
+    table_sql = _format_alter_table_name(target)
+    col_sql = exp.to_identifier(column.name).sql(dialect=target.create_table.dialect, copy=False)
+    return f"ALTER TABLE {table_sql} ALTER COLUMN {col_sql} {change}"
+
+
+def _find_matching_index_row(
+    metadata_rows: Sequence[Any], table_name: str, index_name: str, *, schema_name: str | None = None
+) -> Any:
+    """Return the first matching index metadata row, or None when absent."""
+    folded_index = index_name.casefold()
+    folded_table = table_name.casefold()
+    folded_schema = schema_name.casefold() if schema_name is not None else None
+    for row in metadata_rows:
+        row_index = _metadata_value(row, ("index_name", "name"))
+        if row_index is None or str(row_index).casefold() != folded_index:
+            continue
+        row_table = _metadata_value(row, ("table_name", "table"))
+        if row_table is not None and str(row_table).casefold() != folded_table:
+            continue
+        if folded_schema is not None:
+            row_schema = _metadata_value(row, ("schema_name", "table_schema", "schema"))
+            if row_schema is not None and str(row_schema).casefold() != folded_schema:
+                continue
+        return row
+    return None
+
+
+def _normalize_dialect_name(dialect: Any) -> "str | None":
+    """Return a lowercase dialect string when available, or None."""
+    if isinstance(dialect, str):
+        cleaned = dialect.strip().lower()
+        return cleaned or None
+    if isinstance(dialect, Dialect):
+        return type(dialect).__name__.lower()
+    return None
+
+
+def _plan_retired_index_drops(
+    target: SchemaTarget, indexes_data: Sequence[Any], driver: Any
+) -> "list[tuple[str, str]]":
+    """Build catalog-gated DROP INDEX statements for retired indexes that currently exist."""
+    dialect_name = _normalize_dialect_name(target.create_table.dialect) or _normalize_dialect_name(
+        getattr(driver, "dialect", None)
+    )
+    planned: list[tuple[str, str]] = []
+    for index_name in target.retired_indexes:
+        row = _find_matching_index_row(indexes_data, target.table_name, index_name, schema_name=target.schema)
+        if row is None:
+            continue
+        matched_name = str(_metadata_value(row, ("index_name", "name")) or index_name)
+        index_meta: dict[str, Any] = dict(row) if isinstance(row, Mapping) else {"index_name": matched_name}
+        if not index_meta.get("index_name") and not index_meta.get("name"):
+            index_meta["index_name"] = matched_name
+        if dialect_name is not None:
+            drop_sql = build_drop_index_sql(dialect_name, index_meta, target.table_name, schema=target.schema)
+            if drop_sql is None:
+                continue
+        else:
+            drop_sql = f"DROP INDEX {target.schema}.{matched_name}" if target.schema else f"DROP INDEX {matched_name}"
+        planned.append((index_name, drop_sql))
+    return planned
+
+
 def _add_column_statements(
     target: SchemaTarget, existing_columns: set[str], *, strict: bool = False
 ) -> "tuple[list[tuple[str, AlterTable]], bool]":
@@ -724,12 +889,7 @@ def _add_column_statements(
     if not strict and missing_columns and extra_columns and len(target_columns) == len(existing_columns):
         return [], True
 
-    target_table = _parse_ddl_table(
-        target.create_table._table_name, schema=target.create_table._schema, dialect=target.create_table.dialect
-    )
-    if not target_table.args.get("db") and target.schema:
-        target_table.set("db", _parse_ddl_identifier(target.schema, dialect=target.create_table.dialect))
-    alter_table_name = target_table.sql(dialect=target.create_table.dialect, copy=False)
+    alter_table_name = _format_alter_table_name(target)
 
     statements: list[tuple[str, AlterTable]] = []
     for column_name in sorted(missing_columns):
@@ -871,21 +1031,24 @@ def _validate_strict_missing_columns(target: SchemaTarget, missing_columns: Sequ
     for column in missing_columns:
         folded = column.name.casefold()
         if folded in target.constraint_columns:
+            manual_sql = _manual_add_column_sql(target, column)
             msg = (
                 f"Cannot add constrained column {column.name!r} on table {target.table_name!r} "
-                f"via additive reconciliation. {_ADD_COLUMN_REMEDY}"
+                f"via additive reconciliation. {_ADD_COLUMN_REMEDY} {manual_sql}"
             )
             raise MigrationError(msg)
         if folded in target.unsafe_add_columns:
+            manual_sql = _manual_add_column_sql(target, column)
             msg = (
                 f"Cannot add generated or non-representable column {column.name!r} on table {target.table_name!r} "
-                f"via additive reconciliation. {_ADD_COLUMN_REMEDY}"
+                f"via additive reconciliation. {_ADD_COLUMN_REMEDY} {manual_sql}"
             )
             raise MigrationError(msg)
         if column.not_null and column.default is None:
+            manual_sql = _manual_add_column_sql(target, column)
             msg = (
                 f"Cannot add NOT NULL column {column.name!r} without DEFAULT on table {target.table_name!r} "
-                f"via additive reconciliation. {_ADD_COLUMN_REMEDY}"
+                f"via additive reconciliation. {_ADD_COLUMN_REMEDY} {manual_sql}"
             )
             raise MigrationError(msg)
 
@@ -905,9 +1068,10 @@ def _validate_strict_existing_columns(
         if row is None:
             continue
         if column.not_null and _catalog_column_is_nullable(row) is True:
+            manual_sql = _manual_alter_column_sql(target, column, change="SET NOT NULL")
             msg = (
                 f"Cannot narrow nullable column {column.name!r} to NOT NULL on table {target.table_name!r}. "
-                f"{_ALIGN_COLUMN_REMEDY}"
+                f"{_ALIGN_COLUMN_REMEDY} {manual_sql}"
             )
             raise MigrationError(msg)
 
@@ -930,9 +1094,10 @@ def _validate_strict_existing_columns(
             )
             continue
         if not _type_families_compatible(target_family, catalog_family):
+            manual_sql = _manual_alter_column_sql(target, column, change=f"TYPE {column.dtype}")
             msg = (
                 f"Incompatible column type on table {target.table_name!r} column {column.name!r}: "
-                f"expected {column.dtype!r}, observed {raw_catalog_type!r}. {_ALIGN_COLUMN_REMEDY}"
+                f"expected {column.dtype!r}, observed {raw_catalog_type!r}. {_ALIGN_COLUMN_REMEDY} {manual_sql}"
             )
             raise MigrationError(msg)
 
