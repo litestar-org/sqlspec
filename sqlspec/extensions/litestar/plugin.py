@@ -1,6 +1,7 @@
 """Litestar plugin for SQLSpec database configuration, lifecycle, and dependency injection."""
 
 import asyncio
+import copy
 import datetime as dt
 import logging
 import types
@@ -68,7 +69,6 @@ from sqlspec.extensions.litestar._utils import (
     request_session_scope,
     set_sqlspec_scope_state,
 )
-from sqlspec.extensions.litestar.cli import database_group
 from sqlspec.extensions.litestar.handlers import (
     _HAS_V3_DI,
     _REQUEST_EXCEPTION_KEY,
@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
+    from click import Group
     from litestar import Litestar, Request, Response
     from litestar._openapi.schema_generation.schema import SchemaCreator
     from litestar.config.app import AppConfig
@@ -138,7 +139,6 @@ if TYPE_CHECKING:
         Send,
     )
     from litestar.typing import FieldDefinition
-    from rich_click import Group
 
     from sqlspec.config import LitestarConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
@@ -760,7 +760,14 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         Args:
             cli: The Click command group to add commands to.
         """
+        from sqlspec.extensions.litestar.cli import database_group
+
         cli.add_command(database_group)
+        if "database" not in cli.commands:
+            database_alias = copy.copy(database_group)
+            database_alias.name = "database"
+            database_alias.hidden = True
+            cli.add_command(database_alias, name="database")
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Configure Litestar application with SQLSpec database integration.

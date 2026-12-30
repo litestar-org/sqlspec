@@ -44,6 +44,7 @@ from sqlspec.migrations.version import (
     parse_version,
 )
 from sqlspec.observability import resolve_db_system
+from sqlspec.utils._console import Confirm, LazyConsole, Prompt, create_table, escape
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.serializers import from_json
@@ -70,59 +71,8 @@ __all__ = (
 )
 
 
-class _LazyConsole:
-    """Lazy proxy that imports and instantiates ``rich.console.Console`` on first use."""
-
-    __slots__ = ("_console", "print")
-
-    def __init__(self) -> None:
-        self._console: Any = None
-        self.print = self._print
-
-    def _get_console(self) -> Any:
-        if self._console is None:
-            from rich.console import Console
-
-            self._console = Console()
-        return self._console
-
-    def _print(self, *args: Any, **kwargs: Any) -> None:
-        self._get_console().print(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._get_console(), name)
-
-
-class _LazyConfirm:
-    """Lazy proxy deferring ``rich.prompt.Confirm`` import until interactive prompt invocation."""
-
-    __slots__ = ()
-
-    @staticmethod
-    def ask(*args: Any, **kwargs: Any) -> bool:
-        """Forward ``Confirm.ask`` to Rich on demand."""
-        from rich.prompt import Confirm as RichConfirm
-
-        return bool(RichConfirm.ask(*args, **kwargs))
-
-
-class _LazyPrompt:
-    """Lazy proxy deferring ``rich.prompt.Prompt`` import until interactive prompt invocation."""
-
-    __slots__ = ()
-
-    @staticmethod
-    def ask(*args: Any, **kwargs: Any) -> str:
-        """Forward ``Prompt.ask`` to Rich on demand."""
-        from rich.prompt import Prompt as RichPrompt
-
-        return str(RichPrompt.ask(*args, **kwargs))
-
-
 logger = get_logger("sqlspec.migrations.commands")
-console = _LazyConsole()
-Confirm = _LazyConfirm
-Prompt = _LazyPrompt
+console = LazyConsole()
 P = ParamSpec("P")
 R = TypeVar("R")
 CommandConfigT = TypeVar("CommandConfigT", bound="DatabaseConfigProtocol[Any, Any, Any]")
@@ -368,9 +318,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         console.print(f"[green]Current version:[/] {current}")
         if verbose:
-            from rich.table import Table
-
-            table = Table(title="Applied Migrations")
+            table = create_table(title="Applied Migrations")
             table.add_column("Version", style="cyan")
             table.add_column("Description")
             table.add_column("Applied At")
@@ -404,9 +352,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         """Render a Rich table of configured extension reconcilers for verbose current output."""
         if not self.extension_reconcilers:
             return
-        from rich.table import Table
-
-        table = Table(title="Configured reconcilers (run on upgrade; drop at base downgrade)")
+        table = create_table(title="Configured reconcilers (run on upgrade; drop at base downgrade)")
         table.add_column("Order", style="cyan", justify="right")
         table.add_column("Extension", style="green")
         table.add_column("Module Path")
@@ -952,9 +898,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
     @staticmethod
     def _render_conversion_table(renames: "Sequence[Any]") -> None:
         """Render the timestamp-to-sequential migration conversion preview table."""
-        from rich.table import Table
-
-        table = Table(title="Migration Conversions")
+        table = create_table(title="Migration Conversions")
         table.add_column("Current Version", style="cyan")
         table.add_column("New Version", style="green")
         table.add_column("File")
@@ -1035,9 +979,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         mismatches: "Sequence[dict[str, Any]]", *, title: str = "Checksum Mismatches"
     ) -> None:
         """Render a Rich summary table of checksum mismatches."""
-        from rich.table import Table
-
-        table = Table(title=title)
+        table = create_table(title=title)
         table.add_column("Version", style="cyan")
         table.add_column("Section", style="yellow")
         table.add_column("Recorded", style="dim")
@@ -1314,9 +1256,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
     def _print_squash_plan(self, plans: "list[SquashPlan]") -> None:
         """Print the source-to-target table for a squash plan."""
-        from rich.table import Table
-
-        table = Table(title="Squash Plan")
+        table = create_table(title="Squash Plan")
         table.add_column("Version", style="cyan")
         table.add_column("File")
         table.add_column("Target", style="green")
@@ -1428,7 +1368,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             "Migration %s failed%s",
             version,
             rollback_msg,
-            rich_message=f"[red]✗ Failed{rollback_msg}: {exc}[/]",
+            rich_message=f"[red]✗ Failed{rollback_msg}: {escape(str(exc))}[/]",
         )
         self._last_command_error = exc
 
@@ -1931,7 +1871,7 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
             descriptor_name,
             "reconcile",
             status_label,
-            rich_message=f"[red]✗ Reconciler {descriptor_name} (mode=reconcile) {status_label}: {exc}[/]",
+            rich_message=f"[red]✗ Reconciler {descriptor_name} (mode=reconcile) {status_label}: {escape(str(exc))}[/]",
         )
 
     @staticmethod
@@ -2968,7 +2908,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     console.print("[green]✓ Conversion complete![/]")
 
                 except Exception as e:
-                    console.print(f"[red]✗ Error: {e}[/]")
+                    console.print(f"[red]✗ Error: {escape(str(e))}[/]")
                     fixer.rollback()
                     console.print("[yellow]Restored files from backup[/]")
                     raise
@@ -4268,7 +4208,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     console.print("[green]✓ Conversion complete![/]")
 
                 except Exception as e:
-                    console.print(f"[red]✗ Error: {e}[/]")
+                    console.print(f"[red]✗ Error: {escape(str(e))}[/]")
                     fixer.rollback()
                     console.print("[yellow]Restored files from backup[/]")
                     raise

@@ -937,6 +937,184 @@ jobs:
             docker logs --tail 100 "$c" 2>&1 || true
           done
 
+  minimal-install:
+    needs: [ci-scope]
+    if: needs.ci-scope.outputs.ci_required == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Verify base install and Click-only CLI
+        env:
+          PYTHONSAFEPATH: "1"
+        run: |
+          set -euo pipefail
+          tmp_root="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root"' EXIT
+          uv venv "$tmp_root/venv" --python 3.11
+          uv pip install --python "$tmp_root/venv/bin/python" .
+          (
+            cd "$tmp_root"
+            "$tmp_root/venv/bin/python" - <<'PY'
+          import importlib.util
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          for pkg in ("click", "rich", "rich_click"):
+              assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in base install"
+
+          import sqlspec
+          assert Path(sqlspec.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), sqlspec.__file__
+          from sqlspec.adapters.sqlite import SqliteConfig
+
+          with tempfile.TemporaryDirectory() as td:
+              mig_dir = Path(td) / "migrations"
+              cfg = SqliteConfig(
+                  connection_config={"database": str(Path(td) / "app.db")},
+                  migration_config={"script_location": str(mig_dir)},
+              )
+              cmds = cfg.get_migration_commands()
+              cmds.init(directory=str(mig_dir), package=True)
+              cmds.revision(message="initial", file_type="sql")
+              sql_files = list(mig_dir.glob("*.sql"))
+              assert len(sql_files) == 1, sql_files
+              sql_file = sql_files[0]
+              version = sql_file.name.split("_", 1)[0]
+              sql_file.write_text(
+                  f"-- name: migrate-{version}-up\nCREATE TABLE items (id INTEGER PRIMARY KEY);\n"
+                  f"-- name: migrate-{version}-down\nDROP TABLE items;\n",
+                  encoding="utf-8",
+              )
+              cmds.upgrade()
+              assert cmds.current() == version
+              cfg.close_pool()
+
+          proc = subprocess.run([str(Path(sys.executable).parent / "sqlspec"), "--help"], capture_output=True, text=True, check=False)
+          assert proc.returncode == 1, proc.stdout + proc.stderr
+          assert "sqlspec[cli]" in proc.stderr, proc.stderr
+          assert "Traceback" not in proc.stderr, proc.stderr
+          PY
+          )
+
+          uv pip install --python "$tmp_root/venv/bin/python" ".[cli]"
+          (
+            cd "$tmp_root"
+            "$tmp_root/venv/bin/python" - <<'PY'
+          import importlib.util
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          for pkg in ("rich", "rich_click"):
+              assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in sqlspec[cli]"
+
+          import sqlspec
+          assert Path(sqlspec.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), sqlspec.__file__
+
+          cli_bin = str(Path(sys.executable).parent / "sqlspec")
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              cfg_file = root / "app_cfg.py"
+              db_path = root / "cli.db"
+              mig_dir = root / "migrations"
+              cfg_file.write_text(
+                  f"from sqlspec.adapters.sqlite import SqliteConfig\n"
+                  f"config = SqliteConfig(connection_config={{'database': {str(db_path)!r}}}, migration_config={{'script_location': {str(mig_dir)!r}}})\n",
+                  encoding="utf-8",
+              )
+              for args in (
+                  ["--config", "app_cfg:config", "init", "--no-prompt"],
+                  ["--config", "app_cfg:config", "create-migration", "-m", "initial", "--no-prompt"],
+                  ["--config", "app_cfg:config", "upgrade", "--no-prompt"],
+                  ["--config", "app_cfg:config", "show-current-revision"],
+              ):
+                  proc = subprocess.run([cli_bin, *args], cwd=root, capture_output=True, text=True, check=False)
+                  assert proc.returncode == 0, f"{args}: {proc.stdout}\n{proc.stderr}"
+          PY
+          )
+
+  test-litestar-v3:
+    needs: [ci-scope]
+    if: needs.ci-scope.outputs.ci_required == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify bare Litestar 3 plugin import and CLI tests
+        run: |
+          set -euo pipefail
+          tmp_root="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root"' EXIT
+          uv venv "$tmp_root/venv-bare" --python 3.12
+          uv pip install --python "$tmp_root/venv-bare/bin/python" --prerelease=allow . "litestar @ git+https://github.com/litestar-org/litestar.git@main"
+          (
+            cd "$tmp_root"
+            PYTHONSAFEPATH=1 "$tmp_root/venv-bare/bin/python" - <<'PY'
+          import importlib.util
+          import sys
+          from pathlib import Path
+
+          for pkg in ("click", "rich", "rich_click"):
+              assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in bare Litestar 3 venv"
+
+          from litestar import Litestar
+          from litestar.exceptions import MissingDependencyException
+          import sqlspec
+          assert Path(sqlspec.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), sqlspec.__file__
+          from sqlspec import SQLSpec
+          from sqlspec.adapters.sqlite import SqliteConfig
+          from sqlspec.extensions.litestar import SQLSpecPlugin
+
+          spec = SQLSpec()
+          spec.add_config(SqliteConfig(connection_config={"database": ":memory:"}))
+          app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(sqlspec=spec)])
+          assert app is not None
+          for mod in ("click", "rich", "rich_click", "litestar.cli"):
+              assert mod not in sys.modules, f"{mod} should not load during app startup"
+
+          import sqlspec.extensions.litestar as ext
+
+          try:
+              _ = ext.database_group
+          except MissingDependencyException as exc:
+              assert "litestar[cli]" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected MissingDependencyException accessing database_group")
+          PY
+          )
+
+          uv venv "$tmp_root/venv-v3" --python 3.12
+          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=allow -e . "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" pytest pytest-timeout
+          "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar/test_cli.py -q
+
   build-docs:
     needs:
       - ci-scope
@@ -968,6 +1146,7 @@ jobs:
     needs:
       - ci-scope
       - quality
+      - minimal-install
       - test-canary
       - canary-mypyc
       - test-unit-matrix
@@ -986,6 +1165,7 @@ jobs:
           RUN_INTEGRATION: ${{ needs.ci-scope.outputs.run_integration }}
           RUN_SQLGLOT_C: ${{ needs.ci-scope.outputs.run_sqlglot_c }}
           QUALITY_RESULT: ${{ needs.quality.result }}
+          MINIMAL_INSTALL_RESULT: ${{ needs.minimal-install.result }}
           CANARY_RESULT: ${{ needs.test-canary.result }}
           CANARY_MYPYC_RESULT: ${{ needs.canary-mypyc.result }}
           UNIT_MATRIX_RESULT: ${{ needs.test-unit-matrix.result }}
@@ -1019,7 +1199,7 @@ jobs:
             exit 1
           fi
 
-          for check in QUALITY_RESULT CANARY_RESULT UNIT_MATRIX_RESULT; do
+          for check in QUALITY_RESULT MINIMAL_INSTALL_RESULT CANARY_RESULT UNIT_MATRIX_RESULT; do
             result="${!check}"
             if [ "$result" != "success" ]; then
               echo "::error::$check was $result"

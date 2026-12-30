@@ -3,7 +3,6 @@
 This module provides functionality to track applied migrations in the database.
 """
 
-import importlib
 import logging
 from asyncio import sleep as _async_sleep
 from collections.abc import Sequence
@@ -32,6 +31,7 @@ from sqlspec.migrations.base import (
 from sqlspec.migrations.runner import _driver_in_transaction_async, _driver_in_transaction_sync
 from sqlspec.migrations.schema import ensure_schema_async, ensure_schema_sync
 from sqlspec.observability._common import resolve_db_system
+from sqlspec.utils._console import create_console
 from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
@@ -39,8 +39,6 @@ from sqlspec.utils.uuids import uuid4
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import TracebackType
-
-    from rich.console import Console
 
     from sqlspec.driver._async import AsyncDriverAdapterBase
     from sqlspec.driver._sync import SyncDriverAdapterBase
@@ -50,7 +48,7 @@ __all__ = ("AsyncMigrationTracker", "SyncMigrationTracker")
 
 logger: Final = get_logger("sqlspec.migrations.tracker")
 _CONSOLE_LOCK: Final = _Lock()
-_console: "Console | None" = None
+_console: Any = None
 _MILLISECONDS_PER_SECOND: Final[int] = 1000
 _POSTGRES_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.05
 _LEASE_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.25
@@ -988,14 +986,14 @@ def _validate_squash_applied_state(result: Any, squashed_version: str, replaced_
     return True
 
 
-def _get_console() -> "Console":
+def _get_console() -> Any:
     global _console
     console = _console
     if console is not None:
         return console
     with _CONSOLE_LOCK:
         if _console is None:
-            _console = cast("Console", importlib.import_module("rich.console").Console())
+            _console = create_console()
         return _console
 
 

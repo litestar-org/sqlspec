@@ -17,7 +17,7 @@ from sqlspec.core import SQL
 from sqlspec.loader import SQLFileLoader
 
 try:
-    from rich.console import Console
+    from rich.console import Console  # noqa: TID251
 
     console = Console()
 except ImportError:

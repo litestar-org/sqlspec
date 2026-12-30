@@ -620,19 +620,18 @@ async def test_tracker_schema_output_initializes_console_on_demand(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Schema updates retain their output routing and reuse the first console across repeated upgrades."""
-    import rich.console as rich_console_module
-
     from sqlspec.migrations import tracker as tracker_module
+    from sqlspec.utils import _console as console_module
 
-    original_console = rich_console_module.Console
+    original_create_console = console_module.create_console
     console_calls = 0
 
-    def _counting_console(*args: Any, **kwargs: Any) -> Any:
+    def _counting_create_console(*, stderr: bool = False) -> Any:
         nonlocal console_calls
         console_calls += 1
-        return original_console(*args, **kwargs)
+        return original_create_console(stderr=stderr)
 
-    monkeypatch.setattr(rich_console_module, "Console", _counting_console)
+    monkeypatch.setattr(tracker_module, "create_console", _counting_create_console)
     monkeypatch.setattr(tracker_module, "_console", None)
 
     legacy_ddl = (

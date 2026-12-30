@@ -9,8 +9,15 @@ important operational fixes.
 
 ### Unreleased
 
+**Breaking changes:**
+
+* Removed `rich-click` from base dependencies. The `sqlspec[cli]` extra now installs only `click`. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* Running `sqlspec` without Click installed prints an install hint for `sqlspec[cli]` and exits with code 1. When `rich` or `rich-click` is already installed, SQLSpec uses it for styled output. Otherwise it prints plain text. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+
 **Changed:**
 
+* Loaded `click`, `rich-click`, `rich`, `sqlspec.config`, and migration modules on demand across `sqlspec.cli`, `sqlspec.migrations`, and `sqlspec.extensions.litestar`. Importing `SQLSpecPlugin` no longer loads CLI packages, and `sqlspec --help` no longer loads `sqlglot`. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* Added `-y` and `--yes` as aliases for `--no-prompt` on migration commands. Added `--no-package` to `sqlspec init`, hid the deprecated `adk` group from help, and ordered commands by workflow. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
 * Explicit connection options now take precedence over the same key in `extra` across adapters, and `extra` accepts any `Mapping`. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `parse_odbc_connection_string()` raises `ImproperConfigurationError` for malformed segments that were previously ignored. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Removed connection options that installed drivers do not accept, including 15 `psqlpy` options, `asyncmy` `write_timeout`, `pymssql` and `sybase` `conv`, and `snowflake` `ocsp_fail_open`, `insecure_mode`, `network_timeout`, and `socket_timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
@@ -20,6 +27,8 @@ important operational fixes.
 
 **Fixed:**
 
+* Fixed alias registration for `make-migration` and `database` on plain Click without modifying `click.Group` globally. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* Routed CLI configuration errors to stderr and escaped exception text before rendering. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
 * Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Aligned connection and pool options with the installed driver across adapters. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))

@@ -1,14 +1,18 @@
 """Litestar CLI integration for SQLSpec migrations."""
 
-from collections.abc import Callable
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-import rich_click as click
-from litestar.cli._utils import LitestarGroup
+from litestar.exceptions import MissingDependencyException
 
-from sqlspec.cli import add_migration_commands
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
+
+try:
+    from sqlspec.cli import COMMAND_ORDER, add_migration_commands, alias_group, click  # type: ignore[attr-defined]
+except MissingDependencyError as exc:
+    package_name = "click"
+    raise MissingDependencyException(package_name, extra="cli") from exc
+
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 from sqlspec.utils.concurrency import run_async
 
@@ -20,13 +24,33 @@ if TYPE_CHECKING:
 __all__ = ("add_sessions_delete_expired_command", "database_group", "get_database_migration_plugin")
 
 
-def _safe_group(*, aliases: "list[str] | None" = None, **kwargs: Any) -> Callable[[Callable[..., Any]], Any]:
-    if aliases is None:
-        return cast("Callable[[Callable[..., Any]], Any]", click.group(**kwargs))
+def _load_litestar_group() -> type[Any]:
+    """Load ``LitestarGroup`` from public ``litestar.cli`` before private ``_utils``."""
     try:
-        return click.group(aliases=aliases, **kwargs)
-    except TypeError:
-        return cast("Callable[[Callable[..., Any]], Any]", click.group(**kwargs))
+        from litestar.cli import LitestarGroup  # type: ignore[attr-defined]
+    except ImportError:
+        pass
+    else:
+        return LitestarGroup  # type: ignore[no-any-return]
+    try:
+        from litestar.cli._utils import LitestarGroup as PrivateLitestarGroup
+    except ImportError as exc:
+        package_name = "click"
+        raise MissingDependencyException(package_name, extra="cli") from exc
+    return PrivateLitestarGroup
+
+
+def _load_litestar_console() -> Any:
+    """Load Litestar's shared CLI console, preferring public ``litestar.cli``."""
+    try:
+        from litestar.cli import console as public_console  # type: ignore[attr-defined]
+    except ImportError:
+        public_console = None
+    if public_console is not None:
+        return public_console
+    from litestar.cli._utils import console as private_console
+
+    return private_console
 
 
 def get_database_migration_plugin(app: "Litestar") -> "SQLSpecPlugin":
@@ -49,7 +73,10 @@ def get_database_migration_plugin(app: "Litestar") -> "SQLSpecPlugin":
     raise ImproperConfigurationError(msg)
 
 
-@_safe_group(cls=LitestarGroup, name="db", aliases=["database"])
+_DatabaseGroup = alias_group(_load_litestar_group(), command_order=COMMAND_ORDER)
+
+
+@click.group(cls=_DatabaseGroup, name="db", aliases=["database"])
 def database_group(ctx: "click.Context") -> None:
     """Manage SQLSpec database components."""
     ctx.obj = {"app": ctx.obj, "configs": get_database_migration_plugin(ctx.obj.app).config}
@@ -61,7 +88,7 @@ add_migration_commands(database_group)
 def add_sessions_delete_expired_command() -> None:
     """Add delete-expired command to Litestar's sessions CLI group."""
     try:
-        from litestar.cli._utils import console
+        console = _load_litestar_console()
         from litestar.cli.commands.sessions import get_session_backend, sessions_group
     except ImportError:
         return

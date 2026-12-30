@@ -1649,7 +1649,7 @@ async def test_current_is_read_only_and_verbose_renders_configured_reconcilers_t
     """current() never creates ddl_migrations on fresh DBs, and current(verbose=True) renders the reconcilers table."""
     import sqlite3
 
-    from rich.table import Table
+    from rich.table import Table  # noqa: TID251
 
     plain_fresh_db = tmp_path / "plain_current.db"
     sqlite3.connect(plain_fresh_db).close()
