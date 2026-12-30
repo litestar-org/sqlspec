@@ -1392,6 +1392,19 @@ def _validate_scalar_ast_nodes(root: exp.Expr, *, raw: str, allow_raw_hint: bool
         stack.extend((child, in_condition_slot) for child in current.iter_expressions())
 
 
+def _is_bare_table_identifier(value: Any) -> bool:
+    if type(value) is not str:
+        return False
+    if not value.isascii() or not value.isidentifier():
+        return False
+    lowered = value.lower()
+    return lowered not in _BARE_KEYWORDS and lowered != "as"
+
+
+def _is_bare_alias_identifier(value: Any) -> bool:
+    return type(value) is str and value.isascii() and value.isidentifier() and value.lower() != "as"
+
+
 def _is_simple_identifier(value: str) -> bool:
     stripped = value.strip()
     if not stripped:

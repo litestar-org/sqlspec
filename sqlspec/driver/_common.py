@@ -111,6 +111,7 @@ from sqlspec.data_dictionary._types import (
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE, SyncRowStream
 from sqlspec.exceptions import (
     ImproperConfigurationError,
+    MultipleResultsFoundError,
     NotFoundError,
     SQLFileNotFoundError,
     SQLSpecError,
@@ -131,7 +132,13 @@ from sqlspec.utils.arrow_helpers import (
     records_to_arrow_table,
 )
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.schema import to_schema
+from sqlspec.utils.schema import (
+    _TUPLE_HYDRATE_FALLBACK,
+    to_schema,
+    to_value_type,
+    try_hydrate_tuple_row,
+    try_hydrate_tuple_rows,
+)
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import (
@@ -168,7 +175,7 @@ if TYPE_CHECKING:
         SyncStoragePipeline,
     )
     from sqlspec.typing import ArrowRecordBatch, ArrowTable, SchemaT, StatementParameters
-    from sqlspec.utils.schema import DataT
+    from sqlspec.utils.schema import DataT, ValueT
 
 
 __all__ = (
@@ -278,6 +285,10 @@ _LOAD_FROM_STORAGE_KWARGS: Final[frozenset[str]] = frozenset({
     "type_casts",
 })
 _DYNAMIC_CALLABLE_COUNTER: Final = _itertools_count(1)
+_TWO_COLUMN_THRESHOLD: Final[int] = 2
+_THREE_COLUMN_THRESHOLD: Final[int] = 3
+_FOUR_COLUMN_THRESHOLD: Final[int] = 4
+_FIVE_COLUMN_THRESHOLD: Final[int] = 5
 
 
 class SyncExceptionHandler(Protocol):
@@ -4223,6 +4234,177 @@ class CommonDriverAttributesMixin:
             concurrent_indexes=concurrent_indexes,
             type_casts=type_casts,
         )
+
+    @staticmethod
+    def _raw_row_to_dict(row: Any, column_names: "list[str]", row_format: "RowFormat") -> "dict[str, Any]":
+        """Materialize a single raw row into a dict without allocating a row list."""
+        if row_format == "dict":
+            return cast("dict[str, Any]", row)
+        if row_format == "tuple":
+            col_count = len(column_names) if column_names else 0
+            if col_count == 0 or not column_names:
+                return {}
+            if col_count == 1:
+                return {column_names[0]: row[0]}
+            if col_count == _TWO_COLUMN_THRESHOLD:
+                return {column_names[0]: row[0], column_names[1]: row[1]}
+            if col_count == _THREE_COLUMN_THRESHOLD:
+                return {column_names[0]: row[0], column_names[1]: row[1], column_names[2]: row[2]}
+            if col_count == _FOUR_COLUMN_THRESHOLD:
+                return {
+                    column_names[0]: row[0],
+                    column_names[1]: row[1],
+                    column_names[2]: row[2],
+                    column_names[3]: row[3],
+                }
+            if col_count == _FIVE_COLUMN_THRESHOLD:
+                return {
+                    column_names[0]: row[0],
+                    column_names[1]: row[1],
+                    column_names[2]: row[2],
+                    column_names[3]: row[3],
+                    column_names[4]: row[4],
+                }
+            return dict(zip(column_names, row, strict=False))
+        return dict(row)
+
+    def _hydrate_raw_rows(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "list[SchemaT] | list[dict[str, Any]]":
+        """Materialize raw rows directly into target schemas when eligible."""
+        if schema_type is None:
+            return self._extract_raw_rows(data, column_names, row_format)
+        if row_format == "tuple" and column_names:
+            hydrated = try_hydrate_tuple_rows(data, column_names, schema_type)
+            if hydrated is not None:
+                return cast("list[SchemaT]", hydrated)
+        return self.to_schema(self._extract_raw_rows(data, column_names, row_format), schema_type=schema_type)
+
+    def _hydrate_raw_one(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "SchemaT | dict[str, Any]":
+        """Materialize exactly one raw row directly into the target schema when eligible."""
+        if schema_type is None:
+            return self._extract_raw_one(data, column_names, row_format)
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        if row_format == "tuple":
+            hydrated = try_hydrate_tuple_row(data[0], column_names, schema_type)
+            if hydrated is not _TUPLE_HYDRATE_FALLBACK:
+                return cast("SchemaT", hydrated)
+        return self.to_schema(self._raw_row_to_dict(data[0], column_names, row_format), schema_type=schema_type)
+
+    def _hydrate_raw_one_or_none(
+        self, data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", schema_type: "type[SchemaT] | None"
+    ) -> "SchemaT | dict[str, Any] | None":
+        """Materialize at most one raw row directly into the target schema when eligible."""
+        if schema_type is None:
+            return self._extract_raw_one_or_none(data, column_names, row_format)
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        if row_format == "tuple":
+            hydrated = try_hydrate_tuple_row(data[0], column_names, schema_type)
+            if hydrated is not _TUPLE_HYDRATE_FALLBACK:
+                return cast("SchemaT", hydrated)
+        return self.to_schema(self._raw_row_to_dict(data[0], column_names, row_format), schema_type=schema_type)
+
+    @staticmethod
+    def _extract_raw_rows(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat"
+    ) -> "list[dict[str, Any]]":
+        """Materialize raw rows into a list of dicts."""
+        if not data:
+            return []
+        if row_format == "dict":
+            return cast("list[dict[str, Any]]", data)
+        if row_format == "tuple":
+            col_count = len(column_names) if column_names else 0
+            if col_count == 0 or not column_names:
+                rows: list[dict[str, Any]] = []
+            elif col_count == 1:
+                key = column_names[0]
+                rows = [{key: row[0]} for row in data]
+            elif col_count == _TWO_COLUMN_THRESHOLD:
+                key0, key1 = column_names
+                rows = [{key0: row[0], key1: row[1]} for row in data]
+            elif col_count == _THREE_COLUMN_THRESHOLD:
+                key0, key1, key2 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2]} for row in data]
+            elif col_count == _FOUR_COLUMN_THRESHOLD:
+                key0, key1, key2, key3 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2], key3: row[3]} for row in data]
+            elif col_count == _FIVE_COLUMN_THRESHOLD:
+                key0, key1, key2, key3, key4 = column_names
+                rows = [{key0: row[0], key1: row[1], key2: row[2], key3: row[3], key4: row[4]} for row in data]
+            else:
+                rows = [dict(zip(column_names, row, strict=False)) for row in data]
+            return rows
+        return [dict(record) for record in data]
+
+    @staticmethod
+    def _extract_raw_one(data: "list[Any]", column_names: "list[str]", row_format: "RowFormat") -> "dict[str, Any]":
+        """Extract exactly one row as a dict, preserving select_one error parity."""
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        return CommonDriverAttributesMixin._raw_row_to_dict(data[0], column_names, row_format)
+
+    @staticmethod
+    def _extract_raw_one_or_none(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat"
+    ) -> "dict[str, Any] | None":
+        """Extract at most one row as a dict, preserving select_one_or_none error parity."""
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        return CommonDriverAttributesMixin._raw_row_to_dict(data[0], column_names, row_format)
+
+    @staticmethod
+    def _extract_raw_scalar(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", value_type: "type[ValueT] | None"
+    ) -> Any:
+        """Extract a single scalar value directly from raw rows without dict allocation."""
+        if not data or (row_format == "tuple" and not column_names):
+            handle_single_row_error(ValueError("No result found, exactly one row expected"))
+        data_len = len(data)
+        if data_len > 1:
+            handle_single_row_error(ValueError(f"Multiple results found ({data_len}), exactly one row expected"))
+        first_row = data[0]
+        value = next(iter(cast("dict[str, Any]", first_row).values())) if row_format == "dict" else first_row[0]
+        if value_type is not None:
+            return to_value_type(value, value_type)
+        return value
+
+    @staticmethod
+    def _extract_raw_scalar_or_none(
+        data: "list[Any]", column_names: "list[str]", row_format: "RowFormat", value_type: "type[ValueT] | None"
+    ) -> Any:
+        """Extract at most one scalar value directly from raw rows without dict allocation."""
+        if not data or (row_format == "tuple" and not column_names):
+            return None
+        data_len = len(data)
+        if data_len > 1:
+            msg = f"Multiple results found ({data_len}), at most one row expected"
+            raise MultipleResultsFoundError(msg)
+        first_row = data[0]
+        value = next(iter(cast("dict[str, Any]", first_row).values())) if row_format == "dict" else first_row[0]
+        if value is None:
+            return None
+        if value_type is not None:
+            return to_value_type(value, value_type)
+        return value
 
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256

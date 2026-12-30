@@ -7,7 +7,7 @@ import sysconfig
 import threading
 from collections.abc import Mapping
 from contextlib import nullcontext, suppress
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, TypeVar, cast
 
 from mypy_extensions import mypyc_attr
 from psycopg.adapt import AdaptersMap
@@ -96,6 +96,8 @@ __all__ = (
 
 
 PsycopgSSLMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+PsycopgConfigT = TypeVar("PsycopgConfigT", bound="PsycopgSyncConfig | PsycopgAsyncConfig")
+
 logger: Final = get_logger("sqlspec.adapters.psycopg")
 _ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
 _FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
@@ -465,39 +467,7 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
 
     def derive_direct_config(self) -> Self:
         """Derive a session-mode Psycopg sync configuration targeting direct_dsn when configured."""
-        direct_dsn = self.driver_features.get("direct_dsn")
-        if not direct_dsn:
-            return self
-        conn_cfg = dict(self.connection_config)
-        if isinstance(direct_dsn, Mapping):
-            normalized_direct = build_connection_config(direct_dsn)
-            if "conninfo" in normalized_direct:
-                _strip_endpoint_identity(conn_cfg)
-            conn_cfg.update(normalized_direct)
-        else:
-            _strip_endpoint_identity(conn_cfg)
-            conn_cfg["conninfo"] = str(direct_dsn)
-        is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
-            conn_cfg.pop("prepare_threshold", None)
-        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
-        features["pooler_mode"] = "session"
-        features["direct_dsn"] = None
-        features["enable_alloydb"] = False
-        features.pop("enable_cloud_sql", None)
-        if self._user_connection_hook is not None:
-            features["on_connection_create"] = self._user_connection_hook
-        derived = type(self)(
-            connection_config=conn_cfg,
-            migration_config=dict(self.migration_config) if self.migration_config else None,
-            statement_config=self.statement_config,
-            driver_features=features,
-            bind_key=self.bind_key,
-            extension_config=dict(self.extension_config) if self.extension_config else None,
-            observability_config=self.observability_config,
-        )
-        derived._tenant_key = self._tenant_key
-        return derived
+        return _derive_direct_config(self)
 
     def create_connection(self) -> "PsycopgSyncConnection":
         """Open a standalone connection owned by the caller.
@@ -955,39 +925,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
 
     def derive_direct_config(self) -> Self:
         """Derive a session-mode Psycopg async configuration targeting direct_dsn when configured."""
-        direct_dsn = self.driver_features.get("direct_dsn")
-        if not direct_dsn:
-            return self
-        conn_cfg = dict(self.connection_config)
-        if isinstance(direct_dsn, Mapping):
-            normalized_direct = build_connection_config(direct_dsn)
-            if "conninfo" in normalized_direct:
-                _strip_endpoint_identity(conn_cfg)
-            conn_cfg.update(normalized_direct)
-        else:
-            _strip_endpoint_identity(conn_cfg)
-            conn_cfg["conninfo"] = str(direct_dsn)
-        is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
-            conn_cfg.pop("prepare_threshold", None)
-        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
-        features["pooler_mode"] = "session"
-        features["direct_dsn"] = None
-        features["enable_alloydb"] = False
-        features.pop("enable_cloud_sql", None)
-        if self._user_connection_hook is not None:
-            features["on_connection_create"] = self._user_connection_hook
-        derived = type(self)(
-            connection_config=conn_cfg,
-            migration_config=dict(self.migration_config) if self.migration_config else None,
-            statement_config=self.statement_config,
-            driver_features=features,
-            bind_key=self.bind_key,
-            extension_config=dict(self.extension_config) if self.extension_config else None,
-            observability_config=self.observability_config,
-        )
-        derived._tenant_key = self._tenant_key
-        return derived
+        return _derive_direct_config(self)
 
     async def create_connection(self) -> "PsycopgAsyncConnection":
         """Open a standalone connection owned by the caller.
@@ -1345,6 +1283,43 @@ def _make_token_provider_async_connection_class(
             return cast("Self", await super().connect(conninfo, **kwargs))
 
     return _TokenProviderPsycopgAsyncConnection
+
+
+def _derive_direct_config(config: "PsycopgConfigT") -> "PsycopgConfigT":
+    """Derive a session-mode configuration targeting ``direct_dsn``, or return ``config`` when it is unset."""
+    direct_dsn = config.driver_features.get("direct_dsn")
+    if not direct_dsn:
+        return config
+    conn_cfg = dict(config.connection_config)
+    if isinstance(direct_dsn, Mapping):
+        normalized_direct = build_connection_config(direct_dsn)
+        if "conninfo" in normalized_direct:
+            _strip_endpoint_identity(conn_cfg)
+        conn_cfg.update(normalized_direct)
+    else:
+        _strip_endpoint_identity(conn_cfg)
+        conn_cfg["conninfo"] = str(direct_dsn)
+    is_pooled = config.driver_features.get("pooler_mode") in {"transaction", "statement"}
+    if not config._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
+        conn_cfg.pop("prepare_threshold", None)
+    features = {key: value for key, value in config.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
+    features["pooler_mode"] = "session"
+    features["direct_dsn"] = None
+    features["enable_alloydb"] = False
+    features.pop("enable_cloud_sql", None)
+    if config._user_connection_hook is not None:
+        features["on_connection_create"] = config._user_connection_hook
+    derived = type(config)(
+        connection_config=conn_cfg,
+        migration_config=dict(config.migration_config) if config.migration_config else None,
+        statement_config=config.statement_config,
+        driver_features=features,
+        bind_key=config.bind_key,
+        extension_config=dict(config.extension_config) if config.extension_config else None,
+        observability_config=config.observability_config,
+    )
+    derived._tenant_key = config._tenant_key
+    return derived
 
 
 def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
