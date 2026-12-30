@@ -13,11 +13,16 @@ important operational fixes.
 
 * Explicit connection options now take precedence over the same key in `extra` across adapters, and `extra` accepts any `Mapping`. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `parse_odbc_connection_string()` raises `ImproperConfigurationError` for malformed segments that were previously ignored. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+* Removed connection options that installed drivers do not accept, including 15 `psqlpy` options, `asyncmy` `write_timeout`, `pymssql` and `sybase` `conv`, and `snowflake` `ocsp_fail_open`, `insecure_mode`, `network_timeout`, and `socket_timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
+* Replaced Teradata `sJson` with `sConnectParams` and Databricks `_user_agent_entry` with `user_agent_entry`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
+* Unknown URL schemes and unsupported DSN options now raise `ImproperConfigurationError`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
+* `mssql_python` applies `command_timeout` to the acquired connection separately from the login `timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
 
 **Fixed:**
 
 * Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+* Aligned connection and pool options with the installed driver across adapters. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
 
 ### v0.79.0 - Core caching, migration, catalog, storage, and adapter fixes
 
