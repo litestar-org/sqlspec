@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
-from sqlspec.extensions._web_common import merge_tenant_payload, tenant_receipt_key
+from sqlspec.extensions._web_common import build_tenant_receipt_payload, lookup_tenant_receipt, tenant_receipt_key
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
@@ -121,13 +121,7 @@ def set_request_tenant(
     """
     from flask import g
 
-    payload = tenant_id if isinstance(tenant_id, TenantContextPayload) else TenantContextPayload(tenant_id)
-    if variables is not None:
-        payload = TenantContextPayload(
-            payload.tenant_id,
-            variables=merge_tenant_payload(dict(payload.variables), dict(variables)),
-            is_bypass=payload.is_bypass,
-        )
+    payload = build_tenant_receipt_payload(tenant_id, variables)
     set_context_value(g, tenant_receipt_key(key), payload)
     return payload
 
@@ -137,11 +131,7 @@ def get_request_tenant(config_state: "FlaskConfigState") -> Any:
     from flask import g
 
     g_data = _context_dict(g)
-    for receipt_key in config_state.tenant_receipt_keys:
-        stored = g_data.get(receipt_key)
-        if stored is not None:
-            return stored
-    return None
+    return lookup_tenant_receipt(config_state.tenant_receipt_keys, g_data.get)
 
 
 @deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")

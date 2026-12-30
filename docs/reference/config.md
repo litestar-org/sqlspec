@@ -49,21 +49,25 @@ Base configuration protocols, pooled and non-pooled database config classes, lif
 ::: sqlspec.config.SyncDatabaseConfig
     options:
       heading_level: 3
+      show_bases: false
       members: false
 
 ::: sqlspec.config.AsyncDatabaseConfig
     options:
       heading_level: 3
+      show_bases: false
       members: false
 
 ::: sqlspec.config.NoPoolSyncConfig
     options:
       heading_level: 3
+      show_bases: false
       members: [derive_pool]
 
 ::: sqlspec.config.NoPoolAsyncConfig
     options:
       heading_level: 3
+      show_bases: false
       members: [derive_pool]
 
 ## Lifecycle & Migration Settings

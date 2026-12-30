@@ -46,11 +46,11 @@ from sqlspec.adapters.psycopg.core import (
     execute_with_optional_parameters,
     execute_with_optional_parameters_async,
     pipeline_supported,
+    resolve_column_types,
     resolve_many_rowcount,
     resolve_rowcount,
     source_uses_pyformat,
 )
-from sqlspec.adapters.psycopg.core import resolve_column_types as _resolve_column_types
 from sqlspec.adapters.psycopg.data_dictionary import PsycopgAsyncDataDictionary, PsycopgSyncDataDictionary
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.compiler import SQLProcessor, is_copy_from_operation, is_copy_operation, is_copy_to_operation
@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult
     from sqlspec.core.statement import SQL, StatementConfig
     from sqlspec.driver._common import ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import ArrowRecordBatch
 
 
@@ -235,7 +235,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             data = cast("list[Any] | None", fetched_data) or []
             description = cursor.description
             column_names = self._resolve_column_names(description)
-            column_types = _resolve_column_types(description)
+            column_types = resolve_column_types(description)
             row_format = resolve_row_format(data)
 
             return self.create_execution_result(
@@ -507,7 +507,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
         )
         return SyncRowStream(
             PsycopgSyncStreamSource(
-                self, sql, prepared_parameters, chunk_size, column_types_resolver=_resolve_column_types
+                self, sql, prepared_parameters, chunk_size, column_types_resolver=resolve_column_types
             )
         )
 
@@ -560,29 +560,6 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
             return super().execute_stack(stack, continue_on_error=continue_on_error)
 
         return self._execute_stack_pipeline(stack, prepared_ops)
-
-    def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream Arrow results to storage (sync)."""
-
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
 
     def load_from_arrow(
         self,
@@ -766,7 +743,7 @@ class PsycopgSyncDriver(SyncDriverAdapterBase):
                     statement,
                     cursor,
                     column_name_resolver=self._resolve_column_names,
-                    column_types_resolver=_resolve_column_types,
+                    column_types_resolver=resolve_column_types,
                 )
             except Exception as exc:
                 raise with_cause(_stack_operation_error(type(self).__name__, entry.prepared, exc), exc) from exc
@@ -909,7 +886,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             data = cast("list[Any] | None", fetched_data) or []
             description = cursor.description
             column_names = self._resolve_column_names(description)
-            column_types = _resolve_column_types(description)
+            column_types = resolve_column_types(description)
             row_format = resolve_row_format(data)
 
             return self.create_execution_result(
@@ -1199,7 +1176,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
         )
         return AsyncRowStream(
             PsycopgAsyncStreamSource(
-                self, sql, prepared_parameters, chunk_size, column_types_resolver=_resolve_column_types
+                self, sql, prepared_parameters, chunk_size, column_types_resolver=resolve_column_types
             )
         )
 
@@ -1256,31 +1233,6 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
             return await super().execute_stack(stack, continue_on_error=continue_on_error)
 
         return await self._execute_stack_pipeline(stack, prepared_ops)
-
-    async def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream Arrow data to storage asynchronously."""
-
-        self._require_capability("arrow_export_enabled")
-        arrow_result = await self._select_for_storage(
-            statement, *parameters, statement_config=statement_config, **kwargs
-        )
-        async_pipeline = self._storage_pipeline()
-        telemetry_payload = await self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=async_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
 
     async def load_from_arrow(
         self,
@@ -1487,7 +1439,7 @@ class PsycopgAsyncDriver(AsyncDriverAdapterBase):
                     statement,
                     cursor,
                     column_name_resolver=self._resolve_column_names,
-                    column_types_resolver=_resolve_column_types,
+                    column_types_resolver=resolve_column_types,
                 )
             except Exception as exc:
                 raise with_cause(_stack_operation_error(type(self).__name__, entry.prepared, exc), exc) from exc

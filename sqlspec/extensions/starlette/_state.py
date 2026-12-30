@@ -8,14 +8,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.config import DatabaseConfigProtocol
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import (
-    build_tenant_receipt_keys,
-    has_tenant_strategy,
-    should_auto_begin_on_write,
-    should_commit_status,
-    uses_request_routing,
-    validate_commit_rollback_overlap,
-)
+from sqlspec.extensions._web_common import prepare_config_state_metadata, should_commit_status, uses_request_routing
 from sqlspec.utils.routing import validate_routing_middleware_settings
 
 __all__ = ("CommitMode", "SQLSpecConfigState")
@@ -80,25 +73,24 @@ class SQLSpecConfigState:
         self.primary_pin_cookie = normalized_cookie
         self.primary_pin_secret = normalized_secret
         self.routing_header_bytes = normalized_header.lower().encode("ascii") if normalized_header is not None else None
-        bind_key = getattr(self.config, "bind_key", None)
-        receipt_inputs = (
-            (self.session_key, self.connection_key, bind_key)
-            if isinstance(bind_key, str) and bind_key
-            else (self.session_key, self.connection_key)
+        if self.tenant_extractor is not None and not callable(self.tenant_extractor):
+            msg = "tenant_extractor must be callable"
+            raise ImproperConfigurationError(msg)
+        self.tenant_receipt_keys, self.is_async, self.auto_begin_on_write, self.has_tenant_strategy = (
+            prepare_config_state_metadata(
+                self.config,
+                session_key=self.session_key,
+                connection_key=self.connection_key,
+                commit_mode=self.commit_mode,
+                extra_commit_statuses=self.extra_commit_statuses,
+                extra_rollback_statuses=self.extra_rollback_statuses,
+            )
         )
-        self.tenant_receipt_keys = build_tenant_receipt_keys(receipt_inputs)
-        self.is_async = bool(getattr(self.config, "is_async", False))
-        self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
-        self.has_tenant_strategy = has_tenant_strategy(self.config)
         self.uses_request_routing = uses_request_routing(self)
         self.session_instance_key = f"{self.session_key}_instance"
         self.deferred_session_key = f"{self.session_key}_deferred"
         self.deferred_connection_key = f"sqlspec_pending_connection_{self.connection_key}"
         self.response_completion_key = f"sqlspec_response_owner_{self.connection_key}"
-        if self.tenant_extractor is not None and not callable(self.tenant_extractor):
-            msg = "tenant_extractor must be callable"
-            raise ImproperConfigurationError(msg)
-        validate_commit_rollback_overlap(self.extra_commit_statuses, self.extra_rollback_statuses)
 
     def should_commit(self, status_code: int) -> bool:
         """Return whether a response status should trigger a commit."""

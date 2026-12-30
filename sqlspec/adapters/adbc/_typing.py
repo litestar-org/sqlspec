@@ -5,15 +5,15 @@ compilation to avoid ABI boundary issues.
 """
 
 import contextlib
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from adbc_driver_manager import AdbcStatusCode
 from adbc_driver_manager import Error as AdbcNativeError
 from adbc_driver_manager import NotSupportedError as AdbcNotSupportedError
 from adbc_driver_manager import OperationalError as AdbcOperationalError
 from adbc_driver_manager import ProgrammingError as AdbcProgrammingError
-from adbc_driver_manager.dbapi import Connection
-from adbc_driver_manager.dbapi import Cursor as _AdbcRawCursor
+from adbc_driver_manager.dbapi import Connection as AdbcConnection
+from adbc_driver_manager.dbapi import Cursor as AdbcRawCursor
 
 from sqlspec.typing import import_optional_attr
 
@@ -25,9 +25,6 @@ if TYPE_CHECKING:
 
     from sqlspec.adapters.adbc.driver import AdbcDriver
     from sqlspec.core import StatementConfig
-
-AdbcConnection: TypeAlias = Connection
-AdbcRawCursor: TypeAlias = _AdbcRawCursor
 
 __all__ = (
     "AdbcConnection",

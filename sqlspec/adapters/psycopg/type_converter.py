@@ -3,8 +3,8 @@
 Provides automatic conversion between NumPy arrays and PostgreSQL vector types
 via pgvector-python library. Supports both sync and async connections.
 
-The optional pgvector.psycopg module is cached at import time so registration
-does not pay importlib dispatch cost per connection.
+The optional pgvector.psycopg module is imported lazily on first registration
+via ``import_optional`` and cached by Python's import loader.
 """
 
 from typing import TYPE_CHECKING, Any, Final

@@ -1,19 +1,22 @@
 """Teradata dialect static configuration and reflection helpers."""
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
+from sqlspec.data_dictionary._capabilities import (
+    build_catalog_metadata_capability_profile,
+    extract_version_value,
+    list_dialect_available_features,
+    merge_catalog_table_lists,
+    resolve_dialect_feature_flag,
+)
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import (
     DialectConfig,
     FeatureFlags,
     FeatureVersions,
-    MetadataCapability,
     MetadataCapabilityProfile,
-    MetadataFidelity,
-    MetadataSource,
-    MetadataSupport,
     VersionInfo,
 )
 
@@ -165,64 +168,40 @@ class TeradataVersionInfo(VersionInfo):
         return f"{self.major}.{self.minor}.{self.patch}"
 
 
+_TERADATA_VERSION_KEYS: Final[tuple[str, ...]] = (
+    "version_string",
+    "VERSION_STRING",
+    "InfoData",
+    "infodata",
+    "version",
+    "VERSION",
+)
+
+
 def extract_teradata_version_value(row: object) -> str | None:
     """Extract a nonempty version string from a catalog row."""
-    if isinstance(row, Mapping):
-        for key in ("version_string", "VERSION_STRING", "InfoData", "infodata", "version", "VERSION"):
-            value = row.get(key)
-            if value is not None and str(value).strip():
-                return str(value).strip()
-        return None
-    if isinstance(row, (list, tuple)):
-        return str(row[0]).strip() or None if row else None
-    return row.strip() or None if isinstance(row, str) else None
+    return extract_version_value(row, _TERADATA_VERSION_KEYS, strip=True, strict_empty=True)
 
 
 def resolve_teradata_feature_flag(feature: str, version_info: VersionInfo | None) -> bool:
     """Resolve static and version-dependent database capabilities."""
-    flag = TERADATA_CONFIG.get_feature_flag(feature)
-    required = TERADATA_CONFIG.get_feature_version(feature)
-    if flag is False:
-        return False
-    if required is not None and version_info is not None:
-        return bool(version_info >= required)
-    return bool(flag) if flag is not None else False
+    return resolve_dialect_feature_flag(TERADATA_CONFIG, feature, version_info, prefer_version_when_available=True)
 
 
 def list_teradata_available_features() -> list[str]:
     """List static and versioned Teradata data-dictionary feature flags."""
-    features = set(TERADATA_CONFIG.feature_flags.keys())
-    features.update(TERADATA_CONFIG.feature_versions.keys())
-    return sorted(features)
+    return list_dialect_available_features(TERADATA_CONFIG)
 
 
 def merge_teradata_table_lists(
     ordered: list["TableMetadata"], all_tables: list["TableMetadata"]
 ) -> list["TableMetadata"]:
     """Merge dependency-ordered Teradata tables with catalog remainder rows."""
-    if not ordered:
-        return sorted(all_tables, key=lambda item: item.get("table_name") or "")
-    seen = {(item.get("schema_name"), item.get("table_name")) for item in ordered if item.get("table_name")}
-    remainder = [item for item in all_tables if (item.get("schema_name"), item.get("table_name")) not in seen]
-    return ordered + remainder
+    return merge_catalog_table_lists(ordered, all_tables)
 
 
 def build_teradata_metadata_capability_profile(
     adapter: str | None, domains: Sequence[str] | None = None
 ) -> MetadataCapabilityProfile:
     """Build Teradata data-dictionary capability metadata."""
-    requested_domains = tuple(domains) if domains is not None else TERADATA_METADATA_DOMAINS
-    capabilities: list[MetadataCapability] = []
-    for domain in requested_domains:
-        if domain in TERADATA_METADATA_DOMAINS:
-            capabilities.append(
-                MetadataCapability(
-                    domain=domain,
-                    support=MetadataSupport.SUPPORTED,
-                    fidelity=MetadataFidelity.NATIVE,
-                    source=MetadataSource.CATALOG,
-                )
-            )
-        else:
-            capabilities.append(MetadataCapability.unsupported(domain))
-    return MetadataCapabilityProfile("teradata", adapter=adapter, capabilities=tuple(capabilities))
+    return build_catalog_metadata_capability_profile("teradata", TERADATA_METADATA_DOMAINS, adapter, domains)

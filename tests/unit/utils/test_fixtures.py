@@ -17,6 +17,7 @@ from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.registry import storage_registry
+from sqlspec.utils.concurrency._pool import _AsyncWrapper
 from sqlspec.utils.fixtures import (
     _async_compress,
     _async_read_compressed,
@@ -32,7 +33,6 @@ from sqlspec.utils.fixtures import (
     write_fixture_sync,
 )
 from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.sync_tools import _AsyncWrapper
 
 TABLE_FIXTURE_DDL = (
     "PRAGMA foreign_keys = ON",

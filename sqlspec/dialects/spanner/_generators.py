@@ -24,11 +24,7 @@ from sqlglot.generators.bigquery import BigQueryGenerator
 from sqlglot.generators.postgres import PostgresGenerator
 
 from sqlspec.dialects.spanner._expressions import CosineDistance, DotProduct, EuclideanDistance, Search
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "SPANGRES_TRANSFORMS",

@@ -1007,33 +1007,13 @@ def _compute_index_order(input_named_parameters: "tuple[str, ...]", all_occurren
     """Precompute 0-based positional slot indexes for explicit numbered or repeated named inputs."""
     if not input_named_parameters:
         return ()
-    first = input_named_parameters[0]
-    if first and first[0].isdigit():
-        indexes: list[int] = []
-        all_pos_digits = True
-        for name in input_named_parameters:
-            if not name.isascii() or not name.isdigit():
-                all_pos_digits = False
-                break
-            parsed = int(name)
-            if parsed <= 0:
-                all_pos_digits = False
-                break
-            indexes.append(parsed - 1)
-        if all_pos_digits:
-            return tuple(indexes)
-    if all_occurrence_keyed and len(input_named_parameters) > 1:
-        slot_indexes: dict[str, int] = {}
-        order: list[int] = []
-        has_duplicate = False
-        for name in input_named_parameters:
-            slot = slot_indexes.get(name)
-            if slot is None:
-                slot = len(slot_indexes)
-                slot_indexes[name] = slot
-            else:
-                has_duplicate = True
-            order.append(slot)
-        if has_duplicate:
-            return tuple(order)
+    check_explicit = bool(input_named_parameters[0]) and input_named_parameters[0][0].isdigit()
+    check_duplicates = all_occurrence_keyed and len(input_named_parameters) > 1
+    if not check_explicit and not check_duplicates:
+        return ()
+    explicit_indexes, slot_order = _compute_profile_name_indexes(input_named_parameters)
+    if check_explicit and explicit_indexes:
+        return explicit_indexes
+    if check_duplicates and slot_order:
+        return slot_order
     return ()

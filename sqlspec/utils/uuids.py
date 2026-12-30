@@ -112,11 +112,7 @@ def uuid3(name: str, namespace: "UUID | None" = None) -> "UUID":
     Returns:
         A deterministic UUID based on namespace and name.
     """
-    module = _get_uuid_utils_compat()
-    namespace_value = NAMESPACE_DNS if namespace is None else namespace
-    if module is None:
-        return _stdlib_uuid3(namespace_value, name)
-    return cast("UUID", module.uuid3(namespace_value, name))
+    return _deterministic_uuid(name, namespace, "uuid3", _stdlib_uuid3)
 
 
 def uuid4() -> "UUID":
@@ -147,11 +143,7 @@ def uuid5(name: str, namespace: "UUID | None" = None) -> "UUID":
     Returns:
         A deterministic UUID based on namespace and name.
     """
-    module = _get_uuid_utils_compat()
-    namespace_value = NAMESPACE_DNS if namespace is None else namespace
-    if module is None:
-        return _stdlib_uuid5(namespace_value, name)
-    return cast("UUID", module.uuid5(namespace_value, name))
+    return _deterministic_uuid(name, namespace, "uuid5", _stdlib_uuid5)
 
 
 def uuid6() -> "UUID":
@@ -167,21 +159,7 @@ def uuid6() -> "UUID":
     Returns:
         A time-ordered UUID, or a random UUID if time-ordered generation unavailable.
     """
-    module = _get_uuid_utils_compat()
-    if module is not None:
-        return cast("UUID", module.uuid6())
-
-    native_uuid6 = getattr(_uuid_mod, "uuid6", None)
-    if native_uuid6 is not None:
-        return cast("UUID", native_uuid6())
-
-    warnings.warn(
-        "uuid-utils not installed and Python < 3.14, falling back to uuid4 for UUID v6 generation. "
-        "Install with: pip install sqlspec[uuid]",
-        UserWarning,
-        stacklevel=2,
-    )
-    return _stdlib_uuid4()
+    return _time_ordered_uuid("uuid6", "v6")
 
 
 def uuid7() -> "UUID":
@@ -197,21 +175,7 @@ def uuid7() -> "UUID":
     Returns:
         A time-ordered UUID, or a random UUID if time-ordered generation unavailable.
     """
-    module = _get_uuid_utils_compat()
-    if module is not None:
-        return cast("UUID", module.uuid7())
-
-    native_uuid7 = getattr(_uuid_mod, "uuid7", None)
-    if native_uuid7 is not None:
-        return cast("UUID", native_uuid7())
-
-    warnings.warn(
-        "uuid-utils not installed and Python < 3.14, falling back to uuid4 for UUID v7 generation. "
-        "Install with: pip install sqlspec[uuid]",
-        UserWarning,
-        stacklevel=2,
-    )
-    return _stdlib_uuid4()
+    return _time_ordered_uuid("uuid7", "v7")
 
 
 def nanoid() -> str:
@@ -238,6 +202,34 @@ def nanoid() -> str:
         )
         return _stdlib_uuid4().hex
     return cast("str", module.generate())
+
+
+def _deterministic_uuid(name: str, namespace: "UUID | None", attr_name: str, stdlib_fn: Any) -> "UUID":
+    """Generate a deterministic UUID using ``uuid-utils`` when installed or stdlib fallback."""
+    module = _get_uuid_utils_compat()
+    namespace_value = NAMESPACE_DNS if namespace is None else namespace
+    if module is None:
+        return cast("UUID", stdlib_fn(namespace_value, name))
+    return cast("UUID", getattr(module, attr_name)(namespace_value, name))
+
+
+def _time_ordered_uuid(attr_name: str, version_label: str) -> "UUID":
+    """Generate a time-ordered UUID using ``uuid-utils``, Python 3.14+ stdlib, or ``uuid4`` fallback."""
+    module = _get_uuid_utils_compat()
+    if module is not None:
+        return cast("UUID", getattr(module, attr_name)())
+
+    native_fn = getattr(_uuid_mod, attr_name, None)
+    if native_fn is not None:
+        return cast("UUID", native_fn())
+
+    warnings.warn(
+        f"uuid-utils not installed and Python < 3.14, falling back to uuid4 for UUID {version_label} generation. "
+        "Install with: pip install sqlspec[uuid]",
+        UserWarning,
+        stacklevel=3,
+    )
+    return _stdlib_uuid4()
 
 
 def _get_uuid_utils_compat() -> "Any | None":

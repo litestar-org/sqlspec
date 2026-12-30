@@ -15,11 +15,11 @@ from asyncmy.connection import LoadLocalFile
 from asyncmy.connection import MySQLResult as _AsyncmyResult
 from asyncmy.constants import FIELD_TYPE as _ASYNCMY_FIELD_TYPE
 from asyncmy.cursors import RE_INSERT_VALUES as ASYNCMY_INSERT_VALUES_PATTERN
-from asyncmy.cursors import Cursor as _AsyncmyCursor
-from asyncmy.cursors import DictCursor as _AsyncmyDictCursor
+from asyncmy.cursors import Cursor as AsyncmyRawCursor
+from asyncmy.cursors import DictCursor as AsyncmyDictCursor
 from asyncmy.cursors import SSCursor as AsyncmySSCursor
 from asyncmy.errors import ProgrammingError as _AsyncmyProgrammingError
-from asyncmy.pool import Pool as _AsyncmyPool
+from asyncmy.pool import Pool as AsyncmyPool
 from asyncmy.protocol import LoadLocalPacketWrapper as _LoadLocalPacketWrapper
 
 from sqlspec.driver._session import AsyncDriverSessionContext
@@ -61,22 +61,16 @@ if TYPE_CHECKING:
         JSON: int
 
     AsyncmyConnection: TypeAlias = AsyncmyConnectionProtocol
-    AsyncmyDictCursor: TypeAlias = _AsyncmyDictCursor
     AsyncmyFieldType: TypeAlias = AsyncmyFieldTypeProtocol
     AsyncmyModule: TypeAlias = AsyncmyModuleProtocol
-    AsyncmyPool: TypeAlias = _AsyncmyPool
-    AsyncmyRawCursor: TypeAlias = _AsyncmyCursor
     from collections.abc import Generator
 else:
     AsyncmyConnection = Connection
-    AsyncmyDictCursor = _AsyncmyDictCursor
     AsyncmyError = _asyncmy_errors.Error
     AsyncmyFieldType = _ASYNCMY_FIELD_TYPE
     AsyncmyMySQLError = _asyncmy_errors.MySQLError
     AsyncmyProgrammingError = _AsyncmyProgrammingError
     AsyncmyModule = _asyncmy
-    AsyncmyPool = _AsyncmyPool
-    AsyncmyRawCursor = _AsyncmyCursor
 
 __all__ = (
     "ASYNCMY_INSERT_VALUES_PATTERN",

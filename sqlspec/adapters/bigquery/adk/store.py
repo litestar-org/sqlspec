@@ -18,8 +18,12 @@ from typing_extensions import TypedDict
 from sqlspec.adapters.bigquery._typing import GoogleAPIError, GoogleCloudError
 from sqlspec.adapters.bigquery._typing import bigquery_module as bigquery
 from sqlspec.adapters.bigquery.config import BigQueryConfig
-from sqlspec.adapters.bigquery.core import build_dml_rowcount, create_mapped_exception, resolve_dataset_id
-from sqlspec.adapters.bigquery.events.store import _bigquery_additive_target
+from sqlspec.adapters.bigquery.core import (
+    _bigquery_additive_target,
+    build_dml_rowcount,
+    create_mapped_exception,
+    resolve_dataset_id,
+)
 from sqlspec.config import ADKConfig
 from sqlspec.exceptions import SerializationConflictError
 from sqlspec.extensions.adk import (

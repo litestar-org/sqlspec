@@ -498,18 +498,21 @@ async def test_async_driver_fetch_override_delegation_and_storage_bridge(tmp_pat
             ]
 
             with pytest.raises(StorageCapabilityError):
-                await AsyncDriverAdapterBase.select_to_storage(base_driver, "SELECT 1", tmp_path / "x.parquet")
-            with pytest.raises(StorageCapabilityError):
                 await AsyncDriverAdapterBase.load_from_arrow(base_driver, "t", [])
 
             class _NoStorageAsyncDriver(AiosqliteDriver):
                 load_from_arrow = cast("Any", AsyncDriverAdapterBase.load_from_arrow)
+
+                def storage_capabilities(self) -> Any:
+                    return {"arrow_export_enabled": False}
 
             no_storage = _NoStorageAsyncDriver(
                 connection=base_driver.connection,
                 statement_config=base_driver.statement_config,
                 driver_features=base_driver.driver_features,
             )
+            with pytest.raises(StorageCapabilityError):
+                await no_storage.select_to_storage("SELECT 1", tmp_path / "x.parquet")
             with pytest.raises(StorageCapabilityError):
                 await no_storage.load_from_storage("t", tmp_path / "x.parquet", file_format="parquet")
 

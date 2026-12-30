@@ -6,12 +6,8 @@ from typing import Any, Final, TypeGuard, cast, final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.typing import NUMPY_INSTALLED
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.module_loader import import_optional_attr
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "NUMPY_CONVERTER",

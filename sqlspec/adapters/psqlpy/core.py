@@ -15,8 +15,8 @@ from mypy_extensions import mypyc_attr
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
-from sqlspec.adapters.psqlpy._typing import PSQLPY_JSONB as _JSONB_TYPE
 from sqlspec.adapters.psqlpy._typing import (
+    PSQLPY_JSONB,
     ConnRecyclingMethod,
     LoadBalanceHosts,
     PsqlpyBaseConnectionError,
@@ -1044,7 +1044,7 @@ def _coerce_json_parameter(value: Any, cast_type: str, serializer: "Callable[[An
         return None
     if type(value) is _EncodedJsonStr:
         return str(value)
-    jsonb_type = _JSONB_TYPE
+    jsonb_type = PSQLPY_JSONB
     if cast_type == "JSONB":
         if jsonb_type is not None and isinstance(value, jsonb_type):
             return value
@@ -1151,7 +1151,7 @@ class _PsqlpyDeclaredJsonCoercer:
         if isinstance(value, (dict, list, tuple)):
             normalized = _DECIMAL_NORMALIZER(value)
             return _coerce_json_parameter(normalized, declared_type.upper(), self._serializer)
-        if _JSONB_TYPE is not None and isinstance(value, _JSONB_TYPE):
+        if PSQLPY_JSONB is not None and isinstance(value, PSQLPY_JSONB):
             return value
         try:
             serialized = self._serializer(value)
@@ -1327,5 +1327,5 @@ driver_profile: Final = build_profile()
 
 default_statement_config: Final = build_statement_config()
 
-if _JSONB_TYPE is not None:
-    register_param_wrapper(("json", "jsonb"), _JSONB_TYPE, unwrap=None)
+if PSQLPY_JSONB is not None:
+    register_param_wrapper(("json", "jsonb"), PSQLPY_JSONB, unwrap=None)

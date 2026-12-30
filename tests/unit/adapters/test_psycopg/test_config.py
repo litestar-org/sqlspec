@@ -466,10 +466,12 @@ def test_psycopg_sync_provide_session_tracks_promoted_statement_config() -> None
     config = PsycopgSyncConfig()
     config.statement_config = config.statement_config.replace(dialect="pgvector")
 
-    session_config = config.provide_session()._statement_config  # pyright: ignore[reportPrivateUsage]
+    session_ctx: Any = config.provide_session()
+    session_config = session_ctx._statement_config
 
     assert callable(session_config)
-    assert session_config().dialect == "pgvector"
+    resolved: Any = session_config()
+    assert resolved.dialect == "pgvector"
 
 
 def test_psycopg_async_provide_session_tracks_promoted_statement_config() -> None:
@@ -477,10 +479,12 @@ def test_psycopg_async_provide_session_tracks_promoted_statement_config() -> Non
     config = PsycopgAsyncConfig()
     config.statement_config = config.statement_config.replace(dialect="pgvector")
 
-    session_config = config.provide_session()._statement_config  # pyright: ignore[reportPrivateUsage]
+    session_ctx: Any = config.provide_session()
+    session_config = session_ctx._statement_config
 
     assert callable(session_config)
-    assert session_config().dialect == "pgvector"
+    resolved: Any = session_config()
+    assert resolved.dialect == "pgvector"
 
 
 def test_sync_create_connection_does_not_create_a_pool(monkeypatch: pytest.MonkeyPatch) -> None:

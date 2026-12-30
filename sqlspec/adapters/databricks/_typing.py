@@ -2,20 +2,17 @@
 
 import contextlib
 import importlib
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.driver._session import SyncDriverSessionContext
 
 if TYPE_CHECKING:
-    from databricks.sql.client import Connection as _DatabricksConnection  # pyright: ignore[reportMissingImports]
-    from databricks.sql.client import Cursor as _DatabricksRawCursor  # pyright: ignore[reportMissingImports]
+    from databricks.sql.client import Connection as DatabricksConnection  # pyright: ignore[reportMissingImports]
+    from databricks.sql.client import Cursor as DatabricksRawCursor  # pyright: ignore[reportMissingImports]
 
     from sqlspec.adapters.databricks.driver import DatabricksDriver
-
-    DatabricksConnection: TypeAlias = _DatabricksConnection
-    DatabricksRawCursor: TypeAlias = _DatabricksRawCursor
 else:
     DatabricksConnection = Any
     DatabricksRawCursor = Any

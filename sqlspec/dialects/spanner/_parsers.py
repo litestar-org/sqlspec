@@ -33,11 +33,7 @@ from sqlspec.dialects.spanner._generators import (
     _ROW_DELETION_NAME,
     _normalize_interval_expression,
 )
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "SpangresParser",

@@ -12,6 +12,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec import typing as sqlspec_typing
 from sqlspec.utils import module_loader
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.module_loader import import_optional, import_optional_attr
 from sqlspec.utils.schema._coercers import (
     _convert_to_date,
@@ -25,11 +26,6 @@ from sqlspec.utils.schema._coercers import (
 )
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
 from sqlspec.utils.type_guards import is_attrs_instance
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("ATTRS_CODEC", "AttrsCodec")
 

@@ -7,8 +7,12 @@ always uses its own client connection instead of the request session.
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, cast
 
-from sqlspec.adapters.bigquery.core import _bigquery_partition_clauses, _positive_int_or_none, resolve_dataset_id
-from sqlspec.adapters.bigquery.events.store import _bigquery_additive_target
+from sqlspec.adapters.bigquery.core import (
+    _bigquery_additive_target,
+    _bigquery_partition_clauses,
+    _positive_int_or_none,
+    resolve_dataset_id,
+)
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, BaseSyncSQLSpecStore
 

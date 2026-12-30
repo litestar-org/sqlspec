@@ -1,6 +1,6 @@
 """Shared CockroachDB data dictionary implementations for sync and async drivers."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from mypy_extensions import mypyc_attr
@@ -17,12 +17,19 @@ from sqlspec.data_dictionary import (
     MetadataRisk,
     MetadataSource,
     MetadataSupport,
-    ObjectIdentity,
     SystemMetadataCapability,
     TableMetadata,
     VersionInfo,
     get_data_dictionary_loader,
     unsupported_system_metadata_capability,
+)
+from sqlspec.data_dictionary.dialects._common import (
+    build_ddl_result_from_rows,
+    build_metadata_result,
+    detect_cached_version_async,
+    detect_cached_version_sync,
+    prepare_scoped_lookup,
+    require_domain_sql,
 )
 from sqlspec.data_dictionary.dialects.cockroachdb.config import (
     COCKROACH_METADATA_DOMAINS,
@@ -32,7 +39,6 @@ from sqlspec.data_dictionary.dialects.cockroachdb.config import (
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
 
 if TYPE_CHECKING:
-    from sqlspec.core import SQL
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
 __all__ = ("CockroachDBAsyncDataDictionary", "CockroachDBSyncDataDictionary")
@@ -115,25 +121,7 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "VersionInfo | None":
         """Get CockroachDB version information."""
-        cached, cached_version = self._get_driver_cached_version(driver, key_by_connection=True)
-        if cached:
-            return cached_version
-
-        version_value = driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None, key_by_connection=True)
-            return None
-
-        version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None, key_by_connection=True)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info, key_by_connection=True)
-        return version_info
+        return detect_cached_version_sync(self, driver, key_by_connection=True)
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
         """Check if CockroachDB supports a specific feature."""
@@ -152,7 +140,7 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
         return driver.select(
-            _cockroach_domain_sql("tables", "by_schema"),
+            require_domain_sql("cockroachdb", "tables", "by_schema", label="CockroachDB"),
             schema_name=schema_name,
             table_name=None,
             schema_type=TableMetadata,
@@ -162,22 +150,12 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return driver.select(
-                _cockroach_domain_sql("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, clear_schema_for_table=True
+        )
         return driver.select(
-            _cockroach_domain_sql("columns", "by_table"),
-            schema_name=table_schema_name,
+            require_domain_sql("cockroachdb", "columns", query_name, label="CockroachDB"),
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
         )
@@ -186,22 +164,12 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            return driver.select(
-                _cockroach_domain_sql("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, clear_schema_for_table=True
+        )
         return driver.select(
-            _cockroach_domain_sql("indexes", "by_table"),
-            schema_name=table_schema_name,
+            require_domain_sql("cockroachdb", "indexes", query_name, label="CockroachDB"),
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=IndexMetadata,
         )
@@ -210,15 +178,12 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name)
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "foreign_keys", table, schema)
+        if table_name is None:
+            rows = driver.select(self.get_query("foreign_keys", query_name), schema_name=schema_name)
         else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
             rows = driver.select(
-                self.get_query("foreign_keys", "by_table"), table_name=table_name, schema_name=schema_name
+                self.get_query("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
             )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 
@@ -241,12 +206,14 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         result = self._select_domain(
             driver, "ddl", "by_object", schema_name=schema, object_name=object_name, object_type=object_type
         )
-        return _cockroach_ddl_result_from_rows(
+        return build_ddl_result_from_rows(
             dialect=type(self).dialect,
             object_name=object_name,
             object_type=object_type,
             schema=schema,
             rows=result.items,
+            source=MetadataSource.INFORMATION_SCHEMA,
+            lossy_on_missing=True,
             warnings=result.warnings,
         )
 
@@ -257,8 +224,7 @@ class CockroachDBSyncDataDictionary(SyncDataDictionaryBase):
         if not query.is_supported or query.sql is None:
             return MetadataResult(domain, capability=query.capability, warnings=query.warnings)
         rows = driver.select(query.sql, **parameters)
-        capability = _cockroach_metadata_capability(domain)
-        return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
+        return build_metadata_result(domain, _cockroach_metadata_capability(domain), rows)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
@@ -338,25 +304,7 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "VersionInfo | None":
         """Get CockroachDB version information."""
-        cached, cached_version = self._get_driver_cached_version(driver, key_by_connection=True)
-        if cached:
-            return cached_version
-
-        version_value = await driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None, key_by_connection=True)
-            return None
-
-        version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None, key_by_connection=True)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info, key_by_connection=True)
-        return version_info
+        return await detect_cached_version_async(self, driver, key_by_connection=True)
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:
         """Check if CockroachDB supports a specific feature."""
@@ -375,7 +323,7 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         schema_name = self.resolve_schema(schema)
         self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
         return await driver.select(
-            _cockroach_domain_sql("tables", "by_schema"),
+            require_domain_sql("cockroachdb", "tables", "by_schema", label="CockroachDB"),
             schema_name=schema_name,
             table_name=None,
             schema_type=TableMetadata,
@@ -385,22 +333,12 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return await driver.select(
-                _cockroach_domain_sql("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, clear_schema_for_table=True
+        )
         return await driver.select(
-            _cockroach_domain_sql("columns", "by_table"),
-            schema_name=table_schema_name,
+            require_domain_sql("cockroachdb", "columns", query_name, label="CockroachDB"),
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
         )
@@ -409,22 +347,12 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            return await driver.select(
-                _cockroach_domain_sql("indexes", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=IndexMetadata,
-            )
-
-        table_name = self.resolve_identifier(table)
-        table_schema_name = None if schema is None else schema_name
-        self._log_table_describe(driver, schema_name=table_schema_name, table_name=table_name, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, clear_schema_for_table=True
+        )
         return await driver.select(
-            _cockroach_domain_sql("indexes", "by_table"),
-            schema_name=table_schema_name,
+            require_domain_sql("cockroachdb", "indexes", query_name, label="CockroachDB"),
+            schema_name=schema_name,
             table_name=table_name,
             schema_type=IndexMetadata,
         )
@@ -433,15 +361,12 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = await driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name)
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "foreign_keys", table, schema)
+        if table_name is None:
+            rows = await driver.select(self.get_query("foreign_keys", query_name), schema_name=schema_name)
         else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
             rows = await driver.select(
-                self.get_query("foreign_keys", "by_table"), table_name=table_name, schema_name=schema_name
+                self.get_query("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
             )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 
@@ -464,12 +389,14 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         result = await self._select_domain(
             driver, "ddl", "by_object", schema_name=schema, object_name=object_name, object_type=object_type
         )
-        return _cockroach_ddl_result_from_rows(
+        return build_ddl_result_from_rows(
             dialect=type(self).dialect,
             object_name=object_name,
             object_type=object_type,
             schema=schema,
             rows=result.items,
+            source=MetadataSource.INFORMATION_SCHEMA,
+            lossy_on_missing=True,
             warnings=result.warnings,
         )
 
@@ -480,8 +407,7 @@ class CockroachDBAsyncDataDictionary(AsyncDataDictionaryBase):
         if not query.is_supported or query.sql is None:
             return MetadataResult(domain, capability=query.capability, warnings=query.warnings)
         rows = await driver.select(query.sql, **parameters)
-        capability = _cockroach_metadata_capability(domain)
-        return MetadataResult(domain, capability=capability, items=tuple(rows), warnings=capability.warnings)
+        return build_metadata_result(domain, _cockroach_metadata_capability(domain), rows)
 
 
 def _cockroach_metadata_capability(domain: str) -> MetadataCapability:
@@ -530,51 +456,3 @@ def _cockroach_metadata_profile(adapter: str, domains: Sequence[str] | None) -> 
         adapter=adapter,
         capabilities=tuple(_cockroach_metadata_capability(domain) for domain in requested_domains),
     )
-
-
-def _row_value(row: object, key: str) -> object | None:
-    if isinstance(row, Mapping):
-        return row.get(key)
-    return getattr(row, key, None)
-
-
-def _cockroach_ddl_result_from_rows(
-    *,
-    dialect: str,
-    object_name: str,
-    object_type: str,
-    schema: str | None,
-    rows: tuple[object, ...],
-    warnings: tuple[str, ...] = (),
-) -> DDLResult:
-    row = rows[0] if rows else None
-    resolved_schema = _row_value(row, "schema_name") if row is not None else schema
-    ddl = _row_value(row, "ddl") if row is not None else None
-    row_warning = _row_value(row, "warning") if row is not None else None
-    result_warnings = warnings + ((str(row_warning),) if row_warning else ())
-    identity = ObjectIdentity(
-        name=object_name,
-        object_type=object_type,
-        schema=str(resolved_schema) if resolved_schema is not None else None,
-        dialect=dialect,
-        source=MetadataSource.INFORMATION_SCHEMA,
-    )
-    if ddl is not None:
-        row_fidelity = _row_value(row, "fidelity") if row is not None else None
-        return DDLResult(
-            identity=identity,
-            status=MetadataSupport.SUPPORTED,
-            fidelity=str(row_fidelity) if row_fidelity is not None else MetadataFidelity.NATIVE,
-            source=MetadataSource.INFORMATION_SCHEMA,
-            ddl=str(ddl),
-            warnings=result_warnings,
-        )
-    return DDLResult.lossy(identity, ddl=None, source=MetadataSource.INFORMATION_SCHEMA, warnings=result_warnings)
-
-
-def _cockroach_domain_sql(domain: str, query_name: str) -> "SQL":
-    query = get_data_dictionary_loader().get_domain_query("cockroachdb", domain, query_name)
-    if query.sql is None:
-        msg = f"Missing CockroachDB data-dictionary query: {domain}/{query_name}"
-        raise RuntimeError(msg)
-    return query.sql

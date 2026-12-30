@@ -8,10 +8,7 @@ from sqlglot.generator import Generator
 if TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("GENERATOR_TRANSFORMS_LOCK", "generator_class_for_dialect", "invalidate_generator_dispatch")
 

@@ -21,6 +21,7 @@ from sqlspec.data_dictionary import (
     get_data_dictionary_loader,
     system_metadata_gated_result,
 )
+from sqlspec.data_dictionary.dialects._common import prepare_scoped_lookup
 from sqlspec.data_dictionary.dialects.mysql.config import (
     MYSQL_SHOW_CREATE_OBJECT_TYPES,
     MySQLEngineVersion,
@@ -188,16 +189,24 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self._resolve_metadata_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "columns",
+            table,
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
+            resolve_table=False,
+        )
+        if table_name is None:
             return await driver.select(
-                self.get_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self.get_query("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return await driver.select(
-            self.get_query("columns", "by_table"), table_name=table, schema_name=schema_name, schema_type=ColumnMetadata
+            self.get_query("columns", query_name),
+            table_name=table_name,
+            schema_name=schema_name,
+            schema_type=ColumnMetadata,
         )
 
     async def get_indexes(
@@ -247,17 +256,22 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self._resolve_metadata_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "foreign_keys",
+            table,
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
+            resolve_table=False,
+        )
+        if table_name is None:
             return await driver.select(
-                self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, schema_type=ForeignKeyMetadata
+                self.get_query("foreign_keys", query_name), schema_name=schema_name, schema_type=ForeignKeyMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return await driver.select(
-            self.get_query("foreign_keys", "by_table"),
-            table_name=table,
+            self.get_query("foreign_keys", query_name),
+            table_name=table_name,
             schema_name=schema_name,
             schema_type=ForeignKeyMetadata,
         )
@@ -509,16 +523,24 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self._resolve_metadata_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "columns",
+            table,
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
+            resolve_table=False,
+        )
+        if table_name is None:
             return driver.select(
-                self.get_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self.get_query("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return driver.select(
-            self.get_query("columns", "by_table"), table_name=table, schema_name=schema_name, schema_type=ColumnMetadata
+            self.get_query("columns", query_name),
+            table_name=table_name,
+            schema_name=schema_name,
+            schema_type=ColumnMetadata,
         )
 
     def get_indexes(
@@ -568,17 +590,22 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self._resolve_metadata_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "foreign_keys",
+            table,
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
+            resolve_table=False,
+        )
+        if table_name is None:
             return driver.select(
-                self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, schema_type=ForeignKeyMetadata
+                self.get_query("foreign_keys", query_name), schema_name=schema_name, schema_type=ForeignKeyMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return driver.select(
-            self.get_query("foreign_keys", "by_table"),
-            table_name=table,
+            self.get_query("foreign_keys", query_name),
+            table_name=table_name,
             schema_name=schema_name,
             schema_type=ForeignKeyMetadata,
         )

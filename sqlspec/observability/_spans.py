@@ -6,14 +6,10 @@ from typing import Any, Final, final
 from sqlspec.exceptions import MissingDependencyError
 from sqlspec.observability._common import redact_sql_literals, resolve_db_system, resolve_effective_db_system
 from sqlspec.observability._config import TelemetryConfig
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_opentelemetry
 from sqlspec.utils.type_guards import has_tracer_provider
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("SpanManager", "resolve_db_system")
 

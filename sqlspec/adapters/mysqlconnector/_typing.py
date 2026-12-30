@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import mysql
 from mysql.connector import Error as MysqlConnectorError
-from mysql.connector import MySQLConnection as _MysqlConnectorSyncConnection
+from mysql.connector import MySQLConnection as MysqlConnectorSyncConnection
 from mysql.connector import aio as _mysql_connector_aio
 from mysql.connector import constants as _mysql_connector_constants
 from mysql.connector import cursor as _mysql_connector_cursor
@@ -73,7 +73,6 @@ if TYPE_CHECKING:
     class MysqlConnectorMysqlModuleProtocol(Protocol):
         connector: "ClassVar[MysqlConnectorConnectorModuleProtocol]"
 
-    MysqlConnectorSyncConnection: TypeAlias = _MysqlConnectorSyncConnection
     MysqlConnectorAio: TypeAlias = MysqlConnectorAioModuleProtocol
     MysqlConnectorAsyncConnection: TypeAlias = MysqlConnectorAsyncConnectionProtocol
     MysqlConnectorSyncRawCursor: TypeAlias = _mysql_connector_cursor.MySQLCursor
@@ -89,7 +88,6 @@ else:
             raise
         MysqlConnectorAsyncPool = None
     MysqlConnectorAio = _mysql_connector_aio
-    MysqlConnectorSyncConnection = _MysqlConnectorSyncConnection
     MysqlConnectorAsyncConnection = _MysqlConnectorAsyncConnection
     MysqlConnectorConnectionPool = _mysql_connector_pooling.MySQLConnectionPool
     MysqlConnectorFieldType = _mysql_connector_constants.FieldType

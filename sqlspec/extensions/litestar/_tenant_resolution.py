@@ -9,12 +9,8 @@ from typing import Any, Final, cast
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.tenant._context import TenantContextPayload, is_tenant_bypass_route
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "RouteTenantPlan",

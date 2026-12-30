@@ -36,9 +36,10 @@ from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.storage._utils import import_pyarrow
 from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close
 from sqlspec.utils.logging import get_logger
-from sqlspec.utils.module_loader import ensure_pyarrow, import_optional
+from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
     from sqlspec.driver._common import ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import ArrowRecordBatchReader, ArrowReturnFormat, StatementParameters
 
 
@@ -473,28 +474,6 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
         self._check_pending_exception(exc_handler)
         return cast("ArrowResult", result)
 
-    def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder | SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream the Arrow result to storage."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def bulk_copy(
         self,
         target_table: str,
@@ -619,8 +598,7 @@ class MssqlPythonDriver(SyncDriverAdapterBase):
                 concurrent_indexes=concurrent_indexes,
                 type_casts=type_casts,
             )
-        ensure_pyarrow()
-        pa = cast("Any", import_optional("pyarrow"))
+        pa = import_pyarrow()
 
         if batch_size < 0 or timeout < 0:
             msg = "batch_size and timeout must be non-negative"

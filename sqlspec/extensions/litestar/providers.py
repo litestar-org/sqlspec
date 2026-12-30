@@ -35,7 +35,7 @@ from sqlspec.core.filters import (
     SearchFilter,
     normalize_cursor_keys,
 )
-from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
+from sqlspec.exceptions import InvalidCursorError, with_cause
 from sqlspec.extensions._filter_providers import (
     BooleanOrNone,
     ChoiceField,
@@ -66,22 +66,20 @@ from sqlspec.extensions._filter_providers import (
     normalize_choice_fields,
     normalize_collection_fields,
     normalize_field_names,
+    prepare_order_by_metadata,
     query_parameter_annotation,
     resolve_cursor_settings,
     resolve_effective_cursor_keys,
     resolve_filter_cache_key,
     resolve_sort_field_aliases,
     set_provider_metadata,
+    validate_cursor_keys,
     validate_pagination_bounds,
 )
 from sqlspec.extensions._filter_providers import DependencyDefaults as _BaseDependencyDefaults
 from sqlspec.extensions.litestar.handlers import _HAS_V3_DI, _build_di_provider
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.text import camelize
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
@@ -447,13 +445,14 @@ class _SearchFilterProvider:
 class _OrderByProvider:
     def __init__(self, sort_field: SortField, config: FilterConfig) -> None:
         self.sort_field = sort_field
-        self.sort_field_aliases = config.get("sort_field_aliases")
-        self.sort_field_camelize = config.get("sort_field_camelize", True)
-        self.sort_resolution = resolve_sort_field_aliases(
-            sort_field, sort_field_aliases=self.sort_field_aliases, sort_field_camelize=self.sort_field_camelize
-        )
-        self.allowed_field_names = ", ".join(self.sort_resolution.allowed_display_names)
-        self.sort_order_default: SortOrder = config.get("sort_order", "desc")
+        (
+            self.sort_field_aliases,
+            self.sort_field_camelize,
+            self.sort_resolution,
+            sort_order_default,
+            self.allowed_field_names,
+        ) = prepare_order_by_metadata(sort_field, config)
+        self.sort_order_default: SortOrder = sort_order_default
         self.return_annotation = OrderByFilter
         field_annotation = query_parameter_annotation(
             StringOrNone, QueryParameter(name="orderBy", required=False, title="Order by field")
@@ -658,10 +657,7 @@ def _create_statement_filters(
             )
 
     if config.get("pagination_type") == "cursor":
-        pagination_cursor_keys = config.get("pagination_cursor_keys")
-        if not pagination_cursor_keys:
-            msg = "pagination_type='cursor' requires a non-empty 'pagination_cursor_keys' value"
-            raise ImproperConfigurationError(msg)
+        pagination_cursor_keys = validate_cursor_keys(config)
         key = dep_defaults.CURSOR_FILTER_DEPENDENCY_KEY
         filters[key] = _create_provide(
             _bind_provider(

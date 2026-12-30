@@ -1408,10 +1408,8 @@ class _AsyncFsspecSink:
         self._closed = True
 
 
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _FsspecWriteStream:
-    """Synchronous fsspec write stream context manager."""
+class _FsspecWriteStreamBase:
+    """Shared slotted state for sync and async fsspec write streams."""
 
     __slots__ = (
         "_backend_type",
@@ -1422,7 +1420,6 @@ class _FsspecWriteStream:
         "_mode",
         "_options",
         "_overwrite",
-        "_sink",
         "_stage",
         "_strategy",
     )
@@ -1449,6 +1446,37 @@ class _FsspecWriteStream:
         self._log_fields = log_fields
         self._stage: str | None = None
         self._file: Any = None
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _FsspecWriteStream(_FsspecWriteStreamBase):
+    """Synchronous fsspec write stream context manager."""
+
+    __slots__ = ("_sink",)
+
+    def __init__(
+        self,
+        fs: Any,
+        destination: str,
+        *,
+        strategy: "_FsspecStrategy",
+        mode: str,
+        options: "dict[str, Any]",
+        overwrite: bool,
+        backend_type: str,
+        log_fields: "dict[str, Any] | None",
+    ) -> None:
+        super().__init__(
+            fs,
+            destination,
+            strategy=strategy,
+            mode=mode,
+            options=options,
+            overwrite=overwrite,
+            backend_type=backend_type,
+            log_fields=log_fields,
+        )
         self._sink: _FsspecSink | None = None
 
     def __enter__(self) -> "_FsspecSink":
@@ -1497,22 +1525,10 @@ class _FsspecWriteStream:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _AsyncFsspecWriteStream:
+class _AsyncFsspecWriteStream(_FsspecWriteStreamBase):
     """Asynchronous fsspec write stream context manager with shielded completion."""
 
-    __slots__ = (
-        "_backend_type",
-        "_destination",
-        "_file",
-        "_fs",
-        "_log_fields",
-        "_mode",
-        "_options",
-        "_overwrite",
-        "_sink",
-        "_stage",
-        "_strategy",
-    )
+    __slots__ = ("_sink",)
 
     def __init__(
         self,
@@ -1526,16 +1542,16 @@ class _AsyncFsspecWriteStream:
         backend_type: str,
         log_fields: "dict[str, Any] | None",
     ) -> None:
-        self._fs = fs
-        self._destination = destination
-        self._strategy: _FsspecStrategy = strategy
-        self._mode = mode
-        self._options = options
-        self._overwrite = overwrite
-        self._backend_type = backend_type
-        self._log_fields = log_fields
-        self._stage: str | None = None
-        self._file: Any = None
+        super().__init__(
+            fs,
+            destination,
+            strategy=strategy,
+            mode=mode,
+            options=options,
+            overwrite=overwrite,
+            backend_type=backend_type,
+            log_fields=log_fields,
+        )
         self._sink: _AsyncFsspecSink | None = None
 
     async def __aenter__(self) -> "_AsyncFsspecSink":

@@ -255,10 +255,10 @@ def test_psycopg_resolve_column_types_numeric_precision(
     precision: int | None, scale: int | None, expected: dict[str, str]
 ) -> None:
     """_resolve_column_types emits decimal(P,S) for constrained PostgreSQL numeric OID 1700."""
-    from sqlspec.adapters.psycopg.driver import _resolve_column_types
+    from sqlspec.adapters.psycopg.driver import resolve_column_types
 
     column = SimpleNamespace(name="amount", type_code=1700, precision=precision, scale=scale)
-    assert _resolve_column_types([column]) == expected
+    assert resolve_column_types([column]) == expected
 
 
 def test_psycopg_sync_stream_source_column_types_and_arrow_batches() -> None:
@@ -268,7 +268,7 @@ def test_psycopg_sync_stream_source_column_types_and_arrow_batches() -> None:
     import pyarrow as pa
 
     from sqlspec.adapters.psycopg.core import PsycopgSyncStreamSource
-    from sqlspec.adapters.psycopg.driver import _resolve_column_types
+    from sqlspec.adapters.psycopg.driver import resolve_column_types
     from sqlspec.driver import SyncRowStream
     from sqlspec.utils.arrow_helpers import arrow_batches_from_rows
 
@@ -337,7 +337,7 @@ def test_psycopg_sync_stream_source_column_types_and_arrow_batches() -> None:
         "SELECT 1",
         (),
         10,
-        column_types_resolver=_resolve_column_types,
+        column_types_resolver=resolve_column_types,
     )
     with_resolver_source.start()
     assert with_resolver_source.column_types == {"id": "int64", "amount": "decimal(12,2)"}
@@ -351,7 +351,7 @@ def test_psycopg_sync_stream_source_column_types_and_arrow_batches() -> None:
             "SELECT id, amount FROM demo",
             (),
             1,
-            column_types_resolver=_resolve_column_types,
+            column_types_resolver=resolve_column_types,
         )
     )
     reader = arrow_batches_from_rows(stream, batch_size=1, on_read_ahead=read_ahead.append)
@@ -368,7 +368,7 @@ async def test_psycopg_async_stream_source_and_cockroach_delegation() -> None:
         CockroachPsycopgSyncStreamSource,
     )
     from sqlspec.adapters.psycopg.core import PsycopgAsyncStreamSource
-    from sqlspec.adapters.psycopg.driver import _resolve_column_types
+    from sqlspec.adapters.psycopg.driver import resolve_column_types
 
     description = [
         SimpleNamespace(name="id", type_code=20, precision=None, scale=None),
@@ -430,7 +430,7 @@ async def test_psycopg_async_stream_source_and_cockroach_delegation() -> None:
         "SELECT 1",
         (),
         10,
-        column_types_resolver=_resolve_column_types,
+        column_types_resolver=resolve_column_types,
     )
     await with_resolver_async.start()
     assert with_resolver_async.column_types == {"id": "int64", "amount": "decimal(12,2)"}

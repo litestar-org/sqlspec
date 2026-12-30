@@ -186,9 +186,10 @@ def test_pool_class_lives_in_pool_module_and_exposes_close(variant: AdapterVaria
 
 @pytest.mark.parametrize("spec", _LOGGING_POOL_SPECS, ids=lambda s: s.name)
 def test_pool_module_uses_canonical_pool_logger_and_adapter_name(spec: AdapterSpec) -> None:
-    """Every adapter pool declaring _ADAPTER_NAME binds to sqlspec.pool logger."""
+    """Every adapter pool declaring _ADAPTER_NAME binds to sqlspec.pool logger when it defines a logger."""
     pool_module = load_adapter_module(spec.name, "pool")
-    assert pool_module.POOL_LOGGER_NAME == POOL_LOGGER_NAME == "sqlspec.pool"
+    if hasattr(pool_module, "logger"):
+        assert pool_module.POOL_LOGGER_NAME == POOL_LOGGER_NAME == "sqlspec.pool"
     assert pool_module._ADAPTER_NAME == spec.pool_adapter_name
 
 

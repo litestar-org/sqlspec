@@ -45,16 +45,14 @@ from sqlspec.adapters.cockroach_psycopg.tenant import (
     CockroachPsycopgSyncTenantLease,
     validate_cockroach_psycopg_tenant_config,
 )
-from sqlspec.config import (
-    AsyncDatabaseConfig,
-    ExtensionConfigs,
-    SyncDatabaseConfig,
-    _ReadAsyncContext,
-    _ReadSelectionReceipt,
-    _ReadSyncContext,
-)
+from sqlspec.config import AsyncDatabaseConfig, ExtensionConfigs, SyncDatabaseConfig
 from sqlspec.core.capabilities import TypeCoercionCapabilities
-from sqlspec.core.config_runtime import resolve_runtime_statement_config
+from sqlspec.core.config_runtime import (
+    ReadAsyncContext,
+    ReadSelectionReceipt,
+    ReadSyncContext,
+    resolve_runtime_statement_config,
+)
 from sqlspec.core.tenant import AsyncTenantStrategy, SyncTenantStrategy, TenantStrategyShorthand, require_session_pooler
 from sqlspec.driver import (
     AsyncPoolConnectionContext,
@@ -507,7 +505,7 @@ class CockroachPsycopgSyncConfig(
                 read_only_session=True,
                 **kwargs,
             )
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         context = self.provide_session(
             *args,
             statement_config=statement_config,
@@ -518,14 +516,14 @@ class CockroachPsycopgSyncConfig(
             read_only_session=True,
             **kwargs,
         )
-        return _ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
+        return ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
 
     def provide_replica_connection(
         self, *args: Any, replica_group: str | None = None, **kwargs: Any
     ) -> "AbstractContextManager[Any]":
         """Provide a native connection inside a read-only transaction."""
         context = self.provide_replica_session(*args, replica_group=replica_group, **kwargs)
-        return _ReadSyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
+        return ReadSyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         namespace = super().get_signature_namespace()
@@ -909,7 +907,7 @@ class CockroachPsycopgAsyncConfig(
                 read_only_session=True,
                 **kwargs,
             )
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         context = self.provide_session(
             *args,
             statement_config=statement_config,
@@ -920,14 +918,14 @@ class CockroachPsycopgAsyncConfig(
             read_only_session=True,
             **kwargs,
         )
-        return _ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
+        return ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
 
     def provide_replica_connection(
         self, *args: Any, replica_group: str | None = None, **kwargs: Any
     ) -> "AbstractAsyncContextManager[Any]":
         """Provide a native connection inside a read-only transaction."""
         context = self.provide_replica_session(*args, replica_group=replica_group, **kwargs)
-        return _ReadAsyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
+        return ReadAsyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         namespace = super().get_signature_namespace()

@@ -14,14 +14,10 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec import _typing
 from sqlspec import typing as sqlspec_typing
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.schema._coercers import _ensure_json_parsed, is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
 from sqlspec.utils.serializers._json import from_json
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("PYDANTIC_CODEC", "PydanticCodec")
 

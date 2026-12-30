@@ -21,13 +21,9 @@ from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage._paths import is_file_destination, parse_file_uri_path, strip_glob_root
 from sqlspec.storage._utils import sanitize_uri_for_log
 from sqlspec.typing import FSSPEC_INSTALLED, OBSTORE_INSTALLED
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.type_guards import is_local_path
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("StorageBackendFactory", "StorageRegistry", "storage_registry")
 

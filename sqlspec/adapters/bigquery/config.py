@@ -194,9 +194,6 @@ class BigQueryConnectionContext(SyncPoolConnectionContext):
 class _BigQuerySessionConnectionHandler(SyncPoolSessionFactory):
     __slots__ = ()
 
-    def __init__(self, config: "BigQueryConfig") -> None:
-        super().__init__(config)
-
     def acquire_connection(self) -> "BigQueryConnection":
         return cast("BigQueryConnection", self._config.create_connection())
 

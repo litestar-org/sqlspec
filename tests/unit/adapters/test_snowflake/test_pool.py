@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from sqlspec.adapters.snowflake import pool as pool_module
 from sqlspec.adapters.snowflake.config import SnowflakeConfig
 from sqlspec.adapters.snowflake.pool import SnowflakeConnectionPool
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, MissingDependencyError
@@ -126,7 +125,7 @@ def test_fork_guard_precedes_all_pool_operations(monkeypatch: pytest.MonkeyPatch
     make_connector(monkeypatch)
     pool = SnowflakeConnectionPool({})
     connection = pool.acquire()
-    monkeypatch.setattr(pool_module.os, "getpid", lambda: -1)
+    monkeypatch.setattr("os.getpid", lambda: -1)
     for operation in (pool.acquire, lambda: pool.release(connection), pool.close):
         with pytest.raises(DatabaseConnectionError, match="process fork"):
             operation()
@@ -160,7 +159,7 @@ def test_close_drains_returning_leases(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_recycles_expired_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     _, connections = make_connector(monkeypatch)
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(pool_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
     pool = SnowflakeConnectionPool({}, recycle_seconds=10)
     first = cast("Mock", pool.acquire())
     pool.release(first)
@@ -217,7 +216,7 @@ def test_min_size_warmup_and_warmup_failure_closes_pool(monkeypatch: pytest.Monk
 def test_health_check_unowned_release_and_close_destroy_error(monkeypatch: pytest.MonkeyPatch) -> None:
     _, connections = make_connector(monkeypatch)
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(pool_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
     runtime = Mock()
     pool = SnowflakeConnectionPool(
         {}, max_size=2, recycle_seconds=0, health_check_interval=5.0, observability_runtime=runtime

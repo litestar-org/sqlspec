@@ -20,11 +20,12 @@ from sqlspec.builder._explain import ExplainMixin
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.builder._join import JoinClauseMixin, _attach_as_of_version
 from sqlspec.builder._parsing_utils import (
-    _BARE_KEYWORDS,
     _PARAMETER_VALIDATOR,
     _coerce_column,
     _cube_expression,
     _grouping_sets_expression,
+    _is_bare_alias_identifier,
+    _is_bare_table_identifier,
     _is_simple_identifier,
     _normalize_dialect,
     _parse_alias_identifier,
@@ -1757,19 +1758,6 @@ def _hint_expression(hint: Any) -> exp.Expr:
 def _compile_table_hint_pattern(table: str) -> re.Pattern[str]:
     """Compile and cache the table-hint replacement pattern for ``table``."""
     return re.compile(TABLE_HINT_PATTERN.format(re.escape(table)), re.IGNORECASE)
-
-
-def _is_bare_table_identifier(value: Any) -> bool:
-    if type(value) is not str:
-        return False
-    if not value.isascii() or not value.isidentifier():
-        return False
-    lowered = value.lower()
-    return lowered not in _BARE_KEYWORDS and lowered != "as"
-
-
-def _is_bare_alias_identifier(value: Any) -> bool:
-    return type(value) is str and value.isascii() and value.isidentifier() and value.lower() != "as"
 
 
 def _is_scalar_where_value(value: Any) -> bool:

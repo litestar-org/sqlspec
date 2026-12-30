@@ -33,9 +33,7 @@ from sqlspec.utils.tenant._cursor import resolve_cursor_tenant_identity
 from sqlspec.utils.text import camelize
 
 __all__ = (
-    "CURSOR_KEY_REQUIRED_MESSAGE",
     "DEPENDENCY_DEFAULTS",
-    "FILTER_CONFIG_KEYS",
     "BooleanOrNone",
     "ChoiceField",
     "DTorNone",
@@ -45,9 +43,7 @@ __all__ = (
     "HashableType",
     "HashableValue",
     "IntOrNone",
-    "ProviderT",
     "SortField",
-    "SortFieldResolution",
     "SortOrder",
     "SortOrderOrNone",
     "StringOrNone",
@@ -63,7 +59,6 @@ __all__ = (
     "build_order_by_filter",
     "build_search_filter",
     "collection_value_annotation",
-    "derive_route_cursor_key",
     "empty_filter_list",
     "has_filter_config",
     "make_aggregate_filter_provider",
@@ -74,14 +69,14 @@ __all__ = (
     "normalize_collection_fields",
     "normalize_field_names",
     "parse_iso_datetime",
+    "prepare_order_by_metadata",
     "query_parameter_annotation",
-    "resolve_cursor_route_identity",
     "resolve_cursor_settings",
     "resolve_effective_cursor_keys",
     "resolve_filter_cache_key",
-    "resolve_search_field_names",
     "resolve_sort_field_aliases",
     "set_provider_metadata",
+    "validate_cursor_keys",
     "validate_pagination_bounds",
 )
 
@@ -460,6 +455,29 @@ def validate_pagination_bounds(default_page_size: int, max_page_size: int) -> No
     if default_page_size > max_page_size:
         msg = "pagination_size must not exceed pagination_max_size"
         raise ImproperConfigurationError(msg)
+
+
+def validate_cursor_keys(config: FilterConfig) -> CursorKeys:
+    """Return configured cursor keys or raise when cursor pagination omits them."""
+    pagination_cursor_keys = config.get("pagination_cursor_keys")
+    if not pagination_cursor_keys:
+        msg = "pagination_type='cursor' requires a non-empty 'pagination_cursor_keys' value"
+        raise ImproperConfigurationError(msg)
+    return pagination_cursor_keys
+
+
+def prepare_order_by_metadata(
+    sort_field: SortField, config: FilterConfig
+) -> tuple[dict[str, str] | None, bool, SortFieldResolution, SortOrder, str]:
+    """Normalize shared order-by settings and display strings for filter providers."""
+    sort_field_aliases = config.get("sort_field_aliases")
+    sort_field_camelize = config.get("sort_field_camelize", True)
+    sort_resolution = resolve_sort_field_aliases(
+        sort_field, sort_field_aliases=sort_field_aliases, sort_field_camelize=sort_field_camelize
+    )
+    sort_order_default: SortOrder = config.get("sort_order", "desc")
+    allowed_field_names = ", ".join(sort_resolution.allowed_display_names)
+    return sort_field_aliases, sort_field_camelize, sort_resolution, sort_order_default, allowed_field_names
 
 
 def build_limit_offset_filter(current_page: int, page_size: int | None, default_page_size: int) -> LimitOffsetFilter:

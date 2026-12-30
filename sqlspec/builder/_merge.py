@@ -39,16 +39,7 @@ __all__ = ("Merge",)
 
 
 MERGE_UNSUPPORTED_DIALECTS: Final = frozenset({"mysql", "sqlite", "duckdb", "sybase"})
-_POSTGRES_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
 _ORACLE_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
-
-_POSTGRES_TYPE_DISPATCHER.register(bool, "BOOLEAN")
-_POSTGRES_TYPE_DISPATCHER.register(int, "INTEGER")
-_POSTGRES_TYPE_DISPATCHER.register(float, "DOUBLE PRECISION")
-_POSTGRES_TYPE_DISPATCHER.register(Decimal, "NUMERIC")
-_POSTGRES_TYPE_DISPATCHER.register(dict, "JSONB")
-_POSTGRES_TYPE_DISPATCHER.register(list, "JSONB")
-_POSTGRES_TYPE_DISPATCHER.register(datetime, "TIMESTAMP")
 
 _ORACLE_TYPE_DISPATCHER.register(bool, "NUMBER(1)")
 _ORACLE_TYPE_DISPATCHER.register(int, "NUMBER")
@@ -65,18 +56,6 @@ _TERADATA_VARCHAR_MAX_LENGTH: Final[int] = 32000
 
 _DB2_VARCHAR_MAX_LENGTH: Final[int] = 32672
 _DB2_DEFAULT_TYPE: Final[str] = f"VARCHAR({_DB2_VARCHAR_MAX_LENGTH})"
-_DB2_TYPE_DISPATCHER: Final = TypeDispatcher[str]()
-_DB2_TYPE_DISPATCHER.register(bool, "BOOLEAN")
-_DB2_TYPE_DISPATCHER.register(int, "BIGINT")
-_DB2_TYPE_DISPATCHER.register(float, "DOUBLE")
-_DB2_TYPE_DISPATCHER.register(Decimal, "DECFLOAT(34)")
-_DB2_TYPE_DISPATCHER.register(datetime, "TIMESTAMP")
-_DB2_TYPE_DISPATCHER.register(date, "DATE")
-_DB2_TYPE_DISPATCHER.register(time, "TIME")
-_DB2_TYPE_DISPATCHER.register(bytes, f"VARBINARY({_DB2_VARCHAR_MAX_LENGTH})")
-_DB2_TYPE_DISPATCHER.register(dict, "CLOB")
-_DB2_TYPE_DISPATCHER.register(list, "CLOB")
-_DB2_TYPE_DISPATCHER.register(UUID, "VARCHAR(36)")
 
 _SIMPLE_JSON_STEP_RE: Final["re.Pattern[str]"] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN_MERGE_CONDITION_NODES: Final[tuple[type[exp.Expr], ...]] = (
@@ -142,7 +121,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                 source_expr = paren_expr
         elif isinstance(source, QueryBuilder):
             effective_alias = alias or ("src" if is_teradata else None)
-            subquery_expression_source = builder._embed_subquery(source, alias_hint=effective_alias or "using_src")
+            subquery_expression_source = builder._embed_subquery(source)
             if isinstance(subquery_expression_source, exp.Subquery):
                 if alias:
                     subquery_expression_source.set("alias", _parse_alias_identifier(alias))
@@ -379,24 +358,6 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         )
         return exp.Subquery(this=parsed, alias=exp.TableAlias(this=exp.to_identifier(alias_name)))
 
-    def _infer_postgres_type(self, value: "Any") -> str:
-        """Infer PostgreSQL column type from Python value.
-
-        Maps Python types to PostgreSQL types for jsonb_to_recordset column definitions.
-
-        Note: When value is None and we cannot infer the type from other records,
-        we default to NUMERIC which is more permissive than TEXT for NULL values
-        and commonly used for business data.
-        """
-        if value is None:
-            return "NUMERIC"
-        if isinstance(value, datetime):
-            return "TIMESTAMPTZ" if value.tzinfo is not None else "TIMESTAMP"
-        resolved_type = _POSTGRES_TYPE_DISPATCHER.get(value)
-        if resolved_type is not None:
-            return resolved_type
-        return "TEXT"
-
     def _infer_postgres_column_type(self, values: Sequence[Any]) -> str:
         """Infer a single widened PostgreSQL column type across all non-null row values."""
         if not values:
@@ -472,22 +433,6 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         if any(self._oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES for value in values):
             return "CLOB"
         return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
-
-    def _infer_db2_type(self, value: "Any") -> str:
-        """Infer the Db2 type used to CAST a USING-source parameter marker.
-
-        Args:
-            value: Sample value for the column.
-
-        Returns:
-            Db2 data type name.
-        """
-        resolved_type = _DB2_TYPE_DISPATCHER.get(value)
-        if resolved_type is not None:
-            return resolved_type
-        if isinstance(value, str) and len(value) > _DB2_VARCHAR_MAX_LENGTH:
-            return "CLOB"
-        return _DB2_DEFAULT_TYPE
 
     def _infer_teradata_column_type(self, values: Sequence[Any]) -> str:
         """Choose one non-truncating type for every branch of a source column."""

@@ -26,7 +26,7 @@ from sqlspec.migrations.loaders import (
     load_reconcile_downgrade_callable,
 )
 from sqlspec.migrations.templates import TemplateDescriptionHints
-from sqlspec.migrations.utils import resolve_default_schema as _resolve_default_schema
+from sqlspec.migrations.utils import resolve_default_schema
 from sqlspec.migrations.version import extract_migration_version, parse_extension_stem, parse_version
 from sqlspec.observability._common import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
@@ -701,7 +701,7 @@ class BaseMigrationRunner:
                 raise MigrationError(msg)
             return directive_schema
         migration_config = cast("dict[str, Any] | None", getattr(config, "migration_config", None))
-        default_schema = _resolve_default_schema(migration_config)
+        default_schema = resolve_default_schema(migration_config)
         if default_schema is not None and not supports_schemas:
             msg = (
                 f"{adapter} does not support migration default schemas; "

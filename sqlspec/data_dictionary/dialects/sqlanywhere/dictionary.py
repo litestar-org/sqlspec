@@ -1,34 +1,28 @@
 """Shared SAP SQL Anywhere database data dictionary implementation."""
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.data_dictionary import (
-    ColumnMetadata,
-    ForeignKeyMetadata,
-    IndexMetadata,
-    MetadataCapabilityProfile,
-    MetadataResult,
-    TableMetadata,
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
 )
 from sqlspec.data_dictionary.dialects.sqlanywhere.config import (
-    SQLANYWHERE_CONFIG,
+    SQLANYWHERE_METADATA_DOMAINS,
     SQLANYWHERE_VERSION_PATTERN,
     SqlanywhereVersionInfo,
-    build_sqlanywhere_metadata_capability_profile,
     extract_sqlanywhere_version_value,
-    list_sqlanywhere_available_features,
-    resolve_sqlanywhere_feature_flag,
 )
-from sqlspec.driver import SyncDataDictionaryBase
 from sqlspec.utils.logging import get_logger, log_with_context
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable
 
-    from sqlspec.driver import SyncDriverAdapterBase
+    from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata
 
 __all__ = (
     "SqlanywhereSyncDataDictionary",
@@ -59,197 +53,35 @@ def parse_sqlanywhere_version(row: "dict[str, Any] | None") -> "SqlanywhereVersi
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert SQL Anywhere SYS.SYSTABCOL query rows to column metadata."""
-    return [
-        ColumnMetadata(
-            schema_name=str(r.get("schema_name", "")),
-            table_name=str(r.get("table_name", "")),
-            column_name=str(r.get("column_name", "")),
-            data_type=str(r.get("data_type", "")),
-            is_nullable=r.get("is_nullable") in (True, 1, "YES", "yes"),
-            column_default=str(r["column_default"]) if r.get("column_default") is not None else None,
-            ordinal_position=int(r.get("ordinal_position", 1)),
-            max_length=int(r.get("max_length", 0)) if r.get("max_length") is not None else 0,
-            numeric_precision=int(r.get("numeric_precision", 0)) if r.get("numeric_precision") is not None else 0,
-            numeric_scale=int(r.get("numeric_scale", 0)) if r.get("numeric_scale") is not None else 0,
-            is_primary=bool(r.get("is_primary")),
-            is_unique=bool(r.get("is_unique")),
-            is_identity=bool(r.get("is_identity")),
-            identity_generation=str(r["identity_generation"])
-            if r.get("identity_generation")
-            else ("ALWAYS" if r.get("is_identity") else None),
-            is_generated=bool(r.get("is_generated")),
-            generation_expression=str(r["generation_expression"])
-            if r.get("generation_expression") is not None
-            else None,
-            is_hidden=bool(r.get("is_hidden")),
-        )
-        for r in rows
-    ]
+    return build_catalog_column_metadata(rows)
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column SQL Anywhere SYS.SYSIDX rows into index metadata."""
-    indexes_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r in rows:
-        key = (str(r.get("schema_name", "")), str(r.get("table_name", "")), str(r.get("index_name", "")))
-        if key not in indexes_map:
-            indexes_map[key] = {
-                "schema_name": key[0],
-                "table_name": key[1],
-                "index_name": key[2],
-                "columns": [],
-                "is_unique": bool(r.get("is_unique", 0)),
-                "is_primary": bool(r.get("is_primary", 0)),
-            }
-        col_name = str(r.get("column_name", ""))
-        if col_name:
-            indexes_map[key]["columns"].append(col_name)
-
-    return cast("list[IndexMetadata]", list(indexes_map.values()))
+    return build_catalog_index_metadata(rows)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert SQL Anywhere SYS.SYSFOREIGNKEY query rows to foreign key metadata."""
-    return [
-        ForeignKeyMetadata(
-            table_name=str(r.get("table_name", "")),
-            column_name=str(r.get("column_name", "")),
-            referenced_table=str(r.get("referenced_table", r.get("referenced_table_name", ""))),
-            referenced_column=str(r.get("referenced_column", r.get("referenced_column_name", ""))),
-            constraint_name=str(r.get("constraint_name", "")),
-            schema=str(r["schema_name"]) if r.get("schema_name") else None,
-            referenced_schema=str(r["referenced_schema"]) if r.get("referenced_schema") else None,
-        )
-        for r in rows
-    ]
+    return build_catalog_foreign_key_metadata(rows, nullable_schemas=True)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class SqlanywhereSyncDataDictionary(SyncDataDictionaryBase):
+class SqlanywhereSyncDataDictionary(CatalogSyncDataDictionaryBase):
     """Synchronous SAP SQL Anywhere data dictionary."""
 
     dialect: ClassVar[str] = "sqlanywhere"
+    _supported_domains: ClassVar[tuple[str, ...]] = SQLANYWHERE_METADATA_DOMAINS
+    _log_version_detection: ClassVar[bool] = True
 
-    def get_metadata_capabilities(
-        self, driver: "SyncDriverAdapterBase", domains: "Sequence[str] | None" = None
-    ) -> MetadataCapabilityProfile:
-        """Return the SQL Anywhere metadata capability profile."""
-        _ = driver
-        return build_sqlanywhere_metadata_capability_profile(type(self).__name__, domains)
+    def _parse_version_row(self, row: "dict[str, Any] | None") -> "SqlanywhereVersionInfo | None":
+        return parse_sqlanywhere_version(row)
 
-    def get_version(self, driver: "SyncDriverAdapterBase") -> "SqlanywhereVersionInfo | None":
-        """Detect and cache the SQL Anywhere server version."""
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cast("SqlanywhereVersionInfo | None", cached_version)
-
-        version_row = driver.select_one_or_none(self.get_query("version", "current"))
-        version_info = parse_sqlanywhere_version(version_row)
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "missing")
-        else:
-            self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
-
-    def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
-        """Check whether the connected SQL Anywhere server supports a feature."""
-        version_info = self.get_version(driver)
-        return resolve_sqlanywhere_feature_flag(feature, version_info)
-
-    def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
-        """Return the optimal SQL Anywhere SQL type for a logical category."""
-        _ = driver
-        return SQLANYWHERE_CONFIG.get_optimal_type(type_category)
-
-    def list_available_features(self) -> "list[str]":
-        """List feature flags defined for the SQL Anywhere dialect."""
-        return list_sqlanywhere_available_features()
-
-    def get_tables(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> "list[TableMetadata]":
-        """Return tables in topological dependency order from a single SQL Anywhere catalog query."""
-        schema_name = self.resolve_schema(schema)
-        self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        return cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
-
-    def get_columns(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> "list[ColumnMetadata]":
-        """Return column metadata for a table or entire SQL Anywhere schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_table"), schema_name=schema_name, table_name=table_name)
+    def _build_columns(self, rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
         return build_column_metadata(rows)
 
-    def get_indexes(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> "list[IndexMetadata]":
-        """Return index metadata for a table or entire SQL Anywhere schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_table"), schema_name=schema_name, table_name=table_name)
+    def _build_indexes(self, rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
         return build_index_metadata(rows)
 
-    def get_foreign_keys(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> "list[ForeignKeyMetadata]":
-        """Return foreign key metadata for a table or entire SQL Anywhere schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
-            rows = driver.select(
-                self.get_query("foreign_keys", "by_table"), schema_name=schema_name, table_name=table_name
-            )
+    def _build_foreign_keys(self, rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
         return build_foreign_key_metadata(rows)
-
-    def get_constraints(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> MetadataResult:
-        """Get SQL Anywhere constraint metadata."""
-        schema_name = self.resolve_schema(schema)
-        table_name = self.resolve_identifier(table) if table is not None else None
-        query = self.get_query("constraints", "by_table" if table_name else "by_schema")
-        rows = driver.select(query, schema_name=schema_name, table_name=table_name)
-        return MetadataResult("constraints", items=tuple(rows))
-
-    def get_views(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> MetadataResult:
-        """Get SQL Anywhere view metadata."""
-        schema_name = self.resolve_schema(schema)
-        query = self.get_query("views", "by_schema")
-        rows = driver.select(query, schema_name=schema_name, view_name=None)
-        return MetadataResult("views", items=tuple(rows))
-
-    def get_objects(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> MetadataResult:
-        """Get tables, views, and procedures from the SQL Anywhere catalog."""
-        rows = driver.select(
-            self.get_query("objects", "by_schema"), schema_name=self.resolve_schema(schema), object_name=None
-        )
-        return MetadataResult("objects", items=tuple(rows))
-
-    def get_schemas(self, driver: "SyncDriverAdapterBase") -> MetadataResult:
-        """Get SQL Anywhere schema metadata."""
-        query = self.get_query("schemas", "by_schema")
-        rows = driver.select(query, schema_name=None)
-        return MetadataResult("schemas", items=tuple(rows))

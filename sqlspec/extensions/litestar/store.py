@@ -25,7 +25,7 @@ from sqlspec.observability import resolve_db_system
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import async_
-from sqlspec.utils.text import split_qualified_identifier
+from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import has_extension_config
 
 if TYPE_CHECKING:
@@ -39,6 +39,8 @@ __all__ = (
     "CockroachAsyncStoreBase",
     "CockroachSyncStoreBase",
     "CompanionIndex",
+    "Db2AsyncStoreBase",
+    "Db2SyncStoreBase",
     "MySQLAsyncStoreBase",
     "MySQLSyncStoreBase",
     "PostgresAsyncStoreBase",
@@ -1900,6 +1902,232 @@ class TsqlSyncStoreBase(SyncCursorSQLSpecStore[ConfigT]):
     def _drop_table_sql(self) -> "list[str]":
         table_ref = self._table_ref()
         return [f"IF OBJECT_ID(N'{self._escape_sql_literal(table_ref)}', N'U') IS NOT NULL DROP TABLE {table_ref};"]
+
+
+class _Db2StoreTemplateMixin:
+    """Shared IBM Db2 DDL, SQL template, and naive-UTC parameter hooks."""
+
+    __slots__ = ()
+
+    _expires_in_uses_select_value: ClassVar[bool] = True
+    _select_data_expr: ClassVar[str] = "data"
+    _table_exists_sql: ClassVar[str] = ""
+    _index_exists_sql: ClassVar[str] = ""
+
+    if TYPE_CHECKING:
+        _table_name: str
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the catalog-probed Db2 session expiry companion index."""
+        return [_db2_session_companion_index(self._table_name, self._split_table_name)]
+
+    def downgrade_drops(self) -> "list[DropStatement]":
+        """Return the catalog-probed drop for the session table."""
+        return [self._build_guarded_drop_table(self._table_name, _db2_drop_session_table_sql(self._table_name))]
+
+    def _split_table_name(self, table_name: str) -> "tuple[str | None, str]":
+        raise NotImplementedError
+
+    def _build_guarded_drop_table(self, table_name: str, drop_sql: str) -> DropStatement:
+        raise NotImplementedError
+
+    def _to_db_timestamp(self, expires_at: "datetime | None") -> "datetime | None":
+        raise NotImplementedError
+
+    def _utc_now(self) -> datetime:
+        raise NotImplementedError
+
+    def _table_ddl(self) -> str:
+        return _db2_session_table_ddl(self._table_name)
+
+    def _drop_table_sql(self) -> "list[str]":
+        return [_db2_drop_session_table_sql(self._table_name)]
+
+    def _select_sql(self) -> str:
+        return _db2_select_session_sql(self._table_name, data_expr=type(self)._select_data_expr)
+
+    def _renew_sql(self) -> str:
+        return _db2_renew_session_sql(self._table_name)
+
+    def _upsert_sql(self) -> str:
+        return _db2_upsert_session_sql(self._table_name)
+
+    def _delete_sql(self) -> str:
+        return _db2_delete_session_sql(self._table_name)
+
+    def _delete_all_sql(self) -> str:
+        return _db2_delete_all_sql(self._table_name)
+
+    def _exists_sql(self) -> str:
+        return _db2_exists_session_sql(self._table_name)
+
+    def _expires_in_sql(self) -> str:
+        return _db2_expires_at_sql(self._table_name)
+
+    def _delete_expired_sql(self) -> str:
+        return _db2_delete_expired_sql(self._table_name)
+
+    def _encode_session_expires_at(self, expires_at: "datetime | None") -> "datetime | None":
+        return self._to_db_timestamp(expires_at)
+
+    def _select_params(self, key: str) -> tuple[Any, ...]:
+        return (key, self._utc_now())
+
+    def _renew_params(self, new_expires_at: Any, key: str) -> tuple[Any, ...]:
+        return (new_expires_at, self._utc_now(), key)
+
+    def _upsert_params(self, key: str, data: bytes, expires_at: Any) -> tuple[Any, ...]:
+        return (key, data, expires_at, self._utc_now())
+
+    def _exists_params(self, key: str) -> tuple[Any, ...]:
+        return (key, self._utc_now())
+
+
+class Db2SyncStoreBase(_Db2StoreTemplateMixin, SyncSessionSQLSpecStore[ConfigT]):
+    """Declarative synchronous IBM Db2 Litestar session store."""
+
+    __slots__ = ()
+
+    def _create_table(self) -> None:
+        """Create the table and its expiry index when the catalog does not list them."""
+        schema, table = self._split_table_name(self._table_name)
+        index_name = _db2_session_index_name(self._table_name, self._split_table_name)
+        with cast("Any", self._config).provide_session() as driver:
+            if driver.select_one_or_none(type(self)._table_exists_sql, (schema, table)) is None:
+                driver.execute(_db2_session_table_ddl(self._table_name))
+            if driver.select_one_or_none(type(self)._index_exists_sql, (schema, index_name)) is None:
+                driver.execute(_db2_session_index_ddl(self._table_name, self._split_table_name))
+            driver.commit()
+        self._log_table_created()
+
+
+class Db2AsyncStoreBase(_Db2StoreTemplateMixin, AsyncSessionSQLSpecStore[ConfigT]):
+    """Declarative asynchronous IBM Db2 Litestar session store."""
+
+    __slots__ = ()
+
+    async def _create_table(self) -> None:
+        """Create the table and its expiry index when the catalog does not list them."""
+        schema, table = self._split_table_name(self._table_name)
+        index_name = _db2_session_index_name(self._table_name, self._split_table_name)
+        async with cast("Any", self._config).provide_session() as driver:
+            if await driver.select_one_or_none(type(self)._table_exists_sql, (schema, table)) is None:
+                await driver.execute(_db2_session_table_ddl(self._table_name))
+            if await driver.select_one_or_none(type(self)._index_exists_sql, (schema, index_name)) is None:
+                await driver.execute(_db2_session_index_ddl(self._table_name, self._split_table_name))
+            await driver.commit()
+        self._log_table_created()
+
+
+def _db2_session_index_name(table_name: str, split_name: "Callable[[str], tuple[str | None, str]]") -> str:
+    """Return the uppercase catalog name of the Db2 session expiry index."""
+    return f"IX_{split_name(table_name)[1]}_EXP".upper()
+
+
+def _db2_session_table_ddl(table: str) -> str:
+    """Return the CREATE TABLE statement for a Db2 session table."""
+    return f"""
+    CREATE TABLE {table} (
+        session_id VARCHAR(255) NOT NULL PRIMARY KEY,
+        data BLOB(10M) NOT NULL,
+        expires_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP
+    )
+    """
+
+
+def _db2_session_index_ddl(table: str, split_name: "Callable[[str], tuple[str | None, str]]") -> str:
+    """Return the CREATE INDEX statement for the Db2 session expiry index."""
+    schema, _ = split_name(table)
+    idx_name = _db2_session_index_name(table, split_name)
+    if schema is not None:
+        return f"CREATE INDEX {quote_identifier(schema)}.{quote_identifier(idx_name)} ON {table}(expires_at)"
+    return f"CREATE INDEX {idx_name} ON {table}(expires_at)"
+
+
+def _db2_session_companion_index(
+    table_name: str, split_name: "Callable[[str], tuple[str | None, str]]"
+) -> CompanionIndex:
+    """Build the catalog-probed Db2 session expiry companion index definition."""
+    schema, table = split_name(table_name)
+    return CompanionIndex(
+        name=_db2_session_index_name(table_name, split_name),
+        table=table,
+        schema=schema,
+        ddl=_db2_session_index_ddl(table_name, split_name),
+    )
+
+
+def _db2_select_session_sql(table: str, *, data_expr: str = "data") -> str:
+    """Return the query reading an unexpired Db2 session."""
+    return (
+        f"SELECT {data_expr}, expires_at FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > ?)"
+    )
+
+
+def _db2_renew_session_sql(table: str) -> str:
+    """Return the statement extending a Db2 session's expiry."""
+    return f"UPDATE {table} SET expires_at = ?, updated_at = ? WHERE session_id = ?"
+
+
+def _db2_upsert_session_sql(table: str) -> str:
+    """Return the MERGE statement inserting or replacing a Db2 session."""
+    return f"""
+    MERGE INTO {table} AS target
+    USING (
+        SELECT
+            CAST(? AS VARCHAR(255)) AS session_id,
+            CAST(? AS BLOB(10M)) AS data,
+            CAST(? AS TIMESTAMP) AS expires_at,
+            CAST(? AS TIMESTAMP) AS now_utc
+        FROM SYSIBM.SYSDUMMY1
+    ) AS src
+       ON target.session_id = src.session_id
+    WHEN MATCHED THEN
+        UPDATE SET
+            data = src.data,
+            expires_at = src.expires_at,
+            updated_at = src.now_utc
+    WHEN NOT MATCHED THEN
+        INSERT (session_id, data, expires_at, created_at, updated_at)
+        VALUES (src.session_id, src.data, src.expires_at, src.now_utc, src.now_utc)
+    """
+
+
+def _db2_delete_session_sql(table: str) -> str:
+    """Return the statement deleting one Db2 session."""
+    return f"DELETE FROM {table} WHERE session_id = ?"
+
+
+def _db2_delete_all_sql(table: str) -> str:
+    """Return the statement deleting every Db2 session."""
+    return f"DELETE FROM {table}"
+
+
+def _db2_exists_session_sql(table: str) -> str:
+    """Return the query checking that an unexpired Db2 session exists."""
+    return f"SELECT 1 AS present FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > ?)"
+
+
+def _db2_expires_at_sql(table: str) -> str:
+    """Return the query reading a Db2 session's expiry."""
+    return f"SELECT expires_at FROM {table} WHERE session_id = ?"
+
+
+def _db2_count_expired_sql(table: str) -> str:
+    """Return the query counting expired Db2 sessions."""
+    return f"SELECT COUNT(*) AS expired_count FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?"
+
+
+def _db2_delete_expired_sql(table: str) -> str:
+    """Return the statement deleting expired Db2 sessions."""
+    return f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?"
+
+
+def _db2_drop_session_table_sql(table: str) -> str:
+    """Return the statement dropping the Db2 session table."""
+    return f"DROP TABLE {table}"
 
 
 _MYSQL_ERRNO_NO_SUCH_TABLE: Final = 1146

@@ -15,12 +15,8 @@ from sqlspec.data_dictionary._types import (
     MetadataSource,
     MetadataSupport,
 )
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.text import slugify
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

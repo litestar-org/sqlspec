@@ -6,7 +6,6 @@ runtime values for mssql-python driver operations (``MssqlPythonTypeConverter``)
 """
 
 from typing import TYPE_CHECKING, Any, Final, cast, final
-from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
@@ -75,8 +74,6 @@ class MssqlPythonTypeConverter:
         """Coerce Python values before mssql-python parameter binding."""
         if isinstance(value, (dict, list)):
             return self._json_serializer(value)
-        if isinstance(value, UUID):
-            return value
         return value
 
     def coerce_read_value(self, value: "Any") -> "Any":

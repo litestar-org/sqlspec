@@ -29,6 +29,7 @@ from sqlspec.data_dictionary import (
     get_data_dictionary_loader,
     system_metadata_gated_result,
 )
+from sqlspec.data_dictionary.dialects._common import prepare_scoped_lookup
 from sqlspec.data_dictionary.dialects.oracle.config import (
     OracleVersionCache,
     extract_oracle_version_value,
@@ -366,19 +367,9 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return driver.select(
-                self.get_query("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-        table_name = self.resolve_identifier(table)
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "columns", table, schema)
         return driver.select(
-            self.get_query("columns", "by_table"),
+            self.get_query("columns", query_name),
             schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
@@ -388,15 +379,7 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            table_name = None
-            query_name = "by_schema"
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-        else:
-            table_name = self.resolve_identifier(table)
-            query_name = "by_table"
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "indexes", table, schema)
         indexes: list[IndexMetadata] = driver.select(
             self.get_query("indexes", query_name),
             schema_name=schema_name,
@@ -412,16 +395,13 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "foreign_keys", table, schema)
+        if table_name is None:
             return driver.select(
-                self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, schema_type=ForeignKeyMetadata
+                self.get_query("foreign_keys", query_name), schema_name=schema_name, schema_type=ForeignKeyMetadata
             )
-        table_name = self.resolve_identifier(table)
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
         return driver.select(
-            self.get_query("foreign_keys", "by_table"),
+            self.get_query("foreign_keys", query_name),
             schema_name=schema_name,
             table_name=table_name,
             schema_type=ForeignKeyMetadata,
@@ -758,19 +738,9 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            return await driver.select(
-                self.get_query("columns", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=ColumnMetadata,
-            )
-        table_name = self.resolve_identifier(table)
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "columns", table, schema)
         return await driver.select(
-            self.get_query("columns", "by_table"),
+            self.get_query("columns", query_name),
             schema_name=schema_name,
             table_name=table_name,
             schema_type=ColumnMetadata,
@@ -780,15 +750,7 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            table_name = None
-            query_name = "by_schema"
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-        else:
-            table_name = self.resolve_identifier(table)
-            query_name = "by_table"
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "indexes", table, schema)
         indexes: list[IndexMetadata] = await driver.select(
             self.get_query("indexes", query_name),
             schema_name=schema_name,
@@ -804,16 +766,13 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(self, driver, "foreign_keys", table, schema)
+        if table_name is None:
             return await driver.select(
-                self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, schema_type=ForeignKeyMetadata
+                self.get_query("foreign_keys", query_name), schema_name=schema_name, schema_type=ForeignKeyMetadata
             )
-        table_name = self.resolve_identifier(table)
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
         return await driver.select(
-            self.get_query("foreign_keys", "by_table"),
+            self.get_query("foreign_keys", query_name),
             schema_name=schema_name,
             table_name=table_name,
             schema_type=ForeignKeyMetadata,

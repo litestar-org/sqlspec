@@ -1,19 +1,22 @@
 """IBM Db2 dialect static configuration and reflection helpers."""
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
+from sqlspec.data_dictionary._capabilities import (
+    build_catalog_metadata_capability_profile,
+    extract_version_value,
+    list_dialect_available_features,
+    merge_catalog_table_lists,
+    resolve_dialect_feature_flag,
+)
 from sqlspec.data_dictionary._registry import register_dialect
 from sqlspec.data_dictionary._types import (
     DialectConfig,
     FeatureFlags,
     FeatureVersions,
-    MetadataCapability,
     MetadataCapabilityProfile,
-    MetadataFidelity,
-    MetadataSource,
-    MetadataSupport,
     VersionInfo,
 )
 
@@ -110,63 +113,31 @@ class Db2VersionInfo(VersionInfo):
         return f"{base} ({self.service_level})" if self.service_level else base
 
 
+_DB2_VERSION_KEYS: Final[tuple[str, ...]] = ("SERVICE_LEVEL", "service_level", "version", "VERSION")
+
+
 def extract_db2_version_value(row: object) -> str | None:
     """Extract a Db2 version string from a row-like object."""
-    if isinstance(row, Mapping):
-        for key in ("SERVICE_LEVEL", "service_level", "version", "VERSION"):
-            value = row.get(key)
-            if value:
-                return str(value)
-    if isinstance(row, (list, tuple)) and row:
-        return str(row[0])
-    if row is not None:
-        return str(row)
-    return None
+    return extract_version_value(row, _DB2_VERSION_KEYS)
 
 
 def resolve_db2_feature_flag(feature: str, version_info: VersionInfo | None) -> bool:
     """Resolve a Db2 feature flag using config and version details."""
-    flag = DB2_CONFIG.get_feature_flag(feature)
-    if flag is not None:
-        return bool(flag)
-    required_version = DB2_CONFIG.get_feature_version(feature)
-    if required_version is None or version_info is None:
-        return False
-    return bool(version_info >= required_version)
+    return resolve_dialect_feature_flag(DB2_CONFIG, feature, version_info)
 
 
 def list_db2_available_features() -> list[str]:
     """List static and versioned Db2 data-dictionary feature flags."""
-    features = set(DB2_CONFIG.feature_flags.keys())
-    features.update(DB2_CONFIG.feature_versions.keys())
-    return sorted(features)
+    return list_dialect_available_features(DB2_CONFIG)
 
 
 def merge_db2_table_lists(ordered: list["TableMetadata"], all_tables: list["TableMetadata"]) -> list["TableMetadata"]:
     """Merge dependency-ordered Db2 tables with catalog remainder rows."""
-    if not ordered:
-        return sorted(all_tables, key=lambda item: item.get("table_name") or "")
-    seen = {(item.get("schema_name"), item.get("table_name")) for item in ordered if item.get("table_name")}
-    remainder = [item for item in all_tables if (item.get("schema_name"), item.get("table_name")) not in seen]
-    return ordered + remainder
+    return merge_catalog_table_lists(ordered, all_tables)
 
 
 def build_db2_metadata_capability_profile(
     adapter: str | None, domains: Sequence[str] | None = None
 ) -> MetadataCapabilityProfile:
     """Build Db2 data-dictionary capability metadata."""
-    requested_domains = tuple(domains) if domains is not None else DB2_METADATA_DOMAINS
-    capabilities: list[MetadataCapability] = []
-    for domain in requested_domains:
-        if domain in DB2_METADATA_DOMAINS:
-            capabilities.append(
-                MetadataCapability(
-                    domain=domain,
-                    support=MetadataSupport.SUPPORTED,
-                    fidelity=MetadataFidelity.NATIVE,
-                    source=MetadataSource.CATALOG,
-                )
-            )
-        else:
-            capabilities.append(MetadataCapability.unsupported(domain))
-    return MetadataCapabilityProfile("db2", adapter=adapter, capabilities=tuple(capabilities))
+    return build_catalog_metadata_capability_profile("db2", DB2_METADATA_DOMAINS, adapter, domains)

@@ -4,10 +4,7 @@ import importlib
 from itertools import islice
 from typing import Any, Final, cast
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("resolve_adapter_name", "resolve_extension_store_class")
 

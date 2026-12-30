@@ -1877,12 +1877,10 @@ def _resolve_obstore_writer_options(kwargs: "dict[str, Any]") -> "dict[str, Any]
     return opts
 
 
-@final
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _ObstoreWriteStream:
-    """Commit or abort one obstore multipart writer around a caller's write block."""
+class _ObstoreWriteStreamBase:
+    """Shared slotted state for sync and async obstore write streams."""
 
-    __slots__ = ("_backend_type", "_entered", "_log_fields", "_resolved_path", "_sink", "_store", "_writer_options")
+    __slots__ = ("_backend_type", "_entered", "_log_fields", "_resolved_path", "_store", "_writer_options")
 
     def __init__(
         self,
@@ -1899,6 +1897,25 @@ class _ObstoreWriteStream:
         self._backend_type = backend_type
         self._log_fields = log_fields
         self._entered: Any = None
+
+
+@final
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _ObstoreWriteStream(_ObstoreWriteStreamBase):
+    """Commit or abort one obstore multipart writer around a caller's write block."""
+
+    __slots__ = ("_sink",)
+
+    def __init__(
+        self,
+        store: Any,
+        resolved_path: str,
+        writer_options: "dict[str, Any]",
+        *,
+        backend_type: str,
+        log_fields: "dict[str, Any] | None",
+    ) -> None:
+        super().__init__(store, resolved_path, writer_options, backend_type=backend_type, log_fields=log_fields)
         self._sink: _ObstoreSink | None = None
 
     def __enter__(self) -> "_ObstoreSink":
@@ -1942,10 +1959,10 @@ class _ObstoreWriteStream:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _AsyncObstoreWriteStream:
+class _AsyncObstoreWriteStream(_ObstoreWriteStreamBase):
     """Commit or abort one obstore async writer with shielded completion."""
 
-    __slots__ = ("_backend_type", "_entered", "_log_fields", "_resolved_path", "_sink", "_store", "_writer_options")
+    __slots__ = ("_sink",)
 
     def __init__(
         self,
@@ -1956,12 +1973,7 @@ class _AsyncObstoreWriteStream:
         backend_type: str,
         log_fields: "dict[str, Any] | None",
     ) -> None:
-        self._store = store
-        self._resolved_path = resolved_path
-        self._writer_options = writer_options
-        self._backend_type = backend_type
-        self._log_fields = log_fields
-        self._entered: Any = None
+        super().__init__(store, resolved_path, writer_options, backend_type=backend_type, log_fields=log_fields)
         self._sink: _AsyncObstoreSink | None = None
 
     async def __aenter__(self) -> "_AsyncObstoreSink":
@@ -2017,12 +2029,27 @@ def _obstore_stage_key(destination: str) -> str:
     return f"{_STAGE_PREFIX}{uuid4().hex}"
 
 
+class _ObstoreStagedCreateStreamBase:
+    """Shared slotted state for sync and async staged create-only obstore streams."""
+
+    __slots__ = ("_backend_type", "_destination", "_log_fields", "_stage", "_store")
+
+    def __init__(
+        self, store: Any, stage: str, destination: str, *, backend_type: str, log_fields: "dict[str, Any] | None"
+    ) -> None:
+        self._store = store
+        self._stage = stage
+        self._destination = destination
+        self._backend_type = backend_type
+        self._log_fields = log_fields
+
+
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _ObstoreStagedCreateStream:
+class _ObstoreStagedCreateStream(_ObstoreStagedCreateStreamBase):
     """Stage a create-only obstore stream to a temporary key and publish via conditional copy."""
 
-    __slots__ = ("_backend_type", "_destination", "_inner", "_log_fields", "_stage", "_store")
+    __slots__ = ("_inner",)
 
     def __init__(
         self,
@@ -2034,11 +2061,7 @@ class _ObstoreStagedCreateStream:
         backend_type: str,
         log_fields: "dict[str, Any] | None",
     ) -> None:
-        self._store = store
-        self._stage = stage
-        self._destination = destination
-        self._backend_type = backend_type
-        self._log_fields = log_fields
+        super().__init__(store, stage, destination, backend_type=backend_type, log_fields=log_fields)
         self._inner = _ObstoreWriteStream(store, stage, writer_options, backend_type=backend_type, log_fields=None)
 
     def __enter__(self) -> "_ObstoreSink":
@@ -2078,10 +2101,10 @@ async def _delete_obstore_stage_async(store: Any, stage: str) -> None:
 
 @final
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _AsyncObstoreStagedCreateStream:
+class _AsyncObstoreStagedCreateStream(_ObstoreStagedCreateStreamBase):
     """Asynchronously stage a create-only obstore stream and publish via shielded conditional copy."""
 
-    __slots__ = ("_backend_type", "_destination", "_inner", "_log_fields", "_stage", "_store")
+    __slots__ = ("_inner",)
 
     def __init__(
         self,
@@ -2093,11 +2116,7 @@ class _AsyncObstoreStagedCreateStream:
         backend_type: str,
         log_fields: "dict[str, Any] | None",
     ) -> None:
-        self._store = store
-        self._stage = stage
-        self._destination = destination
-        self._backend_type = backend_type
-        self._log_fields = log_fields
+        super().__init__(store, stage, destination, backend_type=backend_type, log_fields=log_fields)
         self._inner = _AsyncObstoreWriteStream(store, stage, writer_options, backend_type=backend_type, log_fields=None)
 
     async def __aenter__(self) -> "_AsyncObstoreSink":

@@ -7,10 +7,7 @@ from sqlglot import exp, generator
 from sqlglot.generators.teradata import TeradataGenerator
 from sqlglot.optimizer.simplify import simplify
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("teradata_datatype_sql", "teradata_dispatch", "teradata_select_sql", "teradata_set_operation_sql")
 

@@ -9,14 +9,12 @@ from sqlspec.adapters.sybase._typing import PYMSSQL_MODULE, SybaseConnection
 from sqlspec.adapters.sybase.core import DEFAULT_SYBASE_TDS_VERSION, build_connection_config
 from sqlspec.driver._pool import SyncTaskConnectionPool, ping_sync_connection
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ("SybaseConnectionPool",)
 
-logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "sybase"
 
 
@@ -24,7 +22,7 @@ _ADAPTER_NAME: Final[str] = "sybase"
 class SybaseConnectionPool(SyncTaskConnectionPool):
     """Thread-local connection manager for Sybase ASE over pymssql (FreeTDS TDS 5.0)."""
 
-    __slots__ = ("_tds_version",)
+    __slots__ = ()
 
     def __init__(
         self,
@@ -61,7 +59,6 @@ class SybaseConnectionPool(SyncTaskConnectionPool):
         if tds_version != DEFAULT_SYBASE_TDS_VERSION:
             msg = f"Sybase ASE only supports TDS version '5.0', got {tds_version!r}."
             raise ImproperConfigurationError(msg)
-        self._tds_version = tds_version
         super().__init__(
             params,
             adapter_name=_ADAPTER_NAME,

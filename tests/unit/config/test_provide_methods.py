@@ -344,6 +344,10 @@ def test_pooled_adapters_inherit_base_provide_connection(config_type: type[Any],
         OracleSyncConfig,
         OracleAsyncConfig,
         MysqlConnectorSyncConfig,
+        AsyncpgConfig,
+        PsqlpyConfig,
+        PsycopgSyncConfig,
+        PsycopgAsyncConfig,
     ],
 )
 def test_template_only_adapters_inherit_base_provide_session(config_type: type[Any]) -> None:
@@ -358,10 +362,6 @@ def test_template_only_adapters_inherit_base_provide_session(config_type: type[A
 @pytest.mark.parametrize(
     "config_type",
     [
-        AsyncpgConfig,
-        PsqlpyConfig,
-        PsycopgSyncConfig,
-        PsycopgAsyncConfig,
         CockroachAsyncpgConfig,
         CockroachPsycopgSyncConfig,
         CockroachPsycopgAsyncConfig,

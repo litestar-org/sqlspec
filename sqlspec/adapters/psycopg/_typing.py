@@ -36,6 +36,7 @@ from psycopg_pool.abc import AsyncConnectionCB as PsycopgAsyncConnectionCB
 from psycopg_pool.abc import ConnectFailedCB as PsycopgConnectFailedCB
 from psycopg_pool.abc import ConnectionCB as PsycopgConnectionCB
 
+from sqlspec.driver._session import AsyncDriverSessionContext, SyncDriverSessionContext
 from sqlspec.typing import import_optional_attr
 
 if TYPE_CHECKING:
@@ -171,7 +172,7 @@ class PsycopgPipelineDriver(Protocol):
     def _compiled_sql(self, statement: "SQL", statement_config: "StatementConfig") -> "tuple[str, Any]": ...
 
 
-class PsycopgSyncSessionContext:
+class PsycopgSyncSessionContext(SyncDriverSessionContext):
     """Sync context manager for psycopg sessions.
 
     This class is intentionally excluded from mypyc compilation to avoid ABI
@@ -182,15 +183,7 @@ class PsycopgSyncSessionContext:
     Uses callable-based connection management to decouple from config implementation.
     """
 
-    __slots__ = (
-        "_acquire_connection",
-        "_connection",
-        "_driver",
-        "_driver_features",
-        "_prepare_driver",
-        "_release_connection",
-        "_statement_config",
-    )
+    __slots__ = ("_entering",)
 
     def __init__(
         self,
@@ -199,78 +192,39 @@ class PsycopgSyncSessionContext:
         statement_config: "StatementConfig | Callable[[], StatementConfig]",
         driver_features: "dict[str, Any]",
         prepare_driver: "Callable[[PsycopgSyncDriver], PsycopgSyncDriver]",
+        driver_class: "type[Any] | None" = None,
     ) -> None:
-        self._acquire_connection = acquire_connection
-        self._release_connection = release_connection
-        self._statement_config = statement_config
-        self._driver_features = driver_features
-        self._prepare_driver = prepare_driver
-        self._connection: Any = None
-        self._driver: PsycopgSyncDriver | None = None
+        super().__init__(
+            acquire_connection, release_connection, statement_config, driver_features, prepare_driver, driver_class
+        )
+        self._entering = False
 
     def __enter__(self) -> "PsycopgSyncDriver":
-        driver_cls = _resolve_psycopg_sync_driver()
-        self._connection = self._acquire_connection()
+        self._entering = True
         try:
-            statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
-            self._driver = driver_cls(
-                connection=self._connection, statement_config=statement_config, driver_features=self._driver_features
-            )
-            return self._prepare_driver(self._driver)
-        except BaseException as exc:
-            driver, self._driver = self._driver, None
-            connection, self._connection = self._connection, None
-            try:
-                if connection is not None:
-                    self._release_connection(connection, exc_type=type(exc), exc_val=exc, exc_tb=exc.__traceback__)
-            finally:
-                if driver is not None:
-                    driver._mark_closed()
-            raise
-
-    def __exit__(
-        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
-    ) -> "bool | None":
-        driver = self._driver
-        rollback_exc: BaseException | None = None
-        try:
-            try:
-                if driver is not None:
-                    driver._close_open_streams(error=exc_type is not None)
-                if driver is not None and (
-                    getattr(driver, "_transaction_active", False)
-                    or getattr(driver, "_connection_in_transaction", lambda: False)()
-                ):
-                    try:
-                        driver.rollback()
-                    except BaseException as exc:
-                        rollback_exc = exc
-                        if exc_type is None:
-                            raise
-            except BaseException as exc:
-                if rollback_exc is None:
-                    rollback_exc = exc
-                raise
-            finally:
-                self._driver = None
-                if self._connection is not None:
-                    release_type = exc_type if exc_type is not None else (type(rollback_exc) if rollback_exc else None)
-                    release_val = exc_val if exc_val is not None else rollback_exc
-                    release_tb = (
-                        exc_tb if exc_tb is not None else (rollback_exc.__traceback__ if rollback_exc else None)
-                    )
-                    self._release_connection(
-                        self._connection, exc_type=release_type, exc_val=release_val, exc_tb=release_tb
-                    )
-                    self._connection = None
+            return super().__enter__()  # type: ignore[no-any-return]
         finally:
-            self._driver = None
-            if driver is not None:
-                driver._mark_closed()
-        return None
+            self._entering = False
+
+    def _resolve_driver_class(self) -> "type[PsycopgSyncDriver]":
+        return _resolve_psycopg_sync_driver()
+
+    def _cleanup_driver(self, driver: Any, *, error: bool) -> None:
+        if self._entering:
+            return
+        driver._close_open_streams(error=error)
+        if (
+            getattr(driver, "_transaction_active", False)
+            or getattr(driver, "_connection_in_transaction", lambda: False)()
+        ):
+            try:
+                driver.rollback()
+            except BaseException:
+                if not error:
+                    raise
 
 
-class PsycopgAsyncSessionContext:
+class PsycopgAsyncSessionContext(AsyncDriverSessionContext):
     """Async context manager for psycopg sessions.
 
     This class is intentionally excluded from mypyc compilation to avoid ABI
@@ -281,15 +235,7 @@ class PsycopgAsyncSessionContext:
     Uses callable-based connection management to decouple from config implementation.
     """
 
-    __slots__ = (
-        "_acquire_connection",
-        "_connection",
-        "_driver",
-        "_driver_features",
-        "_prepare_driver",
-        "_release_connection",
-        "_statement_config",
-    )
+    __slots__ = ("_entering",)
 
     def __init__(
         self,
@@ -298,77 +244,36 @@ class PsycopgAsyncSessionContext:
         statement_config: "StatementConfig | Callable[[], StatementConfig]",
         driver_features: "dict[str, Any]",
         prepare_driver: "Callable[[PsycopgAsyncDriver], PsycopgAsyncDriver]",
+        driver_class: "type[Any] | None" = None,
     ) -> None:
-        self._acquire_connection = acquire_connection
-        self._release_connection = release_connection
-        self._statement_config = statement_config
-        self._driver_features = driver_features
-        self._prepare_driver = prepare_driver
-        self._connection: Any = None
-        self._driver: PsycopgAsyncDriver | None = None
+        super().__init__(
+            acquire_connection, release_connection, statement_config, driver_features, prepare_driver, driver_class
+        )
+        self._entering = False
 
     async def __aenter__(self) -> "PsycopgAsyncDriver":
-        driver_cls = _resolve_psycopg_async_driver()
-        self._connection = await self._acquire_connection()
+        self._entering = True
         try:
-            statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
-            self._driver = driver_cls(
-                connection=self._connection, statement_config=statement_config, driver_features=self._driver_features
-            )
-            return self._prepare_driver(self._driver)
-        except BaseException as exc:
-            driver, self._driver = self._driver, None
-            connection, self._connection = self._connection, None
-            try:
-                if connection is not None:
-                    await self._release_connection(
-                        connection, exc_type=type(exc), exc_val=exc, exc_tb=exc.__traceback__
-                    )
-            finally:
-                if driver is not None:
-                    driver._mark_closed()
-            raise
-
-    async def __aexit__(
-        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
-    ) -> "bool | None":
-        driver = self._driver
-        rollback_exc: BaseException | None = None
-        try:
-            try:
-                if driver is not None:
-                    await driver._close_open_streams(error=exc_type is not None)
-                if driver is not None and (
-                    getattr(driver, "_transaction_active", False)
-                    or getattr(driver, "_connection_in_transaction", lambda: False)()
-                ):
-                    try:
-                        await driver.rollback()
-                    except BaseException as exc:
-                        rollback_exc = exc
-                        if exc_type is None:
-                            raise
-            except BaseException as exc:
-                if rollback_exc is None:
-                    rollback_exc = exc
-                raise
-            finally:
-                self._driver = None
-                if self._connection is not None:
-                    release_type = exc_type if exc_type is not None else (type(rollback_exc) if rollback_exc else None)
-                    release_val = exc_val if exc_val is not None else rollback_exc
-                    release_tb = (
-                        exc_tb if exc_tb is not None else (rollback_exc.__traceback__ if rollback_exc else None)
-                    )
-                    await self._release_connection(
-                        self._connection, exc_type=release_type, exc_val=release_val, exc_tb=release_tb
-                    )
-                    self._connection = None
+            return await super().__aenter__()  # type: ignore[no-any-return]
         finally:
-            self._driver = None
-            if driver is not None:
-                driver._mark_closed()
-        return None
+            self._entering = False
+
+    def _resolve_driver_class(self) -> "type[PsycopgAsyncDriver]":
+        return _resolve_psycopg_async_driver()
+
+    async def _cleanup_driver(self, driver: Any, *, error: bool) -> None:
+        if self._entering:
+            return
+        await driver._close_open_streams(error=error)
+        if (
+            getattr(driver, "_transaction_active", False)
+            or getattr(driver, "_connection_in_transaction", lambda: False)()
+        ):
+            try:
+                await driver.rollback()
+            except BaseException:
+                if not error:
+                    raise
 
 
 _LAZY_DRIVER_EXPORTS: dict[str, tuple[str, str]] = {

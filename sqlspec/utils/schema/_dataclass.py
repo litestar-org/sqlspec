@@ -8,13 +8,9 @@ from typing import Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.schema._coercers import is_sequence_input, partial_evict_dict
 from sqlspec.utils.schema._msgspec import _TUPLE_HYDRATE_FALLBACK
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("DATACLASS_CODEC", "DataclassCodec")
 

@@ -16,12 +16,12 @@ from sqlspec.builder._dml import (
     InsertIntoClauseMixin,
     InsertValuesMixin,
     ReturningClauseMixin,
-    _is_bare_table_identifier,
     _is_scalar_update_value,
 )
 from sqlspec.builder._explain import ExplainMixin
 from sqlspec.builder._parsing_utils import (
     _SIMPLE_IDENTIFIER_RE,
+    _is_bare_table_identifier,
     _parse_table_reference,
     _simple_column_expression,
     resolve_value_expression,

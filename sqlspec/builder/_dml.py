@@ -13,8 +13,9 @@ from sqlspec.builder._base import QueryBuilder
 from sqlspec.builder._column import Column, ColumnExpression, FunctionColumn
 from sqlspec.builder._expression_wrappers import ExpressionWrapper
 from sqlspec.builder._parsing_utils import (
-    _BARE_KEYWORDS,
     _SIMPLE_IDENTIFIER_RE,
+    _is_bare_alias_identifier,
+    _is_bare_table_identifier,
     _normalize_dialect,
     _parse_table_reference,
     _simple_column_expression,
@@ -288,7 +289,7 @@ class InsertFromSelectMixin:
             raise SQLBuilderError(msg)
 
         builder = cast("QueryBuilder", self)
-        select_expr: exp.Expr | None = builder._embed_subquery(select_builder, alias_hint="insert_src")
+        select_expr: exp.Expr | None = builder._embed_subquery(select_builder)
 
         if select_expr is not None and isinstance(select_expr, (exp.Select, exp.SetOperation)):
             select_with = select_expr.args.get("with_")
@@ -677,19 +678,6 @@ def _resolve_returning_value(value: Any, builder: Any) -> exp.Expr:
         msg = f"Unsupported RETURNING value of type {type(value).__name__}."
         raise SQLBuilderError(msg)
     return resolved
-
-
-def _is_bare_table_identifier(value: Any) -> bool:
-    if type(value) is not str:
-        return False
-    if not value.isascii() or not value.isidentifier():
-        return False
-    lowered = value.lower()
-    return lowered not in _BARE_KEYWORDS and lowered != "as"
-
-
-def _is_bare_alias_identifier(value: Any) -> bool:
-    return type(value) is str and value.isascii() and value.isidentifier() and value.lower() != "as"
 
 
 def _is_scalar_update_value(value: Any) -> bool:

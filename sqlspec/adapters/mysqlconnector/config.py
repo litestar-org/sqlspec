@@ -71,7 +71,7 @@ __all__ = (
     "build_connection_config",
 )
 mysql: "MysqlConnectorMysqlModule" = cast("MysqlConnectorMysqlModule", MysqlConnectorMysqlModule)
-mysqlconnector_aio: "MysqlConnectorAio" = cast("MysqlConnectorAio", MysqlConnectorAio)
+mysqlconnector_aio: "MysqlConnectorAio" = MysqlConnectorAio
 
 
 MysqlConnectorClientFlags = int | list[int] | tuple[int, ...]

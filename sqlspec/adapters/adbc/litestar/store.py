@@ -11,9 +11,9 @@ from sqlspec.adapters.adbc.core import (
     is_postgres_dialect,
     resolve_dialect_name,
     resolve_reconcile_adbc_dialect,
+    split_db2_table_name,
     split_teradata_table_name,
 )
-from sqlspec.adapters.adbc.core import split_db2_table_name as _split_db2_table_name
 from sqlspec.exceptions import IntegrityError
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, BaseSyncSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
@@ -217,7 +217,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
             ]
 
         if dialect == "db2":
-            schema_name, catalog_table = _split_db2_table_name(self._table_name)
+            schema_name, catalog_table = split_db2_table_name(self._table_name)
             raw_index_name = f"idx_{self._table_name.replace('.', '_')}_expires_at"
             index_name = normalize_identifier(raw_index_name, "db2")
             ddl = f"CREATE INDEX {raw_index_name} ON {self._table_name}(expires_at)"
@@ -287,7 +287,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
             schema_name, catalog_table = split_teradata_table_name(self._table_name)
             return SchemaTarget.from_ddl(catalog_table, self._table_ddl(), schema=schema_name, dialect=parse_dialect)
         if dialect == "db2":
-            schema_name, catalog_table = _split_db2_table_name(self._table_name)
+            schema_name, catalog_table = split_db2_table_name(self._table_name)
             return SchemaTarget.from_ddl(catalog_table, self._table_ddl(), schema=schema_name, dialect=parse_dialect)
         raw_schema, dot, raw_table = self._table_name.partition(".")
         schema_name = raw_schema.strip('"`[]') or None if dot else None
@@ -364,7 +364,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
                     driver.execute(self._table_ddl().strip())
                     driver.execute(index_block)
                 elif dialect == "db2":
-                    schema_name, catalog_table = _split_db2_table_name(self._table_name)
+                    schema_name, catalog_table = split_db2_table_name(self._table_name)
                     index_name = normalize_identifier(f"idx_{self._table_name}_expires_at", "db2")
                     if driver.select_one_or_none(_DB2_TABLE_EXISTS_SQL, (schema_name, catalog_table)) is None:
                         driver.execute(self._table_ddl().strip())
@@ -393,7 +393,7 @@ class AdbcStore(BaseSyncSQLSpecStore["AdbcConfig"]):
                 f"BEGIN EXECUTE IMMEDIATE 'DROP TABLE {self._table_name}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;",
             ]
         if dialect == "db2":
-            schema_name, catalog_table = _split_db2_table_name(self._table_name)
+            schema_name, catalog_table = split_db2_table_name(self._table_name)
             schema_filter = f"TABSCHEMA = '{schema_name}'" if schema_name is not None else "TABSCHEMA = CURRENT SCHEMA"
             return [
                 f"BEGIN IF EXISTS (SELECT 1 FROM SYSCAT.TABLES WHERE {schema_filter} AND TABNAME = '{catalog_table}') THEN EXECUTE IMMEDIATE 'DROP TABLE {self._table_name}'; END IF; END"

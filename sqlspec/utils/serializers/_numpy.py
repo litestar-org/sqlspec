@@ -4,11 +4,7 @@ from typing import Any, Final, cast
 
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils import module_loader
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("numpy_array_dec_hook", "numpy_array_enc_hook")
 

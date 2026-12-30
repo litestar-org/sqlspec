@@ -32,13 +32,9 @@ from sqlspec.migrations.base import (
 from sqlspec.migrations.runner import _driver_in_transaction_async, _driver_in_transaction_sync
 from sqlspec.migrations.schema import ensure_schema_async, ensure_schema_sync
 from sqlspec.observability._common import resolve_db_system
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -1304,9 +1300,8 @@ def _postgres_lock_timeout_error(lock_name: str, timeout_seconds: int) -> Migrat
     return MigrationError(msg)
 
 
-@mypyc_attr(allow_interpreted_subclasses=False)
-class _SyncMigrationLockContext:
-    """Slotted synchronous migration lock context manager."""
+class _MigrationLockContextBase:
+    """Shared slotted state initializer for sync and async migration lock contexts."""
 
     __slots__ = (
         "_driver",
@@ -1320,7 +1315,7 @@ class _SyncMigrationLockContext:
         "_tracker",
     )
 
-    def __init__(self, tracker: "SyncMigrationTracker", driver: Any, *, timeout_seconds: int = 30) -> None:
+    def __init__(self, tracker: Any, driver: Any, *, timeout_seconds: int = 30) -> None:
         self._tracker = tracker
         self._driver = driver
         self._timeout_seconds = timeout_seconds
@@ -1330,6 +1325,16 @@ class _SyncMigrationLockContext:
         self._driver_id = id(driver)
         self._owner_token = ""
         self._sqlite_locked = False
+
+
+@mypyc_attr(allow_interpreted_subclasses=False)
+class _SyncMigrationLockContext(_MigrationLockContextBase):
+    """Slotted synchronous migration lock context manager."""
+
+    __slots__ = ()
+
+    def __init__(self, tracker: "SyncMigrationTracker", driver: Any, *, timeout_seconds: int = 30) -> None:
+        super().__init__(tracker, driver, timeout_seconds=timeout_seconds)
 
     def __enter__(self) -> None:
         if not self._lock_kind:
@@ -1521,31 +1526,13 @@ class _SyncMigrationLockContext:
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
-class _AsyncMigrationLockContext:
+class _AsyncMigrationLockContext(_MigrationLockContextBase):
     """Slotted asynchronous migration lock context manager."""
 
-    __slots__ = (
-        "_driver",
-        "_driver_id",
-        "_lock_id",
-        "_lock_kind",
-        "_lock_name",
-        "_owner_token",
-        "_sqlite_locked",
-        "_timeout_seconds",
-        "_tracker",
-    )
+    __slots__ = ()
 
     def __init__(self, tracker: "AsyncMigrationTracker", driver: Any, *, timeout_seconds: int = 30) -> None:
-        self._tracker = tracker
-        self._driver = driver
-        self._timeout_seconds = timeout_seconds
-        self._lock_kind = tracker._resolve_lock_backend(driver)
-        self._lock_name = ""
-        self._lock_id = 0
-        self._driver_id = id(driver)
-        self._owner_token = ""
-        self._sqlite_locked = False
+        super().__init__(tracker, driver, timeout_seconds=timeout_seconds)
 
     async def __aenter__(self) -> None:
         if not self._lock_kind:

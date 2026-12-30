@@ -14,13 +14,9 @@ from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.oracledb._typing import DatabaseError as OracleDatabaseError
 from sqlspec.exceptions import EventChannelError
-from sqlspec.extensions.events._store import normalize_event_channel_name
+from sqlspec.extensions.events._store import normalize_event_channel_name, register_pool_destroying_hook
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger, log_with_context
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from sqlspec.adapters.oracledb.config import OracleAsyncConfig, OracleSyncConfig
@@ -188,11 +184,9 @@ class OracleSyncAQHub:
         return queue
 
     def _register_pool_destroying(self) -> None:
-        if self._pool_destroying_registered:
-            return
-        runtime = self._config.get_observability_runtime()
-        runtime.register_lifecycle_hook("on_pool_destroying", self._pool_destroying_hook)
-        self._pool_destroying_registered = True
+        self._pool_destroying_registered = register_pool_destroying_hook(
+            self._config, self._pool_destroying_hook, registered=self._pool_destroying_registered
+        )
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> None:
         self.shutdown()
@@ -354,11 +348,9 @@ class OracleAsyncAQHub:
         return queue
 
     def _register_pool_destroying(self) -> None:
-        if self._pool_destroying_registered:
-            return
-        runtime = self._config.get_observability_runtime()
-        runtime.register_lifecycle_hook("on_pool_destroying", self._pool_destroying_hook)
-        self._pool_destroying_registered = True
+        self._pool_destroying_registered = register_pool_destroying_hook(
+            self._config, self._pool_destroying_hook, registered=self._pool_destroying_registered
+        )
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> "Any":
         return self.shutdown()

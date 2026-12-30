@@ -1337,13 +1337,6 @@ def _mysqlconnector_begin(
     return _mysqlconnector_suspend_driver(body, context, monkeypatch).begin, None
 
 
-def _mysqlconnector_execute(
-    body: _ManagedBody, context: _SuspendingContext, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Callable[[], Awaitable[Any]], Any]:
-    driver = _mysqlconnector_suspend_driver(body, context, monkeypatch)
-    return lambda: driver._execute_cursor_statement("DELETE FROM t"), None
-
-
 def _mysqlconnector_execute_unprepared(
     body: _ManagedBody, context: _SuspendingContext, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Callable[[], Awaitable[Any]], Any]:
@@ -1366,7 +1359,6 @@ _SUSPEND_SCENARIOS = (
     _spanner_load_without_indexes,
     _spanner_batch_write,
     _mysqlconnector_begin,
-    _mysqlconnector_execute,
     _mysqlconnector_execute_unprepared,
     _mysqlconnector_executemany,
 )

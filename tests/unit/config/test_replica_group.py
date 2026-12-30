@@ -5,26 +5,12 @@ from typing import Any, cast
 
 import pytest
 
-from sqlspec.config import (
-    AsyncDatabaseConfig,
-    NoPoolAsyncConfig,
-    NoPoolSyncConfig,
-    ReplicaGroup,
-    SyncDatabaseConfig,
-    _DriverFeatureHookWrapper,
-    _get_reusable_primary_session,
-    _ReadAsyncContext,
-    _ReadSelectionReceipt,
-    _ReadSyncContext,
-)
+from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, ReplicaGroup, SyncDatabaseConfig
 from sqlspec.core.config_runtime import (
-    DriverFeatureHookWrapper,
     PrimaryReadAsyncContext,
     PrimaryReadSyncContext,
     ReadAsyncContext,
-    ReadSelectionReceipt,
     ReadSyncContext,
-    get_reusable_primary_session,
     resolve_replica_group,
 )
 from sqlspec.exceptions import (
@@ -557,14 +543,6 @@ async def test_unreachable_replica_during_primary_create_pool_is_isolated_and_re
 
     assert unreachable.connection_instance is not None
     assert group.breaker.is_available(0) is True
-
-
-def test_config_read_context_aliases_resolve_to_compiled_runtime() -> None:
-    assert _ReadSelectionReceipt is ReadSelectionReceipt
-    assert _ReadSyncContext is ReadSyncContext
-    assert _ReadAsyncContext is ReadAsyncContext
-    assert _DriverFeatureHookWrapper is DriverFeatureHookWrapper
-    assert _get_reusable_primary_session is get_reusable_primary_session
 
 
 @pytest.mark.parametrize(("asynchronous", "fail_enter"), [(False, False), (False, True), (True, False), (True, True)])

@@ -252,9 +252,11 @@ exclude = [
   "sqlspec/driver/_wire_arrow.py",          # PyArrow/NumPy PG COPY framing boundary stays interpreted
   "sqlspec/storage/_arrow_payload.py",      # PyArrow conversion boundary stays interpreted
   "sqlspec/storage/_arrow_stream.py",       # Direct PyArrow batch streaming boundary stays interpreted
+  "sqlspec/extensions/events/_postgres.py", # Adapter-local Postgres event backends subclass these bases
   "sqlspec/extensions/events/_store.py",    # Adapter-local event stores subclass this base
   "sqlspec/extensions/adk/converters.py",   # Optional ADK Pydantic model reconstruction stays interpreted
   "sqlspec/adapters/**/data_dictionary.py", # Cross-module inheritance causes mypyc segfaults
+  "sqlspec/data_dictionary/dialects/_common.py", # Cross-module inheritance causes mypyc segfaults
   "sqlspec/data_dictionary/dialects/**/dictionary.py", # Cross-module inheritance causes mypyc segfaults
   "sqlspec/utils/arrow_helpers.py",         # Arrow operations cause segfaults when compiled
   "sqlspec/core/_pagination.py",            # @dataclass mutates class at def time; annotations must survive mypyc for Litestar OpenAPI (#419)
@@ -350,6 +352,7 @@ include = [
   "sqlspec/utils/type_guards.py",                  # Type guard utilities
   "sqlspec/utils/fixtures.py",                     # File fixture loading
   "sqlspec/utils/_config_aliases.py",              # Lightweight connection alias and option normalization helpers
+  "sqlspec/utils/_lock.py",                        # Shared thread lock preferring librt.threading.Lock
   "sqlspec/utils/config_tools.py",                 # Configuration utilities
   "sqlspec/utils/deprecation.py",                  # Deprecation helpers
   "sqlspec/utils/dispatch.py",                     # Dispatch helpers

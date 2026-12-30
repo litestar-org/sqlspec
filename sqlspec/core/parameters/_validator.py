@@ -8,11 +8,7 @@ from typing import TYPE_CHECKING, Final, final
 from mypy_extensions import i64, mypyc_attr
 
 from sqlspec.core.parameters._types import ParameterInfo, ParameterStyle
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 if TYPE_CHECKING:
     ANSI_PARAMETER_REGEX: Final[re.Pattern[str]] = re.compile("")

@@ -122,9 +122,6 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
 
     dialect: ClassVar[str] = "generic"
 
-    def __init__(self) -> None:
-        super().__init__()
-
     def get_version(self, driver: "AdbcDriver") -> "VersionInfo | None":
         """Get database version information for the active ADBC dialect."""
         dialect = self._normalize_dialect(driver)

@@ -26,9 +26,14 @@ from sqlspec.data_dictionary import (
     TableMetadata,
     VersionInfo,
     ensure_system_metadata_request,
-    get_data_dictionary_loader,
     system_metadata_gated_result,
     unsupported_system_metadata_capability,
+)
+from sqlspec.data_dictionary.dialects._common import (
+    detect_cached_version_async,
+    detect_cached_version_sync,
+    prepare_scoped_lookup,
+    require_domain_query_text,
 )
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
 
@@ -171,25 +176,7 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
         Returns:
             DuckDB version information or None if detection fails.
         """
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cached_version
-
-        version_value = driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None)
-            return None
-
-        version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
+        return detect_cached_version_sync(self, driver)
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
         """Check if DuckDB database supports a specific feature.
@@ -229,17 +216,16 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return driver.select(
-                self._get_domain_query_text("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self._get_domain_query_text("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return driver.select(
-            self._get_domain_query_text("columns", "by_table"),
-            table_name=table,
+            self._get_domain_query_text("columns", query_name),
+            table_name=table_name,
             schema_name=schema_name,
             schema_type=ColumnMetadata,
         )
@@ -248,29 +234,30 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = driver.select(self._get_domain_query_text("indexes", "by_schema"), schema_name=schema_name)
-            return _duckdb_index_rows_to_metadata(rows)
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
-        rows = driver.select(
-            self._get_domain_query_text("indexes", "by_table"), table_name=table, schema_name=schema_name
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
         )
+        if table_name is None:
+            rows = driver.select(self._get_domain_query_text("indexes", query_name), schema_name=schema_name)
+        else:
+            rows = driver.select(
+                self._get_domain_query_text("indexes", query_name), table_name=table_name, schema_name=schema_name
+            )
         return _duckdb_index_rows_to_metadata(rows)
 
     def get_foreign_keys(
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
+            rows = driver.select(self.get_query("foreign_keys", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_table"), table_name=table, schema_name=schema_name)
+            rows = driver.select(
+                self.get_query("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
+            )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 
     def get_constraints(
@@ -450,25 +437,7 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
         Returns:
             DuckDB version information or None if detection fails.
         """
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cached_version
-
-        version_value = await driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None)
-            return None
-
-        version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
+        return await detect_cached_version_async(self, driver)
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:
         """Check if DuckDB database supports a specific feature.
@@ -508,17 +477,16 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return await driver.select(
-                self._get_domain_query_text("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                self._get_domain_query_text("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return await driver.select(
-            self._get_domain_query_text("columns", "by_table"),
-            table_name=table,
+            self._get_domain_query_text("columns", query_name),
+            table_name=table_name,
             schema_name=schema_name,
             schema_type=ColumnMetadata,
         )
@@ -527,30 +495,29 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = await driver.select(self._get_domain_query_text("indexes", "by_schema"), schema_name=schema_name)
-            return _duckdb_index_rows_to_metadata(rows)
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
-        rows = await driver.select(
-            self._get_domain_query_text("indexes", "by_table"), table_name=table, schema_name=schema_name
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
         )
+        if table_name is None:
+            rows = await driver.select(self._get_domain_query_text("indexes", query_name), schema_name=schema_name)
+        else:
+            rows = await driver.select(
+                self._get_domain_query_text("indexes", query_name), table_name=table_name, schema_name=schema_name
+            )
         return _duckdb_index_rows_to_metadata(rows)
 
     async def get_foreign_keys(
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = await driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
+            rows = await driver.select(self.get_query("foreign_keys", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
             rows = await driver.select(
-                self.get_query("foreign_keys", "by_table"), table_name=table, schema_name=schema_name
+                self.get_query("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
             )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 
@@ -642,11 +609,7 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
 
 
 def _get_duckdb_domain_query_text(dialect: str, domain: str, query_name: str) -> str:
-    query_text = get_data_dictionary_loader().get_domain_query_text(dialect, domain, query_name)
-    if query_text is None:
-        msg = f"Missing DuckDB data-dictionary query: {domain}/{query_name}"
-        raise RuntimeError(msg)
-    return query_text
+    return require_domain_query_text(dialect, domain, query_name, label="DuckDB")
 
 
 def _duckdb_constraints_from_rows(rows: "Sequence[Mapping[str, Any]]") -> MetadataResult:

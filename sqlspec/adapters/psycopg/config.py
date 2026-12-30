@@ -7,7 +7,7 @@ import sysconfig
 import threading
 from collections.abc import Mapping
 from contextlib import nullcontext, suppress
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, TypeVar, cast
 
 from mypy_extensions import mypyc_attr
 from psycopg.adapt import AdaptersMap
@@ -64,13 +64,10 @@ from sqlspec.utils.concurrency import is_free_threaded
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.tenant import TenantContextPayload
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from types import TracebackType
-    from uuid import UUID
 
     from sqlspec.adapters.psycopg._typing import PsycopgAdaptContext as AdaptContext
     from sqlspec.adapters.psycopg._typing import PsycopgAsyncConnectFailedCB as AsyncConnectFailedCB
@@ -99,6 +96,8 @@ __all__ = (
 
 
 PsycopgSSLMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+PsycopgConfigT = TypeVar("PsycopgConfigT", bound="PsycopgSyncConfig | PsycopgAsyncConfig")
+
 logger: Final = get_logger("sqlspec.adapters.psycopg")
 _ADAPTERS_INIT_LOCK: Final[threading.Lock] = threading.Lock()
 _FREE_THREADED_LOG_LOCK: Final[threading.Lock] = threading.Lock()
@@ -468,39 +467,7 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
 
     def derive_direct_config(self) -> Self:
         """Derive a session-mode Psycopg sync configuration targeting direct_dsn when configured."""
-        direct_dsn = self.driver_features.get("direct_dsn")
-        if not direct_dsn:
-            return self
-        conn_cfg = dict(self.connection_config)
-        if isinstance(direct_dsn, Mapping):
-            normalized_direct = build_connection_config(direct_dsn)
-            if "conninfo" in normalized_direct:
-                _strip_endpoint_identity(conn_cfg)
-            conn_cfg.update(normalized_direct)
-        else:
-            _strip_endpoint_identity(conn_cfg)
-            conn_cfg["conninfo"] = str(direct_dsn)
-        is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
-            conn_cfg.pop("prepare_threshold", None)
-        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
-        features["pooler_mode"] = "session"
-        features["direct_dsn"] = None
-        features["enable_alloydb"] = False
-        features.pop("enable_cloud_sql", None)
-        if self._user_connection_hook is not None:
-            features["on_connection_create"] = self._user_connection_hook
-        derived = type(self)(
-            connection_config=conn_cfg,
-            migration_config=dict(self.migration_config) if self.migration_config else None,
-            statement_config=self.statement_config,
-            driver_features=features,
-            bind_key=self.bind_key,
-            extension_config=dict(self.extension_config) if self.extension_config else None,
-            observability_config=self.observability_config,
-        )
-        derived._tenant_key = self._tenant_key
-        return derived
+        return _derive_direct_config(self)
 
     def create_connection(self) -> "PsycopgSyncConnection":
         """Open a standalone connection owned by the caller.
@@ -524,65 +491,6 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
                 connection.close()
             raise
         return cast("PsycopgSyncConnection", connection)
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: None = None,
-        bypass_tenant: Literal[False] = False,
-        **kwargs: Any,
-    ) -> "PsycopgSyncSessionContext": ...
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractContextManager[PsycopgSyncDriver]": ...
-
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "PsycopgSyncSessionContext | AbstractContextManager[PsycopgSyncDriver]":
-        """Provide a driver session context manager.
-
-        Args:
-            *args: Additional arguments.
-            statement_config: Optional statement configuration override.
-            tenant: Tenant identity or payload bound until session cleanup; None inherits the current scope.
-            bypass_tenant: Explicitly bypass tenant setup for this session.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            A PsycopgSyncDriver session context manager.
-        """
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
-            return self._provide_sync_tenant_session(
-                TenantContextPayload.bypass(), *args, statement_config=statement_config, **kwargs
-            )
-        if tenant is not None:
-            return self._provide_sync_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
-        handler = _PsycopgSyncSessionConnectionHandler(self)
-
-        return PsycopgSyncSessionContext(
-            acquire_connection=handler.acquire_connection,
-            release_connection=handler.release_connection,
-            statement_config=statement_config or self._default_runtime_statement_config,
-            driver_features=self.driver_features,
-            prepare_driver=self._prepare_driver,
-        )
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         """Get the signature namespace for Psycopg types.
@@ -1017,39 +925,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
 
     def derive_direct_config(self) -> Self:
         """Derive a session-mode Psycopg async configuration targeting direct_dsn when configured."""
-        direct_dsn = self.driver_features.get("direct_dsn")
-        if not direct_dsn:
-            return self
-        conn_cfg = dict(self.connection_config)
-        if isinstance(direct_dsn, Mapping):
-            normalized_direct = build_connection_config(direct_dsn)
-            if "conninfo" in normalized_direct:
-                _strip_endpoint_identity(conn_cfg)
-            conn_cfg.update(normalized_direct)
-        else:
-            _strip_endpoint_identity(conn_cfg)
-            conn_cfg["conninfo"] = str(direct_dsn)
-        is_pooled = self.driver_features.get("pooler_mode") in {"transaction", "statement"}
-        if not self._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
-            conn_cfg.pop("prepare_threshold", None)
-        features = {key: value for key, value in self.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
-        features["pooler_mode"] = "session"
-        features["direct_dsn"] = None
-        features["enable_alloydb"] = False
-        features.pop("enable_cloud_sql", None)
-        if self._user_connection_hook is not None:
-            features["on_connection_create"] = self._user_connection_hook
-        derived = type(self)(
-            connection_config=conn_cfg,
-            migration_config=dict(self.migration_config) if self.migration_config else None,
-            statement_config=self.statement_config,
-            driver_features=features,
-            bind_key=self.bind_key,
-            extension_config=dict(self.extension_config) if self.extension_config else None,
-            observability_config=self.observability_config,
-        )
-        derived._tenant_key = self._tenant_key
-        return derived
+        return _derive_direct_config(self)
 
     async def create_connection(self) -> "PsycopgAsyncConnection":
         """Open a standalone connection owned by the caller.
@@ -1098,65 +974,6 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
             "PsycopgPoolParams": PsycopgPoolParams,
         })
         return namespace
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: None = None,
-        bypass_tenant: Literal[False] = False,
-        **kwargs: Any,
-    ) -> "PsycopgAsyncSessionContext": ...
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractAsyncContextManager[PsycopgAsyncDriver]": ...
-
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "PsycopgAsyncSessionContext | AbstractAsyncContextManager[PsycopgAsyncDriver]":
-        """Provide an async driver session context manager.
-
-        Args:
-            *args: Additional arguments.
-            statement_config: Optional statement configuration override.
-            tenant: Tenant identity or payload bound until session cleanup; None inherits the current scope.
-            bypass_tenant: Explicitly bypass tenant setup for this session.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            A PsycopgAsyncDriver session context manager.
-        """
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
-            return self._provide_async_tenant_session(
-                TenantContextPayload.bypass(), *args, statement_config=statement_config, **kwargs
-            )
-        if tenant is not None:
-            return self._provide_async_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
-        handler = _PsycopgAsyncSessionConnectionHandler(self)
-
-        return PsycopgAsyncSessionContext(
-            acquire_connection=handler.acquire_connection,
-            release_connection=handler.release_connection,
-            statement_config=statement_config or self._default_runtime_statement_config,
-            driver_features=self.driver_features,
-            prepare_driver=self._prepare_driver,
-        )
 
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         """Return polling defaults for PostgreSQL queue fallback."""
@@ -1466,6 +1283,43 @@ def _make_token_provider_async_connection_class(
             return cast("Self", await super().connect(conninfo, **kwargs))
 
     return _TokenProviderPsycopgAsyncConnection
+
+
+def _derive_direct_config(config: "PsycopgConfigT") -> "PsycopgConfigT":
+    """Derive a session-mode configuration targeting ``direct_dsn``, or return ``config`` when it is unset."""
+    direct_dsn = config.driver_features.get("direct_dsn")
+    if not direct_dsn:
+        return config
+    conn_cfg = dict(config.connection_config)
+    if isinstance(direct_dsn, Mapping):
+        normalized_direct = build_connection_config(direct_dsn)
+        if "conninfo" in normalized_direct:
+            _strip_endpoint_identity(conn_cfg)
+        conn_cfg.update(normalized_direct)
+    else:
+        _strip_endpoint_identity(conn_cfg)
+        conn_cfg["conninfo"] = str(direct_dsn)
+    is_pooled = config.driver_features.get("pooler_mode") in {"transaction", "statement"}
+    if not config._explicit_prepare_threshold and is_pooled and conn_cfg.get("prepare_threshold") is None:
+        conn_cfg.pop("prepare_threshold", None)
+    features = {key: value for key, value in config.driver_features.items() if key not in _RUNTIME_FEATURE_KEYS}
+    features["pooler_mode"] = "session"
+    features["direct_dsn"] = None
+    features["enable_alloydb"] = False
+    features.pop("enable_cloud_sql", None)
+    if config._user_connection_hook is not None:
+        features["on_connection_create"] = config._user_connection_hook
+    derived = type(config)(
+        connection_config=conn_cfg,
+        migration_config=dict(config.migration_config) if config.migration_config else None,
+        statement_config=config.statement_config,
+        driver_features=features,
+        bind_key=config.bind_key,
+        extension_config=dict(config.extension_config) if config.extension_config else None,
+        observability_config=config.observability_config,
+    )
+    derived._tenant_key = config._tenant_key
+    return derived
 
 
 def _strip_endpoint_identity(config: "dict[str, Any]") -> None:

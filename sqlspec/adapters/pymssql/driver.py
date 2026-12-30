@@ -37,12 +37,7 @@ from sqlspec.adapters.pymssql.data_dictionary import PymssqlSyncDataDictionary
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.parameters._registry import register_driver_profile
 from sqlspec.core.result._base import create_arrow_result
-from sqlspec.driver._common import (
-    ExecutionResult,
-    cache_hit_hooks_unchanged,
-    validate_load_from_storage_kwargs,
-    validate_savepoint_name,
-)
+from sqlspec.driver._common import ExecutionResult, cache_hit_hooks_unchanged, validate_savepoint_name
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
@@ -61,7 +56,7 @@ if TYPE_CHECKING:
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import ArrowReturnFormat, StatementParameters
 
 __all__ = ("PymssqlCursor", "PymssqlDriver", "PymssqlExceptionHandler", "PymssqlSessionContext")
@@ -468,28 +463,6 @@ class PymssqlDriver(SyncDriverAdapterBase):
             metadata=result.metadata,
         )
 
-    def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder | SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and write the Arrow result to storage."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def load_from_arrow(
         self,
         table: str,
@@ -581,40 +554,6 @@ class PymssqlDriver(SyncDriverAdapterBase):
         telemetry_payload["destination"] = table
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
-
-    def load_from_storage(
-        self,
-        table: str,
-        source: "StorageDestination",
-        *,
-        file_format: "StorageFormat",
-        partitioner: "dict[str, object] | None" = None,
-        overwrite: bool = False,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Load staged artifacts from storage into the target SQL Server table."""
-        validate_load_from_storage_kwargs(kwargs)
-        return super().load_from_storage(
-            table,
-            source,
-            file_format=file_format,
-            partitioner=partitioner,
-            overwrite=overwrite,
-            storage_options=kwargs.get("storage_options"),
-            stage_table=kwargs.get("stage_table"),
-            conflict_keys=kwargs.get("conflict_keys"),
-            on_conflict=kwargs.get("on_conflict", "update"),
-            exclude_update_columns=kwargs.get("exclude_update_columns"),
-            drop_stage_table=kwargs.get("drop_stage_table", True),
-            drop_indexes=kwargs.get("drop_indexes", False),
-            concurrent_indexes=kwargs.get("concurrent_indexes", False),
-            checkpoint_table=kwargs.get("checkpoint_table"),
-            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-            max_workers=kwargs.get("max_workers", 1),
-            executor=kwargs.get("executor", "thread"),
-            arrow_schema=kwargs.get("arrow_schema"),
-            type_casts=kwargs.get("type_casts"),
-        )
 
     def collect_rows(self, cursor: "PymssqlRawCursor", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         rows, column_names, _row_format = collect_rows(fetched, cursor.description or None, self._column_name_cache)

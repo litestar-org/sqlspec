@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from sqlspec.driver._common import SyncExceptionHandler
+    from sqlspec.migrations.schema import SchemaTarget
     from sqlspec.storage.pipeline import StorageFormat, StorageTelemetry
     from sqlspec.typing import StatementParameters
 
@@ -1407,3 +1408,18 @@ def _bigquery_partition_clauses(
         options.append(f"partition_expiration_days = {expiration_days}")
     options_clause = f" OPTIONS({', '.join(options)})" if options else ""
     return f" PARTITION BY DATE({column})", options_clause
+
+
+def _bigquery_additive_target(target: "SchemaTarget") -> "SchemaTarget":
+    """Mark NOT NULL and defaulted columns as unsafe, because ALTER TABLE ADD COLUMN cannot add them."""
+    from sqlspec.migrations.schema import SchemaTarget
+
+    unsafe = {c.name.casefold() for c in target.create_table.columns if c.not_null or c.default is not None}
+    return SchemaTarget(
+        target.table_name,
+        target.create_table,
+        schema=target.schema,
+        create_statement=target.create_statement,
+        constraint_columns=target.constraint_columns,
+        unsafe_add_columns=target.unsafe_add_columns | unsafe,
+    )

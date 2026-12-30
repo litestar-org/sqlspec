@@ -96,7 +96,6 @@ __all__ = (
 )
 
 
-_TIME_TO_ISO: Final = time_iso_convert
 _DECIMAL_TO_STRING: Final = build_decimal_converter(mode="string")
 _PRAGMA_NAME_PATTERN: Final = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _PRAGMA_VALUE_PATTERN: Final = re.compile(r"\A[A-Za-z0-9_.\-]+\Z")
@@ -812,8 +811,8 @@ def build_profile() -> "DriverParameterProfile":
         json_serializer_strategy="helper",
         custom_type_coercions={
             bool: int,
-            datetime: _TIME_TO_ISO,
-            date: _TIME_TO_ISO,
+            datetime: time_iso_convert,
+            date: time_iso_convert,
             Decimal: _DECIMAL_TO_STRING,
             **build_uuid_coercions(),
         },

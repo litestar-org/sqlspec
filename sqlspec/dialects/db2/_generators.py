@@ -23,11 +23,7 @@ from sqlspec.dialects.db2._transforms import (
     render_posstr,
     render_varchar_format,
 )
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "DB2_DEFAULT_TYPE_LENGTHS",

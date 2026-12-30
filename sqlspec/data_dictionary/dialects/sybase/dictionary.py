@@ -9,7 +9,6 @@ from sqlspec.data_dictionary import (
     ColumnMetadata,
     ForeignKeyMetadata,
     IndexMetadata,
-    MetadataCapabilityProfile,
     MetadataResult,
     MetadataSource,
     ObjectIdentity,
@@ -17,20 +16,23 @@ from sqlspec.data_dictionary import (
     dependency_edges_from_foreign_keys,
     sort_dependencies,
 )
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
+    merge_definition_rows,
+)
 from sqlspec.data_dictionary.dialects.sybase.config import (
-    SYBASE_CONFIG,
+    SYBASE_METADATA_DOMAINS,
     SYBASE_VERSION_PATTERN,
     SybaseVersionInfo,
-    build_sybase_metadata_capability_profile,
     extract_sybase_version_value,
-    list_sybase_available_features,
-    resolve_sybase_feature_flag,
 )
-from sqlspec.driver import SyncDataDictionaryBase
 from sqlspec.utils.logging import get_logger, log_with_context
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable
 
     from sqlspec.driver import SyncDriverAdapterBase
 
@@ -59,109 +61,25 @@ def parse_sybase_version(row: "dict[str, Any] | None") -> "SybaseVersionInfo | N
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert Sybase syscolumns query rows to column metadata."""
-    return [
-        ColumnMetadata(
-            schema_name=str(r.get("schema_name", "")),
-            table_name=str(r.get("table_name", "")),
-            column_name=str(r.get("column_name", "")),
-            data_type=str(r.get("data_type", "")),
-            is_nullable=_catalog_flag(r.get("is_nullable", True)),
-            column_default=str(r["column_default"]) if r.get("column_default") is not None else None,
-            ordinal_position=int(r.get("ordinal_position", 1)),
-            max_length=int(r.get("max_length", 0)) if r.get("max_length") is not None else 0,
-            numeric_precision=int(r.get("numeric_precision", 0)) if r.get("numeric_precision") is not None else 0,
-            numeric_scale=int(r.get("numeric_scale", 0)) if r.get("numeric_scale") is not None else 0,
-            is_primary=_catalog_flag(r.get("is_primary")),
-            is_unique=_catalog_flag(r.get("is_unique")),
-            is_identity=_catalog_flag(r.get("is_identity")),
-            identity_generation=str(r["identity_generation"])
-            if r.get("identity_generation")
-            else ("ALWAYS" if _catalog_flag(r.get("is_identity")) else None),
-            is_generated=_catalog_flag(r.get("is_generated")),
-            generation_expression=str(r["generation_expression"])
-            if r.get("generation_expression") is not None
-            else None,
-            is_hidden=_catalog_flag(r.get("is_hidden")),
-        )
-        for r in _merge_definition_rows(
-            rows, ("schema_name", "table_name", "column_name"), ("column_default", "generation_expression")
-        )
-    ]
+    return build_catalog_column_metadata(rows, use_catalog_flag=True, merge_chunks=True)
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column Sybase sysindexes rows into index metadata."""
-    indexes_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r in rows:
-        key = (str(r.get("schema_name", "")), str(r.get("table_name", "")), str(r.get("index_name", "")))
-        if key not in indexes_map:
-            indexes_map[key] = {
-                "schema_name": key[0],
-                "table_name": key[1],
-                "index_name": key[2],
-                "columns": [],
-                "is_unique": bool(r.get("is_unique", 0)),
-                "is_primary": bool(r.get("is_primary", 0)),
-            }
-        col_name = str(r.get("column_name", ""))
-        if col_name:
-            indexes_map[key]["columns"].append(col_name)
-
-    return cast("list[IndexMetadata]", list(indexes_map.values()))
+    return build_catalog_index_metadata(rows)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert Sybase sysreferences query rows to foreign key metadata."""
-    return [
-        ForeignKeyMetadata(
-            schema=str(r.get("schema_name", "")),
-            table_name=str(r.get("table_name", "")),
-            constraint_name=str(r.get("constraint_name", "")),
-            column_name=str(r.get("column_name", "")),
-            referenced_schema=str(r.get("referenced_schema", "")),
-            referenced_table=str(r.get("referenced_table", "")),
-            referenced_column=str(r.get("referenced_column", "")),
-        )
-        for r in rows
-    ]
+    return build_catalog_foreign_key_metadata(rows)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class SybaseSyncDataDictionary(SyncDataDictionaryBase):
+class SybaseSyncDataDictionary(CatalogSyncDataDictionaryBase):
     """Sybase ASE sync data dictionary for metadata reflection."""
 
     dialect: ClassVar[str] = "sybase"
-
-    def get_metadata_capabilities(
-        self, driver: "SyncDriverAdapterBase", domains: "Sequence[str] | None" = None
-    ) -> MetadataCapabilityProfile:
-        """Get Sybase ASE data-dictionary capability profile."""
-        _ = driver
-        return build_sybase_metadata_capability_profile(type(self).__name__, domains)
-
-    def get_version(self, driver: "SyncDriverAdapterBase") -> SybaseVersionInfo | None:
-        """Get Sybase ASE database version information."""
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cast("SybaseVersionInfo | None", cached_version)
-
-        version_info = parse_sybase_version(driver.select_one_or_none(self.get_query("version", "current")))
-        self._cache_driver_version(driver, version_info)
-        return version_info
-
-    def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
-        """Check whether Sybase ASE supports a feature."""
-        version_info = self.get_version(driver)
-        return resolve_sybase_feature_flag(feature, version_info)
-
-    def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
-        """Get optimal Sybase ASE type for a category."""
-        _ = driver
-        return SYBASE_CONFIG.get_optimal_type(type_category)
-
-    def list_available_features(self) -> list[str]:
-        """List available feature flags for this dialect."""
-        return list_sybase_available_features()
+    _supported_domains: ClassVar[tuple[str, ...]] = SYBASE_METADATA_DOMAINS
 
     def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """Get base tables sorted by dependency order from a single table catalog query."""
@@ -213,53 +131,6 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
         result.extend(row for row in rows if row.get("table_type", "TABLE").upper() == "VIEW")
         return result
 
-    def get_columns(
-        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
-    ) -> list[ColumnMetadata]:
-        """Get columns for a table or schema from dbo.syscolumns."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_table"), schema_name=schema_name, table_name=table_name)
-
-        return build_column_metadata(rows)
-
-    def get_indexes(
-        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
-    ) -> list[IndexMetadata]:
-        """Get indexes for a table or schema from dbo.sysindexes."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_table"), schema_name=schema_name, table_name=table_name)
-
-        return build_index_metadata(rows)
-
-    def get_foreign_keys(
-        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
-    ) -> list[ForeignKeyMetadata]:
-        """Get foreign keys from dbo.sysreferences."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
-            rows = driver.select(
-                self.get_query("foreign_keys", "by_table"), schema_name=schema_name, table_name=table_name
-            )
-
-        return build_foreign_key_metadata(rows)
-
     def get_constraints(
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> MetadataResult:
@@ -271,7 +142,7 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
         return MetadataResult(
             "constraints",
             items=tuple(
-                _merge_definition_rows(
+                merge_definition_rows(
                     rows, ("schema_name", "table_name", "constraint_name", "constraint_type"), ("check_clause",)
                 )
             ),
@@ -280,47 +151,19 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
     def get_views(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> MetadataResult:
         """Get Sybase ASE view metadata."""
         schema_name = self.resolve_schema(schema)
-        query = self.get_query("views", "by_schema")
-        rows = driver.select(query, schema_name=schema_name, view_name=None)
+        rows = driver.select(self.get_query("views", "by_schema"), schema_name=schema_name, view_name=None)
         return MetadataResult(
-            "views", items=tuple(_merge_definition_rows(rows, ("schema_name", "view_name"), ("definition",)))
+            "views", items=tuple(merge_definition_rows(rows, ("schema_name", "view_name"), ("definition",)))
         )
 
-    def get_objects(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> MetadataResult:
-        """Get tables, views, and procedures from the Sybase ASE catalog."""
-        rows = driver.select(
-            self.get_query("objects", "by_schema"), schema_name=self.resolve_schema(schema), object_name=None
-        )
-        return MetadataResult("objects", items=tuple(rows))
+    def _parse_version_row(self, row: "dict[str, Any] | None") -> "SybaseVersionInfo | None":
+        return parse_sybase_version(row)
 
-    def get_schemas(self, driver: "SyncDriverAdapterBase") -> MetadataResult:
-        """Get Sybase ASE schema metadata."""
-        query = self.get_query("schemas", "by_schema")
-        rows = driver.select(query, schema_name=None)
-        return MetadataResult("schemas", items=tuple(rows))
+    def _build_columns(self, rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
+        return build_column_metadata(rows)
 
+    def _build_indexes(self, rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
+        return build_index_metadata(rows)
 
-def _catalog_flag(value: object) -> bool:
-    if isinstance(value, str):
-        return value.strip().upper() in {"YES", "Y", "TRUE", "1"}
-    return bool(value)
-
-
-def _merge_definition_rows(
-    rows: "Iterable[dict[str, Any]]", identity_fields: "tuple[str, ...]", text_fields: "tuple[str, ...]"
-) -> "list[dict[str, Any]]":
-    """Assemble catalog definition chunks without changing their whitespace or multiplicity."""
-    chunk_fields = ("_definition_id", "_definition_number", "_definition_colid2", "_definition_colid")
-    grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-    for row in rows:
-        key = tuple(row.get(field) for field in identity_fields)
-        grouped.setdefault(key, []).append(row)
-    result: list[dict[str, Any]] = []
-    for chunks in grouped.values():
-        ordered = sorted(chunks, key=lambda row: tuple(int(row.get(field) or 0) for field in chunk_fields))
-        merged = {field: value for field, value in ordered[0].items() if field not in chunk_fields}
-        for field in text_fields:
-            parts = [str(row[field]) for row in ordered if row.get(field) is not None]
-            merged[field] = "".join(parts) if parts else None
-        result.append(merged)
-    return result
+    def _build_foreign_keys(self, rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
+        return build_foreign_key_metadata(rows)

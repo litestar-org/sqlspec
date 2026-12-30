@@ -73,15 +73,7 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         default_replica_group: str | None = None,
         loader: "SQLFileLoader | None" = None,
     ) -> None:
-        if (session is None) == (config is None):
-            msg = "Provide exactly one of session or config."
-            raise ImproperConfigurationError(msg)
-        if config is not None and not config.is_async:
-            msg = f"{type(self).__name__} requires an async database config."
-            raise ImproperConfigurationError(msg)
-        if read_config is not None and not read_config.is_async:
-            msg = "Reader configuration must match the service execution mode"
-            raise ImproperConfigurationError(msg)
+        _validate_service_configs(type(self).__name__, session, config, read_config, expect_async=True)
         self._read_config = read_config
         self._default_replica_group = default_replica_group
         self._session = session
@@ -97,13 +89,7 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         Raises:
             ImproperConfigurationError: If a config-built service has no active transaction.
         """
-        if self._session is not None:
-            return self._session
-        active = _transaction_session(self._transaction_key)
-        if active is None:
-            msg = "No session is available; use begin_transaction() or pass session=."
-            raise ImproperConfigurationError(msg)
-        return cast("AsyncDriverT", active)
+        return cast("AsyncDriverT", _get_active_service_session(self._session, self._transaction_key))
 
     @property
     def driver(self) -> AsyncDriverT:
@@ -146,47 +132,19 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         """
         if read_only:
             return self.provide_replica_session(session)
-        if session is not None:
-            return nullcontext(session)
-        if self._session is not None:
-            return nullcontext(self._session)
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return nullcontext(cast("AsyncDriverT", active))
-        if self._config is not None:
-            return self._config.provide_session()
-        msg = "No session or config is available to provide a session."
-        raise ImproperConfigurationError(msg)
+        return cast(
+            "AbstractAsyncContextManager[AsyncDriverT]",
+            _provide_service_session(self._session, self._config, self._transaction_key, session),
+        )
 
     def provide_replica_session(
         self, session: AsyncDriverT | None = None, *, replica_group: str | None = None
     ) -> AbstractAsyncContextManager[AsyncDriverT]:
         """Borrow an active writer transaction or acquire a reader session."""
-        if session is not None:
-            return nullcontext(session)
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return nullcontext(cast("AsyncDriverT", active))
-        if self._session is not None and self._config is None and self._read_config is None:
-            return nullcontext(self._session)
-        if self._session is not None and _session_in_transaction(self._session):
-            return nullcontext(self._session)
-        group = replica_group if replica_group is not None else self._default_replica_group
-        writer_bind = (
-            self._config.bind_key
-            if self._config is not None
-            else (_session_bind_key(self._session) if self._session is not None else None)
+        return cast(
+            "AbstractAsyncContextManager[AsyncDriverT]",
+            _provide_service_replica_session(self, session, replica_group=replica_group),
         )
-        entry = RoutingContext.get_entry(writer_bind)
-        if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
-            return self.provide_session()
-        target = self._read_config if self._read_config is not None else self._config
-        if target is not None:
-            if self._read_config is not None and not target.supports_read_routing and group is None:
-                return target.provide_session()
-            return target.provide_replica_session(replica_group=group)
-        msg = "No session or config is available to provide a read session"
-        raise ImproperConfigurationError(msg)
 
     @overload
     async def paginate(
@@ -568,23 +526,7 @@ class SQLSpecAsyncService(Generic[AsyncDriverT]):
         return _AsyncBeginTransactionContext(self)
 
     def _borrowed_read_session(self, session: AsyncDriverT | None) -> AsyncDriverT | None:
-        service_type = type(self)
-        if (
-            service_type.provide_session is not SQLSpecAsyncService.provide_session
-            or service_type.provide_replica_session is not SQLSpecAsyncService.provide_replica_session
-        ):
-            return None
-        if session is not None:
-            return session
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return cast("AsyncDriverT", active)
-        if self._session is not None:
-            if self._config is None and self._read_config is None:
-                return self._session
-            if _session_in_transaction(self._session):
-                return self._session
-        return None
+        return cast("AsyncDriverT | None", _get_borrowed_read_session(self, SQLSpecAsyncService, session))
 
 
 class SQLSpecSyncService(Generic[SyncDriverT]):
@@ -620,15 +562,7 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         default_replica_group: str | None = None,
         loader: "SQLFileLoader | None" = None,
     ) -> None:
-        if (session is None) == (config is None):
-            msg = "Provide exactly one of session or config."
-            raise ImproperConfigurationError(msg)
-        if config is not None and config.is_async:
-            msg = f"{type(self).__name__} requires a sync database config."
-            raise ImproperConfigurationError(msg)
-        if read_config is not None and read_config.is_async:
-            msg = "Reader configuration must match the service execution mode"
-            raise ImproperConfigurationError(msg)
+        _validate_service_configs(type(self).__name__, session, config, read_config, expect_async=False)
         self._read_config = read_config
         self._default_replica_group = default_replica_group
         self._session = session
@@ -644,13 +578,7 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         Raises:
             ImproperConfigurationError: If a config-built service has no active transaction.
         """
-        if self._session is not None:
-            return self._session
-        active = _transaction_session(self._transaction_key)
-        if active is None:
-            msg = "No session is available; use begin_transaction() or pass session=."
-            raise ImproperConfigurationError(msg)
-        return cast("SyncDriverT", active)
+        return cast("SyncDriverT", _get_active_service_session(self._session, self._transaction_key))
 
     @property
     def driver(self) -> SyncDriverT:
@@ -691,47 +619,19 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         """
         if read_only:
             return self.provide_replica_session(session)
-        if session is not None:
-            return nullcontext(session)
-        if self._session is not None:
-            return nullcontext(self._session)
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return nullcontext(cast("SyncDriverT", active))
-        if self._config is not None:
-            return self._config.provide_session()
-        msg = "No session or config is available to provide a session."
-        raise ImproperConfigurationError(msg)
+        return cast(
+            "AbstractContextManager[SyncDriverT]",
+            _provide_service_session(self._session, self._config, self._transaction_key, session),
+        )
 
     def provide_replica_session(
         self, session: SyncDriverT | None = None, *, replica_group: str | None = None
     ) -> AbstractContextManager[SyncDriverT]:
         """Borrow an active writer transaction or acquire a reader session."""
-        if session is not None:
-            return nullcontext(session)
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return nullcontext(cast("SyncDriverT", active))
-        if self._session is not None and self._config is None and self._read_config is None:
-            return nullcontext(self._session)
-        if self._session is not None and _session_in_transaction(self._session):
-            return nullcontext(self._session)
-        group = replica_group if replica_group is not None else self._default_replica_group
-        writer_bind = (
-            self._config.bind_key
-            if self._config is not None
-            else (_session_bind_key(self._session) if self._session is not None else None)
+        return cast(
+            "AbstractContextManager[SyncDriverT]",
+            _provide_service_replica_session(self, session, replica_group=replica_group),
         )
-        entry = RoutingContext.get_entry(writer_bind)
-        if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
-            return self.provide_session()
-        target = self._read_config if self._read_config is not None else self._config
-        if target is not None:
-            if self._read_config is not None and not target.supports_read_routing and group is None:
-                return target.provide_session()
-            return target.provide_replica_session(replica_group=group)
-        msg = "No session or config is available to provide a read session"
-        raise ImproperConfigurationError(msg)
 
     @overload
     def paginate(
@@ -1113,20 +1013,91 @@ class SQLSpecSyncService(Generic[SyncDriverT]):
         return _SyncBeginTransactionContext(self)
 
     def _borrowed_read_session(self, session: SyncDriverT | None) -> SyncDriverT | None:
-        service_type = type(self)
-        if (
-            service_type.provide_session is not SQLSpecSyncService.provide_session
-            or service_type.provide_replica_session is not SQLSpecSyncService.provide_replica_session
-        ):
-            return None
-        if session is not None:
-            return session
-        active = _transaction_session(self._transaction_key)
-        if active is not None:
-            return cast("SyncDriverT", active)
-        if self._session is not None:
-            if self._config is None and self._read_config is None:
-                return self._session
-            if _session_in_transaction(self._session):
-                return self._session
+        return cast("SyncDriverT | None", _get_borrowed_read_session(self, SQLSpecSyncService, session))
+
+
+def _validate_service_configs(
+    service_name: str, session: Any, config: Any, read_config: Any, *, expect_async: bool
+) -> None:
+    if (session is None) == (config is None):
+        msg = "Provide exactly one of session or config."
+        raise ImproperConfigurationError(msg)
+    if config is not None and bool(config.is_async) is not expect_async:
+        mode = "an async" if expect_async else "a sync"
+        msg = f"{service_name} requires {mode} database config."
+        raise ImproperConfigurationError(msg)
+    if read_config is not None and bool(read_config.is_async) is not expect_async:
+        msg = "Reader configuration must match the service execution mode"
+        raise ImproperConfigurationError(msg)
+
+
+def _get_active_service_session(bound_session: Any, transaction_key: object) -> Any:
+    if bound_session is not None:
+        return bound_session
+    active = _transaction_session(transaction_key)
+    if active is None:
+        msg = "No session is available; use begin_transaction() or pass session=."
+        raise ImproperConfigurationError(msg)
+    return active
+
+
+def _provide_service_session(bound_session: Any, config: Any, transaction_key: object, session: Any) -> Any:
+    if session is not None:
+        return nullcontext(session)
+    if bound_session is not None:
+        return nullcontext(bound_session)
+    active = _transaction_session(transaction_key)
+    if active is not None:
+        return nullcontext(active)
+    if config is not None:
+        return config.provide_session()
+    msg = "No session or config is available to provide a session."
+    raise ImproperConfigurationError(msg)
+
+
+def _provide_service_replica_session(service: Any, session: Any, *, replica_group: str | None = None) -> Any:
+    if session is not None:
+        return nullcontext(session)
+    active = _transaction_session(service._transaction_key)
+    if active is not None:
+        return nullcontext(active)
+    if service._session is not None and service._config is None and service._read_config is None:
+        return nullcontext(service._session)
+    if service._session is not None and _session_in_transaction(service._session):
+        return nullcontext(service._session)
+    group = replica_group if replica_group is not None else service._default_replica_group
+    writer_bind = (
+        service._config.bind_key
+        if service._config is not None
+        else (_session_bind_key(service._session) if service._session is not None else None)
+    )
+    entry = RoutingContext.get_entry(writer_bind)
+    if replica_group is None and entry is not None and (entry.mode == "primary" or entry.pinned_by_write):
+        return service.provide_session()
+    target = service._read_config if service._read_config is not None else service._config
+    if target is not None:
+        if service._read_config is not None and not target.supports_read_routing and group is None:
+            return target.provide_session()
+        return target.provide_replica_session(replica_group=group)
+    msg = "No session or config is available to provide a read session"
+    raise ImproperConfigurationError(msg)
+
+
+def _get_borrowed_read_session(service: Any, base_service_type: type[Any], session: Any) -> Any:
+    service_type = type(service)
+    if (
+        service_type.provide_session is not base_service_type.provide_session
+        or service_type.provide_replica_session is not base_service_type.provide_replica_session
+    ):
         return None
+    if session is not None:
+        return session
+    active = _transaction_session(service._transaction_key)
+    if active is not None:
+        return active
+    if service._session is not None:
+        if service._config is None and service._read_config is None:
+            return service._session
+        if _session_in_transaction(service._session):
+            return service._session
+    return None

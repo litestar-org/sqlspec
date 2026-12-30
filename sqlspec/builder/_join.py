@@ -329,7 +329,7 @@ def _parse_join_condition(builder: QueryBuilder, on: str | exp.Expr | SQL | None
 
 
 def _table_from_builder(table: Any, alias: str | None, builder: QueryBuilder) -> exp.Expr:
-    subquery_expression = builder._embed_subquery(table, alias_hint=alias or "join_src")
+    subquery_expression = builder._embed_subquery(table)
     subquery_exp = exp.paren(subquery_expression, copy=False)
     return exp.alias_(subquery_exp, alias, copy=False) if alias else subquery_exp
 

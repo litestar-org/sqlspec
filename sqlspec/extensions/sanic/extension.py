@@ -13,7 +13,14 @@ from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config, resolve_plugin_state
+from sqlspec.extensions._web_common import (
+    ensure_unique_state_keys,
+    extract_extension_settings,
+    resolve_plugin_config,
+    resolve_plugin_state,
+    select_teardown_exception,
+    validate_tenant_extractor,
+)
 from sqlspec.extensions.sanic._state import CommitMode, SanicConfigState
 from sqlspec.extensions.sanic._utils import (
     get_context_value,
@@ -25,7 +32,7 @@ from sqlspec.extensions.sanic._utils import (
     set_context_value,
     set_request_tenant,
 )
-from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
+from sqlspec.utils.config_tools import normalize_extension_status_codes
 from sqlspec.utils.correlation import CorrelationContext, CorrelationExtractor
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.routing import RoutingContext, RoutingContextPayload, RoutingEntry, apply_request_routing_hints
@@ -435,7 +442,7 @@ class SQLSpecPlugin:
                             await rollback_result
             except BaseException as finalization_error:
                 error = finalization_error
-                primary_error = self._select_teardown_exception(primary_error, finalization_error)
+                primary_error = select_teardown_exception(primary_error, finalization_error)
             finally:
                 try:
                     exit_args = (type(error), error, error.__traceback__) if error is not None else (None, None, None)
@@ -445,7 +452,7 @@ class SQLSpecPlugin:
                         else:
                             await context.__aexit__(*exit_args)
                 except BaseException as cleanup_error:
-                    primary_error = self._select_teardown_exception(primary_error, cleanup_error)
+                    primary_error = select_teardown_exception(primary_error, cleanup_error)
                 finally:
                     pop_context_value(request.ctx, key)
                     deferred: DeferredAsyncSession | None = pop_context_value(request.ctx, f"{key}_deferred")
@@ -474,47 +481,15 @@ class SQLSpecPlugin:
             Dictionary of Sanic-specific settings.
         """
         framework_config = config.extension_config.get("sanic", {})
-        pool_key = framework_config.get("pool_key", DEFAULT_POOL_KEY)
-        if not config.supports_connection_pooling and pool_key == DEFAULT_POOL_KEY:
-            pool_key = f"_{DEFAULT_POOL_KEY}_{id(config)}"
-        correlation_headers = framework_config.get("correlation_headers")
-        return {
-            "connection_key": framework_config.get("connection_key", DEFAULT_CONNECTION_KEY),
-            "pool_key": pool_key,
-            "session_key": framework_config.get("session_key", DEFAULT_SESSION_KEY),
-            "replica_session_key": framework_config.get(
-                "replica_session_key",
-                "db_replica_session"
-                if framework_config.get("session_key", DEFAULT_SESSION_KEY) == DEFAULT_SESSION_KEY
-                else f"{framework_config['session_key']}_replica",
-            ),
-            "replica_connection_key": framework_config.get(
-                "replica_connection_key",
-                "db_replica_connection"
-                if framework_config.get("connection_key", DEFAULT_CONNECTION_KEY) == DEFAULT_CONNECTION_KEY
-                else f"{framework_config['connection_key']}_replica",
-            ),
-            "replica_pool_key": framework_config.get(
-                "replica_pool_key", "db_replica_pool" if pool_key == DEFAULT_POOL_KEY else f"{pool_key}_replica"
-            ),
-            "routing_session_key": framework_config.get("routing_session_key"),
-            "default_routing_mode": framework_config.get("default_routing_mode", "auto"),
-            "enable_routing_middleware": framework_config.get("enable_routing_middleware", True),
-            "routing_header": framework_config.get("routing_header"),
-            "primary_pin_cookie": framework_config.get("primary_pin_cookie"),
-            "primary_pin_secret": framework_config.get("primary_pin_secret"),
-            "commit_mode": resolve_extension_commit_mode(config, framework_config, DEFAULT_COMMIT_MODE),
-            "extra_commit_statuses": framework_config.get("extra_commit_statuses"),
-            "extra_rollback_statuses": framework_config.get("extra_rollback_statuses"),
-            "disable_di": framework_config.get("disable_di", False),
-            "tenant_extractor": framework_config.get("tenant_extractor"),
-            "enable_correlation_middleware": framework_config.get("enable_correlation_middleware", True),
-            "correlation_header": framework_config.get("correlation_header", "x-request-id"),
-            "correlation_headers": tuple(correlation_headers) if correlation_headers is not None else None,
-            "auto_trace_headers": framework_config.get("auto_trace_headers", True),
-            "enable_sqlcommenter_middleware": framework_config.get("enable_sqlcommenter_middleware", True),
-            "sqlcommenter_framework": framework_config.get("sqlcommenter_framework", "sanic"),
-        }
+        return extract_extension_settings(
+            config,
+            framework_config,
+            default_connection_key=DEFAULT_CONNECTION_KEY,
+            default_pool_key=DEFAULT_POOL_KEY,
+            default_session_key=DEFAULT_SESSION_KEY,
+            default_commit_mode=DEFAULT_COMMIT_MODE,
+            default_sqlcommenter_framework="sanic",
+        )
 
     def _config_state(self, config: Any, settings: "dict[str, Any]") -> SanicConfigState:
         """Create configuration state object.
@@ -529,9 +504,7 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: A tenant extractor is configured without a tenant strategy.
         """
-        if settings["tenant_extractor"] is not None and not has_tenant_strategy(config):
-            msg = "tenant_extractor requires driver_features['tenant_strategy'] on the same configuration"
-            raise ImproperConfigurationError(msg)
+        validate_tenant_extractor(config, settings["tenant_extractor"])
         return SanicConfigState(
             config=config,
             connection_key=settings["connection_key"],
@@ -755,7 +728,7 @@ class SQLSpecPlugin:
                                 target_request, config_state, exc_override=exc_override
                             )
                     except BaseException as exc:
-                        primary_exc = self._select_teardown_exception(primary_exc, exc)
+                        primary_exc = select_teardown_exception(primary_exc, exc)
             else:
                 for config_state in self._di_states:
                     pop_context_value(target_request.ctx, config_state.deferred_key)
@@ -767,7 +740,7 @@ class SQLSpecPlugin:
             try:
                 await self._close_read_routing_resources(target_request, None, cancelled=True)
             except BaseException as error:
-                primary_exc = self._select_teardown_exception(primary_exc, error)
+                primary_exc = select_teardown_exception(primary_exc, error)
             if primary_exc is not None:
                 raise primary_exc
         finally:
@@ -853,11 +826,11 @@ class SQLSpecPlugin:
                 except BaseException as exc:
                     if primary_exc is None and get_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, None) is None:
                         set_context_value(request.ctx, _REQUEST_EXCEPTION_KEY, exc)
-                    primary_exc = self._select_teardown_exception(primary_exc, exc)
+                    primary_exc = select_teardown_exception(primary_exc, exc)
             try:
                 await self._close_read_routing_resources(request, response)
             except BaseException as error:
-                primary_exc = self._select_teardown_exception(primary_exc, error)
+                primary_exc = select_teardown_exception(primary_exc, error)
             if primary_exc is not None:
                 raise primary_exc
         finally:
@@ -1275,26 +1248,11 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: If duplicate keys are found.
         """
-        all_keys: set[str] = set()
-        for state in self._config_states:
-            keys = [
-                key
-                for key in (
-                    state.connection_key,
-                    state.pool_key,
-                    state.session_key,
-                    state.replica_session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.routing_session_key,
-                )
-                if key is not None
-            ]
-            duplicates = all_keys.intersection(keys)
-            if duplicates or len(keys) != len(set(keys)):
-                msg = f"Duplicate context keys found: {duplicates}"
-                raise ImproperConfigurationError(msg)
-            all_keys.update(keys)
+        ensure_unique_state_keys(
+            self._config_states,
+            include_pool_keys=True,
+            error_formatter=lambda duplicates, _keys: f"Duplicate context keys found: {duplicates}",
+        )
 
     def _config_state_by_key(self, key: Any) -> SanicConfigState:
         """Get configuration state by session/connection/pool/bind key, unique type, or instance.
@@ -1324,11 +1282,3 @@ class SQLSpecPlugin:
             raise Unauthorized(msg)
         msg = "An authorized tenant is required"
         raise Forbidden(msg)
-
-    @staticmethod
-    def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
-        if current is None:
-            return candidate
-        if isinstance(current, Exception) and not isinstance(candidate, Exception):
-            return candidate
-        return current

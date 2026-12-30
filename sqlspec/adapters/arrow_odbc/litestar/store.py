@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Any, Final
 from sqlspec.adapters.arrow_odbc.core import (
     DB2_INDEX_EXISTS_SQL,
     DB2_TABLE_EXISTS_SQL,
+    atomic_store_write,
     db2_timestamp_text,
     split_db2_name,
+    strip_bracket_quotes,
 )
-from sqlspec.adapters.arrow_odbc.core import atomic_store_write as _atomic_write
-from sqlspec.adapters.arrow_odbc.core import strip_bracket_quotes as _strip_tsql_quotes
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, BaseSyncSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
@@ -109,7 +109,7 @@ class ArrowOdbcStore(BaseSyncSQLSpecStore["ArrowOdbcConfig"]):
         expires_at = self._calculate_expires_at(expires_in)
         with self._store_session_sync() as store_session:
             driver = store_session.session
-            with _atomic_write(driver):
+            with atomic_store_write(driver):
                 inline_data = data if len(data) <= _MAX_INLINE_DATA_LENGTH else None
                 existing = driver.select_one_or_none(
                     f"SELECT session_id FROM {self._table_name} WHERE session_id = ?", (key,)
@@ -157,7 +157,7 @@ class ArrowOdbcStore(BaseSyncSQLSpecStore["ArrowOdbcConfig"]):
     def _delete_expired(self) -> int:
         with self._store_session_sync() as store_session:
             driver = store_session.session
-            with _atomic_write(driver):
+            with atomic_store_write(driver):
                 count_sql, count_parameters = self._sql.count_expired()
                 count = int(driver.select_value(count_sql, *count_parameters) or 0)
                 delete_sql, delete_parameters = self._sql.delete_expired()
@@ -450,7 +450,7 @@ def _build_chunk_table_name(table_name: str) -> str:
 
 
 def _split_tsql_table_name(table_name: str) -> "tuple[str, str]":
-    parts = [_strip_tsql_quotes(part) for part in split_qualified_identifier(table_name, quote_chars='"')]
+    parts = [strip_bracket_quotes(part) for part in split_qualified_identifier(table_name, quote_chars='"')]
     if len(parts) < _QUALIFIED_PARTS_MIN:
         return "dbo", parts[0] if parts else table_name
     return parts[-2] or "dbo", parts[-1]

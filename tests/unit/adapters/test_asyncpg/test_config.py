@@ -279,10 +279,12 @@ def test_asyncpg_provide_session_tracks_promoted_statement_config() -> None:
     config = AsyncpgConfig()
     config.statement_config = config.statement_config.replace(dialect="pgvector")
 
-    session_config = config.provide_session()._statement_config  # pyright: ignore[reportPrivateUsage]
+    session_ctx: Any = config.provide_session()
+    session_config = session_ctx._statement_config
 
     assert callable(session_config)
-    assert session_config().dialect == "pgvector"
+    resolved: Any = session_config()
+    assert resolved.dialect == "pgvector"
 
 
 def test_build_connection_config_resolves_aliases() -> None:
