@@ -16,7 +16,7 @@ important operational fixes.
 
 **Fixed:**
 
-* Added `redact_connection_secrets()` and masked credentials in mapped adapter errors, and stopped DSN parse errors from repeating the DSN. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+* Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 
 ### v0.79.0 - Core caching, migration, catalog, storage, and adapter fixes
