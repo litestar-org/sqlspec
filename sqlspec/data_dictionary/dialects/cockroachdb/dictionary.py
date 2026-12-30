@@ -23,7 +23,7 @@ from sqlspec.data_dictionary import (
     get_data_dictionary_loader,
     unsupported_system_metadata_capability,
 )
-from sqlspec.data_dictionary.dialects._enterprise import (
+from sqlspec.data_dictionary.dialects._common import (
     build_ddl_result_from_rows,
     build_metadata_result,
     detect_cached_version_async,

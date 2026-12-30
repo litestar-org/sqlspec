@@ -29,7 +29,7 @@ from sqlspec.data_dictionary import (
     system_metadata_gated_result,
     unsupported_system_metadata_capability,
 )
-from sqlspec.data_dictionary.dialects._enterprise import (
+from sqlspec.data_dictionary.dialects._common import (
     detect_cached_version_async,
     detect_cached_version_sync,
     prepare_scoped_lookup,

@@ -22,7 +22,7 @@ from sqlspec.data_dictionary import (
     TableMetadata,
     VersionInfo,
 )
-from sqlspec.data_dictionary.dialects._enterprise import require_domain_query_text
+from sqlspec.data_dictionary.dialects._common import require_domain_query_text
 from sqlspec.data_dictionary.dialects.bigquery.config import (
     format_bigquery_information_schema_tables,
     format_bigquery_schema_prefix,

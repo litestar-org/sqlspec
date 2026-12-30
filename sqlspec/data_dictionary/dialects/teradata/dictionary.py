@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, MetadataResult
-from sqlspec.data_dictionary.dialects._enterprise import (
-    EnterpriseSyncDataDictionaryBase,
-    build_enterprise_column_metadata,
-    build_enterprise_foreign_key_metadata,
-    build_enterprise_index_metadata,
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
 )
 from sqlspec.data_dictionary.dialects.teradata.config import (
     TERADATA_COLUMN_TYPE_CODES,
@@ -45,21 +45,21 @@ def parse_teradata_version(row: "dict[str, Any] | None") -> "TeradataVersionInfo
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert Teradata DBC.ColumnsV query rows to column metadata."""
-    return build_enterprise_column_metadata(rows, default_data_type="UNKNOWN")
+    return build_catalog_column_metadata(rows, default_data_type="UNKNOWN")
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column Teradata DBC.IndicesV rows into index metadata."""
-    return build_enterprise_index_metadata(rows, include_catalog_name_generated=True)
+    return build_catalog_index_metadata(rows, include_catalog_name_generated=True)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert Teradata DBC.All_RI_ChildrenV query rows to foreign key metadata."""
-    return build_enterprise_foreign_key_metadata(rows, nullable_schemas=True)
+    return build_catalog_foreign_key_metadata(rows, nullable_schemas=True)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class TeradataSyncDataDictionary(EnterpriseSyncDataDictionaryBase):
+class TeradataSyncDataDictionary(CatalogSyncDataDictionaryBase):
     """Synchronous Teradata Vantage data dictionary."""
 
     dialect: ClassVar[str] = "teradata"

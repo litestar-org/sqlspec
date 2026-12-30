@@ -14,7 +14,7 @@ from sqlspec.data_dictionary import (
     VersionInfo,
     get_data_dictionary_loader,
 )
-from sqlspec.data_dictionary.dialects._enterprise import (
+from sqlspec.data_dictionary.dialects._common import (
     detect_cached_version_async,
     detect_cached_version_sync,
     prepare_scoped_lookup,

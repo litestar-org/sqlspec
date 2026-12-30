@@ -151,7 +151,7 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Dialect-aware secondary index DDL builders and slotted without-indexes context managers compile cleanly.",
     },
-    "sqlspec/data_dictionary/dialects/_enterprise.py": {
+    "sqlspec/data_dictionary/dialects/_common.py": {
         "classification": "hard_block",
         "reason": "Cross-module enterprise data-dictionary base stays interpreted to avoid mypyc segfaults.",
     },
@@ -824,7 +824,7 @@ PRESERVED_EXCLUSIONS: frozenset[str] = frozenset({
     "sqlspec/storage/_arrow_payload.py",
     "sqlspec/storage/_arrow_stream.py",
     "sqlspec/adapters/**/data_dictionary.py",
-    "sqlspec/data_dictionary/dialects/_enterprise.py",
+    "sqlspec/data_dictionary/dialects/_common.py",
     "sqlspec/data_dictionary/dialects/**/dictionary.py",
     "sqlspec/migrations/commands.py",
     "sqlspec/extensions/events/_postgres.py",

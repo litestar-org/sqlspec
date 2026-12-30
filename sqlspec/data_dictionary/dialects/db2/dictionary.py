@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.data_dictionary.dialects._enterprise import (
-    EnterpriseAsyncDataDictionaryBase,
-    EnterpriseSyncDataDictionaryBase,
-    build_enterprise_column_metadata,
-    build_enterprise_foreign_key_metadata,
-    build_enterprise_index_metadata,
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogAsyncDataDictionaryBase,
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
 )
 from sqlspec.data_dictionary.dialects.db2.config import (
     DB2_METADATA_DOMAINS,
@@ -68,7 +68,7 @@ def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetad
     Returns:
         Column metadata in row order.
     """
-    return build_enterprise_column_metadata(rows, include_extended_fields=False)
+    return build_catalog_column_metadata(rows, include_extended_fields=False)
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
@@ -80,7 +80,7 @@ def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadat
     Returns:
         One entry per index, in first-seen order, with columns in row order.
     """
-    return build_enterprise_index_metadata(rows)
+    return build_catalog_index_metadata(rows)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
@@ -92,11 +92,11 @@ def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[Foreig
     Returns:
         Foreign key metadata in row order.
     """
-    return build_enterprise_foreign_key_metadata(rows)
+    return build_catalog_foreign_key_metadata(rows)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class Db2SyncDataDictionary(EnterpriseSyncDataDictionaryBase):
+class Db2SyncDataDictionary(CatalogSyncDataDictionaryBase):
     """IBM Db2 sync data dictionary base for metadata reflection."""
 
     dialect: ClassVar[str] = "db2"
@@ -116,7 +116,7 @@ class Db2SyncDataDictionary(EnterpriseSyncDataDictionaryBase):
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class Db2AsyncDataDictionary(EnterpriseAsyncDataDictionaryBase):
+class Db2AsyncDataDictionary(CatalogAsyncDataDictionaryBase):
     """IBM Db2 async data dictionary base for metadata reflection."""
 
     dialect: ClassVar[str] = "db2"

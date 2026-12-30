@@ -36,7 +36,6 @@ __all__ = (
     "get_or_create_consumer_queue",
     "parse_notify_payload",
     "record_dequeue_result",
-    "register_pool_destroying_hook",
     "validate_listener_pool_capacity",
 )
 
@@ -495,12 +494,3 @@ def close_derived_listener_pool_sync(listener_config: Any, primary_config: Any) 
     ):
         with contextlib.suppress(Exception):
             listener_config.close_pool()
-
-
-def register_pool_destroying_hook(config: Any, callback: Callable[[dict[str, Any]], Any], *, registered: bool) -> bool:
-    """Register ``on_pool_destroying`` once on ``config``'s observability runtime."""
-    if registered:
-        return True
-    runtime = config.get_observability_runtime()
-    runtime.register_lifecycle_hook("on_pool_destroying", callback)
-    return True

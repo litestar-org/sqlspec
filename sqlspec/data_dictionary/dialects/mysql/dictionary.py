@@ -21,7 +21,7 @@ from sqlspec.data_dictionary import (
     get_data_dictionary_loader,
     system_metadata_gated_result,
 )
-from sqlspec.data_dictionary.dialects._enterprise import prepare_scoped_lookup
+from sqlspec.data_dictionary.dialects._common import prepare_scoped_lookup
 from sqlspec.data_dictionary.dialects.mysql.config import (
     MYSQL_SHOW_CREATE_OBJECT_TYPES,
     MySQLEngineVersion,

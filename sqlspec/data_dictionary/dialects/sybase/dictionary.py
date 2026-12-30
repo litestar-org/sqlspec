@@ -16,11 +16,11 @@ from sqlspec.data_dictionary import (
     dependency_edges_from_foreign_keys,
     sort_dependencies,
 )
-from sqlspec.data_dictionary.dialects._enterprise import (
-    EnterpriseSyncDataDictionaryBase,
-    build_enterprise_column_metadata,
-    build_enterprise_foreign_key_metadata,
-    build_enterprise_index_metadata,
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
     merge_definition_rows,
 )
 from sqlspec.data_dictionary.dialects.sybase.config import (
@@ -61,21 +61,21 @@ def parse_sybase_version(row: "dict[str, Any] | None") -> "SybaseVersionInfo | N
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert Sybase syscolumns query rows to column metadata."""
-    return build_enterprise_column_metadata(rows, use_catalog_flag=True, merge_chunks=True)
+    return build_catalog_column_metadata(rows, use_catalog_flag=True, merge_chunks=True)
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column Sybase sysindexes rows into index metadata."""
-    return build_enterprise_index_metadata(rows)
+    return build_catalog_index_metadata(rows)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert Sybase sysreferences query rows to foreign key metadata."""
-    return build_enterprise_foreign_key_metadata(rows)
+    return build_catalog_foreign_key_metadata(rows)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class SybaseSyncDataDictionary(EnterpriseSyncDataDictionaryBase):
+class SybaseSyncDataDictionary(CatalogSyncDataDictionaryBase):
     """Sybase ASE sync data dictionary for metadata reflection."""
 
     dialect: ClassVar[str] = "sybase"

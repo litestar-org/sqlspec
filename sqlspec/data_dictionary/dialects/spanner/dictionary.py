@@ -29,7 +29,7 @@ from sqlspec.data_dictionary import (
     ensure_system_metadata_request,
     system_metadata_gated_result,
 )
-from sqlspec.data_dictionary.dialects._enterprise import prepare_scoped_lookup
+from sqlspec.data_dictionary.dialects._common import prepare_scoped_lookup
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
 
 if TYPE_CHECKING:

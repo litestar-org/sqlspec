@@ -1,4 +1,4 @@
-"""Shared enterprise bases and cross-family dispatch helpers for dialect data dictionaries."""
+"""Shared catalog bases and dispatch helpers for dialect data dictionaries."""
 
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -33,12 +33,12 @@ if TYPE_CHECKING:
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
 __all__ = (
-    "EnterpriseAsyncDataDictionaryBase",
-    "EnterpriseSyncDataDictionaryBase",
+    "CatalogAsyncDataDictionaryBase",
+    "CatalogSyncDataDictionaryBase",
+    "build_catalog_column_metadata",
+    "build_catalog_foreign_key_metadata",
+    "build_catalog_index_metadata",
     "build_ddl_result_from_rows",
-    "build_enterprise_column_metadata",
-    "build_enterprise_foreign_key_metadata",
-    "build_enterprise_index_metadata",
     "build_metadata_result",
     "catalog_flag",
     "detect_cached_version_async",
@@ -62,8 +62,8 @@ _CATALOG_TRUE_VALUES: frozenset[str] = frozenset({"YES", "Y", "TRUE", "1"})
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class EnterpriseSyncDataDictionaryBase(SyncDataDictionaryBase):
-    """Shared sync data-dictionary base for enterprise catalog dialects."""
+class CatalogSyncDataDictionaryBase(SyncDataDictionaryBase):
+    """Shared sync data-dictionary base for catalog-query dialects."""
 
     _supported_domains: ClassVar[tuple[str, ...]] = ()
     _log_version_detection: ClassVar[bool] = False
@@ -195,8 +195,8 @@ class EnterpriseSyncDataDictionaryBase(SyncDataDictionaryBase):
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class EnterpriseAsyncDataDictionaryBase(AsyncDataDictionaryBase):
-    """Shared async data-dictionary base for enterprise catalog dialects."""
+class CatalogAsyncDataDictionaryBase(AsyncDataDictionaryBase):
+    """Shared async data-dictionary base for catalog-query dialects."""
 
     _supported_domains: ClassVar[tuple[str, ...]] = ()
     _log_version_detection: ClassVar[bool] = False
@@ -353,7 +353,7 @@ def merge_definition_rows(
     return result
 
 
-def build_enterprise_column_metadata(
+def build_catalog_column_metadata(
     rows: Iterable[dict[str, Any]],
     *,
     default_data_type: str = "",
@@ -361,7 +361,7 @@ def build_enterprise_column_metadata(
     use_catalog_flag: bool = False,
     merge_chunks: bool = False,
 ) -> list[ColumnMetadata]:
-    """Convert enterprise catalog column rows into ``ColumnMetadata`` entries."""
+    """Convert catalog column rows into ``ColumnMetadata`` entries."""
     source_rows = (
         merge_definition_rows(
             rows, ("schema_name", "table_name", "column_name"), ("column_default", "generation_expression")
@@ -439,10 +439,10 @@ def build_enterprise_column_metadata(
     return result
 
 
-def build_enterprise_index_metadata(
+def build_catalog_index_metadata(
     rows: Iterable[dict[str, Any]], *, include_catalog_name_generated: bool = False
 ) -> list[IndexMetadata]:
-    """Group per-column enterprise index rows into ``IndexMetadata`` entries."""
+    """Group per-column index rows into ``IndexMetadata`` entries."""
     indexes_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in rows:
         key = (str(r.get("schema_name", "")), str(r.get("table_name", "")), str(r.get("index_name", "")))
@@ -464,10 +464,10 @@ def build_enterprise_index_metadata(
     return cast("list[IndexMetadata]", list(indexes_map.values()))
 
 
-def build_enterprise_foreign_key_metadata(
+def build_catalog_foreign_key_metadata(
     rows: Iterable[dict[str, Any]], *, nullable_schemas: bool = False
 ) -> list[ForeignKeyMetadata]:
-    """Convert enterprise foreign-key catalog rows into ``ForeignKeyMetadata`` entries."""
+    """Convert foreign-key catalog rows into ``ForeignKeyMetadata`` entries."""
     if nullable_schemas:
         return [
             ForeignKeyMetadata(

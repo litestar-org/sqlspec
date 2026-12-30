@@ -2,7 +2,7 @@
 
 import logging
 from abc import ABC
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, TypeVar, cast
 
 from sqlspec.exceptions import ImproperConfigurationError
@@ -27,6 +27,7 @@ __all__ = (
     "quote_postgres_channel_identifier",
     "record_listener_queue_depth",
     "record_postgres_listener_lifecycle",
+    "register_pool_destroying_hook",
     "resolve_postgres_listener_config",
 )
 
@@ -487,3 +488,12 @@ def record_listener_queue_depth(config: Any, queue_groups: Iterable[Mapping[Any,
     """Record total buffered notification count across all active consumer queues."""
     depth = sum(queue.qsize() for queues in queue_groups for queue in list(queues.values()))
     config.get_observability_runtime().record_metric("events.listener.queue.depth", depth)
+
+
+def register_pool_destroying_hook(config: Any, callback: Callable[[dict[str, Any]], Any], *, registered: bool) -> bool:
+    """Register ``on_pool_destroying`` once on ``config``'s observability runtime."""
+    if registered:
+        return True
+    runtime = config.get_observability_runtime()
+    runtime.register_lifecycle_hook("on_pool_destroying", callback)
+    return True

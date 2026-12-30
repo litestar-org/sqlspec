@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.data_dictionary.dialects._enterprise import (
-    EnterpriseSyncDataDictionaryBase,
-    build_enterprise_column_metadata,
-    build_enterprise_foreign_key_metadata,
-    build_enterprise_index_metadata,
+from sqlspec.data_dictionary.dialects._common import (
+    CatalogSyncDataDictionaryBase,
+    build_catalog_column_metadata,
+    build_catalog_foreign_key_metadata,
+    build_catalog_index_metadata,
 )
 from sqlspec.data_dictionary.dialects.sqlanywhere.config import (
     SQLANYWHERE_METADATA_DOMAINS,
@@ -53,21 +53,21 @@ def parse_sqlanywhere_version(row: "dict[str, Any] | None") -> "SqlanywhereVersi
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert SQL Anywhere SYS.SYSTABCOL query rows to column metadata."""
-    return build_enterprise_column_metadata(rows)
+    return build_catalog_column_metadata(rows)
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column SQL Anywhere SYS.SYSIDX rows into index metadata."""
-    return build_enterprise_index_metadata(rows)
+    return build_catalog_index_metadata(rows)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert SQL Anywhere SYS.SYSFOREIGNKEY query rows to foreign key metadata."""
-    return build_enterprise_foreign_key_metadata(rows, nullable_schemas=True)
+    return build_catalog_foreign_key_metadata(rows, nullable_schemas=True)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class SqlanywhereSyncDataDictionary(EnterpriseSyncDataDictionaryBase):
+class SqlanywhereSyncDataDictionary(CatalogSyncDataDictionaryBase):
     """Synchronous SAP SQL Anywhere data dictionary."""
 
     dialect: ClassVar[str] = "sqlanywhere"

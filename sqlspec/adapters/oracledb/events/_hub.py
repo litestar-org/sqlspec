@@ -14,8 +14,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.adapters.oracledb._typing import DatabaseError as OracleDatabaseError
 from sqlspec.exceptions import EventChannelError
-from sqlspec.extensions.events._postgres import register_pool_destroying_hook
-from sqlspec.extensions.events._store import normalize_event_channel_name
+from sqlspec.extensions.events._store import normalize_event_channel_name, register_pool_destroying_hook
 from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger, log_with_context
 

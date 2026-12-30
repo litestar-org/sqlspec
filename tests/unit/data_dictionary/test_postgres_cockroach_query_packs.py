@@ -16,7 +16,7 @@ from sqlspec.data_dictionary import (
     SystemMetadataResult,
     VersionInfo,
 )
-from sqlspec.data_dictionary.dialects._enterprise import require_domain_sql
+from sqlspec.data_dictionary.dialects._common import require_domain_sql
 from sqlspec.data_dictionary.dialects.cockroachdb import (
     COCKROACH_METADATA_DOMAINS,
     CockroachDBAsyncDataDictionary,

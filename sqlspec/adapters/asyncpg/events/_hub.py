@@ -19,13 +19,13 @@ from sqlspec.extensions.events._postgres import (
     close_derived_listener_pool_async,
     dispatch_and_record_queue_depth,
     get_or_create_consumer_queue,
-    register_pool_destroying_hook,
 )
 from sqlspec.extensions.events._store import (
     normalize_event_channel_name,
     quote_postgres_channel_identifier,
     record_listener_queue_depth,
     record_postgres_listener_lifecycle,
+    register_pool_destroying_hook,
     resolve_postgres_listener_config,
 )
 from sqlspec.utils.logging import get_logger
