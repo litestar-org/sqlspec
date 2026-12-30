@@ -1,8 +1,9 @@
 """Litestar framework integration for SQLSpec."""
 
+from typing import TYPE_CHECKING
+
 from sqlspec.extensions.litestar._utils import get_sqlspec_scope_state, set_sqlspec_scope_state
 from sqlspec.extensions.litestar.channels import SQLSpecChannelsBackend
-from sqlspec.extensions.litestar.cli import database_group
 from sqlspec.extensions.litestar.config import LitestarConfig
 from sqlspec.extensions.litestar.plugin import (
     DEFAULT_COMMIT_MODE,
@@ -23,7 +24,11 @@ from sqlspec.extensions.litestar.tenant import (
     set_request_tenant,
 )
 from sqlspec.service import SQLSpecAsyncService, SQLSpecSyncService
+from sqlspec.utils._lazy import lazy_exports
 from sqlspec.utils.tenant import SQLSpecTenantMiddleware, tenant_bypass
+
+if TYPE_CHECKING:
+    from sqlspec.extensions.litestar.cli import database_group
 
 __all__ = (
     "DEFAULT_COMMIT_MODE",
@@ -50,3 +55,7 @@ __all__ = (
     "set_sqlspec_scope_state",
     "tenant_bypass",
 )
+
+_EXPORTS: dict[str, tuple[str, str]] = {"database_group": ("sqlspec.extensions.litestar.cli", "database_group")}
+
+__getattr__, __dir__ = lazy_exports(__name__, globals(), _EXPORTS)
