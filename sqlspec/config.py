@@ -2436,34 +2436,36 @@ class _AsyncMigrationMixin:
         await commands.fix(dry_run, update_database, yes)
 
 
-class _SyncReadRoutingMixin:
+class _SyncReadRoutingMixin(Generic[ConnectionT, DriverT]):
     """Shared sync read-routing helpers narrowing return types for concrete configs."""
 
     __slots__ = ()
 
     def provide_replica_connection(
-        self: Any, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractContextManager[Any]":
+        self, *args: Any, replica_group: str | None = None, **kwargs: Any
+    ) -> "AbstractContextManager[ConnectionT]":
         """Provide a replica connection with this config's execution mode."""
         return cast(
-            "AbstractContextManager[Any]",
-            DatabaseConfigProtocol.provide_replica_connection(self, *args, replica_group=replica_group, **kwargs),
+            "AbstractContextManager[ConnectionT]",
+            DatabaseConfigProtocol.provide_replica_connection(
+                cast("Any", self), *args, replica_group=replica_group, **kwargs
+            ),
         )
 
     def provide_replica_session(
-        self: Any,
+        self,
         *args: Any,
         replica_group: str | None = None,
         statement_config: "StatementConfig | None" = None,
         tenant: "str | UUID | TenantContextPayload | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
-    ) -> "AbstractContextManager[Any]":
+    ) -> "AbstractContextManager[DriverT]":
         """Provide a replica session with this config's execution mode."""
         return cast(
-            "AbstractContextManager[Any]",
+            "AbstractContextManager[DriverT]",
             DatabaseConfigProtocol.provide_replica_session(
-                self,
+                cast("Any", self),
                 *args,
                 replica_group=replica_group,
                 statement_config=statement_config,
@@ -2474,34 +2476,36 @@ class _SyncReadRoutingMixin:
         )
 
 
-class _AsyncReadRoutingMixin:
+class _AsyncReadRoutingMixin(Generic[ConnectionT, DriverT]):
     """Shared async read-routing helpers narrowing return types for concrete configs."""
 
     __slots__ = ()
 
     def provide_replica_connection(
-        self: Any, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractAsyncContextManager[Any]":
+        self, *args: Any, replica_group: str | None = None, **kwargs: Any
+    ) -> "AbstractAsyncContextManager[ConnectionT]":
         """Provide a replica connection with this config's execution mode."""
         return cast(
-            "AbstractAsyncContextManager[Any]",
-            DatabaseConfigProtocol.provide_replica_connection(self, *args, replica_group=replica_group, **kwargs),
+            "AbstractAsyncContextManager[ConnectionT]",
+            DatabaseConfigProtocol.provide_replica_connection(
+                cast("Any", self), *args, replica_group=replica_group, **kwargs
+            ),
         )
 
     def provide_replica_session(
-        self: Any,
+        self,
         *args: Any,
         replica_group: str | None = None,
         statement_config: "StatementConfig | None" = None,
         tenant: "str | UUID | TenantContextPayload | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
-    ) -> "AbstractAsyncContextManager[Any]":
+    ) -> "AbstractAsyncContextManager[DriverT]":
         """Provide a replica session with this config's execution mode."""
         return cast(
-            "AbstractAsyncContextManager[Any]",
+            "AbstractAsyncContextManager[DriverT]",
             DatabaseConfigProtocol.provide_replica_session(
-                self,
+                cast("Any", self),
                 *args,
                 replica_group=replica_group,
                 statement_config=statement_config,
@@ -2512,7 +2516,9 @@ class _AsyncReadRoutingMixin:
         )
 
 
-class NoPoolSyncConfig(_SyncMigrationMixin, _SyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]):
+class NoPoolSyncConfig(
+    _SyncMigrationMixin, _SyncReadRoutingMixin[ConnectionT, DriverT], DatabaseConfigProtocol[ConnectionT, None, DriverT]
+):
     """Base class for sync database configurations that do not implement a pool."""
 
     __slots__ = ()
@@ -2575,7 +2581,9 @@ class NoPoolSyncConfig(_SyncMigrationMixin, _SyncReadRoutingMixin, DatabaseConfi
 
 
 class NoPoolAsyncConfig(
-    _AsyncMigrationMixin, _AsyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]
+    _AsyncMigrationMixin,
+    _AsyncReadRoutingMixin[ConnectionT, DriverT],
+    DatabaseConfigProtocol[ConnectionT, None, DriverT],
 ):
     """Base class for async database configurations that do not implement a pool."""
 
@@ -2639,7 +2647,10 @@ class NoPoolAsyncConfig(
 
 
 class SyncDatabaseConfig(
-    _SyncMigrationMixin, _SyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]
+    _SyncMigrationMixin,
+    _SyncReadRoutingMixin[ConnectionT, DriverT],
+    DatabaseConfigProtocol[ConnectionT, PoolT, DriverT],
+    Generic[ConnectionT, PoolT, DriverT],
 ):
     """Base class for sync database configurations with connection pooling."""
 
@@ -2800,7 +2811,10 @@ class SyncDatabaseConfig(
 
 
 class AsyncDatabaseConfig(
-    _AsyncMigrationMixin, _AsyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]
+    _AsyncMigrationMixin,
+    _AsyncReadRoutingMixin[ConnectionT, DriverT],
+    DatabaseConfigProtocol[ConnectionT, PoolT, DriverT],
+    Generic[ConnectionT, PoolT, DriverT],
 ):
     """Base class for async database configurations with connection pooling."""
 
