@@ -1041,7 +1041,7 @@ async def test_new_connection_handles_none_sqlite_errorcode(monkeypatch: pytest.
     """A sqlite3.Error carrying sqlite_errorcode=None propagates without a TypeError bitmask crash."""
 
     class _NoneCodeError(sqlite3.OperationalError):
-        sqlite_errorcode = None
+        sqlite_errorcode = None  # type: ignore[assignment]
 
     class _FailingProxy:
         daemon = False

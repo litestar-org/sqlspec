@@ -1211,15 +1211,17 @@ def test_config_create_pool_applies_command_timeout_to_acquired_connection(monke
     """command_timeout is applied to connection.timeout rather than connect(timeout=...)."""
     conn = DummyConnection()
     connect_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _fake_connect(*args: Any, **kwargs: Any) -> Any:
+        connect_calls.append((args, dict(kwargs)))
+        return conn
+
     monkeypatch.setattr(_mssql_pool, "_POOLING_PARAMS", None)
     monkeypatch.setattr("sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.pooling", lambda **_: None)
-    monkeypatch.setattr(
-        "sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.connect",
-        lambda *args, **kwargs: (connect_calls.append((args, dict(kwargs))), conn)[1],
-    )
+    monkeypatch.setattr("sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.connect", _fake_connect)
     config = MssqlPythonConfig(connection_config={"server": "localhost", "timeout": 5, "command_timeout": 42})
     pool = config.create_pool()
-    acquired = pool.acquire()
+    acquired: Any = pool.acquire()
     assert acquired is conn
     assert getattr(conn, "timeout") == 42
     assert connect_calls == [(("Server=localhost;",), {"timeout": 5})]

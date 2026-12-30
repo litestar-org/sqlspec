@@ -2781,9 +2781,14 @@ def test_oracle_extra_topology_preserved_on_service_name_derive() -> None:
 def test_oracle_thick_mode_strips_thin_only_and_standalone_pool_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """Thick mode strips Thin-only keys and config_dir unless thick_mode_dsn_passthrough=False."""
     captured: list[dict[str, Any]] = []
+
+    def _fake_connect(**kw: Any) -> Any:
+        captured.append(kw)
+        return MagicMock()
+
     monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: False)
     monkeypatch.setattr(oracle_config_module.oracledb, "init_oracle_client", lambda **_kw: None)
-    monkeypatch.setattr(oracle_config_module.oracledb, "connect", lambda **kw: (captured.append(kw), MagicMock())[1])
+    monkeypatch.setattr(oracle_config_module.oracledb, "connect", _fake_connect)
 
     cfg = OracleSyncConfig(
         connection_config={

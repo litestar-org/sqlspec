@@ -738,7 +738,7 @@ def test_new_connection_handles_none_sqlite_errorcode(monkeypatch: pytest.Monkey
     """A sqlite3.Error carrying sqlite_errorcode=None propagates without a TypeError bitmask crash."""
 
     class _NoneCodeError(sqlite3.OperationalError):
-        sqlite_errorcode = None
+        sqlite_errorcode = None  # type: ignore[assignment]
 
     def _fail_connect(**_kwargs: Any) -> Any:
         raise _NoneCodeError("connect failed")
