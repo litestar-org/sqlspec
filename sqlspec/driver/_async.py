@@ -9,6 +9,7 @@ rather than raising inside ``__aexit__`` across C-extension ABI boundaries.
 import contextlib
 import logging
 import sys
+import weakref
 from abc import abstractmethod
 from inspect import isawaitable
 from time import perf_counter
@@ -2573,6 +2574,8 @@ class AsyncDriverAdapterBase(CommonDriverAttributesMixin):
         """Return whether the connection is inside a transaction, awaiting async probes when needed."""
         if self._transaction_depth > 0:
             return True
+        if type(self)._connection_in_transaction_async is not AsyncDriverAdapterBase._connection_in_transaction_async:
+            return await self._connection_in_transaction_async()
         try:
             if self._connection_in_transaction():
                 return True
@@ -2987,6 +2990,9 @@ class AsyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
     def __init__(self) -> None:
         self._version_cache: dict[int, VersionInfo | None] = {}
         self._version_fetch_attempted: set[int] = set()
+        self._connection_version_cache: weakref.WeakKeyDictionary[Any, VersionInfo | None] = weakref.WeakKeyDictionary()
+        self._fallback_connection_versions: dict[int, tuple[object, VersionInfo | None]] = {}
+        self._fallback_driver_versions: weakref.WeakKeyDictionary[Any, VersionInfo | None] = weakref.WeakKeyDictionary()
 
     async def get_metadata_capabilities(
         self, driver: Any, domains: "Sequence[str] | None" = None

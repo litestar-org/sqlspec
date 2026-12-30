@@ -623,8 +623,7 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
                 and can_use_local_infile_records(arrow_table, records)
             )
             if use_infile:
-                payload = encode_records_for_local_infile(records)
-                await self._load_from_arrow_via_local_infile(table, columns, payload)
+                await self._load_from_arrow_via_local_infile(table, columns, records)
             else:
                 prepared_records = (
                     self.prepare_driver_parameters(records, self.statement_config, is_many=True)
@@ -696,10 +695,12 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
             cursor_error = exc
         await exit_async_context(cursor_context, cursor_error)
 
-    async def _load_from_arrow_via_local_infile(self, table: str, columns: "list[str]", payload: bytes) -> None:
-        """Write and upload a LOCAL INFILE payload off the event loop with cancel-safe cleanup."""
+    async def _load_from_arrow_via_local_infile(
+        self, table: str, columns: "list[str]", records: "list[tuple[Any, ...]]"
+    ) -> None:
+        """Encode, write, and upload a LOCAL INFILE payload off the event loop with cancel-safe cleanup."""
         infile_dir = _resolve_local_infile_dir(self.driver_features, self.connection)
-        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, payload, infile_dir))
+        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, records, infile_dir))
         pending_cancellation: asyncio.CancelledError | None = None
         while not writer.done():
             try:
@@ -753,12 +754,12 @@ def _resolve_local_infile_dir(driver_features: "Mapping[str, Any]", connection: 
     return None
 
 
-def _write_local_infile_tempfile(payload: bytes, directory: "str | None") -> str:
-    """Write a LOCAL INFILE payload into ``directory`` or the default temp directory."""
+def _write_local_infile_tempfile(records: "list[tuple[Any, ...]]", directory: "str | None") -> str:
+    """Encode and write a LOCAL INFILE payload into ``directory`` or the default temp directory."""
     fd, tmp_name = tempfile.mkstemp(suffix=".tsv", dir=directory)
     try:
         with os.fdopen(fd, "wb") as tmp:
-            tmp.write(payload)
+            tmp.write(encode_records_for_local_infile(records))
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise

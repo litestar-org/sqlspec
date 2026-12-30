@@ -139,9 +139,9 @@ class SqlanywhereSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "SqlanywhereVersionInfo | None":
         """Detect and cache the SQL Anywhere server version."""
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("SqlanywhereVersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("SqlanywhereVersionInfo | None", cached_version)
 
         version_row = driver.select_one_or_none(self.get_query("version", "current"))
         version_info = parse_sqlanywhere_version(version_row)
@@ -149,7 +149,7 @@ class SqlanywhereSyncDataDictionary(SyncDataDictionaryBase):
             self._log_version_unavailable(type(self).dialect, "missing")
         else:
             self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:

@@ -72,3 +72,29 @@ def test_native_arrow_metadata(type_code: object, precision: int | None, scale: 
 
 def test_empty_arrow_metadata() -> None:
     assert extract_arrow_column_types(None) == {}
+
+
+@pytest.mark.parametrize(
+    "col",
+    [
+        pytest.param(("COL", Decimal), id="len-2"),
+        pytest.param(("COL", Decimal, None, None), id="len-4"),
+        pytest.param(("COL", Decimal, None, None, 10), id="len-5"),
+        pytest.param(("COL", Decimal, None, None, True, False, True), id="bool-precision-scale"),
+    ],
+)
+def test_extract_arrow_column_types_handles_short_and_bool_decimal_descriptions(col: tuple[object, ...]) -> None:
+    assert extract_arrow_column_types([col]) == {"COL": "decimal"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 42, True, 3.5, Decimal("1.25"), date(2026, 1, 2), time(12, 30, 0), datetime(2026, 1, 2, 12, 30, 0), b"raw"],
+)
+def test_coerce_teradata_value_fast_path_skips_type_code_str(value: object) -> None:
+    class _ExplodingTypeCode:
+        def __str__(self) -> str:
+            msg = "type_code.__str__ must not be called for scalar fast path"
+            raise AssertionError(msg)
+
+    assert coerce_teradata_value(value, type_code=_ExplodingTypeCode()) is value

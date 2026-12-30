@@ -97,24 +97,24 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "ArrowOdbcDriver") -> VersionInfo | None:
         """Get database version information when the runtime dialect provides a query."""
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return self._version_cache.get(driver_id)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         try:
             version_value = driver.select_value_or_none(self.get_query("version", "current"))
         except SQLFileNotFoundError:
             self._log_version_unavailable(self._dialect, "no_query")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
         except Exception:
             self._log_version_unavailable(self._dialect, "query_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         if not version_value:
             self._log_version_unavailable(self._dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         config = self.get_dialect_config()
@@ -123,7 +123,7 @@ class ArrowOdbcDataDictionary(SyncDataDictionaryBase):
             self._log_version_unavailable(self._dialect, "parse_failed")
         else:
             self._log_version_detected(self._dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "ArrowOdbcDriver", feature: str) -> bool:

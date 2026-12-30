@@ -442,3 +442,47 @@ async def test_async_driver_load_from_arrow_stages_real_ingest_and_rejects_expli
     assert any("CREATE TABLE" in sql for sql in executed_sql)
     assert any("MERGE" in sql or "INSERT" in sql for sql in executed_sql)
     assert any("DROP TABLE" in sql for sql in executed_sql)
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: api_exceptions.Aborted("aborted"), id="api-call-error"),
+        pytest.param(lambda: spanner_driver_module.SpannerGoogleAPIError("api error"), id="google-api-error"),
+    ],
+)
+@pytest.mark.parametrize("op_name", ["write_delete", "write_insert", "write_upsert", "write_update"])
+def test_async_driver_mutations_map_google_api_errors(
+    monkeypatch: pytest.MonkeyPatch, exc_factory: Any, op_name: str
+) -> None:
+    """Async write_* helpers map both SpannerGoogleAPICallError and SpannerGoogleAPIError with cause."""
+    from sqlspec.exceptions import SQLSpecError
+
+    error = exc_factory()
+
+    class _FailingAsyncTxn:
+        async def execute_update(self, *_args: Any, **_kwargs: Any) -> int:
+            return 0
+
+        def insert(self, *_args: Any, **_kwargs: Any) -> None:
+            raise error
+
+        def insert_or_update(self, *_args: Any, **_kwargs: Any) -> None:
+            raise error
+
+        def update(self, *_args: Any, **_kwargs: Any) -> None:
+            raise error
+
+        def delete(self, *_args: Any, **_kwargs: Any) -> None:
+            raise error
+
+    monkeypatch.setattr(spanner_driver_module, "SpannerAsyncTransaction", _FailingAsyncTxn)
+    driver = SpannerAsyncDriver(connection=cast("Any", _FailingAsyncTxn()))
+
+    with pytest.raises(SQLSpecError) as exc_info:
+        if op_name == "write_delete":
+            driver.write_delete("users", "all_keys")
+        else:
+            getattr(driver, op_name)("users", ["id"], [(1,)])
+
+    assert exc_info.value.__cause__ is error

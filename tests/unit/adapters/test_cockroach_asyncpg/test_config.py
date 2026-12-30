@@ -27,6 +27,7 @@ from sqlspec.adapters.cockroach_asyncpg.adk.store import CockroachAsyncpgADKMemo
 from sqlspec.adapters.cockroach_asyncpg.data_dictionary import CockroachAsyncpgDataDictionary
 from sqlspec.adapters.cockroach_asyncpg.litestar.store import CockroachAsyncpgStore
 from sqlspec.adapters.cockroach_asyncpg.tenant import CockroachAsyncpgRLSStrategy, CockroachAsyncpgTenantLease
+from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.core import SQL, StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError
@@ -1199,3 +1200,8 @@ async def test_cockroach_asyncpg_none_filtering_timeout_scheme_and_derived_port(
     assert "statement_cache_size" not in captured_connect
     assert "statement_cache_size" not in captured_pool
     assert "init_size" not in captured_connect
+
+
+def test_cockroach_asyncpg_inherits_base_provide_pool() -> None:
+    """CockroachAsyncpgConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
+    assert CockroachAsyncpgConfig.provide_pool is AsyncDatabaseConfig.provide_pool

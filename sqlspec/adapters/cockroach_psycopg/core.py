@@ -105,6 +105,9 @@ _STALENESS_FUNCTION: Final[re.Pattern[str]] = re.compile(
     r"\(\s*(?:'[^'\\;]*'\s*(?:,\s*(?:'[^'\\;]*'|true|false)\s*)*)?\)",
     re.IGNORECASE,
 )
+_MANAGED_OPTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\S)(?:-c\s*|--)(default_transaction_use_follower_reads|results_buffer_size|statement_timeout|idle_in_transaction_session_timeout)=([^\s]+)"
+)
 DEFAULT_FOLLOWER_READ_STALENESS: Final[str] = "follower_read_timestamp()"
 
 
@@ -241,13 +244,10 @@ def build_connection_config(
         config["user"] = user
 
     managed: dict[str, str] = {}
-    pattern = re.compile(
-        r"(?<!\S)(?:-c\s*|--)(default_transaction_use_follower_reads|results_buffer_size|statement_timeout|idle_in_transaction_session_timeout)=([^\s]+)"
-    )
     existing = str(config.get("options") or "")
-    for match in pattern.finditer(existing):
+    for match in _MANAGED_OPTIONS_PATTERN.finditer(existing):
         managed[match.group(1)] = match.group(2)
-    remaining = pattern.sub("", existing).strip()
+    remaining = _MANAGED_OPTIONS_PATTERN.sub("", existing).strip()
     if "default_transaction_use_follower_reads" in config:
         value = config.pop("default_transaction_use_follower_reads")
         if value is not None:

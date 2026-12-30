@@ -67,6 +67,7 @@ _PLACEHOLDER_SCANNER: Final[ParameterValidator] = ParameterValidator()
 _DEFAULT_QMARK_PARAM_CONFIG: Final[ParameterStyleConfig] = ParameterStyleConfig(
     default_parameter_style=ParameterStyle.QMARK, supported_parameter_styles={ParameterStyle.QMARK}
 )
+_DEFAULT_STATEMENT_CONFIG_CACHE_LIMIT: Final[int] = 128
 _DEFAULT_STATEMENT_CONFIG_CACHE: dict[str | None, StatementConfig] = {}
 _DEFAULT_STATEMENT_CONFIG_CACHE_LOCK: Final = _Lock()
 _BASE_SQLGLOT_DIALECT: Final[Dialect] = Dialect()
@@ -1580,7 +1581,11 @@ class QueryBuilder:
                 if cached is not None:
                     return cached
                 config = StatementConfig(parameter_config=_DEFAULT_QMARK_PARAM_CONFIG, dialect=dialect)
-                updated = dict(_DEFAULT_STATEMENT_CONFIG_CACHE)
+                updated = (
+                    {}
+                    if len(_DEFAULT_STATEMENT_CONFIG_CACHE) >= _DEFAULT_STATEMENT_CONFIG_CACHE_LIMIT
+                    else dict(_DEFAULT_STATEMENT_CONFIG_CACHE)
+                )
                 updated[dialect] = config
                 _DEFAULT_STATEMENT_CONFIG_CACHE = updated
                 return config
@@ -1865,6 +1870,13 @@ class _PlaceholderReplacer:
             if param_name in self._param_mapping:
                 return exp.Parameter(this=exp.Var(this=self._param_mapping[param_name]))
         return node
+
+
+def clear_default_statement_config_cache() -> None:
+    """Clear cached default QMARK StatementConfig instances keyed by dialect."""
+    global _DEFAULT_STATEMENT_CONFIG_CACHE
+    with _DEFAULT_STATEMENT_CONFIG_CACHE_LOCK:
+        _DEFAULT_STATEMENT_CONFIG_CACHE = {}
 
 
 def _pushdown_predicates_without_simplify(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:

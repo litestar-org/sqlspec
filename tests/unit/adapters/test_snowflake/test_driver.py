@@ -420,3 +420,25 @@ def test_snowflake_sync_driver_contracts() -> None:
     for operation in (driver.create_savepoint, driver.release_savepoint, driver.rollback_to_savepoint):
         with pytest.raises(NotImplementedError, match="savepoint"):
             operation("sp_1")
+
+
+def test_snowflake_driver_caches_output_converter(snowflake_connection: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SnowflakeDriver reuses a single SnowflakeOutputConverter across collect_rows calls."""
+    import sqlspec.adapters.snowflake.driver as snowflake_driver_module
+
+    created = 0
+    original_cls = snowflake_driver_module.SnowflakeOutputConverter
+
+    def _counting_converter(deserializer: Any = None) -> Any:
+        nonlocal created
+        created += 1
+        return original_cls(deserializer)
+
+    monkeypatch.setattr(snowflake_driver_module, "SnowflakeOutputConverter", _counting_converter)
+    driver = SnowflakeDriver(snowflake_connection)
+    cursor = SimpleNamespace(description=[("PAYLOAD", 5, None, None, None, None, True)])
+
+    driver.collect_rows(cursor, [('{"a": 1}',)])
+    driver.collect_rows(cursor, [('{"a": 2}',)])
+
+    assert created == 1

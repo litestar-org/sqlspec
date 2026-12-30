@@ -41,6 +41,7 @@ from sqlspec.adapters.oracledb.config import (
     OraclePoolParams,
     OracleSyncConfig,
 )
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError, SQLSpecError
 from sqlspec.utils.tenant import TenantContext
@@ -2852,3 +2853,16 @@ def test_oracle_connection_params_include_26_2_fields() -> None:
         "round_trip_callback",
     }
     assert expected <= annotations
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "base_cls"),
+    [
+        pytest.param(OracleSyncConfig, SyncDatabaseConfig, id="sync"),
+        pytest.param(OracleAsyncConfig, AsyncDatabaseConfig, id="async"),
+    ],
+)
+def test_oracle_provide_pool_inherits_locked_base(config_cls: type[Any], base_cls: type[Any]) -> None:
+    """OracleSyncConfig and OracleAsyncConfig inherit provide_pool instead of using unlocked overrides."""
+    assert "provide_pool" not in config_cls.__dict__
+    assert config_cls.provide_pool is base_cls.provide_pool

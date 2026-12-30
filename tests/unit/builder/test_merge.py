@@ -1446,3 +1446,31 @@ def test_merge_db2_dict_rows_widen_numeric_types_across_rows() -> None:
     flat = " ".join(built.sql.split())
     assert "AS DOUBLE)" in flat
     assert "AS DECFLOAT(34))" in flat
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_type"),
+    [
+        ([1, "abc"], "VARCHAR2(4000)"),
+        (["short", "a" * 4001], "CLOB"),
+        (["short", "é" * 2001], "CLOB"),
+        ([True, False], "NUMBER(1)"),
+        ([True, 42], "NUMBER"),
+        ([True, "abc"], "VARCHAR2(4000)"),
+        ([{"a": 1}, "abc"], "CLOB"),
+        ([{"a": 1}, [2]], "JSON"),
+    ],
+)
+def test_merge_oracle_column_type_widens_across_all_rows(values: list[Any], expected_type: str) -> None:
+    """Oracle MERGE JSON_TABLE column type inference inspects every row and respects bool priority and UTF-8 CLOB rules."""
+    rows = [{"id": idx, "val": value} for idx, value in enumerate(values, start=1)]
+    built = (
+        sql
+        .merge("t", dialect="oracle")
+        .using(rows, alias="s")
+        .on("t.id = s.id")
+        .when_matched_then_update({"val": sql.raw("s.val")})
+        .build(dialect="oracle")
+    )
+    flat = " ".join(built.sql.split())
+    assert f"val {expected_type} PATH '$.val'" in flat

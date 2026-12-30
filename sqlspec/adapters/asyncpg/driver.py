@@ -11,8 +11,12 @@ from mypy_extensions import mypyc_attr
 from sqlglot import exp, parse_one
 from sqlglot.errors import ParseError
 
-from sqlspec.adapters.asyncpg._typing import AsyncpgCursor, AsyncpgPostgresError, AsyncpgSessionContext
-from sqlspec.adapters.asyncpg._typing import asyncpg_module as asyncpg
+from sqlspec.adapters.asyncpg._typing import (
+    AsyncpgCursor,
+    AsyncpgInterfaceError,
+    AsyncpgPostgresError,
+    AsyncpgSessionContext,
+)
 from sqlspec.adapters.asyncpg.core import (
     AsyncpgStreamSource,
     NormalizedStackOperation,
@@ -119,10 +123,8 @@ class AsyncpgExceptionHandler(BaseAsyncExceptionHandler):
     def _handle_exception(self, exc_type: "type[BaseException] | None", exc_val: "BaseException") -> bool:
 
         _ = exc_type
-        if (
-            isinstance(exc_val, (AsyncpgPostgresError, TimeoutError, OSError))
-            or has_sqlstate(exc_val)
-            or (asyncpg is not None and isinstance(exc_val, getattr(asyncpg, "InterfaceError", ())))
+        if isinstance(exc_val, (AsyncpgPostgresError, AsyncpgInterfaceError, TimeoutError, OSError)) or has_sqlstate(
+            exc_val
         ):
             self.pending_exception = create_mapped_exception(exc_val)
             return True
@@ -576,7 +578,7 @@ class AsyncpgDriver(AsyncDriverAdapterBase):
                 if type(record) is not dict and not isinstance(record, Mapping):
                     msg = "load_from_records mapping records must all be mappings."
                     raise ImproperConfigurationError(msg)
-                if set(record.keys()) != expected_keys:
+                if record.keys() != expected_keys:
                     msg = "load_from_records mapping records must all share the same keys."
                     raise ImproperConfigurationError(msg)
                 copy_rows.append(tuple(record[column] for column in resolved_columns))

@@ -1927,3 +1927,17 @@ async def test_asyncpg_hub_guards_detached_native_pool_connection_proxy_and_skip
     assert config.connection_enters == 1
     assert "alerts" in replacement.callbacks
     await hub.shutdown()
+
+
+async def test_psqlpy_listener_hub_drops_peer_ready_probe_payloads() -> None:
+    """Peer ready-probe payloads carrying an unknown UUID never enter consumer queues."""
+    listener = _PsqlpyListener()
+    hub = PsqlpyListenerHub(_PsqlpyConfig(listener))  # type: ignore[arg-type]
+
+    await hub.subscribe("alerts")
+    hub._dispatch("alerts", "__sqlspec_psqlpy_ready__:other-worker-uuid")
+    assert await hub.dequeue("alerts", 0.01) is None
+
+    hub._dispatch("alerts", "real-event")
+    assert await hub.dequeue("alerts", 0.01) == "real-event"
+    await hub.shutdown()

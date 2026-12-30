@@ -584,16 +584,6 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             prepare_driver=self._prepare_driver,
         )
 
-    def provide_pool(self, *args: Any, **kwargs: Any) -> "ConnectionPool":
-        """Provide pool instance.
-
-        Returns:
-            The connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = self.create_pool()
-        return self.connection_instance
-
     def get_signature_namespace(self) -> "dict[str, Any]":
         """Get the signature namespace for Psycopg types.
 
@@ -1167,16 +1157,6 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
             driver_features=self.driver_features,
             prepare_driver=self._prepare_driver,
         )
-
-    async def provide_pool(self, *args: Any, **kwargs: Any) -> "AsyncConnectionPool":
-        """Provide async pool instance.
-
-        Returns:
-            The async connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = await self.create_pool()
-        return self.connection_instance
 
     def get_event_runtime_hints(self) -> "EventRuntimeHints":
         """Return polling defaults for PostgreSQL queue fallback."""

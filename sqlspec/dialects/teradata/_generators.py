@@ -7,6 +7,11 @@ from sqlglot import exp, generator
 from sqlglot.generators.teradata import TeradataGenerator
 from sqlglot.optimizer.simplify import simplify
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("teradata_datatype_sql", "teradata_dispatch", "teradata_select_sql", "teradata_set_operation_sql")
 
 
@@ -95,6 +100,7 @@ TERADATA_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
     exp.Except: teradata_set_operation_sql,
 }
 
+_OVERLAY_CACHE_LOCK: Final = _Lock()
 _teradata_overlay_cache: (
     tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None
 ) = None
@@ -108,9 +114,13 @@ def teradata_dispatch(
     cache = _teradata_overlay_cache
     if cache is not None and cache[0] is base_dispatch:
         return cache[1]
-    overlay = {**base_dispatch, **TERADATA_TRANSFORMS}
-    _teradata_overlay_cache = (base_dispatch, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _teradata_overlay_cache
+        if cache is not None and cache[0] is base_dispatch:
+            return cache[1]
+        overlay = {**base_dispatch, **TERADATA_TRANSFORMS}
+        _teradata_overlay_cache = (base_dispatch, overlay)
+        return overlay
 
 
 def _strip_order_table_qualifiers(query: exp.Query, order: exp.Expr | None) -> None:

@@ -224,6 +224,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
         "_data_dictionary",
         "_in_transaction",
         "_migration_schema_restore",
+        "_output_converter",
         "_session_query_tags",
     )
     dialect: "DialectType | None" = "databricks"
@@ -249,6 +250,11 @@ class DatabricksDriver(SyncDriverAdapterBase):
         self._migration_schema_restore: tuple[str | None, str] | None = None
         self._session_query_tags: dict[str, str | None] = extract_session_query_tags(
             self.driver_features, base_tags=getattr(connection, "_query_tags", None)
+        )
+        self._output_converter: DatabricksOutputConverter | None = (
+            DatabricksOutputConverter(self.driver_features.get("json_deserializer"))
+            if self.driver_features.get("enable_json_deserialization", True)
+            else None
         )
 
     @property
@@ -282,16 +288,11 @@ class DatabricksDriver(SyncDriverAdapterBase):
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Materialize rows with normalized column names and optional semi-structured JSON decoding."""
-        converter = (
-            DatabricksOutputConverter(self.driver_features.get("json_deserializer"))
-            if self.driver_features.get("enable_json_deserialization", True)
-            else None
-        )
         data, names, _ = collect_rows(
             fetched,
             cursor.description,
             self._column_name_cache,
-            converter=converter,
+            converter=self._output_converter,
             enable_lowercase_column_names=bool(self.driver_features.get("enable_lowercase_column_names", True)),
         )
         return data, names, len(data)
@@ -1370,8 +1371,8 @@ class _DatabricksArrowStreamSource:
             batch = next(self._iterator, None)
             if batch is not None:
                 rows = batch.to_pylist()
-                if self._variant_names and self._driver.driver_features.get("enable_json_deserialization", True):
-                    converter = DatabricksOutputConverter(self._driver.driver_features.get("json_deserializer"))
+                if self._variant_names and self._driver._output_converter is not None:
+                    converter = self._driver._output_converter
                     for row in rows:
                         for name in self._variant_names:
                             if name in row:

@@ -329,8 +329,8 @@ class BigQueryDriver(SyncDriverAdapterBase):
 
     def begin(self) -> None:
         """Begin a BigQuery multi-statement session transaction."""
-        self._in_transaction = True
         if not hasattr(self.connection, "query"):
+            self._in_transaction = True
             return
         exc_handler = self.handle_database_exceptions()
 
@@ -367,6 +367,7 @@ class BigQueryDriver(SyncDriverAdapterBase):
         else:
             self._run_with_exception_handler(exc_handler, _begin_op)
         self._check_pending_exception(exc_handler)
+        self._in_transaction = True
 
     def commit(self) -> None:
         """Commit the active BigQuery session transaction."""

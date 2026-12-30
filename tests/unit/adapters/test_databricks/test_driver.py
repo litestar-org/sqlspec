@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -676,3 +677,27 @@ def test_post_close_protection_raises_improper_configuration(
             driver.fetch_async_query_result("dbx-query-1")
         else:
             driver.cancel_query("dbx-query-1")
+
+
+def test_databricks_driver_caches_output_converter(
+    databricks_connection: DatabricksConnectionFake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DatabricksDriver reuses one DatabricksOutputConverter across collect_rows calls."""
+    import sqlspec.adapters.databricks.driver as databricks_driver_module
+
+    created = 0
+    original_cls = databricks_driver_module.DatabricksOutputConverter
+
+    def _counting_converter(deserializer: Any = None) -> Any:
+        nonlocal created
+        created += 1
+        return original_cls(deserializer)
+
+    monkeypatch.setattr(databricks_driver_module, "DatabricksOutputConverter", _counting_converter)
+    driver = DatabricksDriver(databricks_connection)
+    cursor = SimpleNamespace(description=[("PAYLOAD", "VARIANT", None, None, None, None, True)])
+
+    driver.collect_rows(cursor, [('{"a": 1}',)])
+    driver.collect_rows(cursor, [('{"a": 2}',)])
+
+    assert created == 1

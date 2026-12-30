@@ -298,7 +298,7 @@ class PydrdaSyncDriver(SyncDriverAdapterBase):
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
     def dispatch_execute_script(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
-        """Execute a SQL script and commit once on success when autocommit writes occur."""
+        """Execute a SQL script, committing per bound write statement or once on success for unbound scripts."""
         bound_statements = self._bound_script_statements(statement)
         if bound_statements is not None:
             try:
@@ -766,7 +766,7 @@ class PydrdaAsyncDriver(AsyncDriverAdapterBase):
         return self.create_execution_result(cursor, rowcount_override=affected_rows, is_many_result=True)
 
     async def dispatch_execute_script(self, cursor: Any, statement: "SQL") -> "ExecutionResult":
-        """Execute a SQL script natively and commit once on success when autocommit writes occur."""
+        """Execute a SQL script natively, committing per bound write statement or once on success for unbound scripts."""
         bound_statements = self._bound_script_statements(statement)
         if bound_statements is not None:
             bound_error: BaseException | None = None

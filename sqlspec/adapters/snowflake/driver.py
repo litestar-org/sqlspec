@@ -29,6 +29,7 @@ from sqlspec.adapters.snowflake.core import (
     normalize_many_parameters,
     resolve_rowcount,
 )
+from sqlspec.adapters.snowflake.type_converter import SnowflakeOutputConverter
 from sqlspec.core.cache import get_cache_config
 from sqlspec.core.parameters._registry import register_driver_profile
 from sqlspec.core.result._base import build_arrow_result_from_reader, build_arrow_result_from_table
@@ -49,7 +50,7 @@ from sqlspec.utils.arrow_helpers import (
 )
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import ensure_pyarrow
-from sqlspec.utils.serializers._json import to_json
+from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
 from sqlspec.utils.uuids import uuid4
 
@@ -82,11 +83,12 @@ def build_arrow_reader_from_cursor(
     driver_features: Mapping[str, Any],
     *,
     batch_size: int | None = None,
+    native_only: bool = False,
 ) -> Any:
     """Stream Arrow batches and close the cursor on exhaustion or early close."""
     ensure_pyarrow()
 
-    tables = iter(_iter_arrow_tables(cursor, driver_features))
+    tables = iter(_iter_arrow_tables(cursor, driver_features, native_only=native_only))
     try:
         first = next(tables, None)
         if first is None:
@@ -132,6 +134,7 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         "_column_name_cache",
         "_data_dictionary",
         "_migration_schema_restore",
+        "_output_converter",
         "_paramstyle",
         "_session_query_tag",
     )
@@ -157,6 +160,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
         self._paramstyle = connection_paramstyle(connection)
         self._session_query_tag: str | None = (
             _session_query_tag(connection) if self.driver_features.get("enable_query_tag_correlation") else None
+        )
+        self._output_converter: SnowflakeOutputConverter | None = (
+            SnowflakeOutputConverter(self.driver_features.get("json_deserializer"))
+            if self.driver_features.get("enable_json_deserialization", True)
+            else None
         )
 
     @property
@@ -185,18 +193,11 @@ class SnowflakeDriver(SyncDriverAdapterBase):
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Materialize rows with consistent identifier casing."""
-        from sqlspec.adapters.snowflake.type_converter import SnowflakeOutputConverter
-
-        converter = (
-            SnowflakeOutputConverter(self.driver_features.get("json_deserializer"))
-            if self.driver_features.get("enable_json_deserialization", True)
-            else None
-        )
         data, names, _ = collect_rows(
             fetched,
             cursor.description,
             self._column_name_cache,
-            converter=converter,
+            converter=self._output_converter,
             enable_lowercase_column_names=bool(self.driver_features.get("enable_lowercase_column_names", True)),
         )
         return data, names, len(data)
@@ -474,14 +475,14 @@ class SnowflakeDriver(SyncDriverAdapterBase):
                     close_cursor = self._track_stream_cursor(cursor)
 
                     reader = build_arrow_reader_from_cursor(
-                        cursor, close_cursor, self.driver_features, batch_size=batch_size
+                        cursor, close_cursor, self.driver_features, batch_size=batch_size, native_only=native_only
                     )
                     result = build_arrow_result_from_reader(
                         prepared, reader, return_format=return_format, batch_size=batch_size, arrow_schema=arrow_schema
                     )
                     reader_owned = True
                 else:
-                    tables = list(_iter_arrow_tables(cursor, self.driver_features))
+                    tables = list(_iter_arrow_tables(cursor, self.driver_features, native_only=native_only))
                     if not tables:
                         table = build_empty_arrow_table_from_description(cursor.description, self.driver_features)
                     else:
@@ -767,7 +768,7 @@ def _session_query_tag(connection: Any) -> str | None:
     return tag if isinstance(tag, str) and tag else None
 
 
-def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any]:
+def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any], *, native_only: bool = False) -> Iterator[Any]:
     from snowflake.connector.errors import NotSupportedError
 
     row_fallback = False
@@ -779,6 +780,8 @@ def _iter_arrow_tables(cursor: Any, features: Mapping[str, Any]) -> Iterator[Any
             )
             yield table.rename_columns(names) if names != table.column_names else table
     except NotSupportedError:
+        if native_only:
+            raise
         row_fallback = True
     if row_fallback:
         raw_names = [descriptor_column_name(column) for column in cursor.description or ()]
@@ -848,8 +851,6 @@ class _SnowflakeArrowStreamSource:
             if batch is not None:
                 rows = batch.to_pylist()
                 if self._variant_names and self._driver.driver_features.get("enable_json_deserialization", True):
-                    from sqlspec.utils.serializers._json import from_json
-
                     decoder = self._driver.driver_features.get("json_deserializer", from_json)
                     for row in rows:
                         for name in self._variant_names:

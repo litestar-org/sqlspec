@@ -701,3 +701,14 @@ def test_log_with_context_preserves_source_location_and_fields() -> None:
     assert payload["message"] == "event.test"
     assert payload["driver"] == "Dummy"
     assert payload["line"] != 0
+
+
+def test_get_base_record_keys_returns_complete_frozenset() -> None:
+    """_get_base_record_keys returns an immutable frozenset containing message and asctime."""
+    from sqlspec.utils.logging import _get_base_record_keys
+
+    keys = _get_base_record_keys()
+    assert isinstance(keys, frozenset)
+    assert "message" in keys
+    assert "asctime" in keys
+    assert keys is _get_base_record_keys()

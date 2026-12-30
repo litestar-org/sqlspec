@@ -716,10 +716,20 @@ def test_format_wire_sqlcomment_statement_config_raises_no_attribute_error() -> 
             ),
             "SELECT 1 /* app='custom' */",
         ),
+        (
+            SimpleNamespace(enable_sqlcommenter=True, sqlcommenter_attributes={"app": "custom"}),
+            "SELECT 1 /* app='custom' */",
+        ),
         (SimpleNamespace(enable_sqlcommenter=False), "SELECT 1"),
         ({"enable_sqlcommenter": True, "sqlcommenter_attributes": {"app": "ignored"}}, "SELECT 1"),
     ],
-    ids=["duck-typed-correlation-id", "duck-typed-static-only", "duck-typed-disabled", "dict-config-ignored"],
+    ids=[
+        "duck-typed-correlation-id",
+        "duck-typed-static-only",
+        "duck-typed-omitted-context-defaults-false",
+        "duck-typed-disabled",
+        "dict-config-ignored",
+    ],
 )
 def test_format_wire_sqlcomment_duck_typed_custom_config(custom_config: Any, expected: str) -> None:
     """format_wire_sqlcomment retains getattr fallback for duck-typed custom configs."""

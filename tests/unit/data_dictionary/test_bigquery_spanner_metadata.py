@@ -584,3 +584,26 @@ def test_spanner_and_bigquery_catalog_sql_contracts(
     assert query_text
     assert all(fragment in query_text for fragment in required_fragments)
     assert all(fragment not in query_text for fragment in forbidden_fragments)
+
+
+@pytest.mark.parametrize(
+    ("statement", "object_name", "object_type"),
+    [
+        ("CREATE TABLE `my-schema`.`orders` (id INT64) PRIMARY KEY (id);", "orders", "table"),
+        ('CREATE TABLE "my$schema"."orders" (id INT64) PRIMARY KEY (id);', "orders", "table"),
+        ("CREATE VIEW `prod-analytics`.`active_orders` AS SELECT 1;", "active_orders", "view"),
+    ],
+)
+def test_select_spanner_ddl_matches_quoted_special_schema_names_and_caches_pattern(
+    statement: str, object_name: str, object_type: str
+) -> None:
+    """_select_spanner_ddl_for_object matches hyphenated and $-containing quoted schemas using cached regexes."""
+    from sqlspec.data_dictionary.dialects.spanner.dictionary import (
+        _compile_spanner_ddl_pattern,
+        _select_spanner_ddl_for_object,
+    )
+
+    assert _select_spanner_ddl_for_object((statement,), object_name, object_type=object_type) == statement
+    first_pattern = _compile_spanner_ddl_pattern(object_name, object_type)
+    second_pattern = _compile_spanner_ddl_pattern(object_name, object_type)
+    assert first_pattern is second_pattern

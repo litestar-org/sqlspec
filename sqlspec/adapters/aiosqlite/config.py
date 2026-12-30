@@ -23,7 +23,13 @@ from sqlspec.adapters.aiosqlite.core import (
     render_pragmas,
 )
 from sqlspec.adapters.aiosqlite.driver import AiosqliteDriver, AiosqliteExceptionHandler
-from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool, AiosqlitePoolConnectionContext
+from sqlspec.adapters.aiosqlite.pool import (
+    SQLITE_DEFAULT_ENABLE_FOREIGN_KEYS,
+    SQLITE_DEFAULT_ENABLE_OPTIMIZATIONS,
+    AiosqliteConnectionPool,
+    AiosqlitePoolConnectionContext,
+    _open_configured_connection,
+)
 from sqlspec.adapters.aiosqlite.type_converter import register_type_handlers
 from sqlspec.config import AsyncDatabaseConfig, ExtensionConfigs, MigrationConfig
 from sqlspec.core.capabilities import TypeCoercionCapabilities
@@ -439,23 +445,28 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
         """Open a standalone connection owned by the caller.
 
         The connection carries the same parameters, PRAGMAs, and runtime setup
-        the pool applies, consumes no pool slot, and must be closed by the caller.
+        the pool applies, consumes no pool slot, starts no pool, and must be
+        closed by the caller.
 
         Returns:
             A newly opened aiosqlite connection.
         """
-        pool = await self.provide_pool()
-        return await pool.new_connection()
-
-    async def provide_pool(self) -> AiosqliteConnectionPool:
-        """Provide async pool instance.
-
-        Returns:
-            The async connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = await self.create_pool()
-        return self.connection_instance
+        if self.driver_features.get("enable_custom_adapters", False):
+            self._register_type_adapters()
+        enable_optimizations = self.connection_config.get("enable_optimizations")
+        enable_foreign_keys = self.connection_config.get("enable_foreign_keys")
+        return await _open_configured_connection(
+            build_connection_config(self.connection_config),
+            enable_optimizations=SQLITE_DEFAULT_ENABLE_OPTIMIZATIONS
+            if enable_optimizations is None
+            else enable_optimizations,
+            enable_foreign_keys=SQLITE_DEFAULT_ENABLE_FOREIGN_KEYS
+            if enable_foreign_keys is None
+            else enable_foreign_keys,
+            on_connection_create=self._user_connection_hook,
+            runtime_setup=self._runtime_setup,
+            is_read_only=is_read_only_sqlite_config(self.connection_config),
+        )
 
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]

@@ -87,12 +87,12 @@ class DatabricksSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: Any) -> VersionInfo | None:
         """Read and cache the Databricks Runtime version for the driver."""
-        key = id(driver)
-        if key in self._version_fetch_attempted:
-            return self._version_cache.get(key)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
         value = driver.select_value_or_none(self.get_query("version", "current"))
         version = self.parse_version_with_pattern(DATABRICKS_CONFIG.version_pattern, str(value)) if value else None
-        self.cache_version(key, version)
+        self._cache_driver_version(driver, version)
         return version
 
     def get_feature_flag(self, driver: Any, feature: str) -> bool:

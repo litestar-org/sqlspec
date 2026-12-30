@@ -2,6 +2,7 @@
 
 import datetime as dt
 import re
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr
@@ -697,16 +698,22 @@ def _spanner_ddl_result(
     )
 
 
+@lru_cache(maxsize=256)
+def _compile_spanner_ddl_pattern(cleaned_name: str, normalized_type: str) -> "re.Pattern[str]":
+    escaped_name = re.escape(cleaned_name)
+    type_pattern = r"\s+".join(re.escape(part) for part in normalized_type.split("_"))
+    schema_prefix = r"(?:(?:`(?:``|[^`])+`|\"(?:\"\"|[^\"])+\"|[\w$]+)\.)?"
+    return re.compile(
+        rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:UNIQUE|NULL_FILTERED|SEARCH|VECTOR|PROPERTY)\s+)*"
+        rf"{type_pattern}\s+(?:IF\s+NOT\s+EXISTS\s+)?{schema_prefix}[`\"]?{escaped_name}[`\"]?(?=\s|\(|;|$)",
+        re.IGNORECASE,
+    )
+
+
 def _select_spanner_ddl_for_object(
     statements: "tuple[str, ...]", object_name: str, *, object_type: str = "table"
 ) -> str | None:
-    escaped_name = re.escape(object_name.strip('`"'))
-    normalized_type = r"\s+".join(re.escape(part) for part in object_type.strip().split("_"))
-    typed_pattern = re.compile(
-        rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:UNIQUE|NULL_FILTERED|SEARCH|VECTOR|PROPERTY)\s+)*"
-        rf"{normalized_type}\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`\"]?\w+[`\"]?\.)?[`\"]?{escaped_name}[`\"]?(?=\s|\(|;|$)",
-        re.IGNORECASE,
-    )
+    typed_pattern = _compile_spanner_ddl_pattern(object_name.strip('`"'), object_type.strip().lower())
     for statement in statements:
         if typed_pattern.search(statement):
             return statement

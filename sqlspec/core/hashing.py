@@ -37,6 +37,7 @@ except ImportError:
     from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
+    "clear_hashing_caches",
     "hash_expression",
     "hash_expression_node",
     "hash_filters",
@@ -314,6 +315,15 @@ def hash_optimized_expression(
     """
 
     return f"opt:{_expression_cache_fingerprint(expr, dialect=dialect, schema=schema, settings=optimizer_settings)}"
+
+
+def clear_hashing_caches() -> None:
+    """Clear cached expression header and argument key tables."""
+    global _ARG_KEY_CACHE, _EXPR_TYPE_HEADERS, _VALUE_TYPE_HEADERS
+    with _HEADER_CACHE_LOCK:
+        _ARG_KEY_CACHE = {}
+        _EXPR_TYPE_HEADERS = {}
+        _VALUE_TYPE_HEADERS = {}
 
 
 def _expression_cache_fingerprint(

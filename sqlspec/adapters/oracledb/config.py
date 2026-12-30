@@ -734,16 +734,6 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
             raise
         return conn
 
-    def provide_pool(self) -> "OracleSyncConnectionPool":
-        """Provide pool instance.
-
-        Returns:
-            The connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = self.create_pool()
-        return self.connection_instance
-
     def derive_pool(
         self,
         *,
@@ -1277,16 +1267,6 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
                 await conn.close()
             raise
         return cast("OracleAsyncConnection", conn)
-
-    async def provide_pool(self) -> "OracleAsyncConnectionPool":
-        """Provide async pool instance.
-
-        Returns:
-            The async connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = await self.create_pool()
-        return self.connection_instance
 
     def derive_pool(
         self,

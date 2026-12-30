@@ -458,6 +458,8 @@ class PsqlpyListenerHub:
         if ready is not None:
             ready.set()
             return
+        if payload.startswith(_READY_PAYLOAD_PREFIX):
+            return
         queues = self._queues.get(channel)
         if queues is None:
             return

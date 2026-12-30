@@ -95,19 +95,19 @@ def test_fallback_mapping_alias_precedence(converter: ParameterConverter) -> Non
     info = converter.validator.extract_parameters("SELECT * FROM t WHERE a = :name")
     param = info[0]
 
-    val1, ok1, _ = converter._lookup_parameter_value(param, {"name": "exact", ":name": "placeholder"}, [])
+    val1, ok1, _ = converter._lookup_parameter_value(param, {"name": "exact", ":name": "placeholder"})
     assert ok1 is True and val1 == "exact"
 
-    val2, ok2, _ = converter._lookup_parameter_value(param, {":name": "placeholder", "param_0": "param_ord"}, [])
+    val2, ok2, _ = converter._lookup_parameter_value(param, {":name": "placeholder", "param_0": "param_ord"})
     assert ok2 is True and val2 == "placeholder"
 
-    val3, ok3, _ = converter._lookup_parameter_value(param, {"param_0": "param_ord", "1": "one"}, [])
+    val3, ok3, _ = converter._lookup_parameter_value(param, {"param_0": "param_ord", "1": "one"})
     assert ok3 is True and val3 == "param_ord"
 
-    val4, ok4, _ = converter._lookup_parameter_value(param, {"1": "one", "fallback": "ordered"}, [])
+    val4, ok4, _ = converter._lookup_parameter_value(param, {"1": "one", "fallback": "ordered"})
     assert ok4 is True and val4 == "one"
 
-    val5, ok5, _ = converter._lookup_parameter_value(param, {"fallback": "ordered"}, [])
+    val5, ok5, _ = converter._lookup_parameter_value(param, {"fallback": "ordered"})
     assert ok5 is True and val5 == "ordered"
 
     _, values = converter.convert_placeholder_style(

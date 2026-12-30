@@ -5,27 +5,17 @@ from typing import Any, Final, cast
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils import module_loader
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = ("numpy_array_dec_hook", "numpy_array_enc_hook")
 
 
 _NUMPY_DECODER_SENTINEL: Final[object] = object()
+_NUMPY_CACHE_LOCK: Final = _Lock()
 _numpy_cache: "tuple[int, tuple[Any, type[Any], type[Any]] | None] | None" = None
-
-
-def _resolve_numpy() -> "tuple[Any, type[Any], type[Any]] | None":
-    """Return generation-cached ``(numpy, np.ndarray, np.generic)`` references."""
-    global _numpy_cache
-    generation = module_loader._dependency_cache_generation
-    cached = _numpy_cache
-    if cached is not None and cached[0] == generation:
-        return cached[1]
-    np_mod = module_loader.import_optional("numpy")
-    if np_mod is None:
-        _numpy_cache = (generation, None)
-        return None
-    resolved = (np_mod, cast("type[Any]", np_mod.ndarray), cast("type[Any]", np_mod.generic))
-    _numpy_cache = (generation, resolved)
-    return resolved
 
 
 def numpy_array_enc_hook(value: Any) -> Any:
@@ -89,3 +79,23 @@ def numpy_array_predicate(value_or_target: Any) -> bool:
         except TypeError:
             return False
     return isinstance(value_or_target, ndarray_type)
+
+
+def _resolve_numpy() -> "tuple[Any, type[Any], type[Any]] | None":
+    """Return generation-cached ``(numpy, np.ndarray, np.generic)`` references."""
+    global _numpy_cache
+    generation = module_loader._dependency_cache_generation
+    cached = _numpy_cache
+    if cached is not None and cached[0] == generation:
+        return cached[1]
+    np_mod = module_loader.import_optional("numpy")
+    resolved = (
+        None if np_mod is None else (np_mod, cast("type[Any]", np_mod.ndarray), cast("type[Any]", np_mod.generic))
+    )
+    with _NUMPY_CACHE_LOCK:
+        current = _numpy_cache
+        if current is not None and current[0] == generation:
+            return current[1]
+        if module_loader._dependency_cache_generation == generation:
+            _numpy_cache = (generation, resolved)
+    return resolved

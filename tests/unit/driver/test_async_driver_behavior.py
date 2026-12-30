@@ -658,3 +658,47 @@ async def test_async_data_dictionary_base_ddl_synthesis_native_replacement_and_p
             assert native_drop.items
     finally:
         await config.close_pool()
+
+
+async def test_is_in_transaction_async_skips_sync_probe_when_async_overridden() -> None:
+    """AsyncDriverAdapterBase._is_in_transaction_async skips _connection_in_transaction when async probe is overridden."""
+    from sqlspec.core import StatementConfig
+    from sqlspec.driver._async import AsyncDriverAdapterBase
+
+    class _OverriddenProbeDriver(AsyncDriverAdapterBase):
+        dialect = "sqlite"
+        statement_config = StatementConfig()
+
+        def __init__(self) -> None:
+            super().__init__(connection=object(), statement_config=StatementConfig())
+
+        @property
+        def data_dictionary(self) -> Any:
+            return None
+
+        def _connection_in_transaction(self) -> bool:
+            raise AssertionError("sync probe must not be called when async probe is overridden")
+
+        async def _connection_in_transaction_async(self) -> bool:
+            return False
+
+        async def begin(self) -> None:
+            pass
+
+        async def commit(self) -> None:
+            pass
+
+        async def rollback(self) -> None:
+            pass
+
+        async def dispatch_execute(self, statement: Any) -> Any:
+            return None
+
+        async def dispatch_execute_many(self, statement: Any) -> Any:
+            return None
+
+        async def dispatch_execute_script(self, statement: Any) -> Any:
+            return None
+
+    driver = _OverriddenProbeDriver()
+    assert await driver._is_in_transaction_async() is False

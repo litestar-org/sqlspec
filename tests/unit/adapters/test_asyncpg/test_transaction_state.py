@@ -13,7 +13,7 @@ import pytest
 
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.adapters.asyncpg.core import AsyncpgStreamSource, build_postgres_storage_params_sql
-from sqlspec.adapters.asyncpg.driver import AsyncpgDriver
+from sqlspec.adapters.asyncpg.driver import AsyncpgDriver, AsyncpgExceptionHandler
 from sqlspec.adapters.asyncpg.events.backend import AsyncpgEventsBackend, AsyncpgHybridEventsBackend
 from sqlspec.adapters.asyncpg.litestar.store import AsyncpgStore
 from sqlspec.core import SQL, SQLResult, StatementConfig, StatementStack
@@ -689,3 +689,13 @@ async def test_asyncpg_execute_stack_routes_copy_through_special_handling(monkey
     assert len(results) == 1
     special.assert_awaited_once()
     cached_exec.assert_not_awaited()
+
+
+def test_asyncpg_exception_handler_maps_interface_error() -> None:
+    """AsyncpgExceptionHandler maps asyncpg.InterfaceError directly via AsyncpgInterfaceError."""
+    handler = AsyncpgExceptionHandler()
+    err = asyncpg.InterfaceError("connection is closed")
+
+    assert handler._handle_exception(type(err), err) is True
+    assert isinstance(handler.pending_exception, DatabaseConnectionError)
+    assert handler.pending_exception.__cause__ is err

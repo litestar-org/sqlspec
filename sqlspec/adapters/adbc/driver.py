@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import Statement
-    from sqlspec.driver._common import ExecutionResult
+    from sqlspec.driver._common import ExecutionResult, StreamT
     from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
     from sqlspec.typing import ArrowReturnFormat, StatementParameters
 
@@ -99,6 +99,7 @@ _TEMPORARY_STAGE_DIALECTS: Final = frozenset({"sqlite", "duckdb"})
 _CATALOG_QUALIFIED_PARTS: Final = 3
 _DUCKDB_ADBC_INGEST_BATCH_SIZE: Final[int] = 2048
 _SCRIPT_PARAMETER_VALIDATOR: Final = ParameterValidator()
+_PYARROW_CONVERSION_ERRORS: tuple[type[BaseException], ...] | None = None
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -123,14 +124,7 @@ class AdbcExceptionHandler(BaseSyncExceptionHandler):
                 create_teradata_mapped_exception(exc_val) if self._assume_teradata else create_mapped_exception(exc_val)
             )
             return True
-        arrow_errors = tuple(
-            error_type
-            for error_type in (
-                import_optional_attr("pyarrow", "ArrowInvalid"),
-                import_optional_attr("pyarrow", "ArrowTypeError"),
-            )
-            if isinstance(error_type, type)
-        )
+        arrow_errors = _get_pyarrow_conversion_errors()
         if arrow_errors and issubclass(exc_type, arrow_errors):
             msg = f"ADBC could not convert a parameter or result value: {exc_val}"
             error = DataError(msg)
@@ -143,13 +137,22 @@ class AdbcExceptionHandler(BaseSyncExceptionHandler):
 class AdbcSelectStreamSource:
     """Native ADBC chunk source backed by a ``RecordBatchReader``."""
 
-    __slots__ = ("_chunk_size", "_driver", "_owner", "_parameters", "_reader", "_remainder", "_sql")
+    __slots__ = ("_chunk_size", "_driver", "_on_close", "_owner", "_parameters", "_reader", "_remainder", "_sql")
 
-    def __init__(self, driver: "AdbcDriver", sql: str, parameters: Any, chunk_size: int = 1000) -> None:
+    def __init__(
+        self,
+        driver: "AdbcDriver",
+        sql: str,
+        parameters: Any,
+        chunk_size: int = 1000,
+        *,
+        on_close: "Callable[[], None] | None" = None,
+    ) -> None:
         self._driver = driver
         self._sql = sql
         self._parameters = parameters
         self._chunk_size = chunk_size
+        self._on_close = on_close
         self._owner: _AdbcArrowStreamOwner | None = None
         self._reader: Any = None
         self._remainder: list[dict[str, Any]] = []
@@ -260,12 +263,17 @@ class AdbcSelectStreamSource:
     def close(self, error: bool = False) -> None:
         self._reader = None
         self._remainder = []
-        if self._owner is not None:
-            if error:
-                with contextlib.suppress(BaseException):
+        on_close, self._on_close = self._on_close, None
+        try:
+            if self._owner is not None:
+                if error:
+                    with contextlib.suppress(BaseException):
+                        self._owner.close()
+                else:
                     self._owner.close()
-            else:
-                self._owner.close()
+        finally:
+            if on_close is not None:
+                on_close()
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -616,13 +624,19 @@ class AdbcDriver(SyncDriverAdapterBase):
 
     def dispatch_select_stream(self, statement: "SQL", chunk_size: int) -> "SyncRowStream[dict[str, Any]] | None":
         """Return a native ADBC stream backed by ``fetch_record_batch()``."""
-        self._has_streams = True
         if not statement.returns_rows():
             return None
+        self._has_streams = True
         sql, prepared_parameters = self._compiled_sql(statement, self.statement_config)
         source = AdbcSelectStreamSource(self, sql, prepared_parameters, chunk_size=chunk_size)
+        closer = source.close
+
+        def _discard() -> None:
+            self._discard_stream_closer(closer)
+
+        source._on_close = _discard
         stream: SyncRowStream[dict[str, Any]] = SyncRowStream(source)
-        self._stream_closers.append(source.close)
+        self._stream_closers.append(closer)
         return stream
 
     def begin(self) -> None:
@@ -1405,6 +1419,14 @@ class AdbcDriver(SyncDriverAdapterBase):
             return
         cursor.executemany(sql, [execute_parameters])
 
+    def _register_open_stream(self, stream: "StreamT") -> "StreamT":
+        self._has_streams = True
+        return super()._register_open_stream(stream)
+
+    def _discard_stream_closer(self, closer: "Callable[[], None]") -> None:
+        with contextlib.suppress(ValueError):
+            self._stream_closers.remove(closer)
+
     @staticmethod
     def _chunk_record_batches(reader: Any, max_rows: int) -> "Iterator[Any]":
         """Yield record batches with at most ``max_rows`` rows via zero-copy slicing.
@@ -1423,6 +1445,20 @@ class AdbcDriver(SyncDriverAdapterBase):
                 continue
             for offset in range(0, num_rows, max_rows):
                 yield batch.slice(offset, min(max_rows, num_rows - offset))
+
+
+def _get_pyarrow_conversion_errors() -> tuple[type[BaseException], ...]:
+    global _PYARROW_CONVERSION_ERRORS
+    if _PYARROW_CONVERSION_ERRORS is None:
+        _PYARROW_CONVERSION_ERRORS = tuple(
+            error_type
+            for error_type in (
+                import_optional_attr("pyarrow", "ArrowInvalid"),
+                import_optional_attr("pyarrow", "ArrowTypeError"),
+            )
+            if isinstance(error_type, type)
+        )
+    return _PYARROW_CONVERSION_ERRORS
 
 
 def _parse_adbc_ingest_target(

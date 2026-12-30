@@ -137,15 +137,15 @@ class SybaseStreamSource:
         self._driver._check_pending_exception(handler)
         if not rows:
             return []
+        if self._driver._lowercase_columns and isinstance(rows[0], dict):
+            normalized_rows, _, _ = collect_rows(rows, None, None, lowercase=True)
+            return cast("list[dict[str, Any]]", normalized_rows)
         column_names = self._column_names
         if column_names is None:
             column_names = resolve_column_names(
                 cursor.description or None, self._driver._column_name_cache, lowercase=self._driver._lowercase_columns
             )
             self._column_names = column_names
-        if self._driver._lowercase_columns and isinstance(rows[0], dict):
-            normalized_rows, _, _ = collect_rows(rows, None, None, lowercase=True)
-            return cast("list[dict[str, Any]]", normalized_rows)
         return rows_to_dicts(rows, column_names)
 
     def close(self, error: bool = False) -> None:

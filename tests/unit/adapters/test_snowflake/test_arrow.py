@@ -166,3 +166,22 @@ def test_arrow_reader_refuses_incompatible_later_batch_and_closes_cursor(snowfla
     with pytest.raises(pa.ArrowInvalid, match="bad"):
         reader.read_all()
     assert snowflake_connection.cursors[-1].closed
+
+
+@pytest.mark.parametrize("return_format", ["table", "reader"])
+def test_native_only_raises_on_not_supported_without_row_fallback(
+    snowflake_connection: Any, return_format: Any
+) -> None:
+    from snowflake.connector.errors import NotSupportedError
+
+    from sqlspec.exceptions import SQLSpecError
+
+    snowflake_connection.default_result = {
+        "description": [("NAME", 2, None, None, None, None, False)],
+        "rows": [("DATA",)],
+        "arrow_error": NotSupportedError(msg="JSON result format"),
+    }
+    driver = SnowflakeDriver(snowflake_connection)
+    with pytest.raises(SQLSpecError, match="JSON result format"):
+        driver.select_to_arrow("SHOW TABLES", return_format=return_format, native_only=True)
+    assert snowflake_connection.cursors[-1].closed

@@ -500,11 +500,6 @@ class CockroachAsyncpgConfig(
         context = self.provide_replica_session(*args, replica_group=replica_group, **kwargs)
         return _ReadAsyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
 
-    async def provide_pool(self, *args: Any, **kwargs: Any) -> "CockroachAsyncpgPool":
-        if not self.connection_instance:
-            self.connection_instance = await self.create_pool()
-        return self.connection_instance
-
     def get_signature_namespace(self) -> "dict[str, Any]":
         namespace = super().get_signature_namespace()
         namespace.update({

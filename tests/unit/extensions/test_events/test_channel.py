@@ -526,3 +526,78 @@ async def test_oracle_aq_backends_publish_normalized_channel_correlation(backend
     assert len(captured_props) == 1
     assert captured_props[0]["correlation"] == "OrderEvents"
     assert len(enqueued) == 1
+
+
+@pytest.mark.parametrize("backend_kind", ["asyncpg", "psycopg_sync", "psycopg_async", "psqlpy"])
+@pytest.mark.parametrize("operation", ["ack", "nack"])
+@pytest.mark.parametrize("owned", [True, False])
+async def test_postgres_hybrid_backends_do_not_double_count_ack_and_nack(
+    backend_kind: str, operation: str, owned: bool
+) -> None:
+    """Hybrid backends rely on the underlying queue to emit ack/nack metrics once."""
+    counts: dict[str, float] = {}
+
+    def _increment(name: str, amount: float = 1.0) -> None:
+        counts[name] = counts.get(name, 0.0) + amount
+
+    runtime = SimpleNamespace(increment_metric=_increment, record_metric=lambda *_a, **_k: None)
+    expected_metric = f"events.{operation}" if owned else f"events.{operation}.unowned"
+
+    if backend_kind == "psycopg_sync":
+
+        class _SyncCfg:
+            is_async = False
+
+            @staticmethod
+            def get_observability_runtime() -> Any:
+                return runtime
+
+        _SyncCfg.__module__ = "sqlspec.adapters.psycopg.config"
+
+        class _SyncQueue:
+            @staticmethod
+            def ack(_event_id: str) -> bool:
+                _increment("events.ack" if owned else "events.ack.unowned")
+                return owned
+
+            @staticmethod
+            def nack(_event_id: str) -> bool:
+                _increment("events.nack" if owned else "events.nack.unowned")
+                return owned
+
+        sync_backend = PsycopgSyncHybridEventsBackend(_SyncCfg(), _SyncQueue())  # type: ignore[arg-type]
+        getattr(sync_backend, operation)("evt-1")
+    else:
+
+        class _AsyncCfg:
+            is_async = True
+
+            @staticmethod
+            def get_observability_runtime() -> Any:
+                return runtime
+
+        if backend_kind == "asyncpg":
+            _AsyncCfg.__module__ = "sqlspec.adapters.asyncpg.config"
+            backend_cls: Any = AsyncpgHybridEventsBackend
+        elif backend_kind == "psycopg_async":
+            _AsyncCfg.__module__ = "sqlspec.adapters.psycopg.config"
+            backend_cls = PsycopgAsyncHybridEventsBackend
+        else:
+            _AsyncCfg.__module__ = "sqlspec.adapters.psqlpy.config"
+            backend_cls = PsqlpyHybridEventsBackend
+
+        class _AsyncQueue:
+            @staticmethod
+            async def ack(_event_id: str) -> bool:
+                _increment("events.ack" if owned else "events.ack.unowned")
+                return owned
+
+            @staticmethod
+            async def nack(_event_id: str) -> bool:
+                _increment("events.nack" if owned else "events.nack.unowned")
+                return owned
+
+        async_backend = backend_cls(_AsyncCfg(), _AsyncQueue())
+        await getattr(async_backend, operation)("evt-1")
+
+    assert counts == {expected_metric: 1.0}

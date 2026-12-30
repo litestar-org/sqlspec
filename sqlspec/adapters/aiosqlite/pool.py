@@ -347,91 +347,17 @@ class AiosqliteConnectionPool:
         Returns:
             A newly opened, fully configured connection.
         """
-        connect_proxy = aiosqlite.connect(**self._connection_parameters)
-        self._set_connect_proxy_daemon(connect_proxy)
-        try:
-            connection = await connect_proxy
-        except BaseException as exc:
-            self._detach_worker(connect_proxy)
-            if isinstance(exc, sqlite3.Error) and (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (
-                sqlite3.SQLITE_CANTOPEN,
-                26,
-            ):
-                raise with_cause(create_mapped_exception(exc), exc) from exc
-            raise
-
-        pragma_lines: list[str] = []
-        setup_error: BaseException | None = None
-
-        try:
-            is_memory_db, is_shared_cache = _classify_memory_mode(self._connection_parameters)
-            configure_failed = False
-            try:
-                if self._enable_optimizations:
-                    if is_memory_db:
-                        pragma_lines.extend([
-                            "PRAGMA journal_mode = MEMORY",
-                            "PRAGMA synchronous = OFF",
-                            "PRAGMA temp_store = MEMORY",
-                            f"PRAGMA cache_size = {SQLITE_MEMORY_CACHE_SIZE}",
-                        ])
-                    elif not self._is_read_only:
-                        await _enable_wal(connection)
-                        pragma_lines.append("PRAGMA synchronous = NORMAL")
-
-                    pragma_lines.append(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT}")
-                    if is_shared_cache and is_memory_db:
-                        pragma_lines.append("PRAGMA read_uncommitted = ON")
-
-                if self._is_read_only:
-                    pragma_lines.append("PRAGMA query_only = ON")
-
-                if self._enable_foreign_keys:
-                    pragma_lines.append("PRAGMA foreign_keys = ON")
-
-                if pragma_lines:
-                    await connection.executescript(";\n".join(pragma_lines) + ";")
-                    await connection.commit()
-
-            except sqlite3.OperationalError:
-                raise
-            except Exception:
-                configure_failed = True
-            if configure_failed:
-                log_with_context(
-                    logger,
-                    logging.WARNING,
-                    "pool.connection.configure.error",
-                    adapter=_ADAPTER_NAME,
-                    pool_id=self._pool_id,
-                    database=self._database_name,
-                )
-                for pragma_statement in pragma_lines:
-                    if pragma_statement == "PRAGMA foreign_keys = ON":
-                        continue
-                    with suppress(Exception):
-                        cursor = await connection.execute(pragma_statement)
-                        if cursor is not None and callable(getattr(cursor, "close", None)):
-                            await cursor.close()
-                if self._enable_foreign_keys:
-                    cursor = await connection.execute("PRAGMA foreign_keys = ON")
-                    if cursor is not None and callable(getattr(cursor, "close", None)):
-                        with suppress(Exception):
-                            await cursor.close()
-                await connection.commit()
-
-            if self._runtime_setup is not None:
-                await _apply_runtime_setup(connection, self._runtime_setup)
-
-            if self._on_connection_create is not None:
-                await self._on_connection_create(connection)
-        except BaseException as exc:
-            setup_error = exc
-        if setup_error is not None:
-            await self._discard_connection(connection)
-            raise setup_error
-
-        return connection
+        return await _open_configured_connection(
+            self._connection_parameters,
+            enable_optimizations=self._enable_optimizations,
+            enable_foreign_keys=self._enable_foreign_keys,
+            on_connection_create=self._on_connection_create,
+            runtime_setup=self._runtime_setup,
+            is_read_only=self._is_read_only,
+            pool_id=self._pool_id,
+            detach_worker=self._detach_worker,
+            discard_connection=self._discard_connection,
+        )
 
     async def acquire(self) -> AiosqlitePoolConnection:
         """Acquire a connection from the pool.
@@ -643,19 +569,7 @@ class AiosqliteConnectionPool:
 
     def _set_connect_proxy_daemon(self, connect_proxy: Any) -> None:
         """Set daemon mode on aiosqlite worker thread before await."""
-        try:
-            worker_thread = _worker_thread(connect_proxy)
-            if worker_thread is not None:
-                worker_thread.daemon = True
-        except Exception:
-            log_with_context(
-                logger,
-                logging.DEBUG,
-                "pool.connection.daemon.configure.error",
-                adapter=_ADAPTER_NAME,
-                pool_id=self._pool_id,
-                database=self._database_name,
-            )
+        _set_connect_proxy_daemon(connect_proxy, pool_id=self._pool_id, database_name=self._database_name)
 
     def _detach_worker(self, connection: Any) -> None:
         """Make sure a connection's worker thread is stopping and keep it until the pool joins it.
@@ -1104,6 +1018,150 @@ class AiosqliteConnectionPool:
                 return new_connection
 
         return await self._wait_for_healthy_connection()
+
+
+def _set_connect_proxy_daemon(connect_proxy: Any, *, pool_id: "str | None", database_name: str) -> None:
+    """Set daemon mode on an aiosqlite worker thread before awaiting connection creation."""
+    try:
+        worker_thread = _worker_thread(connect_proxy)
+        if worker_thread is not None:
+            worker_thread.daemon = True
+    except Exception:
+        log_with_context(
+            logger,
+            logging.DEBUG,
+            "pool.connection.daemon.configure.error",
+            adapter=_ADAPTER_NAME,
+            pool_id=pool_id,
+            database=database_name,
+        )
+
+
+def _stop_detached_worker(connection: Any) -> None:
+    """Request worker stop on an untracked connection without awaiting."""
+    worker = _worker_thread(connection)
+    if worker is None or not worker.is_alive():
+        return
+    if getattr(connection, "_running", False):
+        with suppress(Exception):
+            connection.stop()
+
+
+async def _discard_standalone_connection(connection: "AiosqliteConnection") -> None:
+    """Close a failed standalone connection and stop its worker thread if still alive."""
+    try:
+        with suppress(BaseException):
+            await connection.close()
+    finally:
+        _stop_detached_worker(connection)
+
+
+async def _open_configured_connection(
+    connection_parameters: "dict[str, Any]",
+    *,
+    enable_optimizations: bool = SQLITE_DEFAULT_ENABLE_OPTIMIZATIONS,
+    enable_foreign_keys: bool = SQLITE_DEFAULT_ENABLE_FOREIGN_KEYS,
+    on_connection_create: "Callable[[AiosqliteConnection], Awaitable[None]] | None" = None,
+    runtime_setup: "dict[str, Any] | None" = None,
+    is_read_only: bool = False,
+    pool_id: "str | None" = None,
+    detach_worker: "Callable[[Any], None] | None" = None,
+    discard_connection: "Callable[[AiosqliteConnection], Awaitable[None]] | None" = None,
+) -> "AiosqliteConnection":
+    """Open an aiosqlite connection and apply PRAGMA, runtime, and callback setup."""
+    db = connection_parameters.get("database", "unknown")
+    database_name = str(db).split("/")[-1] if db else "unknown"
+    connect_proxy = aiosqlite.connect(**connection_parameters)
+    _set_connect_proxy_daemon(connect_proxy, pool_id=pool_id, database_name=database_name)
+    try:
+        connection = await connect_proxy
+    except BaseException as exc:
+        if detach_worker is not None:
+            detach_worker(connect_proxy)
+        else:
+            _stop_detached_worker(connect_proxy)
+        if isinstance(exc, sqlite3.Error) and (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (
+            sqlite3.SQLITE_CANTOPEN,
+            26,
+        ):
+            raise with_cause(create_mapped_exception(exc), exc) from exc
+        raise
+
+    pragma_lines: list[str] = []
+    setup_error: BaseException | None = None
+
+    try:
+        is_memory_db, is_shared_cache = _classify_memory_mode(connection_parameters)
+        configure_failed = False
+        try:
+            if enable_optimizations:
+                if is_memory_db:
+                    pragma_lines.extend([
+                        "PRAGMA journal_mode = MEMORY",
+                        "PRAGMA synchronous = OFF",
+                        "PRAGMA temp_store = MEMORY",
+                        f"PRAGMA cache_size = {SQLITE_MEMORY_CACHE_SIZE}",
+                    ])
+                elif not is_read_only:
+                    await _enable_wal(connection)
+                    pragma_lines.append("PRAGMA synchronous = NORMAL")
+
+                pragma_lines.append(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT}")
+                if is_shared_cache and is_memory_db:
+                    pragma_lines.append("PRAGMA read_uncommitted = ON")
+
+            if is_read_only:
+                pragma_lines.append("PRAGMA query_only = ON")
+
+            if enable_foreign_keys:
+                pragma_lines.append("PRAGMA foreign_keys = ON")
+
+            if pragma_lines:
+                await connection.executescript(";\n".join(pragma_lines) + ";")
+                await connection.commit()
+
+        except sqlite3.OperationalError:
+            raise
+        except Exception:
+            configure_failed = True
+        if configure_failed:
+            log_with_context(
+                logger,
+                logging.WARNING,
+                "pool.connection.configure.error",
+                adapter=_ADAPTER_NAME,
+                pool_id=pool_id,
+                database=database_name,
+            )
+            for pragma_statement in pragma_lines:
+                if pragma_statement == "PRAGMA foreign_keys = ON":
+                    continue
+                with suppress(Exception):
+                    cursor = await connection.execute(pragma_statement)
+                    if cursor is not None and callable(getattr(cursor, "close", None)):
+                        await cursor.close()
+            if enable_foreign_keys:
+                cursor = await connection.execute("PRAGMA foreign_keys = ON")
+                if cursor is not None and callable(getattr(cursor, "close", None)):
+                    with suppress(Exception):
+                        await cursor.close()
+            await connection.commit()
+
+        if runtime_setup is not None:
+            await _apply_runtime_setup(connection, runtime_setup)
+
+        if on_connection_create is not None:
+            await on_connection_create(connection)
+    except BaseException as exc:
+        setup_error = exc
+    if setup_error is not None:
+        if discard_connection is not None:
+            await discard_connection(connection)
+        else:
+            await _discard_standalone_connection(connection)
+        raise setup_error
+
+    return connection
 
 
 def _worker_thread(connection: Any) -> "Thread | None":

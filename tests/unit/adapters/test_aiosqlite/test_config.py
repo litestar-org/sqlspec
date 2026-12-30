@@ -13,6 +13,7 @@ from sqlspec.adapters.aiosqlite.config import (
 )
 from sqlspec.adapters.aiosqlite.core import build_connection_config, is_read_only_sqlite_config, render_pragmas
 from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectTimeoutError
+from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ConnectionTimeoutError, DatabaseConnectionError, ImproperConfigurationError
 
@@ -497,3 +498,29 @@ def test_aiosqlite_config_normalizes_extra_database_and_derive_pool_query_only()
     derived = parent.derive_pool(connection_config_overrides={"extra": {"query_only": True}})
     assert derived.connection_config["query_only"] is True
     assert derived.driver_features["default_transaction_mode"] == "DEFERRED"
+
+
+async def test_create_connection_does_not_initialize_pool(tmp_path: Path) -> None:
+    """create_connection opens a configured standalone connection without creating a pool."""
+    seen: list[object] = []
+
+    async def _on_create(conn: object) -> None:
+        seen.append(conn)
+
+    config = AiosqliteConfig(
+        connection_config={"database": str(tmp_path / "standalone.sqlite"), "enable_foreign_keys": True},
+        driver_features={"on_connection_create": _on_create},
+    )
+    connection = await config.create_connection()
+    try:
+        assert config.connection_instance is None
+        assert seen == [connection]
+        async with connection.execute("PRAGMA foreign_keys") as cursor:
+            assert await cursor.fetchone() == (1,)
+    finally:
+        await connection.close()
+
+
+def test_aiosqlite_inherits_base_provide_pool() -> None:
+    """AiosqliteConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
+    assert AiosqliteConfig.provide_pool is AsyncDatabaseConfig.provide_pool

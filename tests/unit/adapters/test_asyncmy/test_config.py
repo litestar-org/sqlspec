@@ -1,5 +1,6 @@
 """Asyncmy configuration tests covering statement config builders."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,6 +19,7 @@ from sqlspec.adapters.asyncmy.config import (
     build_connection_config,
 )
 from sqlspec.adapters.asyncmy.core import build_statement_config, default_statement_config
+from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
@@ -731,3 +733,22 @@ def test_asyncmy_alias_option_file_and_dsn_validation() -> None:
         build_connection_config({"dsn": "mysql://u:p@h/db?write_timeout=5"})
     with pytest.raises(ImproperConfigurationError, match="ssl_mode"):
         build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})
+
+
+async def test_asyncmy_provide_pool_delegates_to_locked_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AsyncmyConfig.provide_pool delegates through AsyncDatabaseConfig.provide_pool."""
+    created = 0
+    pool = MagicMock()
+
+    async def _create_pool(**_kwargs: Any) -> Any:
+        nonlocal created
+        created += 1
+        await asyncio.sleep(0.01)
+        return pool
+
+    config = AsyncmyConfig(connection_config={"host": "localhost"})
+    monkeypatch.setattr(asyncmy_config_module.asyncmy, "create_pool", _create_pool)
+    assert AsyncmyConfig.provide_pool is not AsyncDatabaseConfig.provide_pool
+    results = await asyncio.gather(config.provide_pool(), config.provide_pool())
+    assert created == 1
+    assert results == [pool, pool]

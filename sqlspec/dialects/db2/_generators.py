@@ -24,6 +24,11 @@ from sqlspec.dialects.db2._transforms import (
     render_varchar_format,
 )
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "DB2_DEFAULT_TYPE_LENGTHS",
     "DB2_TRANSFORMS",
@@ -335,6 +340,7 @@ DB2_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] = {
     exp.Version: version_sql,
 }
 
+_OVERLAY_CACHE_LOCK: Final = _Lock()
 _overlay_cache: "tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None" = (
     None
 )
@@ -356,9 +362,13 @@ def db2_dispatch(base: "dict[type[exp.Expr], Callable[..., str]]") -> "dict[type
     cache = _overlay_cache
     if cache is not None and cache[0] is base:
         return cache[1]
-    overlay = {**base, **DB2_TRANSFORMS}
-    _overlay_cache = (base, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _overlay_cache
+        if cache is not None and cache[0] is base:
+            return cache[1]
+        overlay = {**base, **DB2_TRANSFORMS}
+        _overlay_cache = (base, overlay)
+        return overlay
 
 
 def _detach_statement_tail(expression: "exp.Query") -> "tuple[exp.Query, list[exp.Lock], dict[str, object]]":

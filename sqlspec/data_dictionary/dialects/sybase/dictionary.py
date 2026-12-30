@@ -141,12 +141,12 @@ class SybaseSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> SybaseVersionInfo | None:
         """Get Sybase ASE database version information."""
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("SybaseVersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("SybaseVersionInfo | None", cached_version)
 
         version_info = parse_sybase_version(driver.select_one_or_none(self.get_query("version", "current")))
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:

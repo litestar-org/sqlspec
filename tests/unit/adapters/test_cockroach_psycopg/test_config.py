@@ -43,6 +43,7 @@ from sqlspec.adapters.cockroach_psycopg.data_dictionary import (
     CockroachPsycopgSyncDataDictionary,
 )
 from sqlspec.adapters.cockroach_psycopg.litestar.store import CockroachPsycopgSyncStore
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core import SQL
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
@@ -1798,3 +1799,13 @@ def test_cockroach_psycopg_sync_free_threaded_pool_tuning(
     _, pool_kwargs = _SyncPoolSpy.calls[-1]
     assert pool_kwargs.get("max_size") == expected_max_size
     assert pool_kwargs["num_workers"] == expected_workers
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "base_cls"),
+    [(CockroachPsycopgSyncConfig, SyncDatabaseConfig), (CockroachPsycopgAsyncConfig, AsyncDatabaseConfig)],
+    ids=["sync", "async"],
+)
+def test_cockroach_psycopg_inherits_base_provide_pool(config_cls: type[Any], base_cls: type[Any]) -> None:
+    """CockroachDB psycopg configs inherit the locked base provide_pool implementation."""
+    assert config_cls.provide_pool is base_cls.provide_pool

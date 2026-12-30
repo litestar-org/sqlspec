@@ -2623,3 +2623,23 @@ def test_sybase_parse_replica_endpoint_accepts_ase_scheme_query_and_ipv6() -> No
     assert cfg["port"] == 5001
     with pytest.raises(ImproperConfigurationError):
         parse_sybase_replica_endpoint("ase://reader/mydb?unknown_param=1")
+
+
+def test_sybase_stream_skips_resolve_column_names_for_lowercase_dict_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SybaseStreamSource.fetch_chunk skips resolve_column_names when lowercase=True and rows are dicts."""
+    import sqlspec.adapters.sybase.driver as sybase_driver_module
+
+    def _fail_resolve(*_args: Any, **_kwargs: Any) -> list[str]:
+        msg = "resolve_column_names should not be called for lowercase dict rows"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(sybase_driver_module, "resolve_column_names", _fail_resolve)
+    cursor = FakeCursor(rows=[{"ID": 1, "USER_NAME": "Ada"}], description=cast("Any", _mixed_case_description()))
+    driver = SybaseDriver(
+        cast("SybaseConnection", FakeConnection(cursor)), driver_features={"enable_lowercase_column_names": True}
+    )
+
+    with driver.select_stream("SELECT ID, USER_NAME FROM dbo.users", native_only=True, chunk_size=1) as stream:
+        rows = list(stream)
+
+    assert rows == [{"id": 1, "user_name": "Ada"}]
