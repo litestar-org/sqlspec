@@ -487,7 +487,7 @@ def test_sync_driver_fetch_override_delegation_and_storage_bridge(tmp_path: Path
             class _NoStorageSyncDriver(SqliteDriver):
                 load_from_arrow = cast("Any", SyncDriverAdapterBase.load_from_arrow)
 
-                def storage_capabilities(self) -> dict[str, Any]:
+                def storage_capabilities(self) -> Any:
                     return {"arrow_export_enabled": False}
 
             no_storage = _NoStorageSyncDriver(

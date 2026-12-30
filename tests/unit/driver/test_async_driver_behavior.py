@@ -503,7 +503,7 @@ async def test_async_driver_fetch_override_delegation_and_storage_bridge(tmp_pat
             class _NoStorageAsyncDriver(AiosqliteDriver):
                 load_from_arrow = cast("Any", AsyncDriverAdapterBase.load_from_arrow)
 
-                def storage_capabilities(self) -> dict[str, Any]:
+                def storage_capabilities(self) -> Any:
                     return {"arrow_export_enabled": False}
 
             no_storage = _NoStorageAsyncDriver(
