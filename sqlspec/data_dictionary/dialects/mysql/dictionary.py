@@ -194,8 +194,8 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "columns",
             table,
-            schema,
-            schema_name=self._resolve_metadata_schema(schema),
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -261,8 +261,8 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "foreign_keys",
             table,
-            schema,
-            schema_name=self._resolve_metadata_schema(schema),
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -528,8 +528,8 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "columns",
             table,
-            schema,
-            schema_name=self._resolve_metadata_schema(schema),
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -595,8 +595,8 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "foreign_keys",
             table,
-            schema,
-            schema_name=self._resolve_metadata_schema(schema),
+            self._resolve_metadata_schema(schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:

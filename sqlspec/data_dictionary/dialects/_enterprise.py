@@ -502,12 +502,12 @@ def prepare_scoped_lookup(
     table: str | None,
     schema: str | None,
     *,
-    schema_name: str | None = None,
+    resolve_schema: bool = True,
     resolve_table: bool = True,
     clear_schema_for_table: bool = False,
 ) -> tuple[str | None, str | None, str]:
     """Resolve schema/table scope, emit introspect or describe logging, and pick query name."""
-    resolved_schema = dictionary.resolve_schema(schema) if schema_name is None else schema_name
+    resolved_schema = dictionary.resolve_schema(schema) if resolve_schema else schema
     if table is None:
         dictionary._log_schema_introspect(driver, schema_name=resolved_schema, table_name=None, operation=operation)
         return resolved_schema, None, "by_schema"

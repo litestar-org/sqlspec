@@ -386,6 +386,34 @@ async def test_mysql_get_indexes_binds_optional_table_name(dictionary_type: type
 
 
 @pytest.mark.parametrize("dictionary_type", [PyMysqlDataDictionary, AiomysqlDataDictionary])
+@pytest.mark.parametrize("method_name", ["get_columns", "get_foreign_keys"])
+@pytest.mark.parametrize("table_name", [None, "orders"])
+@pytest.mark.parametrize("schema", [None, ""])
+async def test_mysql_empty_schema_binds_none(
+    dictionary_type: type[Any], method_name: str, table_name: str | None, schema: str | None
+) -> None:
+    """Empty or unset schema passes schema_name=None so MySQL queries DATABASE()."""
+    seen_schemas: list[Any] = []
+
+    def select_rows(statement: str, **parameters: Any) -> list[dict[str, Any]]:
+        _ = statement
+        seen_schemas.append(parameters.get("schema_name"))
+        return []
+
+    is_async = dictionary_type is AiomysqlDataDictionary
+    driver = Mock(
+        dialect="mysql",
+        select=AsyncMock(side_effect=select_rows) if is_async else Mock(side_effect=select_rows),
+        select_value_or_none=AsyncMock(return_value="8.4.0") if is_async else Mock(return_value="8.4.0"),
+    )
+    result = getattr(dictionary_type(), method_name)(driver, table=table_name, schema=schema)
+    if isawaitable(result):
+        result = await result
+    assert result == []
+    assert seen_schemas == [None]
+
+
+@pytest.mark.parametrize("dictionary_type", [PyMysqlDataDictionary, AiomysqlDataDictionary])
 @pytest.mark.parametrize("table_name", [None, "orders"])
 async def test_mysql_get_constraints_binds_optional_table_name(
     dictionary_type: type[Any], table_name: str | None

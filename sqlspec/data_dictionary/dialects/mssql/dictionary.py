@@ -150,8 +150,8 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "columns",
             table,
-            schema,
-            schema_name=self.resolve_connection_schema(driver, schema),
+            self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -180,8 +180,8 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "indexes",
             table,
-            schema,
-            schema_name=self.resolve_connection_schema(driver, schema),
+            self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -210,8 +210,8 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "foreign_keys",
             table,
-            schema,
-            schema_name=self.resolve_connection_schema(driver, schema),
+            self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -242,8 +242,8 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
             driver,
             "constraints",
             table,
-            schema,
-            schema_name=self.resolve_connection_schema(driver, schema),
+            self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         capability = self.get_metadata_capabilities(driver, ("constraints",)).get("constraints")
@@ -574,8 +574,8 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "columns",
             table,
-            schema,
-            schema_name=await self.resolve_connection_schema(driver, schema),
+            await self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -604,8 +604,8 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "indexes",
             table,
-            schema,
-            schema_name=await self.resolve_connection_schema(driver, schema),
+            await self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -634,8 +634,8 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "foreign_keys",
             table,
-            schema,
-            schema_name=await self.resolve_connection_schema(driver, schema),
+            await self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         if table_name is None:
@@ -666,8 +666,8 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
             driver,
             "constraints",
             table,
-            schema,
-            schema_name=await self.resolve_connection_schema(driver, schema),
+            await self.resolve_connection_schema(driver, schema),
+            resolve_schema=False,
             resolve_table=False,
         )
         capability = (await self.get_metadata_capabilities(driver, ("constraints",))).get("constraints")
