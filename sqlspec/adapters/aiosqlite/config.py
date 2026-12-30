@@ -29,6 +29,7 @@ from sqlspec.config import AsyncDatabaseConfig, ExtensionConfigs, MigrationConfi
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.driver import AsyncPoolConnectionContext, AsyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.uuids import uuid4
@@ -322,12 +323,7 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
             **kwargs: Additional keyword arguments passed to the base configuration.
         """
         config_dict = normalize_connection_config(connection_config, none_significant_keys=("isolation_level",))
-        database = (
-            config_dict.pop("database", None)
-            or config_dict.pop("db", None)
-            or config_dict.pop("path", None)
-            or config_dict.pop("file", None)
-        )
+        database = pop_alias(config_dict, ("database", "db", "path", "file"))
         if database is not None:
             config_dict["database"] = database
 
@@ -460,6 +456,18 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
         if not self.connection_instance:
             self.connection_instance = await self.create_pool()
         return self.connection_instance
+
+    def _prepare_derived_connection_config(
+        self, config: dict[str, Any], overrides: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        normalized_overrides = normalize_connection_config(overrides, none_significant_keys=("isolation_level",))
+        result = normalize_connection_config(config, none_significant_keys=("isolation_level",))
+        override_db = pop_alias(normalized_overrides, ("database", "db", "path", "file"))
+        if override_db is not None:
+            for alias in ("database", "db", "path", "file"):
+                result.pop(alias, None)
+            result["database"] = override_db
+        return result
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         if spec_input is True:

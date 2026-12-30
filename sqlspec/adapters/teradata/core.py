@@ -30,6 +30,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
 
@@ -176,26 +177,30 @@ def apply_driver_features(
 def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize friendly connection options without changing caller mappings."""
     result = dict(connection_config)
-    extra = result.pop("extra", {})
-    if type(extra) is dict or isinstance(extra, Mapping):
+    extra = result.pop("extra", None)
+    if extra is not None:
+        if not isinstance(extra, Mapping):
+            msg = "Teradata connection parameter 'extra' must be a mapping"
+            raise ImproperConfigurationError(msg)
         for key, value in extra.items():
-            result.setdefault(key, value)
+            if key not in result or result[key] is None:
+                result[key] = value
     for key in ("pool_min_size", "pool_max_size", "pool_timeout", "pool_recycle_seconds", "health_check_interval"):
         result.pop(key, None)
-    user = result.pop("username", None)
+    user = pop_alias(result, ("user", "username"))
     if user is not None:
-        result.setdefault("user", user)
-    port = result.pop("port", result.get("dbs_port"))
-    if port is not None:
-        try:
-            valid = not isinstance(port, bool) and 1 <= int(port) <= _MAX_PORT
-        except (ValueError, TypeError):
-            valid = False
-        if not valid:
-            msg = "Teradata port must be between 1 and 65535"
-            raise ImproperConfigurationError(msg)
-        result.setdefault("dbs_port", str(port))
-    if set(result) != {"sJson"}:
+        result["user"] = user
+    has_explicit_port = "port" in result and result["port"] is not None
+    raw_port = result.pop("port", None)
+    if raw_port is None:
+        raw_port = result.get("dbs_port")
+    if raw_port is not None:
+        parsed_port = _parse_teradata_port(raw_port)
+        if has_explicit_port:
+            result["dbs_port"] = str(parsed_port)
+        else:
+            result.setdefault("dbs_port", str(parsed_port))
+    if result.get("sConnectParams") is None:
         if result.get("host"):
             result.setdefault("dbs_port", DEFAULT_TERADATA_PORT)
         result.setdefault("charset", "UTF8")
@@ -403,12 +408,12 @@ def merge_teradata_derive_overrides(base_config: Mapping[str, Any], overrides: M
         if alias in explicit and canonical not in explicit:
             config[canonical] = explicit[alias]
             config.pop(alias, None)
-    if "sJson" in explicit:
+    if "sConnectParams" in explicit:
         pool_keys = ("pool_min_size", "pool_max_size", "pool_timeout", "pool_recycle_seconds", "health_check_interval")
         config = {key: config[key] for key in pool_keys if key in config}
-        config["sJson"] = explicit["sJson"]
+        config["sConnectParams"] = explicit["sConnectParams"]
     elif "host" in explicit:
-        config.pop("sJson", None)
+        config.pop("sConnectParams", None)
     if "port" in explicit and "dbs_port" not in explicit:
         config.pop("dbs_port", None)
     return config
@@ -416,8 +421,17 @@ def merge_teradata_derive_overrides(base_config: Mapping[str, Any], overrides: M
 
 def parse_teradata_replica_endpoint(endpoint: str) -> dict[str, Any]:
     """Parse a reader URL or host endpoint without connecting."""
+    if any(ch in endpoint for ch in ("\x00", "\r", "\n")):
+        msg = "Invalid teradata replica endpoint"
+        raise ImproperConfigurationError(msg)
+    if "://" in endpoint:
+        candidate = endpoint
+    elif not endpoint.startswith("[") and endpoint.count(":") > 1 and not any(ch in endpoint for ch in "/?#@"):
+        candidate = f"//[{endpoint}]"
+    else:
+        candidate = "//" + endpoint
     try:
-        parsed = urlsplit(endpoint if "://" in endpoint else "//" + endpoint)
+        parsed = urlsplit(candidate)
         hostname, port = parsed.hostname, parsed.port
     except ValueError:
         msg = "Invalid teradata replica endpoint"
@@ -425,16 +439,59 @@ def parse_teradata_replica_endpoint(endpoint: str) -> dict[str, Any]:
     if not hostname or (parsed.scheme and parsed.scheme != "teradata"):
         msg = "Invalid teradata replica endpoint"
         raise ImproperConfigurationError(msg)
+    if port is not None and not (1 <= port <= _MAX_PORT):
+        msg = "Invalid teradata replica endpoint"
+        raise ImproperConfigurationError(msg)
+    if parsed.fragment:
+        msg = "Teradata replica endpoint must not contain a URL fragment"
+        raise ImproperConfigurationError(msg)
+    if parsed.query:
+        msg = "Teradata replica endpoint must not contain query parameters"
+        raise ImproperConfigurationError(msg)
+    raw_path = parsed.path.lstrip("/")
+    if "/" in raw_path:
+        msg = "Teradata replica endpoint path must contain only a single database name"
+        raise ImproperConfigurationError(msg)
     config: dict[str, Any] = {"host": hostname}
     if port is not None:
         config["port"] = port
     if parsed.username is not None:
-        config["user"] = unquote(parsed.username)
+        username = unquote(parsed.username)
+        if any(ch in username for ch in ("\x00", "\r", "\n")):
+            msg = "Invalid teradata replica endpoint"
+            raise ImproperConfigurationError(msg)
+        config["user"] = username
     if parsed.password is not None:
-        config["password"] = unquote(parsed.password)
-    if parsed.path.strip("/"):
-        config["database"] = unquote(parsed.path.strip("/"))
+        password = unquote(parsed.password)
+        if any(ch in password for ch in ("\x00", "\r", "\n")):
+            msg = "Invalid teradata replica endpoint"
+            raise ImproperConfigurationError(msg)
+        config["password"] = password
+    if raw_path:
+        database = unquote(raw_path)
+        if any(ch in database for ch in ("\x00", "\r", "\n")):
+            msg = "Invalid teradata replica endpoint"
+            raise ImproperConfigurationError(msg)
+        config["database"] = database
     return config
+
+
+def _parse_teradata_port(value: Any) -> int:
+    """Validate and parse a Teradata TCP port integer or ASCII decimal string."""
+    if isinstance(value, bool):
+        msg = "Teradata port must be between 1 and 65535"
+        raise ImproperConfigurationError(msg)
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+    else:
+        msg = "Teradata port must be between 1 and 65535"
+        raise ImproperConfigurationError(msg)
+    if not 1 <= parsed <= _MAX_PORT:
+        msg = "Teradata port must be between 1 and 65535"
+        raise ImproperConfigurationError(msg)
+    return parsed
 
 
 def _validate_query_band_pair(key: str, value: str) -> str:

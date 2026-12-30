@@ -561,3 +561,49 @@ def test_pymysql_pool_params_custom_statement_config_and_driver_features() -> No
     assert config.statement_config.dialect == "custom"
     assert config.driver_features["json_serializer"] is features["json_serializer"]
     assert config.driver_features["json_deserializer"] is features["json_deserializer"]
+
+
+def test_pymysql_tls_option_files_aliases_and_dsn_validation(tmp_path: Any) -> None:
+    """PyMySQL verifies TLS without ssl_ca, preserves option-file defaults/SSL, and validates DSN query keys."""
+    cfg_identity = build_connection_config({"ssl_verify_identity": True})
+    ctx_identity = cfg_identity["ssl"]
+    assert isinstance(ctx_identity, ssl.SSLContext)
+    assert ctx_identity.verify_mode == ssl.CERT_REQUIRED
+    assert ctx_identity.check_hostname is True
+    assert "ssl_verify_identity" not in cfg_identity
+
+    cfg_cert = build_connection_config({"ssl_verify_cert": True})
+    ctx_cert = cfg_cert["ssl"]
+    assert isinstance(ctx_cert, ssl.SSLContext)
+    assert ctx_cert.verify_mode == ssl.CERT_REQUIRED
+    assert ctx_cert.check_hostname is False
+
+    with pytest.raises(ImproperConfigurationError, match="ssl_verify_identity"):
+        build_connection_config({"ssl_verify_identity": True, "ssl_verify_cert": False})
+
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("", encoding="utf-8")
+    my_cnf = tmp_path / "my.cnf"
+    my_cnf.write_text(f"[client]\nhost=from-cnf\nport=3309\nssl-ca={ca_file}\n", encoding="utf-8")
+    opt_cfg = build_connection_config({"read_default_file": str(my_cnf)})
+    assert "host" not in opt_cfg
+    assert "port" not in opt_cfg
+    assert "charset" not in opt_cfg
+
+    alias_cfg = build_connection_config({
+        "dsn": None,
+        "url": "mysql://dsn_u:dsn_p@dsn_h:3307/dsn_db?socket=/tmp/mysql.sock",
+        "connection_string": "mysql://ignored:ignored@ignored/ignored",
+        "passwd": "explicit_password",
+    })
+    assert "dsn" not in alias_cfg
+    assert "url" not in alias_cfg
+    assert "connection_string" not in alias_cfg
+    assert "passwd" not in alias_cfg
+    assert alias_cfg["password"] == "explicit_password"
+    assert alias_cfg["unix_socket"] == "/tmp/mysql.sock"
+
+    with pytest.raises(ImproperConfigurationError, match="ssl_mode"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=VERIFY_IDENTITY"})
+    with pytest.raises(ImproperConfigurationError, match="ssl"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl=true"})

@@ -750,3 +750,27 @@ def test_arrow_odbc_extra_canonical_precedence(
 
     with pytest.raises(ImproperConfigurationError, match="must be a mapping"):
         build_connection_config({"server": "primary", "extra": "invalid"}, dialect=dialect)
+
+
+def test_arrow_odbc_entra_id_routes_to_connect_kwargs_and_skips_none() -> None:
+    """entra_id is forwarded to arrow_odbc.connect instead of being serialized into the ODBC string."""
+    conn_str, kwargs = build_connection_config({
+        "driver": "ODBC Driver 18 for SQL Server",
+        "server": "sql.internal",
+        "entra_id": "eyJ.token.val",
+        "autocommit": None,
+        "login_timeout_sec": None,
+        "login_timeout": 11,
+    })
+    assert "entra_id" not in conn_str
+    assert kwargs == {"entra_id": "eyJ.token.val", "login_timeout_sec": 11}
+
+
+def test_arrow_odbc_braced_server_port_merge_and_custom_braced_value() -> None:
+    """Braced Server values are unbraced before appending port, and braced extras are not double-wrapped."""
+    conn_str, _ = build_connection_config(
+        {"connection_string": "Server={my;host};", "port": 1433, "extra": {"Custom": "{a;b}"}}, dialect="mssql"
+    )
+    assert "Server={my;host,1433};" in conn_str
+    assert "Custom={a;b};" in conn_str
+    assert "{{" not in conn_str

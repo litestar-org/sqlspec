@@ -1077,13 +1077,14 @@ def test_flightsql_gizmosql_backend_is_stripped_from_outgoing_config() -> None:
 
 
 def test_postgres_config_unchanged_by_flightsql_branch() -> None:
-    """PostgreSQL keeps db_kwargs nested while preserving top-level connection shortcuts."""
+    """PostgreSQL lifts username into the URI while preserving nested db_kwargs."""
     config = AdbcConfig(
         connection_config={"driver_name": "postgres", "username": "alice", "db_kwargs": {"sslmode": "require"}}
     )
     resolved = _get_connection_config_dict(config)
 
-    assert resolved["username"] == "alice"
+    assert "username" not in resolved
+    assert resolved["uri"] == "postgresql://alice@"
     assert resolved["db_kwargs"] == {"sslmode": "require"}
 
 
@@ -1492,15 +1493,14 @@ def test_gizmosql_prefers_native_driver_when_installed(optional_driver_imports: 
 def test_gizmosql_flightsql_fallback_lifts_auth_type_into_db_kwargs(
     optional_driver_imports: Callable[[str, bool], None],
 ) -> None:
-    """When adbc_driver_gizmosql is absent, auth_type is lifted into db_kwargs['adbc.gizmosql.auth_type']."""
+    """When adbc_driver_gizmosql is absent, auth_type is rejected instead of emitting an unknown FlightSQL option."""
     optional_driver_imports("adbc_driver_gizmosql", False)
     config = AdbcConfig(
         connection_config={"driver_name": "gizmosql", "uri": "grpc+tls://localhost:31337", "auth_type": "external"}
     )
     assert _resolve_driver_name(config) == "adbc_driver_flightsql.dbapi.connect"
-    resolved = _get_connection_config_dict(config)
-    assert "auth_type" not in resolved
-    assert resolved["db_kwargs"]["adbc.gizmosql.auth_type"] == "external"
+    with pytest.raises(ImproperConfigurationError, match="adbc-driver-gizmosql"):
+        _get_connection_config_dict(config)
 
 
 def test_quack_driver_aliases_uri_and_token_normalization() -> None:
@@ -1545,21 +1545,21 @@ def test_db2_cli_dsn_normalizes_to_db2_uri_and_credentials() -> None:
     assert resolved_inferred["username"] == "db2inst1"
     assert resolved_inferred["password"] == "secret"
     assert resolved_inferred["db_kwargs"] == {
-        "adbc.db2.tls": "true",
-        "adbc.db2.tls.ca_cert": "/etc/ssl/ca.pem",
-        "adbc.db2.current_schema": "APP",
-        "adbc.db2.connect_timeout": "10",
+        "db2.tls": "true",
+        "db2.tls.ca_cert": "/etc/ssl/ca.pem",
+        "db2.session.current_schema": "APP",
+        "db2.connect_timeout_seconds": "10",
     }
 
     override_resolved = build_connection_config({
         "dsn": "DATABASE=testdb;HOSTNAME=db2.internal;UID=dsn_user;PWD=dsn_pwd;CURRENTSCHEMA=DSN_SCHEMA;",
         "username": "explicit_user",
-        "db_kwargs": {"adbc.db2.current_schema": "EXPLICIT_SCHEMA"},
+        "db_kwargs": {"db2.session.current_schema": "EXPLICIT_SCHEMA"},
     })
     assert override_resolved["uri"] == "db2://db2.internal/testdb"
     assert override_resolved["username"] == "explicit_user"
     assert override_resolved["password"] == "dsn_pwd"
-    assert override_resolved["db_kwargs"] == {"adbc.db2.current_schema": "EXPLICIT_SCHEMA"}
+    assert override_resolved["db_kwargs"] == {"db2.session.current_schema": "EXPLICIT_SCHEMA"}
 
     ipv6_resolved = build_connection_config({"dsn": "DATABASE=testdb;HOSTNAME=::1;PORT=50000;UID=db2inst1;"})
     assert ipv6_resolved["uri"] == "db2://[::1]:50000/testdb"
@@ -2164,3 +2164,197 @@ def test_adbc_db2_and_flightsql_reject_malformed_dsn_ports_hosts_and_headers(bad
     """Malformed Db2 CLI DSN braces, ports, hosts, or FlightSQL RPC headers raise ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError):
         build_connection_config(bad_config)
+
+
+def test_adbc_postgres_lifts_ssl_timeouts_credentials_and_extra() -> None:
+    """PostgreSQL lifts URI options cleanly and omits None values."""
+    resolved = build_connection_config({
+        "driver_name": "postgres",
+        "uri": "postgresql://old:pw@pg.internal:5432/olddb?options=-c+work_mem%3D4MB",
+        "username": "svc",
+        "password": "p:w",
+        "database": "analytics",
+        "ssl_mode": "verify-full",
+        "ssl_ca": "/ca.pem",
+        "ssl_cert": "/client.pem",
+        "ssl_key": "/client.key",
+        "connection_timeout": 5,
+        "query_timeout": 2.5,
+        "extra": {"keepalives": "1", "ignored": None},
+    })
+    assert resolved["uri"] == (
+        "postgresql://svc:p%3Aw@pg.internal:5432/analytics"
+        "?options=-c+work_mem%3D4MB+-c+statement_timeout%3D2500"
+        "&sslmode=verify-full&sslrootcert=%2Fca.pem&sslcert=%2Fclient.pem&sslkey=%2Fclient.key&connect_timeout=5"
+    )
+    assert resolved["db_kwargs"] == {"keepalives": "1"}
+    assert set(resolved) == {"uri", "db_kwargs"}
+
+
+def test_adbc_db2_and_oracle_lift_options_and_reject_unsupported_cli_keywords() -> None:
+    """Db2 and Oracle lift documented fields into driver options and skip None values."""
+    db2_resolved = build_connection_config({
+        "driver_name": "db2",
+        "uri": "db2://db.internal:50000/SAMPLE",
+        "ssl_mode": "verify-full",
+        "ssl_ca": "/ca.pem",
+        "tls_skip_verify": False,
+        "schema": "APP",
+        "connection_timeout": 10,
+        "host": "db.internal",
+        "port": 50001,
+        "database": "SAMPLE",
+        "application": "sqlspec",
+        "batch_size": 500,
+        "extra": {"db2.trace": "1", "empty": None},
+    })
+    assert db2_resolved == {
+        "uri": "db2://db.internal:50000/SAMPLE",
+        "db_kwargs": {
+            "db2.trace": "1",
+            "db2.host": "db.internal",
+            "db2.database": "SAMPLE",
+            "db2.session.current_schema": "APP",
+            "db2.session.application_name": "sqlspec",
+            "db2.tls.ca_cert": "/ca.pem",
+            "db2.port": "50001",
+            "db2.connect_timeout_seconds": "10",
+            "db2.query.batch_rows": "500",
+            "db2.tls.skip_verify": "false",
+            "db2.tls": "true",
+        },
+    }
+
+    with pytest.raises(ImproperConfigurationError, match="sslclientkeystoredb"):
+        build_connection_config({
+            "dsn": "DATABASE=SAMPLE;HOSTNAME=db.internal;SSLClientKeystoreDB=/k.kdb;AUTHENTICATION=SERVER;"
+        })
+
+    oracle_resolved = build_connection_config({
+        "driver_name": "oracle",
+        "uri": "oracle://ora.internal:1521/FREEPDB1",
+        "host": "ora.internal",
+        "port": 1522,
+        "schema": "APP",
+        "ssl_mode": "require",
+        "ssl_ca": "/ca.pem",
+        "connection_timeout": 8,
+        "token": "tok",
+        "batch_size": 250,
+        "extra": {"oracle.trace": "1", "ignored": None},
+    })
+    assert oracle_resolved["db_kwargs"] == {
+        "oracle.trace": "1",
+        "oracle.host": "ora.internal",
+        "oracle.session.current_schema": "APP",
+        "oracle.tls.ca_cert": "/ca.pem",
+        "oracle.auth.token": "tok",
+        "oracle.port": "1522",
+        "oracle.connect_timeout_seconds": "8",
+        "oracle.query.batch_size": "250",
+        "oracle.tls": "true",
+        "oracle.tls.skip_verify": "true",
+    }
+
+
+def test_adbc_bigquery_flightsql_snowflake_skip_none_and_pop_uri() -> None:
+    """BigQuery pops uri and maps auth_type; FlightSQL and Snowflake never stringify None."""
+    bq_resolved = build_connection_config({
+        "uri": "bigquery://",
+        "project_id": "proj",
+        "dataset_id": None,
+        "token": None,
+        "auth_type": "adc",
+        "extra": {"adbc.bigquery.sql.location": "US", "empty": None},
+    })
+    assert "uri" not in bq_resolved
+    assert bq_resolved["db_kwargs"] == {
+        "adbc.bigquery.sql.location": "US",
+        "adbc.bigquery.sql.project_id": "proj",
+        "adbc.bigquery.sql.auth_type": "adbc.bigquery.sql.auth_type.auth_bigquery",
+    }
+
+    fs_resolved = build_connection_config({
+        "driver_name": "flightsql",
+        "uri": "grpc://localhost:31337",
+        "query_timeout": None,
+        "fetch_timeout": None,
+        "with_cookie_middleware": None,
+        "tls_root_certs": None,
+        "username": None,
+    })
+    assert "db_kwargs" not in fs_resolved
+
+    sf_resolved = build_connection_config({
+        "driver_name": "snowflake",
+        "account": "acct",
+        "warehouse": None,
+        "query_timeout": None,
+        "extra": {"CUSTOM": None, "REAL": "ok"},
+    })
+    assert sf_resolved == {"db_kwargs": {"REAL": "ok", "adbc.snowflake.sql.account": "acct"}}
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        {"driver_name": "sqlite", "db_kwargs": {"foo": "bar"}},
+        {"driver_name": "sqlite", "extra": {"foo": "bar"}},
+        {"driver_name": "sqlite", "conn_kwargs": {"custom": "1"}},
+        {"driver_name": "duckdb", "db_kwargs": {"foo": "bar"}},
+        {"driver_name": "duckdb", "extra": {"foo": "bar"}},
+        {"driver_name": "duckdb", "conn_kwargs": {"custom": "1"}},
+        {"driver_name": "postgres", "unknown_param": "x"},
+    ],
+)
+def test_adbc_rejects_unsupported_kwargs_for_sqlite_duckdb_and_backends(bad_config: dict[str, Any]) -> None:
+    """Unsupported db_kwargs, extra, unpooled conn_kwargs, and unknown kwargs fail before connect."""
+    with pytest.raises(ImproperConfigurationError):
+        build_connection_config(bad_config)
+
+
+def test_adbc_rejects_unknown_uri_scheme_and_reports_resolved_driver_in_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unrecognized dialect+driver URI schemes fail closed; URI-inferred connect errors name the resolved driver."""
+    from sqlspec.adapters.adbc.core import is_sqlite_reconcile_target
+
+    assert is_sqlite_reconcile_target({"uri": "postgresql+psycopg://u:p@host:5432/db"}) is False
+    with pytest.raises(ImproperConfigurationError, match="Unsupported ADBC URI scheme"):
+        AdbcConfig(connection_config={"uri": "postgresql+psycopg://u:p@host:5432/db"})
+
+    def boom(**_kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("sqlspec.adapters.adbc.config.resolve_driver_connect_func", lambda *_args: boom)
+    cfg = AdbcConfig(connection_config={"uri": "sqlite://:memory:"})
+    with pytest.raises(ImproperConfigurationError, match=r"adbc_driver_sqlite\.dbapi\.connect"):
+        cfg.create_connection()
+
+
+def test_adbc_driver_implicit_transaction_and_flightsql_info_cache_isolation() -> None:
+    """_has_implicit_transaction honors connection_config autocommit and _detect_flightsql_connection avoids class cache bleed."""
+
+    class _CachedInfoConnection:
+        _get_info_cache = {"driver_name": "Arrow Flight SQL"}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def adbc_get_info(self) -> dict[str, str]:
+            self.calls += 1
+            return {"driver_name": "SQLite"}
+
+    class _SubConnection(_CachedInfoConnection):
+        _get_info_cache = {"driver_name": "Arrow Flight SQL"}
+
+        def adbc_get_info(self) -> dict[str, str]:
+            return dict(self._get_info_cache)
+
+    cfg = AdbcConfig(connection_config={"driver_name": "sqlite", "autocommit": True})
+    fake_conn = MagicMock()
+    fake_conn._commit_supported = True
+    fake_conn._autocommit = False
+    driver = AdbcDriver(fake_conn, driver_features=dict(cfg.driver_features))
+    assert driver._has_implicit_transaction() is False
+
+    sub_conn = _SubConnection()
+    assert AdbcDriver._detect_flightsql_connection(cast("Any", sub_conn)) is False

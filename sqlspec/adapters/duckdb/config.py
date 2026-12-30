@@ -13,6 +13,7 @@ from sqlspec.adapters.duckdb.core import (
     build_connection_config,
     build_statement_config,
     default_statement_config,
+    extract_post_connect_config,
     validate_duckdb_replica_config,
 )
 from sqlspec.adapters.duckdb.driver import DuckDBDriver, DuckDBExceptionHandler
@@ -22,6 +23,7 @@ from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.serializers import to_json
 from sqlspec.utils.uuids import uuid4
@@ -308,12 +310,7 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
             **kwargs: Additional keyword arguments passed to the base configuration.
         """
         connection_config = normalize_connection_config(connection_config)
-        database = (
-            connection_config.pop("database", None)
-            or connection_config.pop("db", None)
-            or connection_config.pop("path", None)
-            or connection_config.pop("file", None)
-        )
+        database = pop_alias(connection_config, ("database", "db", "path", "file"))
         if database is not None:
             connection_config["database"] = database
 
@@ -454,6 +451,9 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
             pool_kwargs["health_check_interval"] = health_check_interval
         if max_idle_task_connections is not None:
             pool_kwargs["max_idle_task_connections"] = max_idle_task_connections
+        post_connect_config = extract_post_connect_config(self.connection_config)
+        if post_connect_config:
+            pool_kwargs["post_connect_config"] = post_connect_config
 
         return DuckDBConnectionPool(
             connection_config=connection_config,

@@ -849,7 +849,8 @@ def merge_derive_overrides(
         for alias in alternatives:
             if alias in result:
                 value = result.pop(alias)
-                result.setdefault(canonical, value)
+                if value is not None and (canonical not in result or result[canonical] is None):
+                    result[canonical] = value
     if clear_pool_name and "pool_name" not in overrides:
         result.pop("pool_name", None)
     return result
@@ -873,7 +874,7 @@ def parse_mysql_replica_shorthand(spec: str | bool | Mapping[str, Any]) -> dict[
     if type(spec) is dict or isinstance(spec, Mapping):
         return dict(spec)
     endpoint = spec if "://" in spec else "mysql://" + spec
-    if not endpoint.startswith(("mysql://", "mariadb://")):
+    if not endpoint.lower().startswith(("mysql://", "mariadb://")):
         msg = "Replica endpoint must use mysql:// or mariadb://"
         raise ImproperConfigurationError(msg)
     options: dict[str, Any] = parse_mysql_dsn(endpoint)

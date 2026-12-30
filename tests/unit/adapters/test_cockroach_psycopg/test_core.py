@@ -510,3 +510,17 @@ def test_cockroach_psycopg_litestar_store_missing_table_error(is_async: bool, ex
     store_cls = CockroachPsycopgAsyncStore if is_async else CockroachPsycopgSyncStore
     store = object.__new__(store_cls)
     assert store._is_missing_table_error(exc) is expected
+
+
+def test_cockroach_psycopg_build_connection_config_none_and_scheme() -> None:
+    """build_connection_config treats None Cockroach options as unset and rewrites cockroachdb://."""
+    built = build_connection_config({
+        "dsn": None,
+        "url": "cockroachdb://u:p@h1:26257/db",
+        "default_transaction_use_follower_reads": None,
+        "results_buffer_size": None,
+        "statement_timeout": None,
+        "idle_in_transaction_session_timeout": None,
+    })
+    assert built["conninfo"] == "postgresql://u:p@h1:26257/db"
+    assert "options" not in built

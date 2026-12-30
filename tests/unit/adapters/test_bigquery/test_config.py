@@ -232,10 +232,18 @@ def test_bigquery_replica_aliases_isolate_job_options_and_client_provider() -> N
         reader.driver_features["_storage_write_client_provider"]
         != primary.driver_features["_storage_write_client_provider"]
     )
-    shorthand = BigQueryConfig(connection_config={"project": "writer"}, replicas="bigquery://reader/mart")
+    shorthand = BigQueryConfig(
+        connection_config={"project": "writer"},
+        replicas="bigquery://reader/mart?location=EU&use_query_cache=false&maximum_bytes_billed=100000",
+    )
     replica = shorthand.replica_groups["default"].configs[0]
     assert replica.connection_config["project"] == "reader"
     assert replica.connection_config["dataset_id"] == "mart"
+    assert replica.connection_config["location"] == "EU"
+    assert replica.connection_config["use_query_cache"] is False
+    assert replica.connection_config["maximum_bytes_billed"] == 100000
+    with pytest.raises(ImproperConfigurationError):
+        BigQueryConfig(connection_config={"project": "writer"}, replicas="bigquery://reader/mart?project=other")
     with pytest.raises(ImproperConfigurationError):
         BigQueryConfig(replicas=True)
 

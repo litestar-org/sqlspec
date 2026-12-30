@@ -84,6 +84,8 @@ class ArrowOdbcConnectionParams(TypedDict):
     """Alias for ``login_timeout`` in seconds."""
     packet_size: NotRequired[int]
     """Network packet size in bytes negotiated by the ODBC driver."""
+    entra_id: NotRequired[str]
+    """Microsoft Entra ID bearer token forwarded to ``arrow_odbc.connect``."""
     autocommit: NotRequired[bool]
     """Initial connection autocommit state (defaults to ``True``)."""
     extra: NotRequired[dict[str, Any]]

@@ -97,8 +97,9 @@ def test_connection_config_with_none_values_in_dict() -> None:
     )
 
     assert config.connection_config["dsn"] == "postgresql://localhost/test"
-    assert config.connection_config["user"] is None
-    assert config.connection_config["password"] is None
+    assert config.connection_config.get("user") is None
+    assert "user" not in config.connection_config
+    assert config.connection_config.get("password") is None
 
 
 def test_connection_config_with_boolean_false_values() -> None:

@@ -88,12 +88,16 @@ class TeradataConnectionParams(TypedDict, total=False):
     """Path to CA certificate directory."""
     lob_support: NotRequired[bool | str]
     """Enable LOB streaming support."""
+    column_name: NotRequired[bool | str]
+    """Return column names in cursor descriptions."""
+    teradata_values: NotRequired[bool | str]
+    """Preserve native Teradata value formatting."""
     connect_timeout: NotRequired[int | float | str]
-    """Connection establishment timeout."""
+    """Connection establishment timeout in milliseconds."""
     request_timeout: NotRequired[int | float | str]
     """Statement request timeout."""
-    sJson: NotRequired[str]
-    """Raw teradatasql JSON connection payload."""
+    sConnectParams: NotRequired[str]
+    """Raw teradatasql JSON connection payload passed to ``teradatasql.connect(sConnectParams=...)``."""
     cop: NotRequired[bool | str]
     """Enable COP discovery."""
     coplast: NotRequired[bool | str]
@@ -209,11 +213,16 @@ class TeradataConfig(SyncDatabaseConfig[TeradataConnection, TeradataConnectionPo
         **kwargs: Any,
     ) -> None:
         raw_config = dict(normalize_connection_config(connection_config))
-        self._pool_min_size = raw_config.pop("pool_min_size", 1)
-        self._pool_max_size = raw_config.pop("pool_max_size", 4)
-        self._pool_timeout = float(raw_config.pop("pool_timeout", 30.0))
-        self._pool_recycle_seconds = int(raw_config.pop("pool_recycle_seconds", 1800))
-        self._health_check_interval = float(raw_config.pop("health_check_interval", 60.0))
+        pool_min_size = raw_config.pop("pool_min_size", None)
+        self._pool_min_size = 1 if pool_min_size is None else pool_min_size
+        pool_max_size = raw_config.pop("pool_max_size", None)
+        self._pool_max_size = 4 if pool_max_size is None else pool_max_size
+        pool_timeout = raw_config.pop("pool_timeout", None)
+        self._pool_timeout = 30.0 if pool_timeout is None else float(pool_timeout)
+        pool_recycle_seconds = raw_config.pop("pool_recycle_seconds", None)
+        self._pool_recycle_seconds = 1800 if pool_recycle_seconds is None else int(pool_recycle_seconds)
+        health_check_interval = raw_config.pop("health_check_interval", None)
+        self._health_check_interval = 60.0 if health_check_interval is None else float(health_check_interval)
         normalized_connection_config = build_connection_config(raw_config)
 
         statement_config = statement_config or default_statement_config

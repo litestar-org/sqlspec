@@ -501,6 +501,7 @@ _CREDENTIAL_KEY_SUFFIXES: Final[tuple[str, ...]] = (
     "secret",
     "secret_access_key",
     "secret_key",
+    "access_key",
     "accesskey",
     "account_key",
     "accountkey",
@@ -513,7 +514,7 @@ _CREDENTIAL_KEY_SUFFIXES: Final[tuple[str, ...]] = (
 _NON_WS_RE: Final[re.Pattern[str]] = re.compile(r"\S+")
 _KV_KEY_RE: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])([\w.]+)\s*=\s*")
 _QUOTED_MAP_KEY_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w.])([\w.]+)(['\"]?\s*:\s*)(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')"
+    r"(?<![\w.])([\w.]+)(['\"]?\s*:\s*)(?:\"(?:[^\"\\]|\\.|\"\")*\"|'(?:[^'\\]|\\.|'')*')"
 )
 _BEARER_VALUE_RE: Final[re.Pattern[str]] = re.compile(r"\b(Bearer\s+)[A-Za-z0-9\-._~+/=]{16,}", re.IGNORECASE)
 
@@ -669,6 +670,9 @@ def _scan_quoted_value_end(text: str, start: int) -> int:
             idx += 2
             continue
         if ch == quote:
+            if idx + 1 < length and text[idx + 1] == quote:
+                idx += 2
+                continue
             return idx + 1
         idx += 1
     return length

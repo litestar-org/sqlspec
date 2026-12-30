@@ -86,11 +86,9 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `ssl_ca` | `str` | - | Path to the PEM CA bundle file used for server certificate verification. |
 | `ssl_cert` | `str` | - | Path to the client TLS certificate file. |
 | `ssl_key` | `str` | - | Path to the client TLS private key file. |
-| `ssl_cipher` | `str` | - | Deprecated TLS cipher specification string. |
 | `ssl_disabled` | `bool` | - | Disable TLS encryption completely when `True`. |
 | `ssl_verify_cert` | `bool` | - | Validate the server TLS certificate chain against `ssl_ca`. |
 | `ssl_verify_identity` | `bool` | - | Verify that the server TLS certificate subject/SAN matches `host`. |
-| `force_ipv6` | `bool` | - | Prefer IPv6 addresses when a hostname resolves to both IPv4 and IPv6. |
 | `dns_srv` | `bool` | - | Resolve `host` as a DNS SRV record for multi-endpoint discovery. |
 | `kerberos_auth_mode` | `Literal['SSPI', 'GSSAPI']` | - | Kerberos client library mode on Windows (`SSPI` or `GSSAPI`). |
 | `krb_service_principal` | `str` | - | Kerberos service principal name for `authentication_kerberos_client`. |
@@ -163,11 +161,9 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `ssl_ca` | `str` | - | Path to the PEM CA bundle file used for server certificate verification. |
 | `ssl_cert` | `str` | - | Path to the client TLS certificate file. |
 | `ssl_key` | `str` | - | Path to the client TLS private key file. |
-| `ssl_cipher` | `str` | - | Deprecated TLS cipher specification string. |
 | `ssl_disabled` | `bool` | - | Disable TLS encryption completely when `True`. |
 | `ssl_verify_cert` | `bool` | - | Validate the server TLS certificate chain against `ssl_ca`. |
 | `ssl_verify_identity` | `bool` | - | Verify that the server TLS certificate subject/SAN matches `host`. |
-| `force_ipv6` | `bool` | - | Prefer IPv6 addresses when a hostname resolves to both IPv4 and IPv6. |
 | `dns_srv` | `bool` | - | Resolve `host` as a DNS SRV record for multi-endpoint discovery. |
 | `kerberos_auth_mode` | `Literal['SSPI', 'GSSAPI']` | - | Kerberos client library mode on Windows (`SSPI` or `GSSAPI`). |
 | `krb_service_principal` | `str` | - | Kerberos service principal name for `authentication_kerberos_client`. |
@@ -187,6 +183,8 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `url` | `str` | - | Connection URL alias parsed identically to `dsn`. |
 | `connection_string` | `str` | - | Connection string alias parsed identically to `dsn`. |
 | `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `mysql.connector.connect`. Explicit options take precedence. |
+| `force_ipv6` | `bool` | - | Prefer IPv6 addresses when a hostname resolves to both IPv4 and IPv6. |
+| `ssl_cipher` | `str` | - | Deprecated TLS cipher specification string (sync connections only). |
 | `pool_name` | `str` | - | Identifier assigned to the native `MySQLConnectionPool`. |
 | `pool_size` | `int` | - | Number of connections maintained by `MySQLConnectionPool` (max `32` by default). |
 | `pool_reset_session` | `bool` | - | Reset session variables when returning a connection to `MySQLConnectionPool`. |

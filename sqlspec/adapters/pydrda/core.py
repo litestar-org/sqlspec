@@ -38,6 +38,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import parse_bool_option
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -128,8 +129,6 @@ _SUPPORTED_DSN_QUERY_KEYS: Final[frozenset[str]] = frozenset({
     "current_schema",
     "autocommit",
 })
-_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
-_FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 _FORBIDDEN_CONTROL_CHARS: Final[tuple[str, ...]] = ("\x00", "\r", "\n")
 _BRACED_MIN_LENGTH: Final[int] = 2
 _DEFAULT_PORT: Final[int] = 50000
@@ -1015,13 +1014,7 @@ def _reject_control_chars(value: str, field_name: str) -> None:
 
 def _parse_bool_query_value(value: str, key: str) -> bool:
     """Parse a boolean DSN query parameter value."""
-    normalized = value.strip().lower()
-    if normalized in _TRUE_VALUES:
-        return True
-    if normalized in _FALSE_VALUES:
-        return False
-    msg = f"Invalid boolean value for pydrda DSN query parameter {key!r}"
-    raise ImproperConfigurationError(msg)
+    return parse_bool_option(key, value, error_message=f"Invalid boolean value for pydrda DSN query parameter {key!r}")
 
 
 def _parse_float_query_value(value: str, key: str) -> float:

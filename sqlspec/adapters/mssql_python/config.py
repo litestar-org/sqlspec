@@ -130,17 +130,27 @@ class MssqlPythonConnectionParams(TypedDict):
     packetsize: NotRequired[int]
     """ODBC keyword alias for ``packet_size``."""
     connection_timeout: NotRequired[int]
-    """Connection establishment timeout in seconds."""
+    """Alias for ``timeout`` (login and connection-attempt timeout in seconds)."""
     login_timeout: NotRequired[int]
-    """Login handshake timeout in seconds."""
+    """Alias for ``timeout`` (login and connection-attempt timeout in seconds)."""
     command_timeout: NotRequired[int]
-    """Default SQL statement execution timeout in seconds."""
+    """Default SQL statement execution timeout in seconds assigned to ``connection.timeout``."""
+    app: NotRequired[str]
+    """Application name forwarded as ODBC ``APP`` (prefixed with ``MSSQL-Python|`` by the driver)."""
+    application_name: NotRequired[str]
+    """Alias normalized to ODBC ``APP``."""
+    vector_type_support: NotRequired[Literal["off", "v1", "v2"]]
+    """SQL Server native vector protocol support level (``off``, ``v1``, or ``v2``)."""
+    vectortypesupport: NotRequired[Literal["off", "v1", "v2"]]
+    """ODBC keyword alias for ``vector_type_support``."""
+    retry_policy: NotRequired[Any]
+    """Optional ``mssql_python.retry.RetryPolicy`` forwarded to ``mssql_python.connect``."""
     autocommit: NotRequired[bool]
     """Enable autocommit mode on new ``mssql-python`` connections."""
     attrs_before: NotRequired[dict[int, int | str | bytes]]
     """Pre-connect SQL_ATTR_* ODBC connection attributes dictionary (such as access tokens)."""
     timeout: NotRequired[int]
-    """Query execution timeout in seconds assigned on the connection."""
+    """Login and connection-attempt timeout in seconds passed to ``mssql_python.connect(timeout=...)``."""
     native_uuid: NotRequired[bool]
     """Return ``UNIQUEIDENTIFIER`` columns as ``uuid.UUID`` objects instead of strings."""
     token_provider: NotRequired[TokenProvider]
@@ -422,8 +432,14 @@ class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonCon
         return {**result, "connection_config_overrides": options}
 
     def _create_pool(self) -> "MssqlPythonConnectionPool":
+        connection_config = dict(self.connection_config)
+        raw_command_timeout = connection_config.get("command_timeout")
+        if raw_command_timeout is not None and (
+            isinstance(raw_command_timeout, bool) or not isinstance(raw_command_timeout, int) or raw_command_timeout < 0
+        ):
+            msg = "mssql-python command_timeout must be a non-negative integer."
+            raise ImproperConfigurationError(msg)
         try:
-            connection_config = dict(self.connection_config)
             pool_size = int(connection_config.get("pool_size", 100))
             pool_idle_timeout = int(connection_config.get("pool_idle_timeout", 600))
             tenant_mode = self.driver_features.get("tenant_strategy") is not None
@@ -440,6 +456,7 @@ class MssqlPythonConfig(SyncDatabaseConfig[MssqlPythonConnection, MssqlPythonCon
                 idle_timeout=pool_idle_timeout,
                 enabled=pool_enabled,
                 require_unpooled=tenant_mode,
+                command_timeout=raw_command_timeout,
                 on_connection_create=self._user_connection_hook,
             )
         except Exception as exc:

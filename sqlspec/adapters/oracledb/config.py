@@ -137,6 +137,27 @@ OracleTenantStrategyShorthand: TypeAlias = TenantStrategyShorthand | Literal["cl
 OraclePurityInput: TypeAlias = Purity | Literal["DEFAULT", "NEW", "SELF"] | int
 OracleTransactionPriority: TypeAlias = Literal["DEFAULT", "LOW", "MEDIUM", "HIGH"]
 _ORACLE_VECTOR_MIN_MAJOR: Final = 23
+_THIN_ONLY_CONNECTION_KEYS: Final[tuple[str, ...]] = ("wallet_password", "ssl_context", "disable_oob", "debug_jdwp")
+_DERIVED_DSN_ATTRS: Final[tuple[str, ...]] = (
+    "host",
+    "port",
+    "service_name",
+    "sid",
+    "protocol",
+    "https_proxy",
+    "https_proxy_port",
+    "retry_count",
+    "retry_delay",
+    "tcp_connect_timeout",
+    "ssl_server_dn_match",
+    "ssl_server_cert_dn",
+    "sdu",
+    "expire_time",
+    "cclass",
+    "purity",
+    "server_type",
+    "instance_name",
+)
 logger: Final = logging.getLogger(__name__)
 
 
@@ -189,6 +210,26 @@ class OracleConnectionParams(TypedDict):
     """Administrative privilege mode such as ``AUTH_MODE_SYSDBA`` or ``AUTH_MODE_SYSOPER``."""
     wallet_location: NotRequired[str]
     """Directory path containing ``ewallet.pem`` or ``ewallet.p12`` for mTLS."""
+    token_auth: NotRequired[str]
+    """Token authentication plugin name (such as ``'OCI_TOKEN'`` or ``'AZURE_TOKEN'``)."""
+    token_location: NotRequired[str]
+    """Directory path containing token files for file-based token authentication."""
+    oci_config_file: NotRequired[str]
+    """Filesystem path to an OCI SDK configuration file used for IAM token auth."""
+    oci_profile: NotRequired[str]
+    """Profile section name read from ``oci_config_file``."""
+    oci_compartment: NotRequired[str]
+    """OCI compartment OCID for database token generation."""
+    oci_database: NotRequired[str]
+    """OCI database OCID for database token generation."""
+    azure_db_app_id_uri: NotRequired[str]
+    """Microsoft Entra ID application ID URI for Azure Oracle token authentication."""
+    tenant_id: NotRequired[str]
+    """Microsoft Entra ID tenant identifier for token authentication."""
+    client_id: NotRequired[str]
+    """OAuth client identifier for cloud token authentication."""
+    client_secret: NotRequired[str]
+    """OAuth client secret for cloud token authentication."""
     config_dir: NotRequired[str]
     """Directory path containing ``tnsnames.ora`` and ``sqlnet.ora`` configuration files."""
     tcp_connect_timeout: NotRequired[float]
@@ -259,6 +300,12 @@ class OracleConnectionParams(TypedDict):
     """Explicit server-side DRCP/PRCP pool name when multiple pools exist."""
     on_connect_callback: NotRequired[Callable[..., Any]]
     """Driver-level callback invoked by ``python-oracledb`` immediately on physical connect."""
+    operation_callback: NotRequired[Callable[..., Any]]
+    """Driver-level callback invoked before and after database operations."""
+    round_trip_callback: NotRequired[Callable[..., Any]]
+    """Driver-level callback invoked around database network round-trips."""
+    use_eztls: NotRequired[bool]
+    """Enable Oracle EZTLS simplified TLS configuration in Thin mode."""
     handle: NotRequired[int]
     """Raw OCI service context pointer wrapped in Thick mode."""
     extra: NotRequired[dict[str, Any]]
@@ -596,11 +643,9 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
             extension_config: Extension-specific configuration.
             **kwargs: Additional keyword arguments.
         """
-        source_topology = connection_config.get("topology") if connection_config is not None else None
-        self._source_topology = (
-            OracleTopologyConfig(**source_topology) if isinstance(source_topology, Mapping) else source_topology
+        connection_config, pending_wallet_dir, self._source_topology = _process_oracle_wallet_and_config(
+            connection_config
         )
-        connection_config, pending_wallet_dir = _process_oracle_wallet_and_config(connection_config)
         try:
             self._extracted_wallet_dir: Path | None = pending_wallet_dir
             self._oracle_version_cache = OracleVersionCache()
@@ -677,8 +722,9 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
         """
         self._require_leased_tenant_connection()
         _initialize_oracle_client(self.connection_config)
-        validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=bool(oracledb.is_thin_mode()))
-        config = _build_standalone_connection_params(self.connection_config)
+        is_thick = _is_thick_mode_requested(self.connection_config)
+        validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=not is_thick)
+        config = _build_standalone_connection_params(self.connection_config, is_thick=is_thick)
         conn = oracledb.connect(**config)
         try:
             self._init_connection(conn, "")
@@ -864,13 +910,16 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
         """Create the actual connection pool."""
         _initialize_oracle_client(self.connection_config)
         config = dict(self.connection_config)
+        is_thick = _is_thick_mode_requested(config)
         config.pop("thick_mode", None)
         config.pop("lib_dir", None)
+        if is_thick:
+            _strip_thick_mode_thin_only_keys(config)
 
         apply_wallet_ssl_context(config)
 
         config.pop("threaded", None)
-        validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=bool(oracledb.is_thin_mode()))
+        validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=not is_thick)
         config.pop("transaction_priority", None)
         config["session_callback"] = self._init_connection
         self._owns_pool_session_callback = True
@@ -1139,11 +1188,9 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
             extension_config: Extension-specific configuration.
             **kwargs: Additional keyword arguments.
         """
-        source_topology = connection_config.get("topology") if connection_config is not None else None
-        self._source_topology = (
-            OracleTopologyConfig(**source_topology) if isinstance(source_topology, Mapping) else source_topology
+        connection_config, pending_wallet_dir, self._source_topology = _process_oracle_wallet_and_config(
+            connection_config
         )
-        connection_config, pending_wallet_dir = _process_oracle_wallet_and_config(connection_config)
         try:
             self._extracted_wallet_dir: Path | None = pending_wallet_dir
             self._oracle_version_cache = OracleVersionCache()
@@ -1464,11 +1511,31 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
                 release_extracted_wallet_dir(wallet_dir)
 
 
+def _is_thick_mode_requested(connection_config: "Mapping[str, Any]") -> bool:
+    """Return True when Thick mode is active or explicitly requested by ``connection_config``."""
+    return (
+        bool(connection_config.get("thick_mode"))
+        or connection_config.get("lib_dir") is not None
+        or bool(connection_config.get("soda_metadata_cache"))
+        or not oracledb.is_thin_mode()
+    )
+
+
+def _strip_thick_mode_thin_only_keys(config: dict[str, Any]) -> None:
+    """Remove Thin-only options (and ``config_dir`` under DSN passthrough) in Thick mode."""
+    for key in _THIN_ONLY_CONNECTION_KEYS:
+        config.pop(key, None)
+    if config.get("thick_mode_dsn_passthrough") is not False:
+        config.pop("config_dir", None)
+
+
 def _process_oracle_wallet_and_config(
     connection_config: "Mapping[str, Any] | None",
-) -> "tuple[dict[str, Any], Path | None]":
+) -> "tuple[dict[str, Any], Path | None, OracleTopologyConfig | Any]":
     """Extract wallet zip, retain any created directory, and normalize connection configuration."""
     normalized_conn = dict(normalize_connection_config(connection_config or {}))
+    raw_topology = normalized_conn.get("topology")
+    source_topology = OracleTopologyConfig(**raw_topology) if isinstance(raw_topology, Mapping) else raw_topology
     pending_wallet_dir: Path | None = None
     if normalized_conn.get("wallet_zip") is not None:
         raw_wallet_source = normalized_conn.pop("wallet_zip")
@@ -1487,10 +1554,12 @@ def _process_oracle_wallet_and_config(
         if pending_wallet_dir is not None:
             release_extracted_wallet_dir(pending_wallet_dir)
         raise
-    return built_config, pending_wallet_dir
+    return built_config, pending_wallet_dir, source_topology
 
 
-def _build_standalone_connection_params(connection_config: "Mapping[str, Any]") -> dict[str, Any]:
+def _build_standalone_connection_params(
+    connection_config: "Mapping[str, Any]", *, is_thick: bool = False
+) -> dict[str, Any]:
     """Build connection parameters for standalone (unpooled) connect calls."""
     config = dict(connection_config)
     config.pop("thick_mode", None)
@@ -1511,9 +1580,13 @@ def _build_standalone_connection_params(connection_config: "Mapping[str, Any]") 
     config.pop("ping_timeout", None)
     config.pop("max_sessions_per_shard", None)
     config.pop("pool_class", None)
+    config.pop("pool_alias", None)
+    config.pop("params", None)
     connection_type = config.pop("connectiontype", None)
     if connection_type is not None:
         config["conn_class"] = connection_type
+    if is_thick:
+        _strip_thick_mode_thin_only_keys(config)
     apply_wallet_ssl_context(config)
     return config
 
@@ -1622,10 +1695,17 @@ def _derive_oracle_pool_kwargs(
             ):
                 params = oracledb.ConnectParams()
                 params.parse_connect_string(source_dsn)
-                for key in ("host", "port", "service_name", "sid"):
+                for key in _DERIVED_DSN_ATTRS:
                     value = getattr(params, key, None)
-                    if value is not None:
-                        new_conn_cfg.setdefault(key, value)
+                    if isinstance(value, (list, tuple)):
+                        if not value or any(item is None for item in value) or len(set(value)) != 1:
+                            continue
+                        value = value[0]
+                    if value is None:
+                        continue
+                    if key == "https_proxy_port" and value == 0:
+                        continue
+                    new_conn_cfg.setdefault(key, value)
     if (
         "tenant_strategy" in new_driver_features
         and "tenant_strategy" not in (driver_features_overrides or {})

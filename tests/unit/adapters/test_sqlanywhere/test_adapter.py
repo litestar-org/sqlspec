@@ -1944,3 +1944,64 @@ def test_sqlanywhere_derive_pool_override_extra_beats_inherited_pool_settings(us
     else:
         derived = primary.derive_pool(extra={"pool_max_size": 3})
     assert derived._pool_max_size == 3
+
+
+def test_sqlanywhere_build_connection_config_stringifies_non_str_and_respects_links() -> None:
+    """Non-string values are converted to str and explicit links suppress default port appending."""
+    cfg = build_connection_config({
+        "host": "sa.internal",
+        "links": "tcpip(host=sa.internal;port=2638)",
+        "extra": {"Compress": True, "Idle": 60},
+    })
+    assert cfg["host"] == "sa.internal"
+    assert cfg["Compress"] == "yes"
+    assert cfg["Idle"] == "60"
+
+
+@pytest.mark.parametrize(
+    ("base", "overrides", "expected_links"),
+    [
+        ({"host": "primary:2638"}, {"host": "::1"}, "tcpip(host=::1;port=2638)"),
+        ({"host": "::1", "port": 2639}, {"port": 2639}, "tcpip(host=::1;port=2639)"),
+        ({"links": "tcpip(host=primary;port=2638)"}, {"port": 2639}, "tcpip(host=primary;port=2639)"),
+    ],
+)
+def test_sqlanywhere_merge_derive_overrides_preserves_ipv6_and_links_host(
+    base: dict[str, Any], overrides: dict[str, Any], expected_links: str
+) -> None:
+    """merge_sqlanywhere_derive_overrides preserves IPv6 literals and inherited links hosts."""
+    merged = sqlanywhere_core.merge_sqlanywhere_derive_overrides(base, overrides)
+    assert merged["links"] == expected_links
+
+
+def test_sqlanywhere_build_connection_config_ipv6_and_none_pool_defaults() -> None:
+    """IPv6 hosts receive bracketed ports and None pool options fall back to defaults."""
+    assert build_connection_config({"host": "::1", "port": 2639})["host"] == "[::1]:2639"
+    cfg = SqlanywhereConfig(
+        connection_config={
+            "host": "sa.internal",
+            "pool_min_size": None,
+            "pool_max_size": None,
+            "pool_timeout": None,
+            "pool_recycle_seconds": None,
+            "health_check_interval": None,
+        }
+    )
+    assert cfg._pool_min_size == 1
+    assert cfg._pool_max_size == 10
+
+
+def test_sqlanywhere_derive_clears_stale_dbf_and_dsn_and_validates_replica_query() -> None:
+    """Deriving with host clears stale dbf/dsn and replica query options are validated."""
+    primary = SqlanywhereConfig(connection_config={"dbf": "/tmp/app.db", "dsn": "OldDsn", "uid": "dba"})
+    derived = primary.derive_pool(host="reader", port=2639)
+    assert "dbf" not in derived.connection_config
+    assert "dsn" not in derived.connection_config
+    with_query = SqlanywhereConfig(
+        connection_config={"host": "writer"}, replicas=["sqlanywhere://reader:2639/app?charset=UTF-8&enc=TLS"]
+    )
+    replica = with_query.replica_groups["default"].configs[0]
+    assert replica.connection_config["charset"] == "UTF-8"
+    assert replica.connection_config["enc"] == "TLS"
+    with pytest.raises(ImproperConfigurationError):
+        SqlanywhereConfig(connection_config={"host": "writer"}, replicas=["sqlanywhere://reader:2639/app?bad=1"])

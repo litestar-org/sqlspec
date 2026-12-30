@@ -732,3 +732,18 @@ def test_reset_session_on_release_runs_on_exception_exit() -> None:
             assert rows == []
     finally:
         pool.close()
+
+
+def test_new_connection_handles_none_sqlite_errorcode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sqlite3.Error carrying sqlite_errorcode=None propagates without a TypeError bitmask crash."""
+
+    class _NoneCodeError(sqlite3.OperationalError):
+        sqlite_errorcode = None  # type: ignore[assignment]
+
+    def _fail_connect(**_kwargs: Any) -> Any:
+        raise _NoneCodeError("connect failed")
+
+    monkeypatch.setattr(sqlite_pool_module.sqlite3, "connect", _fail_connect)
+    pool = SqliteConnectionPool({"database": ":memory:"})
+    with pytest.raises(_NoneCodeError, match="connect failed"):
+        pool.new_connection()

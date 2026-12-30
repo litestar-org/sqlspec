@@ -247,7 +247,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
         self._data_dictionary: DatabricksSyncDataDictionary | None = None
         self._in_transaction: bool = False
         self._migration_schema_restore: tuple[str | None, str] | None = None
-        self._session_query_tags: dict[str, str] = extract_session_query_tags(
+        self._session_query_tags: dict[str, str | None] = extract_session_query_tags(
             self.driver_features, base_tags=getattr(connection, "_query_tags", None)
         )
 
@@ -1170,7 +1170,7 @@ class DatabricksDriver(SyncDriverAdapterBase):
         correlation = CorrelationContext.get()
         if not correlation:
             return {}
-        tags: dict[str, str] = dict(self._session_query_tags)
+        tags: dict[str, str | None] = dict(self._session_query_tags)
         tags["sqlspec_correlation"] = correlation
         if statement is not None:
             tags["sqlspec_read_only"] = "true" if statement.is_read_only() else "false"

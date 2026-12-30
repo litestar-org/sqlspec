@@ -178,8 +178,8 @@ def test_replica_derivation_preserves_pool_controls_and_alias_precedence() -> No
         replica._pool_recycle_seconds,
         replica._health_check_interval,
     ) == (2, 8, 11, 120, 8)
-    json_replica = primary.derive_pool(sJson='{"host":"json-reader"}')
-    assert json_replica.connection_config == {"sJson": '{"host":"json-reader"}'}
+    json_replica = primary.derive_pool(sConnectParams='{"host":"json-reader"}')
+    assert json_replica.connection_config == {"sConnectParams": '{"host":"json-reader"}'}
     assert primary.connection_config["host"] == "writer"
 
 
@@ -192,22 +192,81 @@ def test_replica_endpoint_shorthands_build_independent_teradata_configs() -> Non
     assert readers[1].connection_config["database"] == "analytics"
 
 
-def test_replica_url_and_sjson_transitions_preserve_pool_capacity() -> None:
+def test_replica_url_and_sconnectparams_transitions_preserve_pool_capacity() -> None:
     primary = TeradataConfig(connection_config={"host": "writer", "pool_min_size": 2, "pool_max_size": 7})
-    json_reader = primary.derive_pool(sJson='{"host":"json-reader"}')
+    json_reader = primary.derive_pool(sConnectParams='{"host":"json-reader"}')
     assert (json_reader._pool_min_size, json_reader._pool_max_size) == (2, 7)
     tcp_reader = json_reader.derive_pool(url="teradata://reader:pw@reader:1026/analytics")
     assert tcp_reader.connection_config["host"] == "reader"
     assert tcp_reader.connection_config["dbs_port"] == "1026"
-    assert tcp_reader.connection_config.get("sJson") is None
+    assert tcp_reader.connection_config.get("sConnectParams") is None
 
 
-@pytest.mark.parametrize("endpoint", ("", "postgresql://reader/app", "reader:invalid"))
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "postgresql://reader/app",
+        "reader:invalid",
+        "teradata://reader/db#frag",
+        "teradata://reader/db?sslmode=verify-full&logmech=LDAP",
+        "teradata://reader/db/extra",
+        "teradata://reader\n/db",
+        "reader:0",
+    ],
+)
 def test_invalid_replica_endpoints_fail_before_pool_creation(endpoint: str) -> None:
     from sqlspec.exceptions import ImproperConfigurationError
 
     with pytest.raises(ImproperConfigurationError):
         TeradataConfig(connection_config={"host": "writer"}, replicas=[endpoint])
+
+
+def test_replica_endpoint_accepts_bare_ipv6() -> None:
+    from sqlspec.adapters.teradata.core import parse_teradata_replica_endpoint
+
+    assert parse_teradata_replica_endpoint("::1") == {"host": "::1"}
+
+
+def test_pool_options_none_fall_back_to_defaults() -> None:
+    cfg = TeradataConfig(
+        connection_config={
+            "host": "writer",
+            "pool_min_size": None,
+            "pool_max_size": None,
+            "pool_timeout": None,
+            "pool_recycle_seconds": None,
+            "health_check_interval": None,
+        }
+    )
+    assert (
+        cfg._pool_min_size,
+        cfg._pool_max_size,
+        cfg._pool_timeout,
+        cfg._pool_recycle_seconds,
+        cfg._health_check_interval,
+    ) == (1, 4, 30.0, 1800, 60.0)
+
+
+def test_pool_passes_sconnectparams_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def connect(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        conn = MagicMock()
+        conn.autocommit = False
+        return conn
+
+    monkeypatch.setitem(sys.modules, "teradatasql", SimpleNamespace(connect=connect))
+    reset_dependency_cache("teradatasql")
+    try:
+        cfg = TeradataConfig(connection_config={"sConnectParams": '{"host":"td.local"}', "autocommit": False})
+        conn = cfg.create_connection()
+        assert calls == [((), {"sConnectParams": '{"host":"td.local"}'})]
+        conn.close()
+        cfg.close_pool()
+    finally:
+        reset_dependency_cache("teradatasql")
 
 
 @pytest.mark.parametrize("use_overrides_dict", [True, False])

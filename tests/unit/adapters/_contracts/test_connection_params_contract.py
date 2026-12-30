@@ -4,6 +4,7 @@ import ast
 import asyncio
 import importlib
 import re
+import traceback
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -37,128 +38,10 @@ _SCHEMA_TARGETS: tuple[tuple[AdapterSpec, str | None], ...] = (
     (ADAPTER_SPEC_BY_NAME["mysqlconnector"], "async"),
 )
 
-_KNOWN_GAPS: dict[tuple[str, str, str], str] = {
-    ("adbc", "schema", "batch_size"): "#1063",
-    ("adbc", "schema", "grpc_options"): "#1071",
-    ("adbc", "schema", "isolation_level"): "#1063",
-    ("adbc", "schema", "ssl_ca"): "#1063",
-    ("adbc", "schema", "ssl_cert"): "#1063",
-    ("adbc", "schema", "ssl_key"): "#1063",
-    ("adbc", "schema", "ssl_mode"): "#1063",
-    ("asyncmy", "schema", "write_timeout"): "#1062",
-    ("asyncpg", "schema", "connect_timeout"): "#1069",
-    ("cockroach_asyncpg", "schema", "connect_timeout"): "#1069",
-    ("databricks", "schema", "_user_agent_entry"): "#1065",
-    ("duckdb", "schema", "enable_logging"): "#1073",
-    ("duckdb", "schema", "enable_progress_bar"): "#1073",
-    ("duckdb", "schema", "log_query_path"): "#1073",
-    ("duckdb", "schema", "logging_level"): "#1073",
-    ("duckdb", "schema", "progress_bar_time"): "#1073",
-    ("mysqlconnector:async", "schema", "connect_timeout"): "#1062",
-    ("mysqlconnector:async", "schema", "db"): "#1062",
-    ("mysqlconnector:async", "schema", "force_ipv6"): "#1062",
-    ("mysqlconnector:async", "schema", "passwd"): "#1062",
-    ("mysqlconnector:async", "schema", "ssl_cipher"): "#1071",
-    ("psqlpy", "schema", "channel_binding"): "#1064",
-    ("psqlpy", "schema", "client_encoding"): "#1064",
-    ("psqlpy", "schema", "configure"): "#1064",
-    ("psqlpy", "schema", "gssdelegation"): "#1064",
-    ("psqlpy", "schema", "gssencmode"): "#1064",
-    ("psqlpy", "schema", "gsslib"): "#1064",
-    ("psqlpy", "schema", "krbsrvname"): "#1064",
-    ("psqlpy", "schema", "require_auth"): "#1064",
-    ("psqlpy", "schema", "service"): "#1064",
-    ("psqlpy", "schema", "sslcert"): "#1064",
-    ("psqlpy", "schema", "sslcompression"): "#1064",
-    ("psqlpy", "schema", "sslcrl"): "#1064",
-    ("psqlpy", "schema", "sslkey"): "#1064",
-    ("psqlpy", "schema", "sslnegotiation"): "#1064",
-    ("psqlpy", "schema", "sslpassword"): "#1064",
-    ("psqlpy", "schema", "sslrootcert"): "#1064",
-    ("pymssql", "schema", "conv"): "#1071",
-    ("snowflake", "schema", "insecure_mode"): "#1073",
-    ("snowflake", "schema", "network_timeout"): "#1073",
-    ("snowflake", "schema", "ocsp_fail_open"): "#1073",
-    ("snowflake", "schema", "socket_timeout"): "#1073",
-    ("sybase", "schema", "conv"): "#1071",
-    ("teradata", "schema", "sJson"): "#1072",
-    ("adbc-sync", "alias_all", "database/db"): "#1071",
-    ("asyncmy-async", "alias_all", "password/passwd"): "#1062",
-    ("asyncpg-async", "alias_all", "timeout/connect_timeout"): "#1069",
-    ("bigquery-sync", "alias_all", "dataset_id/dataset/database/db"): "#1073",
-    ("cockroach_asyncpg-async", "alias_all", "timeout/connect_timeout"): "#1069",
-    ("mysqlconnector-sync", "alias_all", "password/passwd"): "#1062",
-    ("mysqlconnector-async", "alias_all", "password/passwd"): "#1062",
-    ("pymssql-sync", "alias_all", "server/host"): "#1067",
-    ("pymssql-sync", "alias_all", "database/db"): "#1067",
-    ("pymssql-sync", "alias_all", "user/username"): "#1067",
-    ("pymysql-sync", "alias_all", "password/passwd"): "#1062",
-    ("spanner-sync", "alias_all", "database_id/database/db"): "#1073",
-    ("spanner-async", "alias_all", "database_id/database/db"): "#1073",
-    ("aiomysql-async", "alias_none", "user/username"): "#1062",
-    ("aiomysql-async", "alias_none", "password/passwd"): "#1062",
-    ("aiomysql-async", "alias_none", "db/database"): "#1062",
-    ("arrow_odbc-sync", "alias_none", "login_timeout_sec/login_timeout"): "#1072",
-    ("asyncmy-async", "alias_none", "user/username"): "#1062",
-    ("asyncmy-async", "alias_none", "password/passwd"): "#1062",
-    ("asyncmy-async", "alias_none", "database/db"): "#1062",
-    ("asyncpg-async", "alias_none", "timeout/connect_timeout"): "#1069",
-    ("bigquery-sync", "alias_none", "project/project_id"): "#1073",
-    ("bigquery-sync", "alias_none", "dataset_id/dataset/database/db"): "#1073",
-    ("cockroach_asyncpg-async", "alias_none", "timeout/connect_timeout"): "#1069",
-    ("mysqlconnector-sync", "alias_none", "user/username"): "#1062",
-    ("mysqlconnector-sync", "alias_none", "password/passwd"): "#1062",
-    ("mysqlconnector-sync", "alias_none", "database/db"): "#1062",
-    ("mysqlconnector-async", "alias_none", "user/username"): "#1062",
-    ("mysqlconnector-async", "alias_none", "password/passwd"): "#1062",
-    ("mysqlconnector-async", "alias_none", "database/db"): "#1062",
-    ("pymysql-sync", "alias_none", "user/username"): "#1062",
-    ("pymysql-sync", "alias_none", "password/passwd"): "#1062",
-    ("pymysql-sync", "alias_none", "database/db"): "#1062",
-    ("spanner-sync", "alias_none", "project/project_id"): "#1073",
-    ("spanner-sync", "alias_none", "instance_id/instance"): "#1073",
-    ("spanner-sync", "alias_none", "database_id/database/db"): "#1073",
-    ("spanner-async", "alias_none", "project/project_id"): "#1073",
-    ("spanner-async", "alias_none", "instance_id/instance"): "#1073",
-    ("spanner-async", "alias_none", "database_id/database/db"): "#1073",
-    ("sqlanywhere-sync", "alias_none", "uid/user/username"): "#1068",
-    ("sqlanywhere-sync", "alias_none", "pwd/password"): "#1068",
-    ("sqlanywhere-sync", "alias_none", "dbn/database/db"): "#1068",
-    ("sybase-sync", "alias_none", "server/host"): "#1067",
-    ("sybase-sync", "alias_none", "database/db"): "#1067",
-    ("sybase-sync", "alias_none", "user/username"): "#1067",
-    ("teradata-sync", "alias_none", "user/username"): "#1072",
-    ("asyncpg-async", "dsn_alias_none", "dsn/url"): "#1069",
-    ("asyncpg-async", "dsn_alias_none", "dsn/connection_string"): "#1069",
-    ("cockroach_asyncpg-async", "dsn_alias_none", "dsn/url"): "#1069",
-    ("cockroach_asyncpg-async", "dsn_alias_none", "dsn/connection_string"): "#1069",
-    ("cockroach_asyncpg-async", "none_unset", "application_name"): "#1069",
-    ("cockroach_asyncpg-async", "none_unset", "default_transaction_use_follower_reads"): "#1069",
-    ("cockroach_asyncpg-async", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
-    ("cockroach_asyncpg-async", "none_unset", "results_buffer_size"): "#1069",
-    ("cockroach_asyncpg-async", "none_unset", "statement_timeout"): "#1069",
-    ("cockroach_psycopg-sync", "none_unset", "default_transaction_use_follower_reads"): "#1069",
-    ("cockroach_psycopg-sync", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
-    ("cockroach_psycopg-sync", "none_unset", "results_buffer_size"): "#1069",
-    ("cockroach_psycopg-sync", "none_unset", "statement_timeout"): "#1069",
-    ("cockroach_psycopg-async", "none_unset", "default_transaction_use_follower_reads"): "#1069",
-    ("cockroach_psycopg-async", "none_unset", "idle_in_transaction_session_timeout"): "#1069",
-    ("cockroach_psycopg-async", "none_unset", "results_buffer_size"): "#1069",
-    ("cockroach_psycopg-async", "none_unset", "statement_timeout"): "#1069",
-    ("duckdb-sync", "none_unset", "memory_ceiling_fraction"): "#1071",
-    ("sqlanywhere-sync", "none_unset", "health_check_interval"): "#1071",
-    ("sqlanywhere-sync", "none_unset", "pool_max_size"): "#1071",
-    ("sqlanywhere-sync", "none_unset", "pool_min_size"): "#1071",
-    ("sqlanywhere-sync", "none_unset", "pool_recycle_seconds"): "#1071",
-    ("sqlanywhere-sync", "none_unset", "pool_timeout"): "#1071",
-    ("sybase-sync", "none_unset", "tds_version"): "#1071",
-    ("teradata-sync", "none_unset", "health_check_interval"): "#1071",
-    ("teradata-sync", "none_unset", "pool_recycle_seconds"): "#1071",
-    ("teradata-sync", "none_unset", "pool_timeout"): "#1071",
-}
+_KNOWN_GAPS: dict[tuple[str, str, str], str] = {}
 
 _DERIVE_EXTRA_PROBE_BASES: dict[str, tuple[dict[str, Any], str, Any, Any]] = {
-    "adbc": ({"driver_name": "sqlite"}, "application", "parent", "child"),
+    "adbc": ({"driver_name": "snowflake", "account": "w"}, "application", "parent", "child"),
     "aiomysql": ({"host": "w"}, "maxsize", 9, 3),
     "aiosqlite": ({"database": "app.db"}, "timeout", 9.0, 3.0),
     "arrow_odbc": ({"driver": "ODBC Driver 18 for SQL Server", "server": "w"}, "port", 1433, 1434),
@@ -707,7 +590,6 @@ def test_pydrda_rejects_extra() -> None:
         config_cls(connection_config={"host": "db.internal", "database": "SAMPLE", "extra": {"foo": "bar"}})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Tracked by #1073")
 def test_sqlite_derive_pool_path_alias_replaces_inherited_database() -> None:
     """Deriving with path alias should replace inherited database without leaving both keys."""
     config_cls = load_adapter_attr("sqlite", "config", "SqliteConfig")
@@ -845,7 +727,6 @@ def test_create_connection_strips_pool_only_keys(
         )
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Tracked by #1066")
 def test_oracledb_thick_mode_strips_thin_only_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """Oracle Thick mode standalone connect should strip Thin-only parameters."""
     oracledb = pytest.importorskip("oracledb")
@@ -901,4 +782,5 @@ def test_dsn_parse_errors_redact_canary_and_drop_cause(adapter_name: str, sample
     err = exc_info.value
     assert _CANARY not in str(err)
     assert _CANARY not in str(getattr(err, "detail", "") or "")
+    assert _CANARY not in "".join(traceback.format_exception(err))
     assert err.__cause__ is None

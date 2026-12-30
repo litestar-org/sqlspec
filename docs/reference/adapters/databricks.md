@@ -47,7 +47,7 @@ See the [Databricks setup guide](../../databases/databricks.md) and [Databricks 
 | `server_hostname` | `str` | - | Databricks workspace host name, such as `adb-12345.12.azuredatabricks.net`. |
 | `http_path` | `str` | - | SQL Warehouse HTTP path, such as `/sql/1.0/warehouses/<id>`. |
 | `access_token` | `str` | - | Personal access token or bearer token for Databricks authentication. |
-| `auth_type` | `Literal['databricks-oauth', 'oauth-m2m', 'pat']` | - | Authentication mode shorthand: `databricks-oauth`, `oauth-m2m`, or `pat`. |
+| `auth_type` | `Literal['databricks-oauth', 'oauth-m2m', 'pat', 'azure-oauth', 'azure-sp-m2m']` | - | Authentication mode shorthand: `databricks-oauth`, `oauth-m2m`, `pat`, `azure-oauth`, or `azure-sp-m2m`. |
 | `client_id` | `str` | - | Service principal OAuth client identifier for `oauth-m2m` authentication. |
 | `client_secret` | `str` | - | Service principal OAuth client secret for `oauth-m2m` authentication. |
 | `credentials_provider` | `Callable[[], Any]` | - | Zero-argument callback compatible with `databricks-sdk` `Config.authenticate`. |
@@ -55,11 +55,11 @@ See the [Databricks setup guide](../../databases/databricks.md) and [Databricks 
 | `schema` | `str` | - | Initial schema name selected for the session. |
 | `http_headers` | `Sequence[tuple[str, str]]` | - | Additional HTTP headers sent with SQL Warehouse Thrift requests. |
 | `session_configuration` | `Mapping[str, Any]` | - | Spark SQL session configuration parameters applied when opening the session. |
-| `query_tags` | `Mapping[str, str]` | - | Key-value query tags forwarded to Databricks query history. |
+| `query_tags` | `Mapping[str, str or None]` | - | Key-value query tags forwarded to Databricks query history (`None` represents a valueless flag tag). |
 | `ignore_transactions` | `bool` | `True` | Ignore DB-API transaction calls on standard Delta tables; defaults to `True`. |
 | `_use_arrow_native_complex_types` | `bool` | `True` | Decode Arrow complex types natively in Cloud Fetch results; defaults to `True`. |
 | `staging_allowed_local_path` | `str or Path or Sequence[str or Path]` | - | Allowed local filesystem path or paths for Unity Catalog Volumes `PUT INTO` staging. |
-| `_user_agent_entry` | `str` | - | Custom user-agent product entry reported to Databricks SQL Warehouses. |
+| `user_agent_entry` | `str` | - | Custom user-agent product entry reported to Databricks SQL Warehouses. |
 | `paramstyle` | `Literal['qmark', 'named']` | `qmark` | Connector parameter binding style (`qmark` or `named`); defaults to `qmark`. |
 | `dsn` | `str` | - | Optional `databricks://` connection URL parsed with explicit options taking precedence. |
 | `extra` | `Mapping[str, Any]` | - | Additional connector keyword arguments, with explicit modeled options taking precedence. |

@@ -88,7 +88,11 @@ Pass `SqlanywhereConnectionParams` and `SqlanywherePoolParams` keys inside `conn
 | `port` | `int or str` | - | TCP port number of the server. |
 | `dsn` | `str` | - | ODBC data source name. |
 | `links` | `str` | - | Network communications links protocol configuration. |
-| `cset` | `str` | - | Character set used for character data conversion. |
+| `commlinks` | `str` | - | Alias for `links` specifying SAP SQL Anywhere communications links. |
+| `charset` | `str` | - | Character set used for character data conversion (SQL Anywhere `CharSet`). |
+| `cs` | `str` | - | Short alias for `charset` (SQL Anywhere `CS`). |
+| `enc` | `str` | - | Transport encryption configuration (SQL Anywhere `Encryption` / `ENC`). |
+| `encryption` | `str` | - | Alias for `enc` specifying transport encryption settings. |
 | `extra` | `dict[str, Any]` | - | Additional connection parameters passed to the driver. Explicit options take precedence. |
 | `pool_min_size` | `int` | - | Minimum number of connections maintained in the pool. |
 | `pool_max_size` | `int` | - | Maximum number of connections allowed in the pool. |

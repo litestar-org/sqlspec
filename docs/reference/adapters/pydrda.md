@@ -60,8 +60,8 @@ Synchronous and asynchronous IBM Db2 LUW adapters built on pure-Python DRDA tran
 | `database` | `str` | - | Target Db2 database name. |
 | `user` | `str` | - | Authentication username. |
 | `password` | `str` | - | Authentication password. |
-| `use_ssl` | `bool` | `False` | Enable TLS transport encryption (defaults to `False`). |
-| `ssl_client_cert_path` | `str` | - | Optional TLS client certificate path forwarded to `pydrda`. |
+| `use_ssl` | `bool` | `False` | Enable TLS transport encryption (defaults to `False`). Note that `drda` does not call `load_default_certs()`. |
+| `ssl_client_cert_path` | `str` | - | Server CA certificate file path passed to `ssl.SSLContext.load_verify_locations()` (not an mTLS client certificate). |
 | `timeout` | `float` | - | Socket timeout in seconds. |
 | `current_schema` | `str` | - | Default SQL schema applied via `SET CURRENT SCHEMA` after connection open. |
 | `autocommit` | `bool` | `True` | Emulated autocommit baseline applied outside explicit transactions (defaults to `True`). |

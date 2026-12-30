@@ -1,8 +1,10 @@
 """CockroachDB AsyncPG configuration."""
 
+import re
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast, overload
+from urllib.parse import urlsplit
 
 from sqlspec.adapters.cockroach_asyncpg._typing import (
     CockroachAsyncpgConnection,
@@ -65,6 +67,7 @@ __all__ = (
 
 _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "init",
+    "init_size",
     "max_inactive_connection_lifetime",
     "max_queries",
     "max_size",
@@ -355,7 +358,9 @@ class CockroachAsyncpgConfig(
             A CockroachDB asyncpg connection.
         """
         self._require_leased_tenant_connection()
-        config = build_connection_config(self.connection_config)
+        config = {
+            key: value for key, value in build_connection_config(self.connection_config).items() if value is not None
+        }
         for key in _POOL_ONLY_CONFIG_KEYS:
             config.pop(key, None)
         connect = config.pop("connect", None)
@@ -527,7 +532,7 @@ class CockroachAsyncpgConfig(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
         aliases = ("dsn", "url", "conninfo", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if key in overrides), None)
+        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
         if any(key in overrides for key in aliases):
             for key in _COCKROACH_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
@@ -538,11 +543,19 @@ class CockroachAsyncpgConfig(
             })
             if explicit_dsn is not None:
                 config["dsn"] = explicit_dsn
+        elif "host" in overrides and "port" not in overrides and isinstance(config.get("dsn"), str):
+            dsn_port = _extract_dsn_port(config["dsn"])
+            if dsn_port is not None:
+                config["port"] = dsn_port
         if "database" not in overrides and ("dbname" in overrides or "db" in overrides):
-            config["database"] = overrides.get("dbname", overrides.get("db"))
+            db_override = overrides.get("dbname")
+            if db_override is None:
+                db_override = overrides.get("db")
+            if db_override is not None:
+                config["database"] = db_override
         config.pop("dbname", None)
         config.pop("db", None)
-        if "user" not in overrides and "username" in overrides:
+        if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
             config["user"] = overrides["username"]
         config.pop("username", None)
         return config
@@ -586,7 +599,9 @@ class CockroachAsyncpgConfig(
         return _chained_init
 
     async def _create_pool(self) -> "CockroachAsyncpgPool":
-        config = build_connection_config(self.connection_config)
+        config = {
+            key: value for key, value in build_connection_config(self.connection_config).items() if value is not None
+        }
         user_init = config.pop("init", None)
         if user_init is not None and user_init != self._init_connection:
             config["init"] = self._build_chained_init(user_init)
@@ -639,6 +654,18 @@ class CockroachAsyncpgConfig(
             return
         await self.connection_instance.close()
         self.connection_instance = None
+
+
+def _extract_dsn_port(dsn: str) -> int | None:
+    """Extract an explicit TCP port from a CockroachDB PostgreSQL URL or conninfo DSN."""
+    cleaned = dsn.strip()
+    if "://" in cleaned:
+        try:
+            return urlsplit(cleaned).port
+        except ValueError:
+            return None
+    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9]+)'?(?:\s|$)", cleaned)
+    return int(match.group(1)) if match else None
 
 
 def _validate_follower_read_features(driver_features: "dict[str, Any]") -> None:

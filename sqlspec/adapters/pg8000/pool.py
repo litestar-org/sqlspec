@@ -1,7 +1,9 @@
 """Thread-local and asyncio-task-keyed connection pool for pg8000."""
 
 import contextlib
+import getpass
 import math
+import os
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
@@ -123,6 +125,16 @@ class Pg8000ConnectionPool(SyncTaskConnectionPool):
             }
             if self._auth_token_provider is not None:
                 connect_params["password"] = str(self._auth_token_provider())
+            if connect_params.get("user") is None:
+                env_user = os.environ.get("PGUSER")
+                if env_user:
+                    connect_params["user"] = env_user
+                else:
+                    try:
+                        connect_params["user"] = getpass.getuser()
+                    except (OSError, KeyError):
+                        msg = "pg8000 connection requires 'user' (or PGUSER environment variable)."
+                        raise ImproperConfigurationError(msg) from None
             connection = cast("Pg8000Connection", pg8000_dbapi.connect(**connect_params))
         try:
             if hasattr(connection, "autocommit"):

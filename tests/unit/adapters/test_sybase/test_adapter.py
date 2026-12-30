@@ -40,6 +40,7 @@ from sqlspec.adapters.sybase.core import (
     collect_rows,
     execute_cache_hit,
     format_identifier,
+    parse_sybase_replica_endpoint,
     prepare_execute_many_statement,
     prepare_execution_statement,
     resolve_column_names,
@@ -1428,32 +1429,31 @@ def test_replica_derivation_switches_freetds_alias_and_tcp_without_stale_options
     pool.close()
 
 
-def test_freetds_alias_primary_preserves_alias_mode_across_server_and_port_overrides(
+def test_freetds_alias_primary_preserves_alias_mode_across_port_and_explicit_alias_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Server and port overrides on a FreeTDS alias primary stay valid without TDSVER."""
+    """Port and explicit alias overrides stay in alias mode, while plain server overrides switch to TCP mode."""
     monkeypatch.delenv("TDSVER", raising=False)
     monkeypatch.setattr(sybase_pool, "PYMSSQL_MODULE", SimpleNamespace(connect=lambda **_kwargs: FakeConnection()))
     primary = SybaseConfig(
         connection_config={"freetds_server": "ASE_WRITER", "port": 5000, "database": "app"},
-        replicas=[{"server": "rep_ase"}],
+        replicas=[{"server": "ase-ro.example.com"}],
     )
-    replica = primary.replica_groups["default"].configs[0]
-    assert replica.connection_config["server"] == "rep_ase"
-    assert replica.connection_config["port"] == 5000
-    assert replica.connection_config["_sybase_server_alias"] is True
-    replica.provide_pool().close()
+    tcp_replica = primary.replica_groups["default"].configs[0]
+    assert tcp_replica.connection_config["server"] == "ase-ro.example.com"
+    assert tcp_replica.connection_config["port"] == 5000
+    assert tcp_replica.connection_config.get("_sybase_server_alias") is None
 
     port_override = primary.derive_pool(port=5001)
     assert port_override.connection_config["port"] == 5001
     assert port_override.connection_config["_sybase_server_alias"] is True
     port_override.provide_pool().close()
 
-    both_override = primary.derive_pool(server="rep_ase", port=5001)
-    assert both_override.connection_config["server"] == "rep_ase"
-    assert both_override.connection_config["port"] == 5001
-    assert both_override.connection_config["_sybase_server_alias"] is True
-    both_override.provide_pool().close()
+    explicit_alias = primary.derive_pool(server="rep_ase", port=5001, is_server_alias=True)
+    assert explicit_alias.connection_config["server"] == "rep_ase"
+    assert explicit_alias.connection_config["port"] == 5001
+    assert explicit_alias.connection_config["_sybase_server_alias"] is True
+    explicit_alias.provide_pool().close()
 
 
 def test_tcp_primary_server_override_stays_tcp_with_inherited_port() -> None:
@@ -2591,3 +2591,35 @@ def test_sybase_resolve_column_names_hits_cache_across_distinct_descriptions() -
     second = resolve_column_names([("ID",), ("NAME",)], cache, lowercase=True)
     assert first == ["id", "name"]
     assert second is first
+
+
+@pytest.mark.parametrize("blank_alias", ["", "   "])
+def test_sybase_rejects_blank_server_alias(blank_alias: str) -> None:
+    """Blank or whitespace-only FreeTDS server aliases raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="non-empty"):
+        build_connection_config({"server_alias": blank_alias, "port": 5000})
+
+
+def test_sybase_rejects_non_50_tds_version_and_accepts_none() -> None:
+    """tds_version=None defaults to '5.0', while non-'5.0' values fail fast."""
+    assert build_connection_config({"server": "ase.local", "tds_version": None})["_sybase_tds_version"] == "5.0"
+    with pytest.raises(ImproperConfigurationError, match=r"5\.0"):
+        build_connection_config({"server": "ase.local", "tds_version": "7.4"})
+
+
+def test_sybase_parse_replica_endpoint_accepts_ase_scheme_query_and_ipv6() -> None:
+    """parse_sybase_replica_endpoint accepts ase://, parses validated query options, and preserves IPv6 ports."""
+    parsed = parse_sybase_replica_endpoint("ase://[::1]:5001/mydb?charset=iso_1&encryption=default&autocommit=false")
+    assert parsed == {
+        "host": "::1",
+        "port": 5001,
+        "database": "mydb",
+        "charset": "iso_1",
+        "encryption": "default",
+        "autocommit": False,
+    }
+    cfg = build_connection_config(parsed)
+    assert cfg["server"] == "[::1]:5001"
+    assert cfg["port"] == 5001
+    with pytest.raises(ImproperConfigurationError):
+        parse_sybase_replica_endpoint("ase://reader/mydb?unknown_param=1")

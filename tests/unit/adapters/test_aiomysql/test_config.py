@@ -629,3 +629,31 @@ def test_aiomysql_typed_dict_and_custom_statement_config() -> None:
     assert callable(config.driver_features["json_serializer"])
     assert callable(config.driver_features["json_deserializer"])
     assert partial_config.driver_features["json_serializer"] is features["json_serializer"]
+
+
+def test_aiomysql_alias_option_file_and_dsn_validation() -> None:
+    """build_connection_config pops all DSN aliases, preserves passwd over DSN, and skips defaults for my.cnf."""
+    cfg = build_connection_config({
+        "dsn": None,
+        "url": "mysql://dsn_u:dsn_p@dsn_h:3307/dsn_db?socket=/tmp/mysql.sock",
+        "connection_string": "mysql://ignored:ignored@ignored/ignored",
+        "passwd": "explicit_password",
+    })
+    assert "dsn" not in cfg
+    assert "url" not in cfg
+    assert "connection_string" not in cfg
+    assert "passwd" not in cfg
+    assert cfg["host"] == "dsn_h"
+    assert cfg["password"] == "explicit_password"
+    assert cfg["unix_socket"] == "/tmp/mysql.sock"
+    assert "socket" not in cfg
+
+    opt_cfg = build_connection_config({"read_default_file": "/etc/my.cnf"})
+    assert "host" not in opt_cfg
+    assert "port" not in opt_cfg
+    assert "charset" not in opt_cfg
+
+    with pytest.raises(ImproperConfigurationError, match="ssl_mode"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})
+    with pytest.raises(ImproperConfigurationError, match="ssl"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl=true"})

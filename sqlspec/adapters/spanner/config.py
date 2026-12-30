@@ -54,6 +54,7 @@ from sqlspec.driver import (
 )
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events import EventRuntimeHints
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.module_loader import ensure_pyarrow
@@ -116,8 +117,16 @@ _CLIENT_CONFIG_FIELDS: Final = frozenset({
     "client_certificate",
     "client_key",
     "instance_type",
+    "username",
+    "password",
 })
-_INSTANCE_CONFIG_FIELDS: Final = frozenset({"configuration_name", "display_name", "node_count", "processing_units"})
+_INSTANCE_CONFIG_FIELDS: Final = frozenset({
+    "configuration_name",
+    "display_name",
+    "node_count",
+    "processing_units",
+    "emulator_host",
+})
 _DATABASE_CONFIG_FIELDS: Final = frozenset({
     "ddl_statements",
     "logger",
@@ -169,6 +178,12 @@ class SpannerConnectionParams(TypedDict):
     """PEM client private key path paired with ``client_certificate``."""
     instance_type: "NotRequired[str]"
     """Spanner instance edition or provisioning type forwarded to the client."""
+    username: "NotRequired[str]"
+    """Username forwarded to ``spanner.Client`` for authenticated endpoint connections."""
+    password: "NotRequired[str]"
+    """Password forwarded to ``spanner.Client`` for authenticated endpoint connections."""
+    emulator_host: "NotRequired[str]"
+    """Emulator host address forwarded to ``Instance`` creation."""
     instance_id: "NotRequired[str]"
     """Target Spanner instance identifier."""
     instance: "NotRequired[str]"
@@ -275,15 +290,15 @@ def build_connection_config(
 ) -> dict[str, Any]:
     """Normalize Spanner connection configuration and map aliases."""
     config = normalize_connection_config(connection_config)
-    project_alias = config.pop("project_id", None)
-    if project_alias is not None and "project" not in config:
-        config["project"] = project_alias
-    instance_alias = config.pop("instance", None)
-    if instance_alias is not None and "instance_id" not in config:
-        config["instance_id"] = instance_alias
-    database_alias = config.pop("database", None) or config.pop("db", None)
-    if database_alias is not None and "database_id" not in config:
-        config["database_id"] = database_alias
+    project = pop_alias(config, ("project", "project_id"))
+    if project is not None:
+        config["project"] = project
+    instance_id = pop_alias(config, ("instance_id", "instance"))
+    if instance_id is not None:
+        config["instance_id"] = instance_id
+    database_id = pop_alias(config, ("database_id", "database", "db"))
+    if database_id is not None:
+        config["database_id"] = database_id
     return config
 
 
@@ -1467,6 +1482,11 @@ def _prepare_settings(
 ) -> "tuple[dict[str, Any], dict[str, Any]]":
     """Normalize connection settings and move legacy session labels onto the pool settings."""
     config = build_connection_config(connection_config)
+    if config.get("use_plain_text") and any(
+        config.get(key) is not None for key in ("ca_certificate", "client_certificate", "client_key")
+    ):
+        msg = "Spanner use_plain_text=True cannot be combined with TLS certificate options"
+        raise ImproperConfigurationError(msg)
     if "min_sessions" in config:
         msg = "Spanner session pools do not support 'min_sessions'; use 'size' or 'target_size'."
         raise ImproperConfigurationError(msg)
@@ -1523,7 +1543,9 @@ def _pool_kwargs(connection_config: "dict[str, Any]", pool_kind: str) -> dict[st
         Keyword arguments for the pool class.
     """
     pool_kwargs: dict[str, Any] = {}
-    labels = connection_config.get("session_labels", connection_config.get("labels"))
+    labels = connection_config.get("session_labels")
+    if labels is None:
+        labels = connection_config.get("labels")
     if labels is not None:
         pool_kwargs["labels"] = labels
     database_role = connection_config.get("database_role")

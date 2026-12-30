@@ -841,3 +841,33 @@ def test_resolve_postgres_extension_state_syncs_statement_cache_holder() -> None
     refreshed_holder = cfg.driver_features["_statement_cache_holder"]
     assert refreshed_holder is not holder
     assert refreshed_holder.statement_config is promoted
+
+
+async def test_asyncpg_connect_timeout_aliases_init_size_and_derived_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """asyncpg maps connect_timeout to timeout, skips None aliases, strips init_size, and keeps DSN port."""
+    from sqlspec.adapters.asyncpg.core import build_connection_config
+
+    built = build_connection_config({"dsn": None, "url": "postgresql://u:p@h1:26257/db", "connect_timeout": 5.0})
+    assert built["dsn"] == "postgresql://u:p@h1:26257/db"
+    assert built["timeout"] == 5.0
+    assert "connect_timeout" not in built
+    assert "url" not in built
+
+    primary = AsyncpgConfig(connection_config={"dsn": "postgresql://u:p@h1:26257/db"})
+    derived = primary.derive_pool(host="h2")
+    assert derived.connection_config["host"] == "h2"
+    assert derived.connection_config["port"] == 26257
+
+    captured: dict[str, Any] = {}
+
+    async def fake_connect(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return AsyncMock()
+
+    monkeypatch.setattr("sqlspec.adapters.asyncpg.config.asyncpg_connect", fake_connect)
+    monkeypatch.setattr(AsyncpgConfig, "_init_connection", AsyncMock())
+    cfg = AsyncpgConfig(connection_config={"host": "h1", "connect_timeout": 3.0, "extra": {"init_size": 2}})
+    await cfg.create_connection()
+    assert captured["timeout"] == 3.0
+    assert "connect_timeout" not in captured
+    assert "init_size" not in captured

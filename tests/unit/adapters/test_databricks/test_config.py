@@ -27,7 +27,8 @@ from sqlspec.adapters.databricks import (
     DatabricksSyncDataDictionary,
     DatabricksSyncMigrationTracker,
 )
-from sqlspec.adapters.databricks.tenant import DatabricksTenantLease
+from sqlspec.adapters.databricks.pool import _resolve_ignore_transactions
+from sqlspec.adapters.databricks.tenant import DatabricksTenantLease, _resolve_lease_ignore_transactions
 from sqlspec.core import ParameterStyle
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.driver._common import _CLOSED_CONNECTION
@@ -108,6 +109,26 @@ def test_config_rejects_invalid_options_at_init(
     """Invalid connection options, DSNs, credentials providers, or features fail fast during init."""
     with pytest.raises(ImproperConfigurationError):
         DatabricksConfig(connection_config=connection_config, driver_features=driver_features)
+
+
+def test_config_accepts_azure_oauth_auth_types_and_user_agent_entry() -> None:
+    """DatabricksConnectionParams accepts Azure OAuth modes and user_agent_entry without deprecated underscore key."""
+    assert "user_agent_entry" in DatabricksConnectionParams.__annotations__
+    assert "_user_agent_entry" not in DatabricksConnectionParams.__annotations__
+    for auth_type in ("azure-oauth", "azure-sp-m2m"):
+        config = DatabricksConfig(connection_config={"auth_type": auth_type})
+        assert config.connection_config["auth_type"] == auth_type
+
+
+def test_resolve_ignore_transactions_parses_bool_strings() -> None:
+    """Databricks pool and tenant fallback ignore_transactions parsers handle string booleans."""
+    invalid_dsn_cfg = {"dsn": "not-a-dsn", "ignore_transactions": "false"}
+    assert _resolve_ignore_transactions(invalid_dsn_cfg) is False
+    assert (
+        _resolve_lease_ignore_transactions(object(), type("_Cfg", (), {"connection_config": invalid_dsn_cfg})())
+        is False
+    )
+    assert _resolve_ignore_transactions({"dsn": "not-a-dsn", "ignore_transactions": "true"}) is True
 
 
 def test_config_does_not_invoke_credentials_provider_during_init() -> None:
@@ -495,7 +516,7 @@ def test_typeddict_modeled_keys() -> None:
         "ignore_transactions",
         "_use_arrow_native_complex_types",
         "staging_allowed_local_path",
-        "_user_agent_entry",
+        "user_agent_entry",
         "paramstyle",
         "dsn",
         "extra",

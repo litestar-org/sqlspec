@@ -38,6 +38,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import import_optional
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.arrow_helpers import build_empty_arrow_table
 from sqlspec.utils.serializers._json import from_json, to_json
 
@@ -84,6 +85,7 @@ POOL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
 })
 _AUTH_ALIASES: Final[dict[str, str]] = {
     "snowflake": "snowflake",
+    "password": "snowflake",
     "jwt": "SNOWFLAKE_JWT",
     "keypair": "SNOWFLAKE_JWT",
     "snowflake_jwt": "SNOWFLAKE_JWT",
@@ -214,14 +216,18 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
     params = {
         key: value for key, value in connection_config.items() if value is not None and key not in POOL_CONFIG_KEYS
     }
-    username = params.pop("username", None)
-    if username is not None:
-        params.setdefault("user", username)
+    user = pop_alias(params, ("user", "username"))
+    if user is not None:
+        params["user"] = user
     extra = params.pop("extra", {})
     if type(extra) is not dict and not isinstance(extra, Mapping):
         msg = "Snowflake extra must be a mapping"
         raise ImproperConfigurationError(msg)
-    for key, value in extra.items():
+    extra_dict = dict(extra)
+    extra_user = pop_alias(extra_dict, ("user", "username"))
+    if extra_user is not None:
+        params.setdefault("user", extra_user)
+    for key, value in extra_dict.items():
         if value is not None and key not in POOL_CONFIG_KEYS:
             params.setdefault(key, value)
     _normalize_authentication(params)

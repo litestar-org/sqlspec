@@ -33,6 +33,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     redact_connection_secrets,
 )
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -84,6 +85,7 @@ _READ_ONLY_SQLSTATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:\[25006\]|\bSQLSTATE[=:\s]+['\"]?25006\b)", re.IGNORECASE
 )
 _MIN_QUOTED_LEN: Final[int] = 2
+_MAX_TCP_PORT: Final[int] = 65535
 _MSSQL_CONSTRAINT_547: Final[int] = 547
 _MSSQL_REPLICA_UNAVAILABLE: Final[int] = 976
 _COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -765,30 +767,110 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     Returns:
         Normalized connection parameters.
     """
-    config = dict(connection_config)
-    extra = config.pop("extra", None)
+    config = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
+    extra = connection_config.get("extra")
     if type(extra) is dict or isinstance(extra, Mapping):
         for extra_key, extra_value in extra.items():
             if extra_value is not None:
                 config.setdefault(str(extra_key), extra_value)
-    for canonical, alias in (("server", "host"), ("database", "db"), ("user", "username")):
-        present = [key for key in config if key in {canonical, alias}]
-        if present:
-            value = config[present[-1]]
-            config.pop(alias, None)
-            config[canonical] = value
-    config.setdefault("server", "localhost")
-    config.setdefault("port", 1433)
-    db_alias = config.pop("db", None)
-    if "database" not in config and db_alias is not None:
-        config["database"] = db_alias
-    user_alias = config.pop("username", None)
-    if "user" not in config and user_alias is not None:
-        config["user"] = user_alias
+    server = pop_alias(config, ("server", "host"))
+    database = pop_alias(config, ("database", "db"))
+    user = pop_alias(config, ("user", "username"))
+    config["server"] = "localhost" if server is None else server
+    if database is not None:
+        config["database"] = database
+    if user is not None:
+        config["user"] = user
+    _normalize_server_and_port(config, default_port=1433)
     if config.get("read_only") and not str(config.get("database") or "").strip():
         msg = "SQL Server read-only intent requires a target database"
         raise ImproperConfigurationError(msg)
     return config
+
+
+def _parse_tcp_port(port: Any) -> int:
+    """Validate a TCP port value as an integer in ``1..65535``."""
+    if isinstance(port, bool):
+        msg = "SQL Server port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if isinstance(port, int):
+        parsed = port
+    elif isinstance(port, str):
+        stripped = port.strip()
+        if not stripped or not stripped.isdigit():
+            msg = "SQL Server port must be an integer between 1 and 65535."
+            raise ImproperConfigurationError(msg)
+        parsed = int(stripped)
+    else:
+        msg = "SQL Server port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if not 1 <= parsed <= _MAX_TCP_PORT:
+        msg = "SQL Server port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _normalize_server_and_port(config: "dict[str, Any]", *, default_port: int) -> None:
+    """Normalize ``host,port``, ``host:port``, IPv6, and named-instance server strings."""
+    raw_port = config.pop("port", None)
+    explicit_port = _parse_tcp_port(raw_port) if raw_port is not None else None
+    server = config.get("server")
+    if not isinstance(server, str):
+        config["port"] = explicit_port if explicit_port is not None else default_port
+        return
+    cleaned = server.strip()
+    if cleaned.count("\\") > 1:
+        msg = "Invalid SQL Server instance syntax: expected at most one backslash."
+        raise ImproperConfigurationError(msg)
+    if "\\" in cleaned:
+        config["server"] = cleaned
+        if explicit_port is not None:
+            config["port"] = explicit_port
+        return
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx <= 1:
+            msg = "Invalid IPv6 SQL Server endpoint."
+            raise ImproperConfigurationError(msg)
+        host = cleaned[1:close_idx]
+        suffix = cleaned[close_idx + 1 :].strip()
+        embedded_port: int | None = None
+        if suffix:
+            if suffix[0] not in {":", ","}:
+                msg = "Invalid IPv6 SQL Server endpoint."
+                raise ImproperConfigurationError(msg)
+            embedded_port = _parse_tcp_port(suffix[1:])
+        effective_port = explicit_port if explicit_port is not None else embedded_port
+        if effective_port is not None:
+            config["server"] = f"[{host}]:{effective_port}"
+            config["port"] = effective_port
+        else:
+            config["server"] = f"[{host}]"
+        return
+    if cleaned.count(":") > 1:
+        if explicit_port is not None:
+            config["server"] = f"[{cleaned}]:{explicit_port}"
+            config["port"] = explicit_port
+        else:
+            config["server"] = cleaned
+        return
+    if "," in cleaned:
+        if cleaned.count(",") > 1:
+            msg = "Invalid SQL Server host,port syntax."
+            raise ImproperConfigurationError(msg)
+        host_part, port_part = cleaned.split(",", 1)
+        embedded_port = _parse_tcp_port(port_part)
+        config["server"] = host_part.strip()
+        config["port"] = explicit_port if explicit_port is not None else embedded_port
+        return
+    if ":" in cleaned:
+        host_part, port_part = cleaned.split(":", 1)
+        embedded_port = _parse_tcp_port(port_part)
+        config["server"] = host_part.strip()
+        config["port"] = explicit_port if explicit_port is not None else embedded_port
+        return
+    config["server"] = cleaned
+    config["port"] = explicit_port if explicit_port is not None else default_port
 
 
 def _rewrite_positional_to_named(sql: str, placeholders: "Sequence[Any]") -> "tuple[str, tuple[str, ...]]":

@@ -56,7 +56,6 @@ Apache Arrow Database Connectivity (ADBC) adapter supporting zero-copy Arrow ing
 | `auth_type` | `str` | - | Authentication mechanism (for example `'external'` OAuth/SSO on `adbc-driver-gizmosql` or Snowflake auth modes). |
 | `adbc_driver_manager_entrypoint` | `str` | - | Explicit `adbc_driver_manager` C initialization entrypoint symbol. |
 | `autocommit` | `bool` | - | Enable autocommit mode on newly opened DB-API ADBC connections. |
-| `isolation_level` | `str` | - | Transaction isolation level applied to the ADBC connection. |
 | `batch_size` | `int` | - | Target Arrow `RecordBatch` row count during streaming reads and ingests. |
 | `query_timeout` | `float` | - | Per-statement execution timeout in seconds forwarded to supporting ADBC backends. |
 | `connection_timeout` | `float` | - | Connection establishment timeout in seconds. |
@@ -76,7 +75,6 @@ Apache Arrow Database Connectivity (ADBC) adapter supporting zero-copy Arrow ing
 | `schema` | `str` | - | Default schema name for Snowflake or multi-schema ADBC backends. |
 | `role` | `str` | - | Session role activated on connect for Snowflake or role-aware backends. |
 | `authorization_header` | `str` | - | Explicit HTTP/gRPC `Authorization` header value for FlightSQL and GizmoSQL servers. |
-| `grpc_options` | `dict[str, Any]` | - | Low-level gRPC channel options forwarded to FlightSQL, GizmoSQL, or Quack transports. |
 | `grpc_max_message_size` | `int` | - | Maximum inbound gRPC message size in bytes for Arrow Flight transfers. |
 | `fetch_timeout` | `float` | - | Timeout in seconds when fetching Arrow Flight result streams. |
 | `gizmosql_backend` | `str` | - | Underlying SQL engine dialect hint when connecting through `adbc-driver-gizmosql` or `adbc-driver-flightsql`. |

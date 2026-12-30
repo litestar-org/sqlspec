@@ -736,9 +736,12 @@ def test_cockroach_asyncpg_connection_config_forwards_timeouts_to_server_setting
     }
 
     for key in ("results_buffer_size", "statement_timeout", "idle_in_transaction_session_timeout"):
-        for invalid in (-1, True, False, 1.5, "2500", None):
+        for invalid in (-1, True, False, 1.5, "2500"):
             with pytest.raises(ImproperConfigurationError, match=key):
                 build_connection_config({key: invalid})
+        unset_built = build_connection_config({key: None})
+        assert key not in unset_built
+        assert "server_settings" not in unset_built
 
 
 async def test_cockroach_asyncpg_create_pool_does_not_leak_server_setting_timeouts() -> None:
@@ -1150,3 +1153,49 @@ def test_cockroach_asyncpg_replica_and_dsn_override_clear_inherited_endpoints() 
         assert addrs == [("replica", 26258)]
         assert params.database == "ro_db"
         assert params.user == "ro"
+
+
+async def test_cockroach_asyncpg_none_filtering_timeout_scheme_and_derived_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cockroach_asyncpg filters None, maps connect_timeout, rewrites cockroachdb://, and preserves DSN port."""
+    built = build_connection_config({
+        "dsn": None,
+        "url": "cockroachdb://u:p@h1:26257/db",
+        "connect_timeout": 4.0,
+        "application_name": None,
+        "default_transaction_use_follower_reads": None,
+        "results_buffer_size": None,
+        "statement_timeout": None,
+        "idle_in_transaction_session_timeout": None,
+    })
+    assert built["dsn"] == "postgresql://u:p@h1:26257/db"
+    assert built["timeout"] == 4.0
+    assert "connect_timeout" not in built
+    assert "server_settings" not in built
+
+    derived = CockroachAsyncpgConfig(connection_config={"dsn": "postgresql://u:p@h1:26257/db"}).derive_pool(host="h2")
+    assert derived.connection_config["port"] == 26257
+
+    captured_connect: dict[str, Any] = {}
+    captured_pool: dict[str, Any] = {}
+
+    async def fake_connect(**kwargs: Any) -> Any:
+        captured_connect.update(kwargs)
+        return AsyncMock()
+
+    async def fake_create_pool(**kwargs: Any) -> Any:
+        captured_pool.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("sqlspec.adapters.cockroach_asyncpg.config.asyncpg_connect", fake_connect)
+    monkeypatch.setattr("sqlspec.adapters.cockroach_asyncpg.config.asyncpg_create_pool", fake_create_pool)
+    monkeypatch.setattr(CockroachAsyncpgConfig, "_init_connection", AsyncMock())
+    cfg = CockroachAsyncpgConfig(
+        connection_config={"host": "h1", "statement_cache_size": None, "extra": {"init_size": 1}}
+    )
+    await cfg.create_connection()
+    await cfg._create_pool()
+    assert "statement_cache_size" not in captured_connect
+    assert "statement_cache_size" not in captured_pool
+    assert "init_size" not in captured_connect

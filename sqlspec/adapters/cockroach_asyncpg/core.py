@@ -38,6 +38,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.logging import get_logger
@@ -89,7 +90,6 @@ _DEFAULT_ENABLE_LOGGING: Final[bool] = True
 _MAX_CAUSE_CHAIN_DEPTH: Final[int] = 16
 _SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
 _CLUSTER_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+")
-_UNSET: Final[object] = object()
 _PGVECTOR_MISSING_LOGGED = False
 _JSONB_BINARY_VERSION: Final[bytes] = b"\x01"
 _STATUS_REGEX: Final[re.Pattern[str]] = re.compile(r"\A([A-Z]+)(?:\s+(\d+))?\s+(\d+)\Z", re.IGNORECASE)
@@ -240,12 +240,24 @@ def build_connection_config(config: "Mapping[str, Any] | None") -> "dict[str, An
     """Prepare CockroachDB AsyncPG connection config, extracting multi-region server settings."""
     normalized: dict[str, Any] = dict(normalize_connection_config(config))
     result: dict[str, Any] = dict(normalized)
-    _resolve_connection_alias(result, "dsn", ("dsn", "conninfo", "url", "connection_string"))
-    _resolve_connection_alias(result, "database", ("database", "dbname", "db"))
-    _resolve_connection_alias(result, "user", ("user", "username"))
+    for target, aliases in (
+        ("dsn", ("dsn", "conninfo", "url", "connection_string")),
+        ("database", ("database", "dbname", "db")),
+        ("user", ("user", "username")),
+        ("timeout", ("timeout", "connect_timeout")),
+    ):
+        value = pop_alias(result, aliases)
+        if value is not None:
+            result[target] = value
+    if isinstance(result.get("dsn"), str):
+        raw_dsn = result["dsn"].strip()
+        if raw_dsn.lower().startswith("cockroachdb://"):
+            result["dsn"] = "postgresql://" + raw_dsn[len("cockroachdb://") :]
     server_settings = dict(result.get("server_settings") or {})
     if "application_name" in result:
-        server_settings.setdefault("application_name", str(result.pop("application_name")))
+        app_name = result.pop("application_name")
+        if app_name is not None:
+            server_settings.setdefault("application_name", str(app_name))
     if "cluster" in result:
         cluster = result.pop("cluster")
         if cluster:
@@ -261,14 +273,17 @@ def build_connection_config(config: "Mapping[str, Any] | None") -> "dict[str, An
             server_settings["options"] = f"{existing} {routing}" if existing else routing
     if "default_transaction_use_follower_reads" in result:
         val = result.pop("default_transaction_use_follower_reads")
-        if not isinstance(val, bool):
-            msg = "default_transaction_use_follower_reads must be a boolean"
-            raise ImproperConfigurationError(msg)
-        server_settings.setdefault("default_transaction_use_follower_reads", "on" if val else "off")
+        if val is not None:
+            if not isinstance(val, bool):
+                msg = "default_transaction_use_follower_reads must be a boolean"
+                raise ImproperConfigurationError(msg)
+            server_settings.setdefault("default_transaction_use_follower_reads", "on" if val else "off")
     for key in ("results_buffer_size", "statement_timeout", "idle_in_transaction_session_timeout"):
         if key not in result:
             continue
         value = result.pop(key)
+        if value is None:
+            continue
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             msg = f"{key} must be a non-negative integer"
             raise ImproperConfigurationError(msg)
@@ -739,18 +754,6 @@ def _decode_jsonb_payload(value: Any, decoder: "Callable[[str], Any]") -> Any:
     if payload.startswith(_JSONB_BINARY_VERSION):
         payload = payload[1:]
     return decoder(payload.decode("utf-8"))
-
-
-def _resolve_connection_alias(config: "dict[str, Any]", target: str, aliases: "tuple[str, ...]") -> None:
-    """Normalize connection alias keys in-place using the first present alias."""
-    selected: Any = _UNSET
-    for key in aliases:
-        if key in config:
-            value = config.pop(key)
-            if selected is _UNSET:
-                selected = value
-    if selected is not _UNSET:
-        config[target] = selected
 
 
 def _create_postgres_error(

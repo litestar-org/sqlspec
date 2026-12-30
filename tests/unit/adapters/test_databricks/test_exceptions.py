@@ -198,7 +198,7 @@ def test_normalize_connection_params_dsn_and_precedence() -> None:
         ),
         "schema": "override",
         "pool_min_size": 1,
-        "extra": {"catalog": "ignored_extra", "_user_agent_entry": "sqlspec-test", "pool_timeout": 5.0},
+        "extra": {"catalog": "ignored_extra", "user_agent_entry": "sqlspec-test", "pool_timeout": 5.0},
     }
     assert resolve_paramstyle(config) == "named"
     params = normalize_connection_params(config, require_endpoint=True)
@@ -208,7 +208,7 @@ def test_normalize_connection_params_dsn_and_precedence() -> None:
         "catalog": "cat",
         "schema": "override",
         "http_path": "/sql/1",
-        "_user_agent_entry": "sqlspec-test",
+        "user_agent_entry": "sqlspec-test",
         "ignore_transactions": True,
         "_use_arrow_native_complex_types": True,
     }
@@ -235,10 +235,39 @@ def test_normalize_connection_params_dsn_and_precedence() -> None:
                 "ignore_transactions": False,
             },
         ),
+        (
+            (
+                "databricks://token:tok@adb.example.com:8443/cat/sch"
+                "?warehouse_id=wh123&_tls_no_verify=false&_tls_verify_hostname=0"
+                "&use_cloud_fetch=off&enable_telemetry=1&use_inline_params=silent"
+                "&_socket_timeout=30.5&max_download_threads=8&_pool_maxsize=12&_retry_delay_min=0.25"
+            ),
+            {
+                "server_hostname": "adb.example.com",
+                "_port": 8443,
+                "access_token": "tok",
+                "catalog": "cat",
+                "schema": "sch",
+                "http_path": "/sql/1.0/warehouses/wh123",
+                "_tls_no_verify": False,
+                "_tls_verify_hostname": False,
+                "use_cloud_fetch": False,
+                "enable_telemetry": True,
+                "use_inline_params": "silent",
+                "_socket_timeout": 30.5,
+                "max_download_threads": 8,
+                "_pool_maxsize": 12,
+                "_retry_delay_min": 0.25,
+            },
+        ),
+        (
+            "databricks://[::1]:8443/cat/sch?http_path=/sql/1&server_hostname=[::1]",
+            {"server_hostname": "[::1]", "_port": 8443, "catalog": "cat", "schema": "sch", "http_path": "/sql/1"},
+        ),
     ],
 )
 def test_normalize_connection_params_dsn_variants(dsn: str, expected_subset: dict[str, Any]) -> None:
-    """DSN parsing handles 1-segment paths, percent-decoding, and boolean query params."""
+    """DSN parsing handles 1-segment paths, percent-decoding, IPv6/port, and typed query params."""
     params = normalize_connection_params({"dsn": dsn}, require_endpoint=True)
     assert {key: params[key] for key in expected_subset} == expected_subset
 
@@ -252,13 +281,23 @@ def test_normalize_connection_params_dsn_variants(dsn: str, expected_subset: dic
         "databricks:///cat/sch?http_path=/sql/1",
         "databricks://host.databricks.com/a/b/c?http_path=/sql/1",
         "databricks://host.databricks.com/a//b?http_path=/sql/1",
+        "databricks://token:secret@host.databricks.com:notaport?http_path=/sql/1",
+        "databricks://host.databricks.com:0?http_path=/sql/1",
+        "databricks://host.databricks.com?http_path=/sql/1&_socket_timeout=nan",
+        "databricks://host.databricks.com?http_path=/sql/1&_socket_timeout=abc",
+        "databricks://host.databricks.com?http_path=/sql/1&max_download_threads=2.5",
+        "databricks://host.databricks.com?http_path=/sql/1&_port=70000",
+        "databricks://host.databricks.com?http_path=/sql/1&server_hostname=evil.example.com",
+        "databricks://host.databricks.com?http_path=/sql/1.0/warehouses/a&warehouse_id=b",
+        "databricks://host.databricks.com?warehouse_id=bad/id",
         123,
     ],
 )
 def test_normalize_connection_params_invalid_dsn(dsn: Any) -> None:
-    """Invalid DSN schemes, missing hosts, and >2 path segments raise ImproperConfigurationError."""
-    with pytest.raises(ImproperConfigurationError):
+    """Invalid DSN schemes, missing hosts, ports, numeric values, and conflicts raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError) as exc_info:
         normalize_connection_params({"dsn": dsn})
+    assert "secret" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -268,6 +307,8 @@ def test_normalize_connection_params_invalid_dsn(dsn: Any) -> None:
         ({"auth_type": "PAT", "access_token": "test-token-placeholder"}, None, False),
         ({"auth_type": "databricks-oauth"}, "databricks-oauth", False),
         ({"auth_type": "DATABRICKS-OAUTH"}, "databricks-oauth", False),
+        ({"auth_type": "azure-oauth"}, "azure-oauth", False),
+        ({"auth_type": "azure-sp-m2m"}, "azure-sp-m2m", False),
         ({"auth_type": "pat", "credentials_provider": _dummy_credentials_provider}, None, True),
         ({"auth_type": "oauth-m2m", "credentials_provider": _dummy_credentials_provider}, None, True),
         ({"credentials_provider": _dummy_credentials_provider}, None, True),
@@ -333,7 +374,21 @@ def test_normalize_connection_params_oauth_m2m_constructs_provider(monkeypatch: 
         "client_id": "test-client-id",
         "client_secret": "test-token-placeholder",
     }
+    assert captured["oauth_config"] is not None
     assert isinstance(captured["oauth_config"], FakeConfig)
+
+    inferred = normalize_connection_params(
+        {
+            "server_hostname": "adb.cloud.databricks.com",
+            "http_path": "/sql/1",
+            "client_id": "test-client-id",
+            "client_secret": "test-token-placeholder",
+        },
+        require_endpoint=True,
+    )
+    assert "client_id" not in inferred
+    assert "client_secret" not in inferred
+    assert callable(inferred["credentials_provider"])
 
 
 def test_normalize_connection_params_oauth_m2m_missing_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,6 +413,10 @@ def test_normalize_connection_params_oauth_m2m_missing_sdk(monkeypatch: pytest.M
         {"auth_type": "oauth-m2m"},
         {"auth_type": "oauth-m2m", "client_id": "only-id"},
         {"auth_type": "oauth-m2m", "client_secret": "test-token-placeholder"},
+        {"client_id": "only-id"},
+        {"client_secret": "test-token-placeholder"},
+        {"http_headers": "X-Bad: 1"},
+        {"http_headers": [("only-one",)]},
         {"extra": ["not", "a", "mapping"]},
         {"session_configuration": ["not", "a", "mapping"]},
         {"query_tags": ["not", "a", "mapping"]},
@@ -385,12 +444,14 @@ def test_normalize_connection_params_staging_paths_and_defaults(raw_staging: Any
     """Staging paths normalize to str or list[str], and defaults populate cleanly."""
     params = normalize_connection_params({
         "staging_allowed_local_path": raw_staging,
+        "http_headers": (("X-Custom", "1"),),
         "session_configuration": {"ANSI_MODE": "true"},
-        "query_tags": {"app": "sqlspec", "team_id": 7},
+        "query_tags": {"app": "sqlspec", "team_id": 7, "flag_only": None},
     })
     assert params["staging_allowed_local_path"] == expected
+    assert params["http_headers"] == [("X-Custom", "1")]
     assert params["session_configuration"] == {"ANSI_MODE": "true"}
-    assert params["query_tags"] == {"app": "sqlspec", "team_id": "7"}
+    assert params["query_tags"] == {"app": "sqlspec", "team_id": "7", "flag_only": None}
     assert params["ignore_transactions"] is True
     assert params["_use_arrow_native_complex_types"] is True
 
@@ -460,6 +521,30 @@ def test_normalize_connection_params_require_endpoint(config: dict[str, Any]) ->
             {"credentials_provider": _alt_credentials_provider},
             {"credentials_provider": _alt_credentials_provider},
             ("auth_type", "client_id", "client_secret"),
+        ),
+        (
+            {
+                "server_hostname": "host",
+                "http_path": "/sql/1",
+                "auth_type": "oauth-m2m",
+                "client_id": "old-id",
+                "client_secret": "test-token-placeholder",
+            },
+            {"dsn": "databricks://token:tok@ro.host?http_path=/sql/ro"},
+            {"dsn": "databricks://token:tok@ro.host?http_path=/sql/ro"},
+            ("auth_type", "client_id", "client_secret"),
+        ),
+        (
+            {"server_hostname": "host", "http_path": "/sql/1", "access_token": "old-tok"},
+            {"dsn": "databricks://ro.host?http_path=/sql/ro&auth_type=databricks-oauth"},
+            {"dsn": "databricks://ro.host?http_path=/sql/ro&auth_type=databricks-oauth"},
+            ("access_token",),
+        ),
+        (
+            {"server_hostname": "host", "http_path": "/sql/1", "auth_type": "pat", "access_token": "old-tok"},
+            {"client_id": "cid", "client_secret": "csec"},
+            {"client_id": "cid", "client_secret": "csec"},
+            ("auth_type", "access_token"),
         ),
     ],
 )

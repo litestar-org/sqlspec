@@ -59,6 +59,7 @@ from sqlspec.driver import (
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import ALLOYDB_CONNECTOR_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.concurrency import is_free_threaded
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
@@ -291,13 +292,13 @@ def build_connection_config(connection_config: "PsycopgPoolParams | Mapping[str,
     that libpq rejects.
     """
     config = normalize_connection_config(connection_config, none_significant_keys=("prepare_threshold",))
-    conninfo = _pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
+    conninfo = pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
     if conninfo is not None:
         config["conninfo"] = conninfo
-    dbname = _pop_alias(config, ("dbname", "database", "db"))
+    dbname = pop_alias(config, ("dbname", "database", "db"))
     if dbname is not None:
         config["dbname"] = dbname
-    user = _pop_alias(config, ("user", "username"))
+    user = pop_alias(config, ("user", "username"))
     if user is not None:
         config["user"] = user
     return config
@@ -1487,16 +1488,6 @@ def _make_token_provider_async_connection_class(
     return _TokenProviderPsycopgAsyncConnection
 
 
-def _pop_alias(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
-    """Pop every alias key from config and return the first non-None value."""
-    found = None
-    for alias in aliases:
-        value = config.pop(alias, None)
-        if found is None and value is not None:
-            found = value
-    return found
-
-
 def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
     """Remove inherited endpoint identity fields from config and nested kwargs."""
     for key in _PSYCOPG_ENDPOINT_IDENTITY_KEYS:
@@ -1515,7 +1506,7 @@ def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
 def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize derived connection overrides and prevent stale endpoint leakage."""
     aliases = ("conninfo", "dsn", "url", "connection_string")
-    explicit_dsn = next((overrides[key] for key in aliases if key in overrides), None)
+    explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
     if any(key in overrides for key in aliases):
         _strip_endpoint_identity(config)
         for key, value in overrides.items():
@@ -1524,10 +1515,14 @@ def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Ma
         if explicit_dsn is not None:
             config["conninfo"] = explicit_dsn
     if "dbname" not in overrides and ("database" in overrides or "db" in overrides):
-        config["dbname"] = overrides.get("database", overrides.get("db"))
+        db_override = overrides.get("database")
+        if db_override is None:
+            db_override = overrides.get("db")
+        if db_override is not None:
+            config["dbname"] = db_override
     config.pop("database", None)
     config.pop("db", None)
-    if "user" not in overrides and "username" in overrides:
+    if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
         config["user"] = overrides["username"]
     config.pop("username", None)
     return config

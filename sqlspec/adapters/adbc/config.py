@@ -116,8 +116,6 @@ class AdbcConnectionParams(TypedDict):
     """Explicit ``adbc_driver_manager`` C initialization entrypoint symbol."""
     autocommit: NotRequired[bool]
     """Enable autocommit mode on newly opened DB-API ADBC connections."""
-    isolation_level: NotRequired[str]
-    """Transaction isolation level applied to the ADBC connection."""
     batch_size: NotRequired[int]
     """Target Arrow ``RecordBatch`` row count during streaming reads and ingests."""
     query_timeout: NotRequired[float]
@@ -156,8 +154,6 @@ class AdbcConnectionParams(TypedDict):
     """Session role activated on connect for Snowflake or role-aware backends."""
     authorization_header: NotRequired[str]
     """Explicit HTTP/gRPC ``Authorization`` header value for FlightSQL and GizmoSQL servers."""
-    grpc_options: NotRequired[dict[str, Any]]
-    """Low-level gRPC channel options forwarded to FlightSQL, GizmoSQL, or Quack transports."""
     grpc_max_message_size: NotRequired[int]
     """Maximum inbound gRPC message size in bytes for Arrow Flight transfers."""
     fetch_timeout: NotRequired[float]
@@ -450,6 +446,7 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         explicit_lowercase = bool(driver_features and "enable_lowercase_column_names" in driver_features)
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)
         features_dict = dict(driver_features) if driver_features else {}
+        features_dict["_connection_autocommit"] = bool(self.connection_config.get("autocommit", False))
         if not explicit_lowercase and self._resolved_dialect in {"oracle", "db2", "snowflake", "teradata", "vantage"}:
             features_dict["enable_lowercase_column_names"] = True
         if self._resolved_dialect == "snowflake":
@@ -593,13 +590,15 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
             return cast("AdbcConnection", self.connection_instance)
 
         connection: AdbcConnection | None = None
+        driver_name = cast(
+            "str | None", self.connection_config.get("driver_name") or self.connection_config.get("driver")
+        )
+        db_kwargs = self.connection_config.get("db_kwargs")
+        nested_uri = db_kwargs.get("uri") if isinstance(db_kwargs, dict) else None
+        uri = cast("str | None", self.connection_config.get("uri") or nested_uri)
+        resolved_driver_name: str | None = None
         try:
-            driver_name = cast(
-                "str | None", self.connection_config.get("driver_name") or self.connection_config.get("driver")
-            )
-            db_kwargs = self.connection_config.get("db_kwargs")
-            nested_uri = db_kwargs.get("uri") if isinstance(db_kwargs, dict) else None
-            uri = cast("str | None", self.connection_config.get("uri") or nested_uri)
+            resolved_driver_name = resolve_driver_name_from_config(self.connection_config)
             connection = resolve_driver_connect_func(driver_name, uri)(
                 **build_connection_config(self.connection_config)
             )
@@ -616,9 +615,7 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
                 raise create_mapped_exception(e) from e
             if isinstance(e, ImproperConfigurationError):
                 raise
-            err_driver_name = (
-                self.connection_config.get("driver_name") or self.connection_config.get("driver") or "Unknown"
-            )
+            err_driver_name = driver_name or resolved_driver_name or "Unknown"
             msg = (
                 f"Could not configure connection using driver '{err_driver_name}'. "
                 f"Error: {redact_connection_secrets(str(e))}"

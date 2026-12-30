@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import ssl
 import sys
 import types
 from types import MappingProxyType
@@ -602,3 +603,50 @@ def test_fake_pg8000_models_lazy_begin_double_close_copy_and_codecs() -> None:
     assert conn._usock is None
     with pytest.raises(Pg8000InterfaceError, match="connection is closed"):
         conn.close()
+
+
+def test_parse_pg8000_dsn_ssl_socket_plus_and_blank_password(tmp_path: Any) -> None:
+    """parse_pg8000_dsn translates TLS/libpq params, socket dirs, and preserves + and blank password."""
+    sock_dir = tmp_path / "pgsock"
+    sock_dir.mkdir()
+    parsed = parse_pg8000_dsn(
+        f"postgresql:///mydb?host={sock_dir}&port=5433&user=alice&password=a+b&dbname=app&sslmode=disable"
+    )
+    assert parsed["unix_sock"] == f"{sock_dir}/.s.PGSQL.5433"
+    assert parsed["port"] == 5433
+    assert parsed["user"] == "alice"
+    assert parsed["password"] == "a+b"
+    assert parsed["database"] == "app"
+    assert parsed["ssl_context"] is False
+    assert "startup_params" not in parsed
+
+    blank_pw = parse_pg8000_dsn("postgresql://alice@localhost/mydb?password=")
+    assert blank_pw["password"] == ""
+
+    verify_full = parse_pg8000_dsn("postgresql://alice@localhost/mydb?sslmode=verify-full")
+    ctx = verify_full["ssl_context"]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+
+    ssl_bool = parse_pg8000_dsn("postgresql://alice@localhost/mydb?ssl=false")
+    assert ssl_bool["ssl_context"] is False
+
+    dir_unix_sock = parse_pg8000_dsn(f"postgresql:///mydb?unix_sock={sock_dir}")
+    assert dir_unix_sock["unix_sock"] == f"{sock_dir}/.s.PGSQL.5432"
+
+
+@pytest.mark.parametrize(
+    "bad_dsn",
+    [
+        "postgresql://alice@localhost/mydb?target_session_attrs=read-write",
+        "postgresql://alice@localhost/mydb?passfile=/tmp/pgpass",
+        "postgresql://alice@localhost/mydb?service=prod",
+        "postgresql://alice@localhost/mydb?sslmode=bogus",
+        "postgresql://alice@localhost/mydb?sslkey=/tmp/client.key",
+    ],
+)
+def test_parse_pg8000_dsn_rejects_unsupported_libpq_and_bad_ssl(bad_dsn: str) -> None:
+    """parse_pg8000_dsn rejects unsupported libpq query keys and invalid TLS options."""
+    with pytest.raises(ImproperConfigurationError):
+        parse_pg8000_dsn(bad_dsn)

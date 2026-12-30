@@ -170,7 +170,7 @@ class SqliteConnectionPool:
         try:
             connection = sqlite3.connect(**self._connection_parameters)
         except sqlite3.Error as exc:
-            if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_CANTOPEN, 26):
+            if (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_CANTOPEN, 26):
                 raise with_cause(create_mapped_exception(exc), exc) from exc
             raise
 

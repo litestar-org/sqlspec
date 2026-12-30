@@ -296,6 +296,10 @@ def test_read_only_sqlstate_mapping() -> None:
         ("secret_access_key=CanarySec99", "secret_access_key=<redacted>", "CanarySec99"),
         ("AccountKey=CanaryAcct99;EndpointSuffix=core", "AccountKey=<redacted>;EndpointSuffix=core", "CanaryAcct99"),
         ("passcode=CanaryPin99", "passcode=<redacted>", "CanaryPin99"),
+        ("access_key=CanaryAccess99", "access_key=<redacted>", "CanaryAccess99"),
+        ("password='pa''CanaryTail99'", "password=<redacted>", "CanaryTail99"),
+        ('{"password": "pa""CanaryJson99"}', '{"password": "<redacted>"}', "CanaryJson99"),
+        ("{'password': 'pa''CanarySingle99'}", "{'password': '<redacted>'}", "CanarySingle99"),
     ],
 )
 def test_redact_connection_secrets_masks_credentials(raw: str, expected: str, secret: str) -> None:

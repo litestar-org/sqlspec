@@ -71,7 +71,6 @@ def test_asyncmy_connection_params_type_modern_driver_options() -> None:
         "read_timeout",
         "server_public_key",
         "use_unicode",
-        "write_timeout",
     }
 
     assert expected_options <= set(AsyncmyConnectionParams.__annotations__)
@@ -165,7 +164,6 @@ async def test_asyncmy_create_pool_normalizes_connection_and_pool_kwargs(monkeyp
             "pool_recycle": 120,
             "read_timeout": 5.5,
             "ssl": ssl_config,
-            "write_timeout": 6.5,
         }
     )
 
@@ -176,7 +174,8 @@ async def test_asyncmy_create_pool_normalizes_connection_and_pool_kwargs(monkeyp
     assert captured_connection_kwargs["charset"] == "utf8mb4"
     assert captured_connection_kwargs["conv"] is conv
     assert captured_connection_kwargs["cursor_cls"] is AsyncmyDictCursor
-    assert captured_connection_kwargs["db"] == "legacy_db"
+    assert captured_connection_kwargs["database"] == "legacy_db"
+    assert "db" not in captured_connection_kwargs
     assert captured_connection_kwargs["local_infile"] is True
     assert captured_connection_kwargs["read_timeout"] == 5.5
     assert captured_connection_kwargs["ssl"] is ssl_config
@@ -185,7 +184,6 @@ async def test_asyncmy_create_pool_normalizes_connection_and_pool_kwargs(monkeyp
     assert "minsize" not in captured_connection_kwargs
     assert "maxsize" not in captured_connection_kwargs
     assert "pool_recycle" not in captured_connection_kwargs
-    assert "write_timeout" not in captured_connection_kwargs
 
 
 def test_asyncmy_typing_all_exports_pool_and_dict_cursor() -> None:
@@ -315,11 +313,12 @@ def test_build_connection_config_discrete_args_override_dsn() -> None:
 
 
 def test_build_connection_config_normalizes_aliases() -> None:
-    """Username alias should map to user while preserving db."""
+    """Username and db aliases should normalize to user and database."""
     cfg = build_connection_config({"username": "alias_user", "db": "alias_db"})
     assert "username" not in cfg
+    assert "db" not in cfg
     assert cfg["user"] == "alias_user"
-    assert cfg["db"] == "alias_db"
+    assert cfg["database"] == "alias_db"
 
 
 def test_asyncmy_config_with_dsn_applies_to_connection_kwargs() -> None:
@@ -706,3 +705,29 @@ async def test_asyncmy_reset_and_rollback_check_connected_attribute(connected: b
         rollback.assert_not_awaited()
         execute_command.assert_not_awaited()
         read_ok_packet.assert_not_awaited()
+
+
+def test_asyncmy_alias_option_file_and_dsn_validation() -> None:
+    """build_connection_config pops all DSN aliases, maps passwd, and skips defaults for option files."""
+    cfg = build_connection_config({
+        "dsn": None,
+        "url": "mysql://dsn_u:dsn_p@dsn_h:3307/dsn_db?socket=/tmp/mysql.sock",
+        "connection_string": "mysql://ignored:ignored@ignored/ignored",
+        "passwd": "explicit_password",
+    })
+    assert "dsn" not in cfg
+    assert "url" not in cfg
+    assert "connection_string" not in cfg
+    assert "passwd" not in cfg
+    assert cfg["password"] == "explicit_password"
+    assert cfg["unix_socket"] == "/tmp/mysql.sock"
+
+    opt_cfg = build_connection_config({"read_default_file": "/etc/my.cnf"})
+    assert "host" not in opt_cfg
+    assert "port" not in opt_cfg
+    assert "charset" not in opt_cfg
+
+    with pytest.raises(ImproperConfigurationError, match="write_timeout"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?write_timeout=5"})
+    with pytest.raises(ImproperConfigurationError, match="ssl_mode"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})

@@ -40,6 +40,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.dispatch import TypeDispatcher
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import import_optional
@@ -181,17 +182,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         ("dsn", ("dsn", "conninfo", "url", "connection_string")),
         ("database", ("database", "dbname", "db")),
         ("user", ("user", "username")),
+        ("timeout", ("timeout", "connect_timeout")),
     ):
-        found = False
-        selected = None
-        for key in aliases:
-            if key in config:
-                value = config.pop(key)
-                if not found:
-                    selected = value
-                    found = True
-        if found:
-            config[target] = selected
+        value = pop_alias(config, aliases)
+        if value is not None:
+            config[target] = value
     return config
 
 

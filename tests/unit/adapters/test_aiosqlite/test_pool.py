@@ -37,6 +37,7 @@ __all__ = (
     "test_disable_optimizations_preserves_native_memory_profile",
     "test_file_pool_uses_wal_normal_and_shared_busy_timeout",
     "test_file_pragma_script_fallback_replays_file_profile",
+    "test_new_connection_handles_none_sqlite_errorcode",
     "test_optimization_and_foreign_key_flags_are_independent",
     "test_post_connect_failure_closes_raw_connection",
     "test_pragma_script_fallback_continues_after_optimization_failure",
@@ -1034,3 +1035,22 @@ async def test_checked_release_does_not_reenqueue_after_concurrent_close(tmp_pat
 
     assert pool.size() == 0
     assert pool._queue.empty()
+
+
+async def test_new_connection_handles_none_sqlite_errorcode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sqlite3.Error carrying sqlite_errorcode=None propagates without a TypeError bitmask crash."""
+
+    class _NoneCodeError(sqlite3.OperationalError):
+        sqlite_errorcode = None  # type: ignore[assignment]
+
+    class _FailingProxy:
+        daemon = False
+
+        def __await__(self) -> Any:
+            raise _NoneCodeError("async connect failed")
+            yield
+
+    monkeypatch.setattr(pool_module.aiosqlite, "connect", lambda **_kwargs: _FailingProxy())
+    pool = AiosqliteConnectionPool({"database": ":memory:"})
+    with pytest.raises(_NoneCodeError, match="async connect failed"):
+        await pool.new_connection()

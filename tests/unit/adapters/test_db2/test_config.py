@@ -776,3 +776,24 @@ def test_db2_derive_pool_override_extra_keeps_extra_nested_and_rejects_modeled_k
 
     with pytest.raises(ImproperConfigurationError, match="must be configured with the 'port' parameter"):
         parent.derive_pool(connection_config_overrides={"extra": {"port": 50001}})
+
+
+@pytest.mark.parametrize(
+    "bad_dsn",
+    [
+        "ibm_db_sa://u:SecretCanary99@host:50000/mydb",
+        "db2+pydrda://u:SecretCanary99@host:50000/mydb",
+        "postgres://u:SecretCanary99@host:5432/mydb",
+        "db2://u:SecretCanary99@host:50000/mydb#frag",
+        "db2://u:SecretCanary99@host:0/mydb",
+        "db2://u:SecretCanary99@host:70000/mydb",
+        "db2://u:SecretCanary99@host:notaport/mydb",
+        "db2://u:SecretCanary99@host:50000/mydb?ssl_mode=verify-full",
+        "db2://u:SecretCanary99@host:50000/mydb?bad-key=1",
+    ],
+)
+def test_db2_url_dsn_rejects_bad_schemes_fragments_ports_and_query_keys(bad_dsn: str) -> None:
+    """Invalid URL DSNs fail with ImproperConfigurationError and never leak credentials."""
+    with pytest.raises(ImproperConfigurationError) as exc_info:
+        build_connection_config({"dsn": bad_dsn})
+    assert "SecretCanary99" not in str(exc_info.value)

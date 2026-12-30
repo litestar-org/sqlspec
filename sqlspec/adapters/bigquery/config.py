@@ -5,7 +5,7 @@ import copy
 import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from sqlspec.adapters.bigquery._typing import (
     BigQueryConnection,
@@ -23,6 +23,7 @@ from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import Empty
+from sqlspec.utils._config_aliases import parse_bool_option, pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
@@ -50,6 +51,20 @@ _JOB_CONFIG_OVERRIDE_KEYS: Final[tuple[str, ...]] = (
     "reservation",
     "max_slots",
 )
+_REPLICA_AUTHORITY_KEYS: Final[frozenset[str]] = frozenset({
+    "database",
+    "dataset",
+    "dataset_id",
+    "db",
+    "project",
+    "project_id",
+})
+_REPLICA_INT_KEYS: Final[frozenset[str]] = frozenset({
+    "job_timeout_ms",
+    "max_slots",
+    "maximum_bytes_billed",
+    "query_timeout_ms",
+})
 
 
 class BigQueryConnectionParams(TypedDict):
@@ -148,12 +163,12 @@ def build_connection_config(
 ) -> dict[str, Any]:
     """Normalize BigQuery connection configuration and map aliases."""
     config = normalize_connection_config(connection_config)
-    project_alias = config.pop("project_id", None)
-    if project_alias is not None and "project" not in config:
-        config["project"] = project_alias
-    dataset_alias = config.pop("dataset", None) or config.pop("database", None) or config.pop("db", None)
-    if dataset_alias is not None and "dataset_id" not in config:
-        config["dataset_id"] = dataset_alias
+    project = pop_alias(config, ("project", "project_id"))
+    if project is not None:
+        config["project"] = project
+    dataset_id = pop_alias(config, ("dataset_id", "dataset", "database", "db"))
+    if dataset_id is not None:
+        config["dataset_id"] = dataset_id
     return config
 
 
@@ -490,12 +505,17 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
                 msg = "Invalid BigQuery replica specification"
                 raise with_cause(ImproperConfigurationError(msg), None) from None
             if parsed.scheme == "bigquery":
-                return {
-                    "connection_config_overrides": {
-                        "project": parsed.netloc,
-                        "dataset_id": unquote(parsed.path.lstrip("/")),
-                    }
-                }
+                overrides: dict[str, Any] = {"project": parsed.netloc, "dataset_id": unquote(parsed.path.lstrip("/"))}
+                for query_key, query_value in parse_qsl(parsed.query):
+                    coerced_value = _coerce_replica_query_param(query_key, query_value)
+                    if query_key in _REPLICA_AUTHORITY_KEYS:
+                        compare_key = "project" if query_key in {"project", "project_id"} else "dataset_id"
+                        if overrides[compare_key] != coerced_value:
+                            msg = f"BigQuery replica URL query parameter {query_key!r} conflicts with URL authority"
+                            raise ImproperConfigurationError(msg)
+                        continue
+                    overrides[query_key] = coerced_value
+                return {"connection_config_overrides": overrides}
             return {"connection_config_overrides": {"project": spec_input}}
         return dict(spec_input)
 
@@ -643,3 +663,17 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
             job_config.max_slots = max_slots
 
         self.connection_config["default_query_job_config"] = job_config
+
+
+def _coerce_replica_query_param(key: str, value: str) -> Any:
+    if key == "use_query_cache":
+        return parse_bool_option(
+            key, value, error_message="BigQuery replica URL parameter 'use_query_cache' must be a boolean"
+        )
+    if key in _REPLICA_INT_KEYS:
+        try:
+            return int(value.strip(), 10)
+        except ValueError:
+            msg = f"BigQuery replica URL parameter {key!r} must be an integer"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
+    return value

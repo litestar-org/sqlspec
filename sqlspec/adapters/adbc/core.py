@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sized
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast, final
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import sqlglot
@@ -56,6 +56,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED, Empty, import_optional_attr
+from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.arrow_helpers import arrow_table_to_pylist
 from sqlspec.utils.correlation import CorrelationContext
 from sqlspec.utils.module_loader import import_optional, import_string
@@ -126,6 +127,7 @@ __all__ = (
 
 _MAX_TCP_PORT: Final = 65535
 _MIN_BRACED_VALUE_LEN: Final = 2
+_URI_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*://")
 _FLIGHTSQL_HEADER_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _URI_HOST_FORBIDDEN_CHARS: Final[frozenset[str]] = frozenset({"/", "?", "#", "@", " ", "\t", "\r", "\n", "\x00"})
 COLUMN_CACHE_MAX_SIZE: Final[int] = 256
@@ -259,13 +261,115 @@ _BIGQUERY_DB_KWARGS_OPTIONS: Final["tuple[tuple[str, str], ...]"] = (
     ("dataset_id", "adbc.bigquery.sql.dataset_id"),
     ("token", "adbc.bigquery.sql.auth.refresh_token"),
 )
+_BIGQUERY_AUTH_TYPES: Final[dict[str, str]] = {
+    "bigquery": "adbc.bigquery.sql.auth_type.auth_bigquery",
+    "default": "adbc.bigquery.sql.auth_type.auth_bigquery",
+    "adc": "adbc.bigquery.sql.auth_type.auth_bigquery",
+    "json_credential_file": "adbc.bigquery.sql.auth_type.json_credential_file",
+    "service_account_file": "adbc.bigquery.sql.auth_type.json_credential_file",
+    "json_credential_string": "adbc.bigquery.sql.auth_type.json_credential_string",
+    "service_account_json": "adbc.bigquery.sql.auth_type.json_credential_string",
+    "user_authentication": "adbc.bigquery.sql.auth_type.user_authentication",
+    "user": "adbc.bigquery.sql.auth_type.user_authentication",
+    "oauth": "adbc.bigquery.sql.auth_type.user_authentication",
+}
+_BIGQUERY_AUTH_VALUES: Final[frozenset[str]] = frozenset(_BIGQUERY_AUTH_TYPES.values())
+_DB2_UNSUPPORTED_CLI_KEYWORDS: Final[frozenset[str]] = frozenset({
+    "sslclientkeystoredb",
+    "sslclientkeystash",
+    "sslclientlabel",
+    "authentication",
+})
+_DB2_STRING_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("host", "db2.host"),
+    ("database", "db2.database"),
+    ("schema", "db2.session.current_schema"),
+    ("application", "db2.session.application_name"),
+    ("ssl_ca", "db2.tls.ca_cert"),
+)
+_ORACLE_STRING_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("username", "username"),
+    ("password", "password"),
+    ("host", "oracle.host"),
+    ("schema", "oracle.session.current_schema"),
+    ("application", "oracle.session.application_name"),
+    ("ssl_ca", "oracle.tls.ca_cert"),
+    ("token", "oracle.auth.token"),
+)
+_SSL_MODE_TLS_SETTINGS: Final[dict[str, tuple[str, str | None]]] = {
+    "disable": ("false", None),
+    "require": ("true", "true"),
+    "allow": ("true", "true"),
+    "prefer": ("true", "true"),
+    "verify-ca": ("true", None),
+    "verify-full": ("true", None),
+    "verify": ("true", None),
+    "true": ("true", None),
+}
+_POSTGRES_SSL_QUERY_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("ssl_mode", "sslmode"),
+    ("ssl_ca", "sslrootcert"),
+    ("ssl_cert", "sslcert"),
+    ("ssl_key", "sslkey"),
+)
+_ACCEPTED_OUTGOING_KWARGS: Final[dict[str, frozenset[str]]] = {
+    "adbc_driver_postgresql.dbapi.connect": frozenset({"uri", "db_kwargs", "conn_kwargs", "autocommit"}),
+    "adbc_driver_sqlite.dbapi.connect": frozenset({"uri", "autocommit"}),
+    "adbc_driver_duckdb.dbapi.connect": frozenset({"path", "autocommit"}),
+    "adbc_driver_db2.dbapi.connect": frozenset({
+        "uri",
+        "username",
+        "password",
+        "db_kwargs",
+        "conn_kwargs",
+        "autocommit",
+    }),
+    "adbc_driver_oracle.dbapi.connect": frozenset({"uri", "db_kwargs", "conn_kwargs", "autocommit"}),
+    "adbc_driver_bigquery.dbapi.connect": frozenset({"db_kwargs", "conn_kwargs", "autocommit"}),
+    "adbc_driver_snowflake.dbapi.connect": frozenset({"uri", "db_kwargs", "conn_kwargs", "autocommit"}),
+    "adbc_driver_flightsql.dbapi.connect": frozenset({"uri", "db_kwargs", "conn_kwargs", "autocommit"}),
+    "adbc_driver_gizmosql.dbapi.connect": frozenset({
+        "uri",
+        "profile",
+        "username",
+        "password",
+        "tls_skip_verify",
+        "auth_type",
+        "oauth_port",
+        "oauth_url",
+        "oauth_tls_skip_verify",
+        "oauth_timeout",
+        "open_browser",
+        "catalog",
+        "db_schema",
+        "db_kwargs",
+        "conn_kwargs",
+        "autocommit",
+    }),
+    "adbc_driver_manager.dbapi.connect": frozenset({
+        "driver",
+        "uri",
+        "profile",
+        "entrypoint",
+        "db_kwargs",
+        "conn_kwargs",
+        "autocommit",
+    }),
+}
+_GIZMOSQL_NULLABLE_TOP_LEVEL_KEYS: Final[tuple[str, ...]] = (
+    "profile",
+    "username",
+    "password",
+    "tls_skip_verify",
+    "auth_type",
+    "autocommit",
+)
 _SHARED_OBJECT_SUFFIXES: Final["tuple[str, ...]"] = (".so", ".dylib", ".dll")
 _DRIVER_MANAGER_CONNECT: Final[str] = "adbc_driver_manager.dbapi.connect"
 _GIZMOSQL_NATIVE_CONNECT: Final[str] = "adbc_driver_gizmosql.dbapi.connect"
 _FLIGHTSQL_CONNECT: Final[str] = "adbc_driver_flightsql.dbapi.connect"
 _MSSQL_NATIVE_CONNECT: Final[str] = "adbc_driver_mssql.dbapi.connect"
 _QUACK_AUTH_KEY: Final[str] = "adbc.quack.token"
-_GIZMOSQL_AUTH_TYPE_KEY: Final[str] = "adbc.gizmosql.auth_type"
 _FLIGHTSQL_DB_KWARGS_FIELDS: Final["tuple[str, ...]"] = ("username", "password")
 _FLIGHTSQL_TLS_SKIP_VERIFY_KEY: Final[str] = "adbc.flight.sql.client_option.tls_skip_verify"
 _FLIGHTSQL_AUTHORIZATION_HEADER_KEY: Final[str] = "adbc.flight.sql.authorization_header"
@@ -581,6 +685,9 @@ def resolve_driver_name(driver_name: str | None, uri: str | None) -> str:
         resolved = driver_from_uri(uri)
         if resolved is not None:
             return resolved
+        if _URI_SCHEME_PATTERN.match(uri.strip()):
+            msg = "Unsupported ADBC URI scheme."
+            raise ImproperConfigurationError(msg)
 
     return "adbc_driver_sqlite.dbapi.connect"
 
@@ -729,7 +836,10 @@ def is_sqlite_reconcile_target(connection_config: "Mapping[str, Any]") -> bool:
     )
     uri = raw_uri if isinstance(raw_uri, str) and raw_uri.strip() else None
     if uri is not None:
-        if driver_kind_from_uri(uri) not in {"sqlite", None}:
+        uri_driver_kind = driver_kind_from_uri(uri)
+        if uri_driver_kind not in {"sqlite", None}:
+            return False
+        if uri_driver_kind is None and _URI_SCHEME_PATTERN.match(uri.strip()):
             return False
         if driver_name is None:
             return driver_kind_from_driver_name(resolve_driver_name_from_config(connection_config)) == "sqlite"
@@ -813,14 +923,9 @@ def normalize_connection_aliases(connection_config: "Mapping[str, Any]") -> "dic
     """
     config = dict(connection_config)
 
-    if "uri" not in config:
-        uri_alias = config.pop("url", None) or config.pop("dsn", None) or config.pop("connection_string", None)
-        if uri_alias is not None:
-            config["uri"] = uri_alias
-    else:
-        config.pop("url", None)
-        config.pop("dsn", None)
-        config.pop("connection_string", None)
+    uri_alias = pop_alias(config, ("uri", "url", "dsn", "connection_string"))
+    if uri_alias is not None:
+        config["uri"] = uri_alias
 
     driver_name = config.get("driver_name") or config.get("driver")
     uri = config.get("uri")
@@ -838,21 +943,11 @@ def normalize_connection_aliases(connection_config: "Mapping[str, Any]") -> "dic
         and "uri" not in config
         and "db_kwargs" not in config
     ):
-        db_path = (
-            config.pop("database", None)
-            or config.pop("db", None)
-            or config.pop("path", None)
-            or config.pop("file", None)
-        )
+        db_path = pop_alias(config, ("database", "db", "path", "file"))
         if db_path is not None:
             config["uri"] = db_path
     elif driver_kind == "duckdb" and "path" not in config:
-        duck_path = (
-            config.pop("database", None)
-            or config.pop("db", None)
-            or config.pop("file", None)
-            or config.pop("path", None)
-        )
+        duck_path = pop_alias(config, ("database", "db", "file", "path"))
         if duck_path is not None:
             config["path"] = duck_path
 
@@ -930,6 +1025,17 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         _apply_driver_manager_config(config, driver_kind, driver_name)
     else:
         config.pop("driver", None)
+
+    for key in tuple(config):
+        if config[key] is None:
+            config.pop(key)
+
+    accepted_keys = _ACCEPTED_OUTGOING_KWARGS.get(resolved_connect_path)
+    if accepted_keys is not None:
+        unsupported = sorted(key for key in config if key not in accepted_keys)
+        if unsupported:
+            msg = f"Unsupported ADBC connection parameter(s) for '{resolved_connect_path}': {', '.join(unsupported)}."
+            raise ImproperConfigurationError(msg)
 
     return config
 
@@ -2703,13 +2809,16 @@ def _lift_flightsql_common_options(
 
     for field, option_key in _FLIGHTSQL_STRING_OPTIONS:
         if field in config:
-            db_kwargs_dict.setdefault(option_key, str(config.pop(field)))
+            value = config.pop(field)
+            if value is not None:
+                db_kwargs_dict.setdefault(option_key, str(value))
 
     if "with_cookie_middleware" in config:
         val = config.pop("with_cookie_middleware")
-        db_kwargs_dict.setdefault(
-            _FLIGHTSQL_WITH_COOKIE_MIDDLEWARE_KEY, str(val).lower() if isinstance(val, bool) else str(val)
-        )
+        if val is not None:
+            db_kwargs_dict.setdefault(
+                _FLIGHTSQL_WITH_COOKIE_MIDDLEWARE_KEY, str(val).lower() if isinstance(val, bool) else str(val)
+            )
 
     if "headers" in config:
         headers = config.pop("headers")
@@ -2754,10 +2863,16 @@ def _get_adbc_driver_info(connection: Any) -> "dict[Any, Any]":
 
 def _lift_native_gizmosql_db_kwargs(config: "dict[str, Any]") -> None:
     db_kwargs = config.pop("db_kwargs", None)
-    db_kwargs_dict: dict[str, Any] = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="GizmoSQL")
     _tls_skip_verify_key, authorization_header_key = _resolve_flightsql_db_kwargs_keys()
     _lift_flightsql_common_options(config, db_kwargs_dict, authorization_header_key)
     config.pop("gizmosql_backend", None)
+    for key in _GIZMOSQL_NULLABLE_TOP_LEVEL_KEYS:
+        if key in config and config[key] is None:
+            config.pop(key)
     config.setdefault("autocommit", False)
     if db_kwargs_dict:
         config["db_kwargs"] = db_kwargs_dict
@@ -2765,21 +2880,33 @@ def _lift_native_gizmosql_db_kwargs(config: "dict[str, Any]") -> None:
 
 def _lift_flightsql_db_kwargs(config: "dict[str, Any]") -> None:
     db_kwargs = config.pop("db_kwargs", None)
-    db_kwargs_dict: dict[str, Any] = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="FlightSQL")
     tls_skip_verify_key, authorization_header_key = _resolve_flightsql_db_kwargs_keys()
 
     for field in _FLIGHTSQL_DB_KWARGS_FIELDS:
         if field in config:
-            db_kwargs_dict.setdefault(field, config.pop(field))
+            value = config.pop(field)
+            if value is not None:
+                db_kwargs_dict.setdefault(field, value)
 
     if "auth_type" in config:
-        db_kwargs_dict.setdefault(_GIZMOSQL_AUTH_TYPE_KEY, config.pop("auth_type"))
+        auth_type = config.pop("auth_type")
+        if auth_type is not None:
+            msg = (
+                "ADBC FlightSQL does not support 'auth_type'; "
+                "install 'adbc-driver-gizmosql' for GizmoSQL external authentication."
+            )
+            raise ImproperConfigurationError(msg)
 
     if "tls_skip_verify" in config:
         tls_skip_verify = config.pop("tls_skip_verify")
-        if isinstance(tls_skip_verify, bool):
-            tls_skip_verify = str(tls_skip_verify).lower()
-        db_kwargs_dict.setdefault(tls_skip_verify_key, tls_skip_verify)
+        if tls_skip_verify is not None:
+            if isinstance(tls_skip_verify, bool):
+                tls_skip_verify = str(tls_skip_verify).lower()
+            db_kwargs_dict.setdefault(tls_skip_verify_key, tls_skip_verify)
 
     _lift_flightsql_common_options(config, db_kwargs_dict, authorization_header_key)
 
@@ -2966,21 +3093,32 @@ def _apply_snowflake_auth_token_provider(config: dict[str, Any], token: str) -> 
 def _lift_snowflake_db_kwargs(config: dict[str, Any]) -> None:
     """Lift Snowflake connection fields into independent, string-valued database options."""
     nested = config.get("db_kwargs")
-    options: dict[str, Any] = dict(nested) if (type(nested) is dict or isinstance(nested, Mapping)) else {}
+    options: dict[str, Any] = (
+        {key: value for key, value in nested.items() if value is not None}
+        if (type(nested) is dict or isinstance(nested, Mapping))
+        else {}
+    )
     extra = config.pop("extra", None)
-    if type(extra) is dict or isinstance(extra, Mapping):
+    if extra is not None:
+        if type(extra) is not dict and not isinstance(extra, Mapping):
+            msg = "Snowflake extra must be a mapping."
+            raise ImproperConfigurationError(msg)
         for key, value in extra.items():
-            options.setdefault(str(key), value)
+            if value is not None:
+                options.setdefault(str(key), value)
     session_parameters = config.pop("session_parameters", None)
     if type(session_parameters) is dict or isinstance(session_parameters, Mapping):
         for key, value in session_parameters.items():
-            options.setdefault(str(key), value)
+            if value is not None:
+                options.setdefault(str(key), value)
     query_tag = config.pop("query_tag", None)
     if query_tag is not None:
         options.setdefault("QUERY_TAG", query_tag)
     for field, option in _SNOWFLAKE_OPTIONS.items():
         if field in config:
-            options.setdefault(option, config.pop(field))
+            value = config.pop(field)
+            if value is not None:
+                options.setdefault(option, value)
     for field in _SNOWFLAKE_BOOLEAN_OPTIONS:
         if field in config:
             value = config.pop(field)
@@ -2991,9 +3129,10 @@ def _lift_snowflake_db_kwargs(config: dict[str, Any]) -> None:
     for field, option in _SNOWFLAKE_DURATION_OPTIONS:
         if field in config:
             value = config.pop(field)
-            options.setdefault(
-                "adbc.snowflake.sql.client_option." + option, _format_go_duration(value, field_name=field)
-            )
+            if value is not None:
+                options.setdefault(
+                    "adbc.snowflake.sql.client_option." + option, _format_go_duration(value, field_name=field)
+                )
     auth = config.pop("auth_type", None)
     if auth is not None:
         options.setdefault("adbc.snowflake.sql.auth_type", _normalize_snowflake_auth_type(auth))
@@ -3008,11 +3147,13 @@ def _lift_snowflake_db_kwargs(config: dict[str, Any]) -> None:
     if private_key is not None or any("jwt_private_key" in key for key in options):
         options.setdefault("adbc.snowflake.sql.auth_type", "auth_jwt")
     if "uri" in config:
-        options.setdefault("uri", config.pop("uri"))
+        uri_val = config.pop("uri")
+        if uri_val is not None:
+            options.setdefault("uri", uri_val)
     uri = options.get("uri")
     if isinstance(uri, str) and uri.lower().startswith("snowflake://"):
         options["uri"] = uri[len("snowflake://") :]
-    config["db_kwargs"] = {key: _snowflake_option_text(value) for key, value in options.items()}
+    config["db_kwargs"] = {key: _snowflake_option_text(value) for key, value in options.items() if value is not None}
 
 
 def _map_snowflake_exception(error: Any, message: str) -> SQLSpecError | None:
@@ -3030,9 +3171,330 @@ def _map_snowflake_exception(error: Any, message: str) -> SQLSpecError | None:
     return None
 
 
+def _merge_extra_into_db_kwargs(config: "dict[str, Any]", db_kwargs_dict: "dict[str, Any]", *, backend: str) -> None:
+    extra = config.pop("extra", None)
+    if extra is None:
+        return
+    if type(extra) is not dict and not isinstance(extra, Mapping):
+        msg = f"{backend} extra must be a mapping."
+        raise ImproperConfigurationError(msg)
+    for key, value in extra.items():
+        if value is not None:
+            db_kwargs_dict.setdefault(str(key), value)
+
+
+def _parse_adbc_port(value: Any, *, backend: str) -> int:
+    if isinstance(value, bool):
+        msg = f"{backend} port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+    else:
+        msg = f"{backend} port must be an integer between 1 and 65535."
+        raise ImproperConfigurationError(msg)
+    if not 1 <= parsed <= _MAX_TCP_PORT:
+        msg = f"{backend} port must be an integer between 1 and 65535, got {parsed}."
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _parse_adbc_positive_int(value: Any, *, field_name: str, backend: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        msg = f"{backend} {field_name} must be a positive integer."
+        raise ImproperConfigurationError(msg)
+    return value
+
+
+def _parse_adbc_timeout(value: Any, *, field_name: str, backend: str) -> float:
+    if isinstance(value, bool):
+        msg = f"{backend} {field_name} must be a finite nonnegative number."
+        raise ImproperConfigurationError(msg)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        msg = f"{backend} {field_name} must be a finite nonnegative number."
+        raise with_cause(ImproperConfigurationError(msg), exc) from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        msg = f"{backend} {field_name} must be a finite nonnegative number."
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _parse_adbc_bool_text(value: Any, *, field_name: str, backend: str) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "false"}:
+            return lowered
+    msg = f"{backend} {field_name} must be a boolean."
+    raise ImproperConfigurationError(msg)
+
+
+def _map_ssl_mode(value: Any, *, backend: str) -> "tuple[str, str | None]":
+    if not isinstance(value, str):
+        msg = f"Unsupported {backend} ssl_mode."
+        raise ImproperConfigurationError(msg)
+    lowered = value.strip().lower()
+    mapping = _SSL_MODE_TLS_SETTINGS.get(lowered)
+    if mapping is None:
+        msg = f"Unsupported {backend} ssl_mode: {value!r}."
+        raise ImproperConfigurationError(msg)
+    return mapping
+
+
+def _lift_postgres_db_kwargs(config: "dict[str, Any]") -> None:
+    db_kwargs = config.pop("db_kwargs", None)
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="PostgreSQL")
+    host = config.pop("host", None)
+    port = config.pop("port", None)
+    database = config.pop("database", None)
+    username = config.pop("username", None)
+    password = config.pop("password", None)
+    ssl_params: dict[str, str] = {}
+    for field, query_key in _POSTGRES_SSL_QUERY_OPTIONS:
+        if field in config:
+            val = config.pop(field)
+            if val is not None:
+                ssl_params[query_key] = str(val)
+    connection_timeout = config.pop("connection_timeout", None)
+    query_timeout = config.pop("query_timeout", None)
+    if connection_timeout is not None:
+        timeout_val = _parse_adbc_timeout(connection_timeout, field_name="connection_timeout", backend="PostgreSQL")
+        ssl_params["connect_timeout"] = str(int(timeout_val)) if timeout_val.is_integer() else str(timeout_val)
+    statement_timeout_ms: int | None = None
+    if query_timeout is not None:
+        qtimeout = _parse_adbc_timeout(query_timeout, field_name="query_timeout", backend="PostgreSQL")
+        statement_timeout_ms = round(qtimeout * 1000)
+    needs_uri_build = any(
+        val is not None for val in (host, port, database, username, password, statement_timeout_ms)
+    ) or bool(ssl_params)
+    if needs_uri_build:
+        raw_uri = config.get("uri")
+        if raw_uri is None and "uri" in db_kwargs_dict:
+            raw_uri = db_kwargs_dict.pop("uri")
+        if raw_uri is not None:
+            try:
+                parsed = urlsplit(str(raw_uri))
+                parsed_port = parsed.port
+            except ValueError:
+                msg = "Invalid PostgreSQL ADBC URI."
+                raise with_cause(ImproperConfigurationError(msg), None) from None
+            scheme = parsed.scheme or "postgresql"
+            query_pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in ssl_params]
+            raw_auth = parsed.netloc.rsplit("@", 1)[0] if "@" in parsed.netloc else ""
+            raw_user, sep, raw_pass = raw_auth.partition(":")
+            existing_host = _validate_uri_host(parsed.hostname, backend="PostgreSQL") if parsed.hostname else ""
+            existing_path = parsed.path
+            fragment = parsed.fragment
+        else:
+            scheme = "postgresql"
+            query_pairs = []
+            raw_user, sep, raw_pass = "", "", ""
+            parsed_port = None
+            existing_host = ""
+            existing_path = ""
+            fragment = ""
+        resolved_host = _validate_uri_host(str(host), backend="PostgreSQL") if host is not None else existing_host
+        resolved_port = _parse_adbc_port(port, backend="PostgreSQL") if port is not None else parsed_port
+        if username is not None:
+            raw_user = quote(str(username), safe="")
+        if password is not None:
+            raw_pass = quote(str(password), safe="")
+            sep = ":"
+        auth = (raw_user + sep + raw_pass + "@") if raw_user or sep else ""
+        netloc = auth + resolved_host + (f":{resolved_port}" if resolved_port is not None else "")
+        path = "/" + quote(str(database).lstrip("/"), safe="") if database is not None else existing_path
+        if statement_timeout_ms is not None:
+            timeout_opt = f"-c statement_timeout={statement_timeout_ms}"
+            merged_pairs: list[tuple[str, str]] = []
+            found_options = False
+            for key, value in query_pairs:
+                if key == "options":
+                    combined = f"{value} {timeout_opt}".strip() if value else timeout_opt
+                    merged_pairs.append((key, combined))
+                    found_options = True
+                else:
+                    merged_pairs.append((key, value))
+            if not found_options:
+                merged_pairs.append(("options", timeout_opt))
+            query_pairs = merged_pairs
+        for key, value in ssl_params.items():
+            query_pairs.append((key, value))
+        config["uri"] = urlunsplit((scheme, netloc, path, urlencode(query_pairs), fragment))
+    if db_kwargs_dict:
+        config["db_kwargs"] = db_kwargs_dict
+
+
+def _lift_db2_db_kwargs(config: "dict[str, Any]") -> None:
+    db_kwargs = config.pop("db_kwargs", None)
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="Db2")
+    for field, option_key in _DB2_STRING_OPTIONS:
+        if field in config:
+            val = config.pop(field)
+            if val is not None:
+                db_kwargs_dict.setdefault(option_key, str(val))
+    if "port" in config:
+        val = config.pop("port")
+        if val is not None:
+            db_kwargs_dict.setdefault("db2.port", str(_parse_adbc_port(val, backend="Db2")))
+    if "connection_timeout" in config:
+        val = config.pop("connection_timeout")
+        if val is not None:
+            timeout = _parse_adbc_timeout(val, field_name="connection_timeout", backend="Db2")
+            db_kwargs_dict.setdefault(
+                "db2.connect_timeout_seconds", str(int(timeout)) if timeout.is_integer() else str(timeout)
+            )
+    if "batch_size" in config:
+        val = config.pop("batch_size")
+        if val is not None:
+            db_kwargs_dict.setdefault(
+                "db2.query.batch_rows", str(_parse_adbc_positive_int(val, field_name="batch_size", backend="Db2"))
+            )
+    if "tls_skip_verify" in config:
+        val = config.pop("tls_skip_verify")
+        if val is not None:
+            db_kwargs_dict.setdefault(
+                "db2.tls.skip_verify", _parse_adbc_bool_text(val, field_name="tls_skip_verify", backend="Db2")
+            )
+    if "ssl_mode" in config:
+        val = config.pop("ssl_mode")
+        if val is not None:
+            tls_enabled, default_skip = _map_ssl_mode(val, backend="Db2")
+            db_kwargs_dict.setdefault("db2.tls", tls_enabled)
+            if default_skip is not None:
+                db_kwargs_dict.setdefault("db2.tls.skip_verify", default_skip)
+    if db_kwargs_dict:
+        config["db_kwargs"] = {str(k): str(v) for k, v in db_kwargs_dict.items() if v is not None}
+
+
+def _lift_oracle_db_kwargs(config: "dict[str, Any]") -> None:
+    db_kwargs = config.pop("db_kwargs", None)
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="Oracle")
+    for field, option_key in _ORACLE_STRING_OPTIONS:
+        if field in config:
+            val = config.pop(field)
+            if val is not None:
+                db_kwargs_dict.setdefault(option_key, str(val))
+    if "port" in config:
+        val = config.pop("port")
+        if val is not None:
+            db_kwargs_dict.setdefault("oracle.port", str(_parse_adbc_port(val, backend="Oracle")))
+    if "connection_timeout" in config:
+        val = config.pop("connection_timeout")
+        if val is not None:
+            timeout = _parse_adbc_timeout(val, field_name="connection_timeout", backend="Oracle")
+            db_kwargs_dict.setdefault(
+                "oracle.connect_timeout_seconds", str(int(timeout)) if timeout.is_integer() else str(timeout)
+            )
+    if "batch_size" in config:
+        val = config.pop("batch_size")
+        if val is not None:
+            db_kwargs_dict.setdefault(
+                "oracle.query.batch_size", str(_parse_adbc_positive_int(val, field_name="batch_size", backend="Oracle"))
+            )
+    if "tls_skip_verify" in config:
+        val = config.pop("tls_skip_verify")
+        if val is not None:
+            db_kwargs_dict.setdefault(
+                "oracle.tls.skip_verify", _parse_adbc_bool_text(val, field_name="tls_skip_verify", backend="Oracle")
+            )
+    if "ssl_mode" in config:
+        val = config.pop("ssl_mode")
+        if val is not None:
+            tls_enabled, default_skip = _map_ssl_mode(val, backend="Oracle")
+            db_kwargs_dict.setdefault("oracle.tls", tls_enabled)
+            if default_skip is not None:
+                db_kwargs_dict.setdefault("oracle.tls.skip_verify", default_skip)
+    if db_kwargs_dict:
+        config["db_kwargs"] = {str(k): str(v) for k, v in db_kwargs_dict.items() if v is not None}
+
+
+def _lift_bigquery_db_kwargs(config: "dict[str, Any]") -> None:
+    config.pop("uri", None)
+    db_kwargs = config.pop("db_kwargs", None)
+    db_kwargs_dict: dict[str, Any] = (
+        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+    )
+    _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="BigQuery")
+    for param, option in _BIGQUERY_DB_KWARGS_OPTIONS:
+        if param in config:
+            val = config.pop(param)
+            if val is not None:
+                db_kwargs_dict.setdefault(option, str(val))
+    if "auth_type" in config:
+        auth_type = config.pop("auth_type")
+        if auth_type is not None:
+            if not isinstance(auth_type, str):
+                msg = "Unsupported BigQuery auth_type."
+                raise ImproperConfigurationError(msg)
+            lowered = auth_type.strip().lower()
+            mapped_auth = _BIGQUERY_AUTH_TYPES.get(lowered)
+            if mapped_auth is None:
+                if lowered in _BIGQUERY_AUTH_VALUES:
+                    mapped_auth = lowered
+                else:
+                    msg = f"Unsupported BigQuery auth_type: {auth_type!r}."
+                    raise ImproperConfigurationError(msg)
+            db_kwargs_dict.setdefault("adbc.bigquery.sql.auth_type", mapped_auth)
+    if db_kwargs_dict:
+        config["db_kwargs"] = db_kwargs_dict
+
+
+def _lift_sqlite_or_duckdb_config(config: "dict[str, Any]", *, backend: str) -> None:
+    extra = config.pop("extra", None)
+    if extra is not None:
+        if type(extra) is not dict and not isinstance(extra, Mapping):
+            msg = f"{backend} extra must be a mapping."
+            raise ImproperConfigurationError(msg)
+        if extra:
+            msg = f"ADBC {backend} does not support 'extra' database options."
+            raise ImproperConfigurationError(msg)
+    db_kwargs = config.pop("db_kwargs", None)
+    if db_kwargs is not None:
+        if type(db_kwargs) is not dict and not isinstance(db_kwargs, Mapping):
+            msg = f"{backend} db_kwargs must be a mapping."
+            raise ImproperConfigurationError(msg)
+        if db_kwargs:
+            msg = f"ADBC {backend} does not support 'db_kwargs'."
+            raise ImproperConfigurationError(msg)
+    conn_kwargs = config.pop("conn_kwargs", None)
+    if conn_kwargs is not None:
+        if type(conn_kwargs) is not dict and not isinstance(conn_kwargs, Mapping):
+            msg = f"{backend} conn_kwargs must be a mapping."
+            raise ImproperConfigurationError(msg)
+        custom_keys = [key for key in conn_kwargs if key != "adbc.connection.autocommit"]
+        if custom_keys:
+            msg = (
+                f"ADBC {backend} does not support custom conn_kwargs: "
+                f"{', '.join(sorted(str(key) for key in custom_keys))}."
+            )
+            raise ImproperConfigurationError(msg)
+
+
 def _lift_driver_specific_db_kwargs(
     config: "dict[str, Any]", driver_kind: "str | None", resolved_connect_path: str
 ) -> None:
+    if driver_kind == "postgresql" and resolved_connect_path == "adbc_driver_postgresql.dbapi.connect":
+        _lift_postgres_db_kwargs(config)
+        return
+    if driver_kind == "sqlite" and resolved_connect_path == "adbc_driver_sqlite.dbapi.connect":
+        _lift_sqlite_or_duckdb_config(config, backend="SQLite")
+        return
+    if driver_kind == "duckdb" and resolved_connect_path == "adbc_driver_duckdb.dbapi.connect":
+        _lift_sqlite_or_duckdb_config(config, backend="DuckDB")
+        return
     if driver_kind == "snowflake":
         _lift_snowflake_db_kwargs(config)
         return
@@ -3043,28 +3505,26 @@ def _lift_driver_specific_db_kwargs(
         _lift_flightsql_db_kwargs(config)
         return
     if driver_kind == "bigquery":
-        db_kwargs = config.get("db_kwargs")
-        db_kwargs_dict: dict[str, Any] = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
-        for param, option in _BIGQUERY_DB_KWARGS_OPTIONS:
-            if param in config:
-                db_kwargs_dict[option] = config.pop(param)
+        _lift_bigquery_db_kwargs(config)
+        return
+    if driver_kind == "quack":
+        db_kwargs = config.pop("db_kwargs", None)
+        db_kwargs_dict: dict[str, Any] = (
+            {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+        )
+        _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="Quack")
+        if "token" in config:
+            token = config.pop("token")
+            if token is not None:
+                db_kwargs_dict.setdefault(_QUACK_AUTH_KEY, token)
         if db_kwargs_dict:
             config["db_kwargs"] = db_kwargs_dict
         return
-    if driver_kind == "quack" and "token" in config:
-        db_kwargs = config.get("db_kwargs")
-        db_kwargs_dict = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
-        db_kwargs_dict.setdefault(_QUACK_AUTH_KEY, config.pop("token"))
-        config["db_kwargs"] = db_kwargs_dict
+    if driver_kind == "oracle" and resolved_connect_path == "adbc_driver_oracle.dbapi.connect":
+        _lift_oracle_db_kwargs(config)
         return
-    if driver_kind == "oracle":
-        db_kwargs = config.get("db_kwargs")
-        db_kwargs_dict = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
-        for field in ("username", "password"):
-            if field in config:
-                db_kwargs_dict.setdefault(field, config.pop(field))
-        if db_kwargs_dict:
-            config["db_kwargs"] = db_kwargs_dict
+    if driver_kind == "db2" and resolved_connect_path == "adbc_driver_db2.dbapi.connect":
+        _lift_db2_db_kwargs(config)
 
 
 def _validate_uri_host(host: str, *, backend: str) -> str:
@@ -3205,18 +3665,23 @@ def _normalize_db2_cli_dsn(config: "dict[str, Any]", uri: str) -> None:
     if "uri" in db_kwargs_dict and db_kwargs_dict.get("uri") == uri:
         db_kwargs_dict.pop("uri", None)
 
+    unsupported = sorted(key for key in parsed if key in _DB2_UNSUPPORTED_CLI_KEYWORDS)
+    if unsupported:
+        msg = f"Unsupported Db2 CLI keyword(s) for adbc-driver-db2: {', '.join(unsupported)}."
+        raise ImproperConfigurationError(msg)
+
     security = parsed.get("security", "").lower()
     if security in {"ssl", "tls"}:
-        db_kwargs_dict.setdefault("adbc.db2.tls", "true")
+        db_kwargs_dict.setdefault("db2.tls", "true")
     ssl_cert = parsed.get("sslservercertificate")
     if ssl_cert is not None:
-        db_kwargs_dict.setdefault("adbc.db2.tls.ca_cert", ssl_cert)
+        db_kwargs_dict.setdefault("db2.tls.ca_cert", ssl_cert)
     current_schema = parsed.get("currentschema")
     if current_schema is not None:
-        db_kwargs_dict.setdefault("adbc.db2.current_schema", current_schema)
+        db_kwargs_dict.setdefault("db2.session.current_schema", current_schema)
     connect_timeout = parsed.get("connecttimeout")
     if connect_timeout is not None:
-        db_kwargs_dict.setdefault("adbc.db2.connect_timeout", connect_timeout)
+        db_kwargs_dict.setdefault("db2.connect_timeout_seconds", connect_timeout)
 
     if db_kwargs_dict:
         config["db_kwargs"] = db_kwargs_dict
@@ -3231,12 +3696,18 @@ def _apply_driver_manager_config(config: "dict[str, Any]", driver_kind: "str | N
         config["driver"] = driver_kind
     elif isinstance(driver_name, str) and "driver" not in config:
         config["driver"] = driver_name.strip()
-    if any(field in config for field in ("uri", "username", "password")):
-        db_kwargs = config.get("db_kwargs")
-        db_kwargs_dict = dict(db_kwargs) if isinstance(db_kwargs, dict) else {}
+    extra = config.get("extra")
+    if any(field in config for field in ("uri", "username", "password")) or extra is not None:
+        db_kwargs = config.pop("db_kwargs", None)
+        db_kwargs_dict: dict[str, Any] = (
+            {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+        )
+        _merge_extra_into_db_kwargs(config, db_kwargs_dict, backend="ADBC")
         for field in ("uri", "username", "password"):
             if field in config:
-                db_kwargs_dict.setdefault(field, config.pop(field))
+                value = config.pop(field)
+                if value is not None:
+                    db_kwargs_dict.setdefault(field, value)
         if db_kwargs_dict:
             config["db_kwargs"] = db_kwargs_dict
 

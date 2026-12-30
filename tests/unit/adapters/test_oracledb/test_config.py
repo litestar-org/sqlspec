@@ -319,7 +319,6 @@ def test_sync_pool_initializes_requested_thick_mode(
     assert initialize.call_args_list == ([call(**expected)] if thin_mode else [])
     assert create_pool.call_args.kwargs == {
         **{key: value for key, value in options.items() if key not in {"thick_mode", "lib_dir"}},
-        "config_dir": "/oracle/config",
         "session_callback": config._init_connection,
     }
 
@@ -2689,3 +2688,167 @@ def test_oracle_derive_pool_override_extra_beats_inherited_key() -> None:
     derived = parent.derive_pool(connection_config_overrides={"extra": {"expire_time": 3}})
     assert derived.connection_config["expire_time"] == 3
     assert "extra" not in derived.connection_config
+
+
+def test_oracle_thick_mode_preserves_tns_alias_and_skips_sqlnet_injection(tmp_path: Path) -> None:
+    """Thick mode keeps TNS aliases intact and skips sqlnet.ora ssl_server_dn_match injection."""
+    (tmp_path / "tnsnames.ora").write_text(
+        "MYDB = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.internal)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sqlnet.ora").write_text("SSL_SERVER_DN_MATCH = YES\n", encoding="utf-8")
+    cfg = build_connection_config({"tns_alias": "MYDB", "config_dir": str(tmp_path), "thick_mode": True})
+    assert cfg["dsn"] == "MYDB"
+    assert "ssl_server_dn_match" not in cfg
+
+
+def test_oracle_tns_admin_env_and_system_wallet_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TNS_ADMIN resolves tnsnames.ora and wallet_location='SYSTEM' is never treated as a path."""
+    (tmp_path / "tnsnames.ora").write_text(
+        "ENVDB = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=env.internal)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TNS_ADMIN", str(tmp_path))
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    cfg = build_connection_config({"tns_alias": "ENVDB", "wallet_location": "SYSTEM"})
+    assert "env.internal" in cfg["dsn"]
+
+
+def test_oracle_ifile_recursion_and_cycle_guard(tmp_path: Path) -> None:
+    """parse_tnsnames_ora and parse_sqlnet_ora follow IFILE directives without looping on cycles."""
+    from sqlspec.adapters.oracledb.core import parse_sqlnet_ora, parse_tnsnames_ora
+
+    included_tns = tmp_path / "included.ora"
+    main_tns = tmp_path / "tnsnames.ora"
+    included_tns.write_text(
+        f"IFILE = {main_tns}\n"
+        "INCDB = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=inc.internal)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=inc)))\n",
+        encoding="utf-8",
+    )
+    main_tns.write_text(f"IFILE = {included_tns}\n", encoding="utf-8")
+    assert "incdb" in parse_tnsnames_ora(main_tns)
+
+    included_sqlnet = tmp_path / "sqlnet_inc.ora"
+    main_sqlnet = tmp_path / "sqlnet.ora"
+    included_sqlnet.write_text(f"IFILE = {main_sqlnet}\nSSL_SERVER_DN_MATCH = ON\n", encoding="utf-8")
+    main_sqlnet.write_text(f"IFILE = {included_sqlnet}\n", encoding="utf-8")
+    assert parse_sqlnet_ora(main_sqlnet)["SSL_SERVER_DN_MATCH"] == "ON"
+
+
+def test_oracle_topology_config_supports_sid_and_rejects_both() -> None:
+    """OracleTopologyConfig accepts sid exclusively with service_name and emits (SID=...)."""
+    from sqlspec.adapters.oracledb.core import OracleEndpoint, OracleTopologyConfig, build_tns_description
+
+    topo = OracleTopologyConfig([OracleEndpoint("db.internal", 1521)], sid="ORCL")
+    desc = build_tns_description(topo)
+    assert "(SID=ORCL)" in desc
+    assert "SERVICE_NAME=" not in desc
+    with pytest.raises(ImproperConfigurationError, match="not both"):
+        OracleTopologyConfig([OracleEndpoint("db.internal", 1521)], service_name="svc", sid="ORCL")
+
+
+def test_oracle_derive_pool_preserves_tls_and_handles_multi_endpoint_descriptor() -> None:
+    """derive_pool keeps tcps protocol on host override and avoids list TypeError on multi-endpoint descriptors."""
+    tls_parent = OracleSyncConfig(connection_config={"dsn": "tcps://a.example:2484/svc?retry_count=3&retry_delay=2"})
+    tls_derived = tls_parent.derive_pool(host="b.example")
+    assert tls_derived.connection_config["protocol"] == "tcps"
+    assert tls_derived.connection_config["port"] == 2484
+    assert tls_derived.connection_config["retry_count"] == 3
+
+    multi_dsn = (
+        "(DESCRIPTION=(ADDRESS_LIST="
+        "(ADDRESS=(PROTOCOL=TCPS)(HOST=a.example)(PORT=2484))"
+        "(ADDRESS=(PROTOCOL=TCPS)(HOST=b.example)(PORT=2485)))"
+        "(CONNECT_DATA=(SERVICE_NAME=svc)))"
+    )
+    multi_parent = OracleSyncConfig(connection_config={"dsn": multi_dsn})
+    multi_derived = multi_parent.derive_pool(host="c.example")
+    assert multi_derived.connection_config["host"] == "c.example"
+    assert multi_derived.connection_config["protocol"] == "tcps"
+    assert not isinstance(multi_derived.connection_config.get("port"), list)
+
+
+def test_oracle_extra_topology_preserved_on_service_name_derive() -> None:
+    """Topology supplied under extra is captured after normalize_connection_config."""
+    parent = OracleSyncConfig(
+        connection_config={"extra": {"topology": {"endpoints": [{"host": "a.example"}], "service_name": "svc"}}}
+    )
+    assert parent._source_topology is not None
+    derived = parent.derive_pool(service_name="svc_ro")
+    assert "SERVICE_NAME=svc_ro" in derived.connection_config["dsn"]
+
+
+def test_oracle_thick_mode_strips_thin_only_and_standalone_pool_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thick mode strips Thin-only keys and config_dir unless thick_mode_dsn_passthrough=False."""
+    captured: list[dict[str, Any]] = []
+
+    def _fake_connect(**kw: Any) -> Any:
+        captured.append(kw)
+        return MagicMock()
+
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: False)
+    monkeypatch.setattr(oracle_config_module.oracledb, "init_oracle_client", lambda **_kw: None)
+    monkeypatch.setattr(oracle_config_module.oracledb, "connect", _fake_connect)
+
+    cfg = OracleSyncConfig(
+        connection_config={
+            "dsn": "ORCL",
+            "thick_mode": True,
+            "config_dir": "/oracle/admin",
+            "wallet_password": "pw",
+            "ssl_context": object(),
+            "disable_oob": True,
+            "debug_jdwp": "localhost:4000",
+            "pool_alias": "shared",
+            "params": object(),
+        }
+    )
+    cfg.create_connection()
+    assert set(captured[0]).isdisjoint({
+        "config_dir",
+        "wallet_password",
+        "ssl_context",
+        "disable_oob",
+        "debug_jdwp",
+        "pool_alias",
+        "params",
+    })
+
+    captured.clear()
+    cfg_no_passthrough = OracleSyncConfig(
+        connection_config={
+            "dsn": "ORCL",
+            "thick_mode": True,
+            "thick_mode_dsn_passthrough": False,
+            "config_dir": "/oracle/admin",
+            "wallet_password": "pw",
+        }
+    )
+    cfg_no_passthrough.create_connection()
+    assert captured[0]["config_dir"] == "/oracle/admin"
+    assert "wallet_password" not in captured[0]
+
+
+def test_oracle_connection_params_include_26_2_fields() -> None:
+    """OracleConnectionParams includes python-oracledb 26.2.0 token, OCI, Entra, and callback fields."""
+    from typing import get_type_hints
+
+    from sqlspec.adapters.oracledb.config import OracleConnectionParams
+
+    annotations = set(get_type_hints(OracleConnectionParams, include_extras=True))
+    expected = {
+        "token_auth",
+        "token_location",
+        "use_eztls",
+        "oci_compartment",
+        "oci_config_file",
+        "oci_database",
+        "oci_profile",
+        "azure_db_app_id_uri",
+        "client_id",
+        "client_secret",
+        "tenant_id",
+        "operation_callback",
+        "round_trip_callback",
+    }
+    assert expected <= annotations

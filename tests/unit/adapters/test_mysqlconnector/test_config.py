@@ -355,7 +355,8 @@ def test_build_connection_config_parses_url_dsn() -> None:
     assert cfg["port"] == 3307
     assert cfg["database"] == "appdb"
     assert cfg["ssl_disabled"] is True
-    assert cfg["connect_timeout"] == 15
+    assert "connect_timeout" not in cfg
+    assert cfg["connection_timeout"] == 15
 
 
 def test_build_connection_config_discrete_args_override_dsn() -> None:
@@ -1104,3 +1105,39 @@ def test_mysqlconnector_custom_statement_config_and_driver_feature_serializers()
     assert config.statement_config.dialect == "custom"
     assert config.driver_features["json_serializer"] is custom_serializer
     assert config.driver_features["json_deserializer"] is custom_deserializer
+
+
+def test_mysqlconnector_alias_option_files_and_async_force_ipv6() -> None:
+    """MysqlConnector maps aliases/option files, skips defaults for option files, and keeps force_ipv6 sync-only."""
+    assert "force_ipv6" in MysqlConnectorSyncConnectionParams.__annotations__
+    assert "force_ipv6" not in MysqlConnectorAsyncConnectionParams.__annotations__
+
+    cfg = build_connection_config({
+        "dsn": None,
+        "url": "mysql://dsn_u:dsn_p@dsn_h:3307/dsn_db?socket=/tmp/mysql.sock&connect_timeout=7",
+        "connection_string": "mysql://ignored:ignored@ignored/ignored",
+        "passwd": "explicit_password",
+    })
+    assert "dsn" not in cfg
+    assert "url" not in cfg
+    assert "connection_string" not in cfg
+    assert "passwd" not in cfg
+    assert "connect_timeout" not in cfg
+    assert cfg["password"] == "explicit_password"
+    assert cfg["connection_timeout"] == 7
+    assert cfg["unix_socket"] == "/tmp/mysql.sock"
+
+    opt_cfg = build_connection_config({"read_default_file": "/etc/my.cnf", "read_default_group": "app"})
+    assert opt_cfg["option_files"] == "/etc/my.cnf"
+    assert opt_cfg["option_groups"] == "app"
+    assert "read_default_file" not in opt_cfg
+    assert "read_default_group" not in opt_cfg
+    assert "host" not in opt_cfg
+    assert "port" not in opt_cfg
+    assert "charset" not in opt_cfg
+    assert "allow_local_infile" not in opt_cfg
+
+    with pytest.raises(ImproperConfigurationError, match="ssl_mode"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})
+    with pytest.raises(ImproperConfigurationError, match="ssl"):
+        build_connection_config({"dsn": "mysql://u:p@h/db?ssl=true"})

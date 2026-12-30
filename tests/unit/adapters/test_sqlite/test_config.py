@@ -67,6 +67,16 @@ def test_sqlite_config_resolves_database_aliases() -> None:
     assert config_db.connection_config["database"] == "app2.db"
     assert "db" not in config_db.connection_config
 
+    all_aliases = SqliteConfig(
+        connection_config={"database": "primary.db", "db": "d.db", "path": "p.db", "file": "f.db"}
+    )
+    assert all_aliases.connection_config["database"] == "primary.db"
+    assert not ({"db", "path", "file"} & set(all_aliases.connection_config))
+
+    derived = config.derive_pool(path="derived.db")
+    assert derived.connection_config["database"] == "derived.db"
+    assert "path" not in derived.connection_config
+
 
 def test_build_connection_config_filters_pragma_pool_flags() -> None:
     connection_config = build_connection_config({
@@ -475,6 +485,15 @@ def test_sqlite_preserves_explicit_uri_false_on_file_prefix_database(
     assert build_connection_config({"database": db_name, "uri": False})["uri"] is False
     assert sqlite_core.is_read_only_sqlite_config({"database": db_name, "uri": False}) is False
     assert sqlite_core.is_read_only_sqlite_config({"database": db_name, "extra": {"uri": False}}) is False
+    assert sqlite_core.is_read_only_sqlite_config({"database": ":memory:", "extra": {"query_only": True}}) is True
+    assert (
+        sqlite_core.is_read_only_sqlite_config({
+            "database": ":memory:",
+            "query_only": False,
+            "extra": {"query_only": True},
+        })
+        is False
+    )
 
     try:
         with config.provide_session() as session:

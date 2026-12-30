@@ -38,6 +38,8 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
+from sqlspec.utils._config_aliases import pop_alias
+from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import has_rowcount, has_sqlite_error, resolve_row_format
@@ -653,7 +655,12 @@ _EXCLUDED_CONNECTION_KEYS: Final[frozenset[str]] = frozenset({
 
 def is_read_only_sqlite_config(connection_config: Mapping[str, Any]) -> bool:
     """Return whether a configuration requests SQLite read-only enforcement."""
-    if connection_config.get("query_only"):
+    query_only = connection_config.get("query_only")
+    if query_only is None:
+        extra = connection_config.get("extra")
+        if type(extra) is dict or isinstance(extra, Mapping):
+            query_only = extra.get("query_only")
+    if query_only:
         return True
     explicit_uri = connection_config.get("uri")
     if explicit_uri is None:
@@ -693,23 +700,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     Returns:
         Dictionary with connection parameters.
     """
-    connection_parameters = _filter_connection_params(connection_config)
-    if "database" not in connection_parameters:
-        database = (
-            connection_config.get("database")
-            or connection_config.get("db")
-            or connection_config.get("path")
-            or connection_config.get("file")
-        )
-        if database is not None:
-            connection_parameters["database"] = database
-    extra = connection_config.get("extra")
-    if type(extra) is dict or isinstance(extra, Mapping):
-        explicit_isolation = "isolation_level" in connection_config and connection_config["isolation_level"] is None
-        for key, value in _filter_connection_params(extra).items():
-            if key == "isolation_level" and explicit_isolation:
-                continue
-            connection_parameters.setdefault(key, value)
+    normalized = normalize_connection_config(connection_config, none_significant_keys=("isolation_level",))
+    database = pop_alias(normalized, ("database", "db", "path", "file"))
+    connection_parameters = _filter_connection_params(normalized)
+    if database is not None:
+        connection_parameters["database"] = database
     return connection_parameters
 
 

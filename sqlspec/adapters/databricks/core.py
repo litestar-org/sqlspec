@@ -1,5 +1,6 @@
 """Databricks connection normalization, parameter profiles, exception mapping, and result helpers."""
 
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -35,6 +36,7 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.typing import import_optional
+from sqlspec.utils._config_aliases import parse_bool_option
 from sqlspec.utils.arrow_helpers import build_empty_arrow_table
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.uuids import uuid4
@@ -96,14 +98,63 @@ _DESC_TYPE_CODE_INDEX: Final[int] = 1
 _DESC_PRECISION_INDEX: Final[int] = 4
 _DESC_SCALE_INDEX: Final[int] = 5
 _DESC_NULLABLE_INDEX: Final[int] = 6
-_VALID_AUTH_TYPES: Final[frozenset[str]] = frozenset({"databricks-oauth", "oauth-m2m", "pat"})
+_VALID_AUTH_TYPES: Final[frozenset[str]] = frozenset({
+    "azure-oauth",
+    "azure-sp-m2m",
+    "databricks-oauth",
+    "oauth-m2m",
+    "pat",
+})
 _VALID_PARAMSTYLES: Final[frozenset[str]] = frozenset({"qmark", "named"})
 _MAX_IDENTIFIER_PARTS: Final[int] = 3
 _MAX_DSN_PATH_SEGMENTS: Final[int] = 2
+_MIN_PORT: Final[int] = 1
+_MAX_PORT: Final[int] = 65535
+_HEADER_PAIR_LEN: Final[int] = 2
 _QUALIFIED_IDENTIFIER_PART: Final[re.Pattern[str]] = re.compile(
     r"[ \t]*(`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_$]*)[ \t]*(\.|\Z)"
 )
-_DSN_BOOL_KEYS: Final[frozenset[str]] = frozenset({"ignore_transactions", "_use_arrow_native_complex_types"})
+_DSN_BOOL_KEYS: Final[frozenset[str]] = frozenset({
+    "_disable_pandas",
+    "_enable_ssl",
+    "_respect_server_retry_after_header",
+    "_telemetry_circuit_breaker_enabled",
+    "_tls_no_verify",
+    "_tls_verify_hostname",
+    "_use_arrow_native_complex_types",
+    "enable_geospatial_support",
+    "enable_metric_view_metadata",
+    "enable_query_result_lz4_compression",
+    "enable_telemetry",
+    "escape_catalog_name",
+    "fetch_autocommit_from_server",
+    "force_enable_telemetry",
+    "ignore_transactions",
+    "oauth_token_cache_enabled",
+    "use_cloud_fetch",
+    "use_hybrid_disposition",
+    "use_kernel",
+    "use_sea",
+})
+_DSN_INT_KEYS: Final[frozenset[str]] = frozenset({
+    "_pool_connections",
+    "_pool_maxsize",
+    "_port",
+    "_retry_max_redirects",
+    "_retry_stop_after_attempts_count",
+    "max_download_threads",
+    "oauth_redirect_port",
+    "pool_maxsize",
+    "telemetry_batch_size",
+})
+_DSN_PORT_KEYS: Final[frozenset[str]] = frozenset({"_port", "oauth_redirect_port"})
+_DSN_FLOAT_KEYS: Final[frozenset[str]] = frozenset({
+    "_retry_delay_default",
+    "_retry_delay_max",
+    "_retry_delay_min",
+    "_retry_stop_after_attempts_duration",
+    "_socket_timeout",
+})
 _DSN_EXPAND_TRIGGER_KEYS: Final[frozenset[str]] = frozenset({
     "server_hostname",
     "http_path",
@@ -262,7 +313,7 @@ def has_explicit_paramstyle(connection_config: Mapping[str, Any] | None) -> bool
     return (type(extra) is dict or isinstance(extra, Mapping)) and extra.get("paramstyle") is not None
 
 
-def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: Any = None) -> dict[str, str]:
+def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: Any = None) -> dict[str, str | None]:
     """Extract normalized session query tags from connection, session, or feature mappings.
 
     Args:
@@ -270,7 +321,7 @@ def extract_session_query_tags(source: Mapping[str, Any] | None, *, base_tags: A
         base_tags: Optional fallback tag mapping or ``k1:v1,k2:v2`` string (e.g. ``connection._query_tags``).
 
     Returns:
-        Merged dictionary of string query tag keys and values.
+        Merged dictionary of string query tag keys and optional string values.
     """
     tags = _parse_query_tags_value(base_tags)
     if type(source) is not dict and not isinstance(source, Mapping):
@@ -309,31 +360,8 @@ def parse_databricks_dsn(dsn: Any, *, label: str = "Databricks dsn") -> dict[str
     if parsed.scheme.lower() != "databricks":
         msg = f"{label} must use the databricks:// scheme, got {parsed.scheme!r}"
         raise ImproperConfigurationError(msg)
-    if not parsed.hostname:
-        msg = f"{label} must include a non-empty server hostname"
-        raise ImproperConfigurationError(msg)
-    result: dict[str, Any] = {"server_hostname": parsed.hostname}
-    if parsed.password is not None and parsed.password != "":
-        result["access_token"] = unquote(parsed.password)
-    raw_path = parsed.path.strip("/")
-    if raw_path:
-        raw_segments = raw_path.split("/")
-        if any(not segment for segment in raw_segments):
-            msg = f"{label} path contains empty segments"
-            raise ImproperConfigurationError(msg)
-        if len(raw_segments) > _MAX_DSN_PATH_SEGMENTS:
-            msg = f"{label} path supports at most catalog and schema segments"
-            raise ImproperConfigurationError(msg)
-        result["catalog"] = unquote(raw_segments[0])
-        if len(raw_segments) == _MAX_DSN_PATH_SEGMENTS:
-            result["schema"] = unquote(raw_segments[1])
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key in POOL_CONFIG_KEYS or key == "dsn":
-            continue
-        if key in _DSN_BOOL_KEYS:
-            result[key] = _parse_bool_query_value(key, value, label=label)
-        elif value != "" or key == "paramstyle":
-            result[key] = value
+    result = _parse_dsn_authority_and_path(parsed, label=label)
+    _apply_dsn_query_params(result, parsed.query, server_hostname=result["server_hostname"], label=label)
     return result
 
 
@@ -412,6 +440,7 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
     """
     result: dict[str, Any] = dict(base_config)
     shadowed: set[str] = set()
+    parsed_override: dict[str, Any] = {}
     if "dsn" in overrides:
         for key in ("server_hostname", "http_path"):
             if key not in overrides:
@@ -428,7 +457,7 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
                     result.pop(key, None)
                     shadowed.add(key)
             if "access_token" in parsed_override:
-                for key in ("credentials_provider", "client_id", "client_secret"):
+                for key in ("auth_type", "credentials_provider", "client_id", "client_secret"):
                     if key not in overrides:
                         result.pop(key, None)
                         shadowed.add(key)
@@ -443,7 +472,8 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
             for key, value in parsed_base.items():
                 result.setdefault(key, value)
     result.update(overrides)
-    _clear_shadowed_auth_keys(result, overrides, shadowed)
+    effective_overrides: Mapping[str, Any] = {**parsed_override, **overrides} if parsed_override else overrides
+    _clear_shadowed_auth_keys(result, effective_overrides, shadowed)
     extra = result.get("extra")
     if (type(extra) is dict or isinstance(extra, Mapping)) and "extra" not in overrides:
         result["extra"] = {key: value for key, value in extra.items() if key not in shadowed}
@@ -1125,6 +1155,85 @@ class _DatabricksM2MCredentialsProvider:
         return self._oauth_fn(sdk_config)
 
 
+def _parse_dsn_authority_and_path(parsed: Any, *, label: str) -> dict[str, Any]:
+    hostname = parsed.hostname
+    if not hostname:
+        msg = f"{label} must include a non-empty server hostname"
+        raise ImproperConfigurationError(msg)
+    server_hostname = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        msg = f"{label} port must be a valid integer"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+    if port is not None and not (_MIN_PORT <= port <= _MAX_PORT):
+        msg = f"{label} port must be between {_MIN_PORT} and {_MAX_PORT}"
+        raise ImproperConfigurationError(msg)
+    result: dict[str, Any] = {"server_hostname": server_hostname}
+    if port is not None:
+        result["_port"] = port
+    if parsed.password is not None and parsed.password != "":
+        result["access_token"] = unquote(parsed.password)
+    raw_path = parsed.path.strip("/")
+    if raw_path:
+        raw_segments = raw_path.split("/")
+        if any(not segment for segment in raw_segments):
+            msg = f"{label} path contains empty segments"
+            raise ImproperConfigurationError(msg)
+        if len(raw_segments) > _MAX_DSN_PATH_SEGMENTS:
+            msg = f"{label} path supports at most catalog and schema segments"
+            raise ImproperConfigurationError(msg)
+        result["catalog"] = unquote(raw_segments[0])
+        if len(raw_segments) == _MAX_DSN_PATH_SEGMENTS:
+            result["schema"] = unquote(raw_segments[1])
+    return result
+
+
+def _apply_dsn_query_params(result: dict[str, Any], query: str, *, server_hostname: str, label: str) -> None:
+    warehouse_id: str | None = None
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key in POOL_CONFIG_KEYS or key == "dsn":
+            continue
+        if key == "server_hostname":
+            candidate = value.strip()
+            normalized_candidate = f"[{candidate}]" if ":" in candidate and not candidate.startswith("[") else candidate
+            if normalized_candidate.lower() != server_hostname.lower():
+                msg = f"{label} query parameter 'server_hostname' conflicts with URL host"
+                raise ImproperConfigurationError(msg)
+            continue
+        if key == "warehouse_id":
+            warehouse_id = value
+            continue
+        if key == "use_inline_params":
+            result[key] = (
+                "silent" if value.strip().lower() == "silent" else _parse_bool_query_value(key, value, label=label)
+            )
+        elif key in _DSN_BOOL_KEYS:
+            result[key] = _parse_bool_query_value(key, value, label=label)
+        elif key in _DSN_INT_KEYS:
+            result[key] = _parse_int_query_value(key, value, label=label)
+        elif key in _DSN_FLOAT_KEYS:
+            result[key] = _parse_float_query_value(key, value, label=label)
+        elif value != "" or key == "paramstyle":
+            result[key] = value
+    if warehouse_id is not None:
+        cleaned_warehouse = warehouse_id.strip()
+        if (
+            not cleaned_warehouse
+            or any(ch in cleaned_warehouse for ch in "/\\?#")
+            or any(ch.isspace() for ch in cleaned_warehouse)
+        ):
+            msg = f"{label} query parameter 'warehouse_id' must be a non-empty warehouse identifier"
+            raise ImproperConfigurationError(msg)
+        derived_http_path = f"/sql/1.0/warehouses/{cleaned_warehouse}"
+        existing_http_path = result.get("http_path")
+        if existing_http_path is None:
+            result["http_path"] = derived_http_path
+        elif str(existing_http_path).split("?", 1)[0].rstrip("/") != derived_http_path:
+            msg = f"{label} query parameter 'warehouse_id' conflicts with 'http_path'"
+            raise ImproperConfigurationError(msg)
+
+
 def _extract_dsn_query_param(dsn: str, key: str) -> str | None:
     try:
         parsed = urlsplit(dsn.strip())
@@ -1139,20 +1248,38 @@ def _extract_dsn_query_param(dsn: str, key: str) -> str | None:
 
 
 def _parse_bool_query_value(key: str, value: str, *, label: str = "Databricks DSN") -> bool:
-    lowered = value.strip().lower()
-    if lowered in {"1", "true", "yes"}:
-        return True
-    if lowered in {"0", "false", "no"}:
-        return False
-    msg = f"{label} query parameter {key!r} must be a boolean"
-    raise ImproperConfigurationError(msg)
+    return parse_bool_option(key, value, error_message=f"{label} query parameter {key!r} must be a boolean")
 
 
-def _parse_query_tags_value(raw: Any) -> dict[str, str]:
+def _parse_int_query_value(key: str, value: str, *, label: str = "Databricks DSN") -> int:
+    try:
+        parsed = int(value.strip(), 10)
+    except ValueError:
+        msg = f"{label} query parameter {key!r} must be an integer"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+    if key in _DSN_PORT_KEYS and not (_MIN_PORT <= parsed <= _MAX_PORT):
+        msg = f"{label} query parameter {key!r} must be between {_MIN_PORT} and {_MAX_PORT}"
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _parse_float_query_value(key: str, value: str, *, label: str = "Databricks DSN") -> float:
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        msg = f"{label} query parameter {key!r} must be a number"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+    if not math.isfinite(parsed):
+        msg = f"{label} query parameter {key!r} must be a finite number"
+        raise ImproperConfigurationError(msg)
+    return parsed
+
+
+def _parse_query_tags_value(raw: Any) -> dict[str, str | None]:
     if type(raw) is dict or isinstance(raw, Mapping):
-        return {str(key): str(value) for key, value in raw.items()}
+        return {str(key): (None if value is None else str(value)) for key, value in raw.items()}
     if isinstance(raw, str):
-        tags: dict[str, str] = {}
+        tags: dict[str, str | None] = {}
         for part in raw.split(","):
             stripped = part.strip()
             if not stripped or ":" not in stripped:
@@ -1187,6 +1314,25 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
         raise ImproperConfigurationError(msg)
     raw_auth_type = params.get("auth_type")
     if raw_auth_type is None:
+        if "client_id" in params or "client_secret" in params:
+            client_id = params.pop("client_id", None)
+            client_secret = params.pop("client_secret", None)
+            if credentials_provider is not None:
+                return
+            if (
+                not isinstance(client_id, str)
+                or not client_id.strip()
+                or not isinstance(client_secret, str)
+                or not client_secret.strip()
+            ):
+                msg = (
+                    "Databricks oauth-m2m authentication requires credentials_provider "
+                    "or both client_id and client_secret"
+                )
+                raise ImproperConfigurationError(msg)
+            params["credentials_provider"] = _build_m2m_credentials_provider(
+                server_hostname=params.get("server_hostname"), client_id=client_id, client_secret=client_secret
+            )
         return
     if not isinstance(raw_auth_type, str):
         msg = f"Databricks auth_type must be one of {sorted(_VALID_AUTH_TYPES)}, got {raw_auth_type!r}"
@@ -1198,8 +1344,8 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
     if auth_type == "pat":
         params.pop("auth_type", None)
         return
-    if auth_type == "databricks-oauth":
-        params["auth_type"] = "databricks-oauth"
+    if auth_type in {"databricks-oauth", "azure-oauth", "azure-sp-m2m"}:
+        params["auth_type"] = auth_type
         return
     params.pop("auth_type", None)
     client_id = params.pop("client_id", None)
@@ -1220,6 +1366,22 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
 
 
 def _normalize_mappings(params: dict[str, Any]) -> None:
+    if "http_headers" in params:
+        raw_headers = params["http_headers"]
+        if isinstance(raw_headers, (str, bytes, bytearray)) or not isinstance(raw_headers, Sequence):
+            msg = "Databricks http_headers must be a sequence of (name, value) pairs"
+            raise ImproperConfigurationError(msg)
+        normalized_headers: list[tuple[str, str]] = []
+        for entry in raw_headers:
+            if (
+                isinstance(entry, (str, bytes, bytearray))
+                or not isinstance(entry, Sequence)
+                or len(entry) != _HEADER_PAIR_LEN
+            ):
+                msg = "Databricks http_headers entries must be (name, value) pairs"
+                raise ImproperConfigurationError(msg)
+            normalized_headers.append((str(entry[0]), str(entry[1])))
+        params["http_headers"] = normalized_headers
     if "session_configuration" in params:
         raw_session = params["session_configuration"]
         if type(raw_session) is not dict and not isinstance(raw_session, Mapping):
@@ -1231,7 +1393,7 @@ def _normalize_mappings(params: dict[str, Any]) -> None:
         if type(raw_tags) is not dict and not isinstance(raw_tags, Mapping):
             msg = "Databricks query_tags must be a mapping"
             raise ImproperConfigurationError(msg)
-        params["query_tags"] = {str(key): str(value) for key, value in raw_tags.items()}
+        params["query_tags"] = {str(key): (None if value is None else str(value)) for key, value in raw_tags.items()}
 
 
 def _normalize_staging_allowed_local_path(params: dict[str, Any]) -> None:
@@ -1267,7 +1429,7 @@ def _clear_shadowed_auth_keys(result: dict[str, Any], overrides: Mapping[str, An
         keys_to_clear: tuple[str, ...] = ()
         if auth_mode == "pat":
             keys_to_clear = ("credentials_provider", "client_id", "client_secret")
-        elif auth_mode == "databricks-oauth":
+        elif auth_mode in {"databricks-oauth", "azure-oauth", "azure-sp-m2m"}:
             keys_to_clear = ("access_token", "credentials_provider", "client_id", "client_secret")
         elif auth_mode == "oauth-m2m":
             clear_list = ["access_token"]
@@ -1291,7 +1453,7 @@ def _clear_shadowed_auth_keys(result: dict[str, Any], overrides: Mapping[str, An
                 result.pop(key, None)
                 shadowed.add(key)
     elif "client_id" in overrides or "client_secret" in overrides:
-        for key in ("access_token", "credentials_provider"):
+        for key in ("auth_type", "access_token", "credentials_provider"):
             if key not in overrides:
                 result.pop(key, None)
                 shadowed.add(key)

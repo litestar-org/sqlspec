@@ -266,7 +266,8 @@ def test_adbc_auth_token_provider_resolves_fresh_credentials() -> None:
         "uri": "grpc+tls://localhost:31337",
         "auth_token_provider": next_token,
     })
-    assert cfg1["password"] == "adbc-token-1"
+    assert "password" not in cfg1
+    assert cfg1["uri"] == "postgresql://:adbc-token-1@localhost/db"
     assert cfg2.get("db_kwargs") is not None
     _ = AdbcConfig(connection_config={"driver": "sqlite", "uri": ":memory:", "auth_token_provider": next_token})
 

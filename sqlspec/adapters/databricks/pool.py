@@ -12,6 +12,7 @@ from sqlspec.adapters.databricks.core import create_mapped_exception, is_databri
 from sqlspec.driver._pool import SyncBoundedConnectionPool, _PooledEntry, ping_sync_connection
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 from sqlspec.typing import import_optional
+from sqlspec.utils._config_aliases import parse_bool_option
 
 if TYPE_CHECKING:
     from sqlspec.adapters.databricks._typing import DatabricksConnection
@@ -133,7 +134,11 @@ def _resolve_ignore_transactions(connection_parameters: Mapping[str, Any]) -> bo
             extra = connection_parameters.get("extra")
             if type(extra) is dict or isinstance(extra, Mapping):
                 raw = extra.get("ignore_transactions")
-        return True if raw is None else bool(raw)
+        if raw is None:
+            return True
+        if isinstance(raw, str):
+            return parse_bool_option("ignore_transactions", raw)
+        return bool(raw)
     return bool(normalized.get("ignore_transactions", True))
 
 

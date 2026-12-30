@@ -17,6 +17,8 @@ from mypy_extensions import mypyc_attr
 from sqlspec.adapters.duckdb._typing import DuckDBConnection
 from sqlspec.adapters.duckdb._typing import duckdb_module as duckdb
 from sqlspec.adapters.duckdb.core import (
+    POST_CONNECT_CONFIG_KEYS,
+    apply_post_connect_config,
     cleanup_duckdb_profile_path,
     configure_duckdb_statement_profiling,
     create_duckdb_profile_path,
@@ -27,7 +29,7 @@ from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
     from pathlib import Path
 
 try:
@@ -111,6 +113,7 @@ class DuckDBConnectionPool:
         "_max_idle_task_connections",
         "_on_connection_create",
         "_pool_id",
+        "_post_connect_config",
         "_profile_paths",
         "_recycle",
         "_reset_session_on_release",
@@ -130,6 +133,7 @@ class DuckDBConnectionPool:
         enable_statement_profiling: bool = False,
         reset_session_on_release: bool = False,
         max_idle_task_connections: object = _MAX_IDLE_TASK_CONNECTIONS,
+        post_connect_config: "Mapping[str, Any] | None" = None,
     ) -> None:
         """Initialize the thread-local connection manager.
 
@@ -144,6 +148,7 @@ class DuckDBConnectionPool:
             reset_session_on_release: Drop temporary objects and detach added databases when a connection is
                 released.
             max_idle_task_connections: Maximum number of idle asyncio task connections retained for reuse.
+            post_connect_config: Session and post-startup DuckDB options applied via ``SET`` after connect.
 
         Raises:
             ImproperConfigurationError: If ``max_idle_task_connections`` is negative or not an integer.
@@ -165,6 +170,7 @@ class DuckDBConnectionPool:
         self._on_connection_create = on_connection_create
         self._enable_statement_profiling = enable_statement_profiling
         self._reset_session_on_release = reset_session_on_release
+        self._post_connect_config: dict[str, Any] = dict(post_connect_config) if post_connect_config else {}
         self._baseline_databases: dict[int, tuple[frozenset[str], str]] = {}
         self._profile_paths: dict[int, Path] = {}
         self._installed_signatures: set[tuple[Any, ...]] = set()
@@ -198,6 +204,7 @@ class DuckDBConnectionPool:
         """
         connect_parameters = {}
         config_dict = {}
+        post_connect_settings: dict[str, Any] = {}
 
         for key, value in self._connection_config.items():
             if key in {"database", "read_only"}:
@@ -207,12 +214,21 @@ class DuckDBConnectionPool:
             else:
                 config_dict[key] = value
 
+        for key in list(config_dict):
+            if key in POST_CONNECT_CONFIG_KEYS:
+                value = config_dict.pop(key)
+                if value is not None:
+                    post_connect_settings[key] = value
+        post_connect_settings.update(self._post_connect_config)
+
         connection, deferred_parquet_metadata_cache = _open_duckdb_connection(
             connect_parameters, config_dict, has_extensions=bool(self._extensions)
         )
         profile_path: Path | None = None
         baseline_recorded = False
         try:
+            if post_connect_settings:
+                apply_post_connect_config(connection, post_connect_settings)
             loaded_extensions, storage_protocols = self._load_configured_extensions(connection)
             if deferred_parquet_metadata_cache is not None:
                 with suppress(Exception):

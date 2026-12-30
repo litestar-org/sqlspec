@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from psqlpy import Connection as PsqlpyConnection
 from psqlpy import ConnectionPool as PsqlpyConnectionPool
+from psqlpy import ConnRecyclingMethod, LoadBalanceHosts, SslMode, TargetSessionAttrs
 from psqlpy import Listener as PsqlpyListener
-from psqlpy import LoadBalanceHosts, TargetSessionAttrs
 from psqlpy.exceptions import BaseConnectionError as PsqlpyBaseConnectionError
 from psqlpy.exceptions import BaseConnectionPoolError as PsqlpyBaseConnectionPoolError
 from psqlpy.exceptions import ConnectionExecuteError as PsqlpyConnectionExecuteError
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "PSQLPY_JSONB",
+    "ConnRecyclingMethod",
     "LoadBalanceHosts",
     "PsqlpyBaseConnectionError",
     "PsqlpyBaseConnectionPoolError",
@@ -50,6 +51,7 @@ __all__ = (
     "PsqlpyOperationalError",
     "PsqlpySessionContext",
     "RustPSQLDriverPyBaseError",
+    "SslMode",
     "TargetSessionAttrs",
 )
 

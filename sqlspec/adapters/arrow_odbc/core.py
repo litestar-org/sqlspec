@@ -31,6 +31,8 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
 )
 from sqlspec.typing import ArrowException
+from sqlspec.utils._config_aliases import ODBC_KEY_PATTERN as _ODBC_KEY_PATTERN
+from sqlspec.utils._config_aliases import ODBC_PUNCTUATION, format_odbc_value, pop_alias
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.serializers._json import from_json, to_json
 
@@ -67,11 +69,16 @@ DB2_INDEX_EXISTS_SQL: Final[str] = (
 )
 
 
-_CONNECT_KWARG_KEYS: Final[set[str]] = {"user", "password", "login_timeout_sec", "packet_size", "autocommit"}
+_CONNECT_KWARG_KEYS: Final[set[str]] = {
+    "user",
+    "password",
+    "login_timeout_sec",
+    "packet_size",
+    "autocommit",
+    "entra_id",
+}
 _USER_CREDENTIAL_KEYS: Final[tuple[str, ...]] = ("user", "uid", "username")
 _PASSWORD_CREDENTIAL_KEYS: Final[tuple[str, ...]] = ("password", "pwd")
-_ODBC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z")
-_ODBC_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({";", "{", "}", "="})
 _MIN_DELIMITER_LEN: Final[int] = 2
 _CONNECTION_STRING_KEYS: Final[tuple[tuple[str, str], ...]] = (
     ("dsn", "DSN"),
@@ -100,8 +107,10 @@ _DB2_CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
     "database": "Database",
     "db": "Database",
     "uid": "UID",
+    "user": "UID",
     "username": "UID",
     "pwd": "PWD",
+    "password": "PWD",
 }
 _DB2_KEYWORD_ORDER: Final[tuple[str, ...]] = ("dsn", "driver", "hostname", "port", "protocol", "database", "uid", "pwd")
 _SQL_SERVER_ONLY_OPTIONS: Final[frozenset[str]] = frozenset({
@@ -121,7 +130,6 @@ _DIALECT_PATTERNS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("db2", ("db2", "ibm data server driver", "clidriver", "libdb2o")),
 )
 _ARROW_ODBC_ERROR_NUMBER_PATTERN: Final[re.Pattern[str]] = re.compile(r"Native error:\s*(-?\d+)")
-_ODBC_PUNCTUATION: Final[str] = "[]{}(),;?*=!@"
 _SQL_SERVER_DIAGNOSTIC_MARKERS: Final[tuple[str, ...]] = ("sql server", "msodbcsql")
 _MSSQL_CONSTRAINT_ERROR_CODE: Final[int] = 547
 _ERROR_CODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
@@ -328,13 +336,21 @@ def build_connection_config(params: "Mapping[str, Any]", *, dialect: "str | None
                 if extra_value is not None:
                     present_canonical.add(canonical)
 
-    login_timeout = config.pop("login_timeout", None)
-    if login_timeout is not None and "login_timeout_sec" not in config:
-        config["login_timeout_sec"] = login_timeout
+    resolved_login_timeout = pop_alias(config, ("login_timeout_sec", "login_timeout"))
+    if resolved_login_timeout is not None:
+        config["login_timeout_sec"] = resolved_login_timeout
 
     resolved_user = _pop_credential_alias(config, _USER_CREDENTIAL_KEYS, "user")
     resolved_password = _pop_credential_alias(config, _PASSWORD_CREDENTIAL_KEYS, "password")
-    connect_kwargs = {key: config.pop(key) for key in tuple(config) if key in _CONNECT_KWARG_KEYS}
+    connect_kwargs: dict[str, Any] = {}
+    for key in tuple(config):
+        if key in _CONNECT_KWARG_KEYS:
+            value = config.pop(key)
+            if value is not None:
+                if key == "entra_id" and isinstance(value, str) and ("\x00" in value or "\r" in value or "\n" in value):
+                    msg = "ODBC connection parameter 'entra_id' contains disallowed control characters."
+                    raise ImproperConfigurationError(msg)
+                connect_kwargs[key] = value
     if resolved_user is not None:
         connect_kwargs["user"] = resolved_user
     if resolved_password is not None:
@@ -343,15 +359,17 @@ def build_connection_config(params: "Mapping[str, Any]", *, dialect: "str | None
     strip_pwd = "password" in connect_kwargs
 
     connection_string = config.pop("connection_string", None)
+    resolved_dialect = _resolve_connection_dialect(config, connection_string, dialect)
     if connection_string is not None:
         raw_conn_str = str(connection_string)
         if "\x00" in raw_conn_str or "\r" in raw_conn_str or "\n" in raw_conn_str:
             msg = "ODBC connection_string contains disallowed control characters."
             raise ImproperConfigurationError(msg)
         if not config:
+            if resolved_dialect == "db2":
+                _reject_db2_sql_server_options_in_string(raw_conn_str)
             return _strip_inline_credentials(raw_conn_str, strip_uid=strip_uid, strip_pwd=strip_pwd), connect_kwargs
 
-    resolved_dialect = _resolve_connection_dialect(config, connection_string, dialect)
     if resolved_dialect == "db2":
         return (
             _build_db2_connection_string(config, connection_string, strip_uid=strip_uid, strip_pwd=strip_pwd),
@@ -608,7 +626,7 @@ def _merge_connection_string(
             options["server"] = ("Server", _format_connection_value("Server", _append_port(str(server), port)))
         elif port is not None and "server" in options:
             disp, val = options["server"]
-            options["server"] = (disp, _format_connection_value(disp, _append_port(val, port)))
+            options["server"] = (disp, _format_connection_value(disp, _append_port(_unbrace_odbc_value(val), port)))
         elif port is not None:
             options["port"] = ("Port", _format_connection_value("Port", port))
     else:
@@ -686,7 +704,9 @@ def _build_db2_connection_string(
 
     options: dict[str, tuple[str, str]] = {}
     if connection_string is not None:
-        for raw_key, raw_value in parse_odbc_connection_string(str(connection_string)):
+        raw_db2_conn_str = str(connection_string)
+        _reject_db2_sql_server_options_in_string(raw_db2_conn_str)
+        for raw_key, raw_value in parse_odbc_connection_string(raw_db2_conn_str):
             name = _DB2_CANONICAL_KEY_LOOKUP.get(raw_key.lower(), raw_key)
             lower_name = name.lower()
             if (strip_uid and lower_name == "uid") or (strip_pwd and lower_name == "pwd"):
@@ -696,7 +716,7 @@ def _build_db2_connection_string(
         if value is None:
             continue
         name = _DB2_CANONICAL_KEY_LOOKUP.get(key.lower(), key)
-        options[name.lower()] = (name, _format_connection_value(name, value))
+        options[name.lower()] = (name, _format_connection_value(name, value, is_db2=True))
     if "hostname" in options and "protocol" not in options:
         options["protocol"] = ("Protocol", "TCPIP")
     if not options:
@@ -794,32 +814,54 @@ def _strip_inline_credentials(connection_string: str, *, strip_uid: bool, strip_
     return ";".join(f"{key}={val}" for key, val in filtered) + ";"
 
 
-def _format_connection_value(key: str, value: Any) -> str:
-    """Validate an ODBC keyword and format its value using MS-ODBCSTR brace escaping."""
-    if "\x00" in key or "\r" in key or "\n" in key or _ODBC_KEY_PATTERN.fullmatch(key) is None:
-        msg = f"Invalid ODBC connection parameter key: {key!r}."
-        raise ImproperConfigurationError(msg)
-    text = ("yes" if value else "no") if isinstance(value, bool) else str(value)
-    if "\x00" in text or "\r" in text or "\n" in text:
-        msg = f"ODBC connection parameter {key!r} contains disallowed control characters."
-        raise ImproperConfigurationError(msg)
-    if not text:
-        return ""
-    lowered_key = key.lower()
+def _reject_db2_sql_server_options_in_string(connection_string: str) -> None:
+    """Reject SQL Server-only options embedded inside a Db2 ODBC connection string."""
+    for raw_key, _ in parse_odbc_connection_string(connection_string):
+        if raw_key.lower() in _SQL_SERVER_ONLY_OPTIONS:
+            msg = f"{raw_key!r} is a SQL Server option and is not supported for Db2."
+            raise ImproperConfigurationError(msg)
+
+
+def _unbrace_odbc_value(value: str) -> str:
+    """Strip outer MS-ODBCSTR braces and unescape doubled closing braces when validly braced."""
     if (
-        lowered_key == "driver"
-        and len(text) >= _MIN_DELIMITER_LEN
-        and text[0] == "{"
-        and text[-1] == "}"
-        and "}" not in text[1:-1].replace("}}", "")
+        len(value) >= _MIN_DELIMITER_LEN
+        and value[0] == "{"
+        and value[-1] == "}"
+        and "}" not in value[1:-1].replace("}}", "")
     ):
-        return text
-    punctuation = _ODBC_PUNCTUATION
-    if lowered_key in {"server", "host", "hostname"}:
-        punctuation = punctuation.replace(",", "")
-    if text != text.strip() or any(ch in _ODBC_SPECIAL_CHARS or ch in punctuation for ch in text):
-        return "{" + text.replace("}", "}}") + "}"
-    return text
+        return value[1:-1].replace("}}", "}")
+    return value
+
+
+def _format_connection_value(key: str, value: Any, *, is_db2: bool = False) -> str:
+    """Validate an ODBC keyword and format its value using MS-ODBCSTR brace escaping."""
+    if isinstance(value, str) and value:
+        if "\x00" in key or "\r" in key or "\n" in key or _ODBC_KEY_PATTERN.fullmatch(key) is None:
+            msg = f"Invalid ODBC connection parameter key: {key!r}."
+            raise ImproperConfigurationError(msg)
+        if "\x00" in value or "\r" in value or "\n" in value:
+            msg = f"ODBC connection parameter {key!r} contains disallowed control characters."
+            raise ImproperConfigurationError(msg)
+        if (
+            len(value) >= _MIN_DELIMITER_LEN
+            and value[0] == "{"
+            and value[-1] == "}"
+            and "}" not in value[1:-1].replace("}}", "")
+        ):
+            return value
+    punctuation = (
+        ODBC_PUNCTUATION.replace(",", "") if key.lower() in {"server", "host", "hostname"} else ODBC_PUNCTUATION
+    )
+    return format_odbc_value(
+        key,
+        value,
+        key_label="ODBC connection parameter",
+        bool_true="1" if is_db2 else "yes",
+        bool_false="0" if is_db2 else "no",
+        extra_special=punctuation,
+        preserve_braced_driver=True,
+    )
 
 
 driver_profile: Final = build_profile()

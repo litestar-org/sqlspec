@@ -659,3 +659,19 @@ def test_pool_restores_configured_autocommit_after_checkout_mutation(reset_on_re
     assert conn.rollback_calls == 1
     assert conn.autocommit is True
     pool.close()
+
+
+def test_open_connection_falls_back_to_pguser_and_getuser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_open_connection falls back to PGUSER or getpass.getuser() when user is omitted."""
+    fake_dbapi = FakePg8000Module()
+    monkeypatch.setattr(pg8000.dbapi, "connect", fake_dbapi.connect)
+    monkeypatch.setenv("PGUSER", "env_pg_user")
+    pool = Pg8000ConnectionPool({"database": "app"})
+    pool.new_connection()
+    assert fake_dbapi.connect_calls[-1]["user"] == "env_pg_user"
+
+    monkeypatch.delenv("PGUSER", raising=False)
+    monkeypatch.setattr("sqlspec.adapters.pg8000.pool.getpass.getuser", lambda: "os_user")
+    pool_os = Pg8000ConnectionPool({"database": "app"})
+    pool_os.new_connection()
+    assert fake_dbapi.connect_calls[-1]["user"] == "os_user"
