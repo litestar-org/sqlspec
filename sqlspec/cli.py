@@ -7,17 +7,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
-import rich_click as click
-from rich import get_console
-from rich.console import Console
-from rich.markup import escape
-from rich.prompt import Confirm, Prompt
-from rich.table import Table
-
-from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
+from sqlspec._click import BASE_GROUP_CLASS, COMMAND_ORDER, alias_group, click, group_command
 from sqlspec.exceptions import SQLSpecError
-from sqlspec.migrations import commands as migration_commands_module
-from sqlspec.migrations.squash import parse_version_range
+from sqlspec.utils._console import Confirm, LazyConsole, Prompt, create_table, escape
 from sqlspec.utils.adapters import resolve_adapter_name
 from sqlspec.utils.config_tools import discover_config_from_pyproject, resolve_config_sync
 from sqlspec.utils.deprecation import warn_deprecation
@@ -25,21 +17,21 @@ from sqlspec.utils.serializers import to_json
 from sqlspec.utils.sync_tools import run_
 
 if TYPE_CHECKING:
-    from rich_click import Group
+    from click import Group
 
+    from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
     from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore, BaseSyncADKMemoryStore
     from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 
+    AnyDatabaseConfig: TypeAlias = (
+        AsyncDatabaseConfig[Any, Any, Any]
+        | SyncDatabaseConfig[Any, Any, Any]
+        | NoPoolAsyncConfig[Any, Any]
+        | NoPoolSyncConfig[Any, Any]
+    )
     cli: Group
 
 __all__ = ("add_migration_commands", "cli", "get_sqlspec_group")
-
-AnyDatabaseConfig: TypeAlias = (
-    AsyncDatabaseConfig[Any, Any, Any]
-    | SyncDatabaseConfig[Any, Any, Any]
-    | NoPoolAsyncConfig[Any, Any]
-    | NoPoolSyncConfig[Any, Any]
-)
 
 
 def get_sqlspec_group() -> "Group":
@@ -69,7 +61,8 @@ def get_sqlspec_group() -> "Group":
         Comma-separated paths are split, deduplicated by bind key, and loaded from the current working directory so local modules can be imported.
         When --validate-config is used we report each config's async capability.
         """
-        console = get_console()
+        console = LazyConsole()
+        stderr_console = LazyConsole(stderr=True)
         ctx.ensure_object(dict)
 
         if _should_skip_config_resolution(ctx):
@@ -78,15 +71,15 @@ def get_sqlspec_group() -> "Group":
         if config is None:
             config = discover_config_from_pyproject()
             if config:
-                Console(stderr=True).print("[dim]Using config from pyproject.toml[/]")
+                stderr_console.print("[dim]Using config from pyproject.toml[/]")
 
         if config is None:
-            console.print("[red]Error: No SQLSpec config found.[/]")
-            console.print("\nSpecify config using one of:")
-            console.print("  1. CLI flag:        sqlspec --config myapp.config:get_configs <command>")
-            console.print("  2. Environment var: export SQLSPEC_CONFIG=myapp.config:get_configs")
-            console.print(f"  3. pyproject.toml:  {escape('[tool.sqlspec]')}")
-            console.print('                      config = "myapp.config:get_configs"')
+            stderr_console.print("[red]Error: No SQLSpec config found.[/]")
+            stderr_console.print("\nSpecify config using one of:")
+            stderr_console.print("  1. CLI flag:        sqlspec --config myapp.config:get_configs <command>")
+            stderr_console.print("  2. Environment var: export SQLSPEC_CONFIG=myapp.config:get_configs")
+            stderr_console.print(f"  3. pyproject.toml:  {escape('[tool.sqlspec]')}")
+            stderr_console.print('                      config = "myapp.config:get_configs"')
             ctx.exit(1)
 
         cwd = str(Path.cwd())
@@ -120,8 +113,8 @@ def get_sqlspec_group() -> "Group":
             ctx.obj["configs"] = configs_list
 
             if not ctx.obj["configs"]:
-                console.print("[red]Error: No valid configs found after resolution.[/]")
-                console.print("\nEnsure your config path returns valid config instance(s).")
+                stderr_console.print("[red]Error: No valid configs found after resolution.[/]")
+                stderr_console.print("\nEnsure your config path returns valid config instance(s).")
                 ctx.exit(1)
 
             ctx.obj["validate_config"] = validate_config
@@ -136,7 +129,7 @@ def get_sqlspec_group() -> "Group":
                     console.print(f"  [dim]•[/] {config_name}: {config_type} {execution_hint}")
 
         except (ImportError, SQLSpecError) as e:
-            console.print(f"[red]Error loading config: {escape(str(e))}[/]", emoji=False)
+            stderr_console.print(f"[red]Error loading config: {escape(str(e))}[/]", emoji=False)
             ctx.exit(1)
         finally:
             if cwd_added and cwd in sys.path and sys.path[0] == cwd:
@@ -154,7 +147,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     Returns:
         The database group with the migration commands added.
     """
-    console = get_console()
+    console = LazyConsole()
+    stderr_console = LazyConsole(stderr=True)
 
     if database_group is None:
         database_group = get_sqlspec_group()
@@ -164,7 +158,10 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     )
     verbose_option = click.option("--verbose", help="Enable verbose output.", type=bool, default=False, is_flag=True)
     no_prompt_option = click.option(
+        "-y",
+        "--yes",
         "--no-prompt",
+        "no_prompt",
         help="Do not prompt for confirmation before executing the command.",
         type=bool,
         default=False,
@@ -226,7 +223,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                     break
 
             if config is None:
-                console.print(f"[red]No config found for bind key: {bind_key}[/]")
+                stderr_console.print(f"[red]No config found for bind key: {escape(bind_key)}[/]")
                 sys.exit(1)
 
         return cast("AnyDatabaseConfig", config)
@@ -325,6 +322,8 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         Raises:
             click.ClickException: When the configuration is rejected.
         """
+        from sqlspec.migrations import commands as migration_commands_module
+
         try:
             return migration_commands_module.create_migration_commands(config=config)
         except SQLSpecError as exc:
@@ -393,7 +392,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         progress_message: "Callable[[str], str] | None",
         success_message: "Callable[[str], str] | None",
         failure_message: "Callable[[str, Exception], str]",
-        output_console: "Console | None" = None,
+        output_console: Any = None,
         on_result: "Callable[[Any], None] | None" = None,
     ) -> None:
         """Dispatch a migration operation across multiple configs.
@@ -474,7 +473,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         dry_run: bool,
         operation_name: str,
         echo: bool = True,
-        output_console: "Console | None" = None,
+        output_console: Any = None,
         before_dry_run: "Callable[[Any], None] | None" = None,
     ) -> "list[tuple[str, Any]] | None":
         """Process configuration selection for multi-config operations.
@@ -563,7 +562,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=lambda _config: True,
                 progress_message=lambda name: f"\n[blue]Configuration: {name}[/]",
                 success_message=None,
-                failure_message=lambda name, e: f"[red]✗ Failed to get current revision for {name}: {e}[/]",
+                failure_message=lambda name, e: (
+                    f"[red]✗ Failed to get current revision for {name}: {escape(str(e))}[/]"
+                ),
             )
         else:
             console.rule("[yellow]Listing current revision[/]", align="left")
@@ -671,7 +672,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Downgrading configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully downgraded: {name}[/]",
-                failure_message=lambda name, e: f"[red]✗ Failed to downgrade {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Failed to downgrade {name}: {escape(str(e))}[/]",
             )
         else:
             if echo_enabled:
@@ -771,7 +772,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Upgrading configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully upgraded: {name}[/]",
-                failure_message=lambda name, e: f"[red]✗ Failed to upgrade {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Failed to upgrade {name}: {escape(str(e))}[/]",
             )
         else:
             if echo_enabled:
@@ -806,7 +807,9 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     @database_group.command(name="init", help="Initialize migrations for the project.")
     @bind_key_option
     @click.argument("directory", default=None, required=False)
-    @click.option("--package", is_flag=True, default=True, help="Create `__init__.py` for created folder")
+    @click.option(
+        "--package/--no-package", default=True, show_default=True, help="Create `__init__.py` for created folder"
+    )
     @no_prompt_option
     def init_sqlspec(  # pyright: ignore[reportUnusedFunction]
         bind_key: str | None, directory: str | None, package: bool, no_prompt: bool
@@ -873,7 +876,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             if async_targets:
                 run_(_init_async_configs)()
 
-    @_safe_group_command(
+    @group_command(
         database_group, name="create-migration", help="Create a new migration revision.", aliases=["make-migration"]
     )
     @bind_key_option
@@ -914,13 +917,12 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         """Create a new database revision."""
         ctx = _ensure_click_context()
 
-        if (
-            from_data is not None
-            and not target_table
-            and not migration_commands_module.MigrationCommandsCore._looks_like_data_path(from_data)
-        ):
-            msg = "--target-table is required when --from-data specifies a source table name."
-            raise click.ClickException(msg)
+        if from_data is not None and not target_table:
+            from sqlspec.migrations import commands as migration_commands_module
+
+            if not migration_commands_module.MigrationCommandsCore._looks_like_data_path(from_data):
+                msg = "--target-table is required when --from-data specifies a source table name."
+                raise click.ClickException(msg)
 
         console.rule("[yellow]Creating new migration revision[/]", align="left")
         message_text = message
@@ -944,7 +946,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     @database_group.command(name="fix", help="Convert timestamp migrations to sequential format.")
     @bind_key_option
     @dry_run_option
-    @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt")
     @no_prompt_option
     @include_option
     @exclude_option
@@ -965,7 +966,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     def fix_migrations(
         bind_key: str | None,
         dry_run: bool,
-        yes: bool,
         no_prompt: bool,
         include: "tuple[str, ...]",
         exclude: "tuple[str, ...]",
@@ -978,7 +978,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         """Convert timestamp migrations to sequential format and sync applied checksums."""
         ctx = _ensure_click_context()
         _, _, echo_enabled, _should_echo = _create_echo_settings(no_echo, False, use_logger)
-        fix_kwargs: dict[str, Any] = {"dry_run": dry_run, "update_database": not no_database, "yes": yes or no_prompt}
+        fix_kwargs: dict[str, Any] = {"dry_run": dry_run, "update_database": not no_database, "yes": no_prompt}
         if accept_checksums:
             fix_kwargs["accept_checksums"] = True
         if versions:
@@ -999,7 +999,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Fixing configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully fixed: {name}[/]",
-                failure_message=lambda name, e: f"[red]✗ Failed to fix {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Failed to fix {name}: {escape(str(e))}[/]",
             )
             return
 
@@ -1013,7 +1013,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
     @click.argument("version_range", required=False, default=None)
     @click.option("-m", "--message", required=False, default=None, help="Description for the squashed migration.")
     @dry_run_option
-    @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt")
     @no_prompt_option
     @include_option
     @exclude_option
@@ -1051,7 +1050,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         version_range: str | None,
         message: str | None,
         dry_run: bool,
-        yes: bool,
         no_prompt: bool,
         include: "tuple[str, ...]",
         exclude: "tuple[str, ...]",
@@ -1073,19 +1071,20 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         start_version: str | None = None
         end_version: str | None = None
         if version_range is not None:
+            from sqlspec.migrations.squash import parse_version_range
+
             try:
                 start_version, end_version = parse_version_range(version_range)
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
 
-        skip_prompt = yes or no_prompt
         squash_kwargs: dict[str, Any] = {
             "start_version": start_version,
             "end_version": end_version,
             "description": message,
             "dry_run": dry_run,
             "update_database": not no_database,
-            "yes": skip_prompt,
+            "yes": no_prompt,
             "allow_gaps": allow_gaps,
             "output_format": output_format.lower(),
             "strategy": strategy.lower(),
@@ -1108,7 +1107,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Squashing configuration: {name}[/]",
                 success_message=lambda name: f"[green]✓ Successfully squashed: {name}[/]",
-                failure_message=lambda name, e: f"[red]✗ Failed to squash {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Failed to squash {name}: {escape(str(e))}[/]",
             )
             return
 
@@ -1171,7 +1170,6 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             "echo": echo_value,
         }
 
-        stderr_console = Console(stderr=True)
         configs_to_process = process_multiple_configs(
             ctx,
             bind_key,
@@ -1198,7 +1196,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=lambda _cfg: echo_value,
                 progress_message=lambda name: f"[blue]Dumping schema for configuration: {name}[/]",
                 success_message=None,
-                failure_message=lambda name, e: f"[red]✗ Failed to dump schema for {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Failed to dump schema for {name}: {escape(str(e))}[/]",
                 output_console=stderr_console,
                 on_result=_write_ddl,
             )
@@ -1301,7 +1299,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 should_echo=_should_echo,
                 progress_message=lambda name: f"[blue]Verifying configuration: {name}[/]",
                 success_message=None,
-                failure_message=lambda name, e: f"[red]✗ Verification failed for {name}: {e}[/]",
+                failure_message=lambda name, e: f"[red]✗ Verification failed for {name}: {escape(str(e))}[/]",
             )
             return
 
@@ -1329,7 +1327,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
             console.print("[yellow]No configurations with migrations detected.[/]")
             return
 
-        table = Table(title="Migration Configurations")
+        table = create_table(title="Migration Configurations")
         table.add_column("Configuration Name", style="cyan")
         table.add_column("Migration Path", style="blue")
         table.add_column("Status", style="green")
@@ -1342,7 +1340,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
         console.print(table)
         console.print(f"[blue]Found {len(migration_configs)} configuration(s) with migrations enabled.[/]")
 
-    @database_group.group(name="adk", help="[Deprecated] ADK extension commands")
+    @database_group.group(name="adk", hidden=True, help="[Deprecated] ADK extension commands")
     def adk_group() -> None:  # pyright: ignore[reportUnusedFunction]
         """ADK extension commands (deprecated in SQLSpec 0.77.0, removed in 0.80.0)."""
         warn_deprecation(
@@ -1383,7 +1381,7 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 console.print(f"[yellow]No memory store found for {config_name}; skipping.[/]")
                 continue
 
-            if isinstance(cfg, (AsyncDatabaseConfig, NoPoolAsyncConfig)):
+            if cfg.is_async:
                 async_store = cast("BaseAsyncADKMemoryStore[Any]", store_class(cfg))
                 deleted = run_(_cleanup_memory_entries_async)(async_store, days)
                 console.print(f"[green]✓[/] {config_name}: deleted {deleted} memory entries older than {days} days")
@@ -1416,21 +1414,22 @@ def add_migration_commands(database_group: "Group | None" = None) -> "Group":
                 continue
 
             try:
-                if isinstance(cfg, (AsyncDatabaseConfig, NoPoolAsyncConfig)):
-                    async_cfg: AsyncDatabaseConfig[Any, Any, Any] | NoPoolAsyncConfig[Any, Any] = cfg
+                if cfg.is_async:
+                    async_cfg = cast("AsyncDatabaseConfig[Any, Any, Any] | NoPoolAsyncConfig[Any, Any]", cfg)
                     async_store = cast("BaseAsyncADKMemoryStore[Any]", store_class(async_cfg))
                     run_(_verify_memory_table_async)(async_cfg, async_store.memory_table)
                     console.print(f"[green]✓[/] {config_name}: memory table reachable")
                     continue
-                sync_store = cast("BaseSyncADKMemoryStore[Any]", store_class(cfg))
-                with cfg.provide_session() as driver:
+                sync_cfg = cast("SyncDatabaseConfig[Any, Any, Any] | NoPoolSyncConfig[Any, Any]", cfg)
+                sync_store = cast("BaseSyncADKMemoryStore[Any]", store_class(sync_cfg))
+                with sync_cfg.provide_session() as driver:
                     quoted_table = _quote_verified_table_identifier(
-                        cfg, sync_store.memory_table, _resolve_verify_dialect(cfg, driver)
+                        sync_cfg, sync_store.memory_table, _resolve_verify_dialect(sync_cfg, driver)
                     )
                     driver.execute(f"SELECT 1 FROM {quoted_table} WHERE 1 = 0")
                 console.print(f"[green]✓[/] {config_name}: memory table reachable")
             except Exception as exc:
-                console.print(f"[red]✗[/] {config_name}: {exc}")
+                console.print(f"[red]✗[/] {config_name}: {escape(str(exc))}")
                 failed_configs.append(config_name)
 
         if failed_configs:
@@ -1598,7 +1597,13 @@ def _quote_verified_table_identifier(config: Any, memory_table: str, dialect: st
     return _quote_identifier_for_dialect(memory_table, dialect)
 
 
-class _SQLSpecGroup(click.RichGroup):
+if TYPE_CHECKING:
+    _SQLSpecGroupBase = Group
+else:
+    _SQLSpecGroupBase = alias_group(BASE_GROUP_CLASS, command_order=COMMAND_ORDER)
+
+
+class _SQLSpecGroup(_SQLSpecGroupBase):
     """Click group that records raw CLI arguments prior to subcommand resolution."""
 
     def parse_args(self, ctx: "click.Context", args: "list[str]") -> "list[str]":
@@ -1618,17 +1623,6 @@ def _should_skip_config_resolution(ctx: "click.Context") -> bool:
     argv_tail = sys.argv[1:]
     argv_args = argv_tail[: argv_tail.index("--")] if "--" in argv_tail else argv_tail
     return any(arg in help_flags for arg in argv_args)
-
-
-def _safe_group_command(
-    group: "Group", *, aliases: "list[str] | None" = None, **kwargs: Any
-) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
-    if aliases is None:
-        return group.command(**kwargs)
-    try:
-        return group.command(aliases=aliases, **kwargs)
-    except TypeError:
-        return group.command(**kwargs)
 
 
 def _ensure_click_context() -> "click.Context":

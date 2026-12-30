@@ -5,7 +5,6 @@ to handle Oracle's unique SQL syntax requirements.
 """
 
 import getpass
-import importlib
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from mypy_extensions import mypyc_attr, trait
@@ -22,6 +21,7 @@ from sqlspec.migrations.tracker import (
     _log_version_updated,
 )
 from sqlspec.migrations.version import parse_version
+from sqlspec.utils._console import create_console
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.text import normalize_identifier, quote_identifier
 
@@ -700,5 +700,5 @@ class OracleAsyncMigrationTracker(AsyncMigrationTracker, OracleMigrationTrackerM
 def _get_console() -> Any:
     global _console
     if _console is None:
-        _console = importlib.import_module("rich.console").Console()
+        _console = create_console()
     return _console

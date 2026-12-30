@@ -1,7 +1,6 @@
 """Base classes for SQLSpec migrations."""
 
 import hashlib
-import importlib
 import logging
 import os
 from abc import abstractmethod
@@ -32,6 +31,7 @@ from sqlspec.migrations.utils import (
 )
 from sqlspec.migrations.version import parse_version
 from sqlspec.observability._common import resolve_db_system
+from sqlspec.utils._console import create_console
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.module_loader import module_to_os_path
 from sqlspec.utils.text import split_qualified_identifier
@@ -1030,7 +1030,7 @@ class BaseMigrationCommands(Generic[ConfigT, DriverT]):
         Raises:
             MigrationError: If target initialization files already exist.
         """
-        console = importlib.import_module("rich.console").Console()
+        console = create_console()
 
         migrations_dir = Path(directory)
         init = migrations_dir / "__init__.py"

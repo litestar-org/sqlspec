@@ -5,13 +5,13 @@ which can occur when branches with migrations merge in different orders across
 staging and production environments.
 """
 
-import importlib
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from sqlspec.exceptions import OutOfOrderMigrationError, SquashValidationError, with_cause
 from sqlspec.migrations.version import VersionType, parse_version
+from sqlspec.utils._console import create_console
 from sqlspec.utils.logging import get_logger, log_with_context
 
 if TYPE_CHECKING:
@@ -182,7 +182,7 @@ def validate_migration_order(
         return
     if not echo:
         return
-    console = importlib.import_module("rich.console").Console()
+    console = create_console()
     console.print("[yellow]Out-of-order migrations detected[/]")
     console.print(f"[yellow]{warning_message}[/]")
 

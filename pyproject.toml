@@ -15,7 +15,6 @@ dependencies = [
   "typing-extensions",
   "sqlglot>=30.38.0",
   "mypy-extensions>=1.0.0",
-  "rich-click>=1.9.0",
 ]
 description = "SQL Experiments in Python"
 license = "MIT"
@@ -46,6 +45,7 @@ bigquery = [
   "google-cloud-bigquery-storage>=2.25.0",
   "google-cloud-storage>=2.18.0",
 ]
+cli = ["click"]
 cloud-sql = ["cloud-sql-python-connector>=1.12.0"]
 cockroachdb = ["psycopg[binary,pool]>=3.2.0", "asyncpg>=0.30.0"]
 databricks = ["databricks-sql-connector>=4.0.0", "pyarrow>=14.0.1,!=27.0.0"]
@@ -99,6 +99,7 @@ dev = [
   { include-group = "benchmarks" },
 ]
 doc = [
+  "click",
   "mkdocstrings-python>=2.0.1",
   "msgspec",
   "pymdown-extensions>=10.16",
@@ -128,6 +129,7 @@ lint = [
   "mypy>=2.5.0",
   "prek>=0.4.11",
   "pyright>=1.1.386",
+  "rich-click>=1.9.0",
   "ruff>=0.16.0",
   "slotscheck>=0.16.5",
   "zizmor>=1.28.0",
@@ -144,6 +146,7 @@ test = [
   "aiohttp",
   "httpx>=0.29",
   "litestar[cli]",
+  "rich-click>=1.9.0",
   "requests",
   "coverage>=7.6.1",
   "covdefaults",
@@ -804,7 +807,7 @@ split-on-trailing-comma = false
   "PERF203",
   "ANN",
 ]
-"tools/**/*.*" = ["D", "ARG", "EM", "TRY", "G", "FBT", "S603", "F811", "PLW0127", "PLR0911"]
+"tools/**/*.*" = ["D", "ARG", "EM", "TRY", "G", "FBT", "S603", "F811", "PLW0127", "PLR0911", "TID251"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 # Disallow all relative imports.
@@ -813,3 +816,5 @@ ban-relative-imports = "all"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "__future__.annotations" = { msg = "Use Python 3.11+ PEP 604 annotations instead of from __future__ import annotations" }
 "anyio" = { msg = "Use standard-library asyncio and sqlspec.utils.concurrency instead of anyio" }
+"rich" = { msg = "Use sqlspec.utils._console instead of importing rich directly" }
+"rich_click" = { msg = "Use sqlspec._click instead of importing rich_click directly" }
