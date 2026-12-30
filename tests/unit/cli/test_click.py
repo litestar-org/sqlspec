@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 import click
 import pytest
@@ -67,7 +68,7 @@ def test_sqlspec_help_avoids_sqlglot_config_and_migrations() -> None:
 def test_plain_click_alias_group_orders_commands_and_resolves_aliases() -> None:
     """alias_group supports aliases and ordering on plain click.Group without patching Click globally."""
     cls = alias_group(click.Group, command_order=("init", "create-migration", "upgrade"))
-    root = cls(name="tool")
+    root = cast("click.Group", cls(name="tool"))
 
     @root.command(name="upgrade", help="Upgrade database.")
     def upgrade_cmd() -> None:

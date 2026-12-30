@@ -5,7 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import click
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar
@@ -57,29 +56,6 @@ def test_get_database_migration_plugin_raises_when_missing() -> None:
 
     with pytest.raises(ImproperConfigurationError, match="SQLSpec plugin is missing"):
         get_database_migration_plugin(app)
-
-
-def test_database_group_supports_alias_on_plain_click_group() -> None:
-    """Both db and database resolve on a plain Click group built with alias_group."""
-    from sqlspec._click import alias_group
-
-    cli = alias_group(click.Group)(name="litestar")
-    config = SqliteConfig(connection_config={"database": ":memory:"}, migration_config={"enabled": True})
-    sqlspec = SQLSpec()
-    sqlspec.add_config(config)
-    plugin = SQLSpecPlugin(sqlspec=sqlspec)
-    app = Litestar(route_handlers=[], plugins=[plugin])
-    env = LitestarEnv(app_path="audit:app", app=app, cwd=Path.cwd(), is_app_factory=False)
-    plugin.on_cli_init(cli)
-
-    db_result = CliRunner().invoke(cli, ["db", "show-config"], obj=env)
-    alias_result = CliRunner().invoke(cli, ["database", "show-config"], obj=env)
-
-    assert db_result.exit_code == 0, db_result.output
-    assert alias_result.exit_code == 0, alias_result.output
-    assert "database" in cli.commands
-    assert cli.commands["database"].hidden is True
-    assert "Migration Configurations" in alias_result.output
 
 
 def test_supports_aliases_true_for_litestar_group() -> None:
@@ -188,6 +164,8 @@ def test_database_group_alias_resolves_through_litestar_group() -> None:
     alias_result = CliRunner().invoke(cli, ["database", "show-config"], obj=env)
 
     assert alias_result.exit_code == 0, alias_result.output
+    assert "database" in cli.commands
+    assert cli.commands["database"].hidden is True
     assert "Migration Configurations" in alias_result.output
 
 

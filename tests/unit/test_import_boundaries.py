@@ -30,6 +30,7 @@ _PACKAGE_LAYERS: dict[str, int] = {
     "_typing": 1,
     "typing": 1,
     "utils": 1,
+    "_click": 1,
     "observability": 2,
     "core": 2,
     "builder": 3,
