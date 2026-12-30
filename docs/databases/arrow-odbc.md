@@ -92,7 +92,7 @@ Pass `ArrowOdbcConnectionParams` keys inside `connection_config={...}` on `Arrow
 | `login_timeout_sec` | `int` | - | Alias for `login_timeout` in seconds. |
 | `packet_size` | `int` | - | Network packet size in bytes negotiated by the ODBC driver. |
 | `autocommit` | `bool` | `True` | Initial connection autocommit state (defaults to `True`). |
-| `extra` | `dict[str, Any]` | - | Additional ODBC connection-string attributes merged verbatim. |
+| `extra` | `dict[str, Any]` | - | Additional ODBC connection-string attributes merged verbatim. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.arrow_odbc.config.ArrowOdbcConnectionParams -->
 
 ### Driver Features

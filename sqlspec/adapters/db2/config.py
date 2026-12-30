@@ -38,7 +38,7 @@ from sqlspec.driver import (
     SyncPoolConnectionContext,
     SyncPoolSessionFactory,
 )
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 
 if TYPE_CHECKING:
@@ -97,7 +97,7 @@ class Db2ConnectionParams(TypedDict):
     dsn: NotRequired[str]
     """Base ``KEY=VALUE;...`` string or ``db2://`` URL overridden by explicit keyword parameters."""
     extra: NotRequired["dict[str, str | int | bool]"]
-    """Additional CLI keywords appended verbatim to the compiled DSN string."""
+    """Additional CLI keywords appended verbatim to the compiled DSN string. Keywords with a dedicated parameter are rejected."""
 
 
 class Db2PoolParams(Db2ConnectionParams):
@@ -539,33 +539,33 @@ def _build_db2_replica_overrides(
         elif spec_input.startswith("["):
             end_bracket = spec_input.find("]")
             if end_bracket == -1:
-                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                msg = "Invalid Db2 replica endpoint"
                 raise ImproperConfigurationError(msg)
             host = spec_input[1:end_bracket]
             remainder = spec_input[end_bracket + 1 :]
             if not host:
-                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                msg = "Invalid Db2 replica endpoint"
                 raise ImproperConfigurationError(msg)
             if not remainder:
                 options = {"hostname": host}
             elif remainder.startswith(":"):
                 try:
                     port = int(remainder[1:])
-                except ValueError as exc:
-                    msg = f"Invalid Db2 replica port in endpoint: {spec_input!r}"
-                    raise ImproperConfigurationError(msg) from exc
+                except ValueError:
+                    msg = "Invalid Db2 replica port in endpoint"
+                    raise with_cause(ImproperConfigurationError(msg), None) from None
                 options = {"hostname": host, "port": port}
             else:
-                msg = f"Invalid Db2 replica endpoint: {spec_input!r}"
+                msg = "Invalid Db2 replica endpoint"
                 raise ImproperConfigurationError(msg)
         else:
             host, separator, port_text = spec_input.rpartition(":")
             if separator and ":" not in host:
                 try:
                     port = int(port_text)
-                except ValueError as exc:
-                    msg = f"Invalid Db2 replica port in endpoint: {spec_input!r}"
-                    raise ImproperConfigurationError(msg) from exc
+                except ValueError:
+                    msg = "Invalid Db2 replica port in endpoint"
+                    raise with_cause(ImproperConfigurationError(msg), None) from None
                 options = {"hostname": host, "port": port}
             else:
                 options = {"hostname": spec_input}

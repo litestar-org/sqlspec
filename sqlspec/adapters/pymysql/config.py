@@ -187,7 +187,7 @@ class PyMysqlConnectionParams(TypedDict):
     ssl_verify_identity: NotRequired[bool]
     """Verify that the server TLS certificate matches the target hostname."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``pymysql.connect``."""
+    """Additional keyword arguments forwarded to ``pymysql.connect``. Explicit options take precedence."""
 
 
 class PyMysqlPoolParams(PyMysqlConnectionParams):

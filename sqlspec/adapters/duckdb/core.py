@@ -61,12 +61,14 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.storage.backends.fsspec import FSSpecBackend
 from sqlspec.storage.backends.obstore import ObStoreBackend
 from sqlspec.storage.pipeline import ResolvedStorageTarget
 from sqlspec.typing import PYARROW_INSTALLED
+from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
@@ -347,38 +349,30 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     duckdb_config: dict[str, Any] = {}
 
     nested_config = connection_config.get("config")
-    if isinstance(nested_config, dict):
+    if isinstance(nested_config, Mapping):
         duckdb_config.update({key: value for key, value in nested_config.items() if value is not None})
 
-    database = (
-        connection_config.get("database")
-        or connection_config.get("db")
-        or connection_config.get("path")
-        or connection_config.get("file")
-    )
+    flattened = normalize_connection_config(connection_config)
+
+    database = flattened.get("database") or flattened.get("db") or flattened.get("path") or flattened.get("file")
     if database is not None:
         connect_parameters["database"] = database
 
-    for key, value in connection_config.items():
-        if value is None or key in pool_only_keys or key in alias_keys or key in {"database", "config", "extra"}:
+    for key, value in flattened.items():
+        if value is None or key in pool_only_keys or key in alias_keys or key in {"database", "config"}:
             continue
         if key == "read_only":
             connect_parameters[key] = value
         else:
             duckdb_config[key] = value
 
-    extra = connection_config.get("extra")
-    if isinstance(extra, dict):
-        duckdb_config.update({key: value for key, value in extra.items() if value is not None})
-
     if duckdb_config.get("temp_directory"):
         validate_duckdb_temp_directory(
-            duckdb_config["temp_directory"],
-            reject_tmpfs=bool(connection_config.get("reject_tmpfs_temp_directory", False)),
+            duckdb_config["temp_directory"], reject_tmpfs=bool(flattened.get("reject_tmpfs_temp_directory", False))
         )
 
-    if "memory_ceiling_fraction" in connection_config or "memory_limit" in duckdb_config:
-        fraction = float(connection_config.get("memory_ceiling_fraction", 0.8))
+    if "memory_ceiling_fraction" in flattened or "memory_limit" in duckdb_config:
+        fraction = float(flattened.get("memory_ceiling_fraction", 0.8))
         resolved_limit = resolve_duckdb_memory_limit(
             cast("str | None", duckdb_config.get("memory_limit")), memory_ceiling_fraction=fraction
         )
@@ -1197,7 +1191,10 @@ def _s3_storage_options_match(
         return not native_endpoint and native.get("use_ssl", True) is True
     if not isinstance(endpoint, str) or not endpoint:
         return False
-    parsed = urlsplit(endpoint)
+    try:
+        parsed = urlsplit(endpoint)
+    except ValueError:
+        return False
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.path not in {"", "/"}:
         return False
     if parsed.query or parsed.fragment or parsed.username or parsed.password:
@@ -1254,7 +1251,7 @@ def _create_duckdb_error(error: Any, error_class: type[SQLSpecError], descriptio
     Returns:
         A new SQLSpec exception instance with the original as its cause
     """
-    msg = f"DuckDB {description}: {error}"
+    msg = f"DuckDB {description}: {redact_connection_secrets(str(error))}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

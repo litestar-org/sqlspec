@@ -468,3 +468,20 @@ def test_file_prefix_without_uri_flag_is_filename() -> None:
 def test_file_prefix_with_uri_flag_kept() -> None:
     config = AiosqliteConfig(connection_config={"database": "file:x.db", "uri": True})
     assert config.connection_config["uri"] is True
+
+
+def test_aiosqlite_config_normalizes_extra_database_and_derive_pool_query_only() -> None:
+    """AiosqliteConfig accepts database/path/query_only via extra and defaults derived read-only pools to DEFERRED."""
+    from_db = AiosqliteConfig(connection_config={"extra": {"database": "from_extra.db"}})
+    assert from_db.connection_config["database"] == "from_extra.db"
+
+    from_path = AiosqliteConfig(connection_config={"extra": {"path": "from_extra_path.db"}})
+    assert from_path.connection_config["database"] == "from_extra_path.db"
+    assert "path" not in from_path.connection_config
+
+    parent = AiosqliteConfig(
+        connection_config={"database": "app.db"}, driver_features={"default_transaction_mode": "IMMEDIATE"}
+    )
+    derived = parent.derive_pool(connection_config_overrides={"extra": {"query_only": True}})
+    assert derived.connection_config["query_only"] is True
+    assert derived.driver_features["default_transaction_mode"] == "DEFERRED"

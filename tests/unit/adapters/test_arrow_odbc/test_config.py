@@ -1,5 +1,6 @@
 """arrow-odbc configuration surface: connection string merging, encoding, pooling, SQLSTATE."""
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -708,3 +709,44 @@ def test_arrow_odbc_derive_pool_preserves_storage_capabilities_and_holder() -> N
     assert "storage_capabilities" in derived.driver_features
     assert isinstance(holder, cache_module.StatementCacheHolder)
     assert holder.statement_config is derived.statement_config
+
+
+@pytest.mark.parametrize(
+    ("params", "dialect", "expected_conn_str", "expected_kwargs"),
+    [
+        (
+            {
+                "server": "primary",
+                "uid": "top_user",
+                "login_timeout": 5,
+                "extra": {"Server": "fallback", "user": "fallback_user", "login_timeout_sec": 20, "App": "demo"},
+            },
+            "mssql",
+            "Server=primary;APP=demo;",
+            {"user": "top_user", "login_timeout_sec": 5},
+        ),
+        (
+            {
+                "hostname": "db2-primary",
+                "database": "SAMPLE",
+                "uid": "top_db2",
+                "extra": {"server": "db2-fallback", "user": "fallback_db2", "CurrentSchema": "ANALYTICS"},
+            },
+            "db2",
+            "Hostname=db2-primary;Protocol=TCPIP;Database=SAMPLE;CurrentSchema=ANALYTICS;",
+            {"user": "top_db2"},
+        ),
+    ],
+)
+def test_arrow_odbc_extra_canonical_precedence(
+    params: dict[str, Any], dialect: str, expected_conn_str: str, expected_kwargs: dict[str, Any]
+) -> None:
+    """Explicit top-level keys beat extra aliases across both SQL Server and Db2 dialects."""
+    conn_str, kwargs = build_connection_config(
+        MappingProxyType({**params, "extra": MappingProxyType(params["extra"])}), dialect=dialect
+    )
+    assert conn_str == expected_conn_str
+    assert kwargs == expected_kwargs
+
+    with pytest.raises(ImproperConfigurationError, match="must be a mapping"):
+        build_connection_config({"server": "primary", "extra": "invalid"}, dialect=dialect)

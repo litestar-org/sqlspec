@@ -28,6 +28,7 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
 )
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.logging import get_logger
@@ -380,32 +381,33 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
     """Map a SQL Server exception to SQLSpec's exception hierarchy."""
     sqlstate = extract_sqlstate(error)
     number = extract_error_number(error)
+    redacted = redact_connection_secrets(str(error))
     if sqlstate == "25006" or number in {3906, 3908, 978, 976}:
         mapped = (
-            ReplicaUnavailableError(str(error))
+            ReplicaUnavailableError(redacted)
             if number == _REPLICA_UNAVAILABLE_CODE
-            else ReadOnlyTransactionError(str(error))
+            else ReadOnlyTransactionError(redacted)
         )
         mapped.__cause__ = error
         return mapped
     if sqlstate is not None and sqlstate in _ODBC_SQLSTATE_MAP:
         error_class, description = _ODBC_SQLSTATE_MAP[sqlstate]
-        return error_class(f"SQL Server SQLSTATE {sqlstate}: {description}. Original error: {error}")
+        return error_class(f"SQL Server SQLSTATE {sqlstate}: {description}. Original error: {redacted}")
 
     error_number = extract_error_number(error)
 
     if error_number == _MSSQL_CONSTRAINT_547:
         message = str(error)
         if "check constraint" in message.lower():
-            return CheckViolationError(f"SQL Server error 547: check constraint violation. Original error: {error}")
+            return CheckViolationError(f"SQL Server error 547: check constraint violation. Original error: {redacted}")
         return ForeignKeyViolationError(
-            f"SQL Server error 547: foreign key constraint violation. Original error: {error}"
+            f"SQL Server error 547: foreign key constraint violation. Original error: {redacted}"
         )
     if error_number is not None:
         mapping = _ERROR_CODE_MAPPING.get(error_number)
         if mapping is not None:
             error_class, description = mapping
-            return error_class(f"SQL Server error {error_number}: {description}. Original error: {error}")
+            return error_class(f"SQL Server error {error_number}: {description}. Original error: {redacted}")
         if logger is not None:
             logger.debug("Unmapped SQL Server error number: %s", error_number)
 
@@ -415,14 +417,14 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
     exc_name = type(error).__name__
     if exc_name == "InterfaceError":
-        return DatabaseConnectionError(f"SQL Server interface error. Original error: {error}")
+        return DatabaseConnectionError(f"SQL Server interface error. Original error: {redacted}")
     if exc_name == "IntegrityError":
-        return IntegrityError(f"SQL Server integrity error. Original error: {error}")
+        return IntegrityError(f"SQL Server integrity error. Original error: {redacted}")
     if exc_name == "OperationalError":
-        return OperationalError(f"SQL Server operational error. Original error: {error}")
+        return OperationalError(f"SQL Server operational error. Original error: {redacted}")
     if exc_name == "DataError":
-        return DataError(f"SQL Server data error. Original error: {error}")
-    return SQLSpecError(f"SQL Server database error. Original error: {error}")
+        return DataError(f"SQL Server data error. Original error: {redacted}")
+    return SQLSpecError(f"SQL Server database error. Original error: {redacted}")
 
 
 def materialize_tuple_rows(fetched: "Sequence[Any] | None") -> "list[tuple[Any, ...]]":
@@ -530,21 +532,36 @@ def apply_driver_features(
     return statement_config, features
 
 
-def build_connection_config(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str, Any]]:
     """Build an ODBC connection string and mssql-python connect kwargs.
 
     When both ``connection_string`` and discrete connection fields are provided,
     discrete fields take precedence and override matching keys in the connection
     string. Key names are normalized case-insensitively to prevent duplicate
-    keywords, satisfying mssql-python driver requirements.
+    keywords, satisfying mssql-python driver requirements. Explicit top-level
+    keys take precedence over ``extra`` entries.
 
     Args:
-        params: Raw connection configuration dictionary.
+        params: Raw connection configuration mapping.
 
     Returns:
         ODBC connection string and connect kwargs.
     """
     config = dict(params)
+    extra = config.pop("extra", None)
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        present_canonical = {
+            _CANONICAL_KEY_LOOKUP.get(str(k).lower(), str(k)).lower() for k, v in config.items() if v is not None
+        }
+        for extra_key, extra_value in extra.items():
+            canonical = _CANONICAL_KEY_LOOKUP.get(str(extra_key).lower(), str(extra_key)).lower()
+            if canonical not in present_canonical:
+                config[str(extra_key)] = extra_value
+                if extra_value is not None:
+                    present_canonical.add(canonical)
     connect_kwargs = {key: config.pop(key) for key in tuple(config) if key in _CONNECT_KWARG_KEYS}
     timeout = _pop_alias(config, _CONNECT_TIMEOUT_KEYS, "timeout", strict=False)
     if timeout is not None:
@@ -571,12 +588,7 @@ def build_connection_config(params: dict[str, Any]) -> tuple[str, dict[str, Any]
             continue
         parts.append(f"{option_name}={_format_connection_value(option_name, value)}")
 
-    extra = config.pop("extra", None)
-    tail_items: list[tuple[str, Any]] = (
-        [(str(extra_key), extra_value) for extra_key, extra_value in extra.items()] if isinstance(extra, dict) else []
-    )
-    tail_items.extend(config.items())
-    for key, value in tail_items:
+    for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
             parts.append(f"{canonical_key}={_format_connection_value(canonical_key, value)}")
@@ -678,15 +690,16 @@ def _close_cursor(cursor: Any) -> None:
 def _constraint_exception_from_message(error: BaseException) -> "SQLSpecError | None":
     """Classify SQL Server constraint messages when a driver omits the native error number."""
     message = str(error)
+    redacted = redact_connection_secrets(message)
     normalized = message.lower()
     if "unique key constraint" in normalized or "duplicate key" in normalized:
-        return UniqueViolationError(f"SQL Server unique constraint violation. Original error: {message}")
+        return UniqueViolationError(f"SQL Server unique constraint violation. Original error: {redacted}")
     if "cannot insert the value null" in normalized or "does not allow nulls" in normalized:
-        return NotNullViolationError(f"SQL Server not-null constraint violation. Original error: {message}")
+        return NotNullViolationError(f"SQL Server not-null constraint violation. Original error: {redacted}")
     if "check constraint" in normalized:
-        return CheckViolationError(f"SQL Server check constraint violation. Original error: {message}")
+        return CheckViolationError(f"SQL Server check constraint violation. Original error: {redacted}")
     if "foreign key constraint" in normalized:
-        return ForeignKeyViolationError(f"SQL Server foreign key constraint violation. Original error: {message}")
+        return ForeignKeyViolationError(f"SQL Server foreign key constraint violation. Original error: {redacted}")
     return None
 
 
@@ -726,12 +739,7 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
         if value is not None:
             options[option_name.lower()] = (option_name, _format_connection_value(option_name, value))
 
-    extra = config.pop("extra", None)
-    tail_items: list[tuple[str, Any]] = (
-        [(str(extra_key), extra_value) for extra_key, extra_value in extra.items()] if isinstance(extra, dict) else []
-    )
-    tail_items.extend(config.items())
-    for key, value in tail_items:
+    for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
             options[canonical_key.lower()] = (canonical_key, _format_connection_value(canonical_key, value))

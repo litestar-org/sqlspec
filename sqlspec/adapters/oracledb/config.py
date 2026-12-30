@@ -99,7 +99,7 @@ from sqlspec.driver import (
     SyncPoolConnectionContext,
     SyncPoolSessionFactory,
 )
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
 
@@ -262,7 +262,7 @@ class OracleConnectionParams(TypedDict):
     handle: NotRequired[int]
     """Raw OCI service context pointer wrapped in Thick mode."""
     extra: NotRequired[dict[str, Any]]
-    """Additional keyword arguments merged into ``oracledb.connect`` or ``create_pool``."""
+    """Additional keyword arguments merged into ``oracledb.connect`` or ``create_pool``. Explicit options take precedence."""
     topology: NotRequired[OracleTopologyConfig | dict[str, Any]]
     """Multi-endpoint RAC/Data Guard topology descriptor compiled into a TNS ``DESCRIPTION``."""
     wallet_zip: NotRequired[str | Path | bytes]
@@ -1534,7 +1534,7 @@ def _initialize_oracle_client(connection_config: "Mapping[str, Any]") -> None:
     try:
         oracledb.init_oracle_client(**client_config)
     except oracledb.Error as exc:
-        msg = f"Failed to initialize Oracle client in thick mode: {exc}"
+        msg = f"Failed to initialize Oracle client in thick mode: {redact_connection_secrets(str(exc))}"
         raise ImproperConfigurationError(msg) from exc
 
 
@@ -1585,6 +1585,11 @@ def _derive_oracle_pool_kwargs(
         else:
             new_conn_cfg[key] = val
             connection_overrides[key] = val
+    extra_override = connection_overrides.get("extra")
+    if isinstance(extra_override, Mapping):
+        for extra_key in extra_override:
+            if extra_key not in connection_overrides:
+                new_conn_cfg.pop(extra_key, None)
     endpoint_keys = {"topology", "service_name", "host", "port", "sid", "tns_alias", "url", "connection_string"}
     if (
         source_config._source_topology is not None

@@ -101,7 +101,7 @@ class TeradataConnectionParams(TypedDict, total=False):
     https_port: NotRequired[int | str]
     """HTTPS port for TLS/OAuth connections."""
     extra: dict[str, Any]
-    """Additional vendor options."""
+    """Additional vendor options. Explicit options take precedence."""
 
 
 class TeradataPoolParams(TeradataConnectionParams):
@@ -277,14 +277,23 @@ class TeradataConfig(SyncDatabaseConfig[TeradataConnection, TeradataConnectionPo
         **overrides: Any,
     ) -> Self:
         """Derive an independent pool preserving the parent's capacity and timeouts."""
+        override_map = connection_config_overrides or {}
+        extra_keys: set[str] = set()
+        for source in (override_map.get("extra"), overrides.get("extra")):
+            if isinstance(source, Mapping):
+                extra_keys.update(source)
         settings = {
-            "pool_min_size": self._pool_min_size,
-            "pool_max_size": self._pool_max_size,
-            "pool_timeout": self._pool_timeout,
-            "pool_recycle_seconds": self._pool_recycle_seconds,
-            "health_check_interval": self._health_check_interval,
+            key: value
+            for key, value in (
+                ("pool_min_size", self._pool_min_size),
+                ("pool_max_size", self._pool_max_size),
+                ("pool_timeout", self._pool_timeout),
+                ("pool_recycle_seconds", self._pool_recycle_seconds),
+                ("health_check_interval", self._health_check_interval),
+            )
+            if key not in extra_keys
         }
-        settings.update(connection_config_overrides or {})
+        settings.update(override_map)
         return super().derive_pool(
             connection_config_overrides=settings,
             driver_features_overrides=driver_features_overrides,

@@ -33,6 +33,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -75,6 +76,7 @@ __all__ = (
     "format_identifier",
     "is_read_only_sqlite_config",
     "julian_to_datetime",
+    "normalize_connection_config",
     "normalize_execute_many_parameters",
     "normalize_execute_parameters",
     "normalize_lastrowid",
@@ -667,6 +669,37 @@ def build_readonly_sqlite_uri(database: str) -> str:
     return urlunsplit((uri.scheme, uri.netloc, uri.path, urlencode(query), uri.fragment))
 
 
+def normalize_connection_config(
+    connection_config: "Mapping[str, Any] | None", *, none_significant_keys: "Sequence[str] | None" = None
+) -> "dict[str, Any]":
+    """Flatten ``extra`` into a copy of ``connection_config`` with explicit keys winning.
+
+    Args:
+        connection_config: Raw connection configuration mapping.
+        none_significant_keys: Keys where an explicit top-level ``None`` prevents
+            fallback from ``extra``.
+
+    Returns:
+        Normalized connection configuration dictionary.
+
+    Raises:
+        ImproperConfigurationError: If ``extra`` is present and is neither a
+            mapping nor ``None``.
+    """
+    normalized: dict[str, Any] = dict(connection_config) if connection_config else {}
+    extras = normalized.pop("extra", None)
+    if extras is None:
+        return normalized
+    if type(extras) is not dict and not isinstance(extras, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    significant = set(none_significant_keys) if none_significant_keys else set()
+    for key, value in extras.items():
+        if key not in normalized or (normalized[key] is None and key not in significant):
+            normalized[key] = value
+    return normalized
+
+
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build connection configuration for pool creation.
 
@@ -676,21 +709,15 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     Returns:
         Dictionary with connection parameters.
     """
-    connection_parameters = _filter_connection_params(connection_config)
+    normalized = normalize_connection_config(connection_config, none_significant_keys=("isolation_level",))
+    connection_parameters = _filter_connection_params(normalized)
 
     if "database" not in connection_parameters:
         database = (
-            connection_config.get("database")
-            or connection_config.get("db")
-            or connection_config.get("path")
-            or connection_config.get("file")
+            normalized.get("database") or normalized.get("db") or normalized.get("path") or normalized.get("file")
         )
         if database is not None:
             connection_parameters["database"] = database
-
-    extra = connection_config.get("extra")
-    if type(extra) is dict or isinstance(extra, Mapping):
-        connection_parameters.update(_filter_connection_params(extra))
 
     return connection_parameters
 
@@ -1109,7 +1136,8 @@ def _create_sqlite_error(
         A new SQLSpec exception instance with the original as its cause
     """
     code_str = f"[code {code}]" if code else ""
-    msg = f"SQLite {description} {code_str}: {error}" if code_str else f"SQLite {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"SQLite {description} {code_str}: {redacted}" if code_str else f"SQLite {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = cast("BaseException", error)
     return exc

@@ -108,7 +108,7 @@ Pass `BigQueryConnectionParams` keys inside `connection_config={...}` on `BigQue
 | `priority` | `Literal['INTERACTIVE', 'BATCH']` | - | BigQuery query scheduling priority (`'INTERACTIVE'` or `'BATCH'`). |
 | `reservation` | `str` | - | BigQuery Editions slot reservation resource path assigned to query jobs. |
 | `max_slots` | `int` | - | Maximum slot concurrency cap applied to individual query jobs. |
-| `extra` | `dict[str, Any]` | - | Additional keyword metadata retained in normalized connection configuration. |
+| `extra` | `dict[str, Any]` | - | Additional keyword metadata retained in normalized connection configuration. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.bigquery.config.BigQueryConnectionParams -->
 
 ### Driver Features

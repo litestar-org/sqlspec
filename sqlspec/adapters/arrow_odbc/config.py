@@ -2,6 +2,7 @@
 
 import contextlib
 import threading
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.adapters.arrow_odbc._typing import (
@@ -26,14 +27,14 @@ from sqlspec.core.cache import StatementCacheHolder, resolve_statement_cache_siz
 from sqlspec.core.capabilities import TypeCoercionCapabilities
 from sqlspec.core.config_runtime import seed_runtime_driver_features
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config, parse_odbc_connection_string
 from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.type_guards import supports_close
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
     from types import TracebackType
     from uuid import UUID
 
@@ -86,7 +87,7 @@ class ArrowOdbcConnectionParams(TypedDict):
     autocommit: NotRequired[bool]
     """Initial connection autocommit state (defaults to ``True``)."""
     extra: NotRequired[dict[str, Any]]
-    """Additional ODBC connection-string attributes merged verbatim."""
+    """Additional ODBC connection-string attributes merged verbatim. Explicit options take precedence."""
 
 
 class ArrowOdbcDriverFeatures(TypedDict):
@@ -279,7 +280,7 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
         except ArrowOdbcError as exc:
             raise create_mapped_exception(exc) from exc
         except Exception as exc:
-            msg = f"Could not configure arrow-odbc connection. Error: {exc}"
+            msg = f"Could not configure arrow-odbc connection. Error: {redact_connection_secrets(str(exc))}"
             raise ImproperConfigurationError(msg) from exc
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> "ArrowOdbcConnectionContext":
@@ -430,13 +431,15 @@ def _prepare_arrow_odbc_features(
     normalized: dict[str, Any], statement_config: "StatementConfig | None", driver_features: "Mapping[str, Any] | None"
 ) -> tuple["StatementConfig", dict[str, Any]]:
     effective = dict(normalized)
-    extra = effective.get("extra")
-    if isinstance(extra, dict):
-        effective.update(extra)
+    extra = effective.pop("extra", None)
+    if isinstance(extra, Mapping):
+        for key, value in extra.items():
+            if key not in effective or effective[key] is None:
+                effective[key] = value
     configured, features = apply_driver_features(statement_config or default_statement_config, driver_features)
     if effective:
         connection_string, _ = build_connection_config(effective)
-        features.setdefault("connection_string", connection_string)
+        features.setdefault("connection_string", redact_connection_secrets(connection_string))
     if effective.get("driver") is not None:
         features.setdefault("dbms_name", str(effective["driver"]))
     elif effective.get("dsn") is not None:

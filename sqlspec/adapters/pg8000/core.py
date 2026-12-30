@@ -55,6 +55,8 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
     map_sqlstate_to_exception,
+    redact_connection_secrets,
+    with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED
 from sqlspec.utils.config_tools import normalize_connection_config
@@ -745,7 +747,13 @@ def parse_pg8000_dsn(dsn: str) -> dict[str, Any]:
         )
         raise ImproperConfigurationError(msg)
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        msg = "Invalid pg8000 DSN"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_DSN_SCHEMES:
         msg = (
@@ -753,12 +761,6 @@ def parse_pg8000_dsn(dsn: str) -> dict[str, Any]:
             "Expected 'postgresql', 'postgres', or 'postgresql+pg8000'."
         )
         raise ImproperConfigurationError(msg)
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        msg = f"Invalid port in pg8000 DSN: {exc}"
-        raise ImproperConfigurationError(msg) from exc
 
     if port is not None and port <= 0:
         msg = f"Invalid port {port} in pg8000 DSN. Port must be between 1 and 65535."
@@ -835,7 +837,7 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
         msg = "The 'extra' field in connection_config must be a mapping."
         raise ImproperConfigurationError(msg)
 
-    normalized = normalize_connection_config(raw_mapping)
+    normalized = normalize_connection_config(raw_mapping, none_significant_keys=("ssl_context",))
 
     dsn_value: Any = None
     for dsn_key in _DSN_KEYS:
@@ -859,7 +861,11 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
         _normalize_connection_aliases(extra_normalized)
 
     result: dict[str, Any] = dict(parsed_dsn)
-    result.update({key: value for key, value in extra_normalized.items() if key not in normalized})
+    result.update({
+        key: value
+        for key, value in extra_normalized.items()
+        if key not in normalized or (normalized[key] is None and key != "ssl_context")
+    })
     for key, value in normalized.items():
         if (
             key == "startup_params"
@@ -1156,11 +1162,11 @@ def _advance_block_comment(char: str, prev_c: str | None, bq_depth: int) -> "tup
 def _parse_dsn_timeout(param_name: str, raw_value: str) -> float:
     try:
         timeout = float(raw_value)
-    except ValueError as exc:
-        msg = f"Invalid {param_name} value {raw_value!r} in pg8000 DSN."
-        raise ImproperConfigurationError(msg) from exc
+    except ValueError:
+        msg = f"Invalid {param_name} value in pg8000 DSN."
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     if not math.isfinite(timeout) or timeout < 0.0:
-        msg = f"Invalid {param_name} value {raw_value!r} in pg8000 DSN. Expected a finite non-negative number."
+        msg = f"Invalid {param_name} value in pg8000 DSN. Expected a finite non-negative number."
         raise ImproperConfigurationError(msg)
     return timeout
 
@@ -1191,7 +1197,8 @@ def _format_error_message(error: Any, response: dict[str, str]) -> str:
 def _create_postgres_error(
     error: Any, code: str | None, error_class: type[SQLSpecError], description: str, message: str
 ) -> SQLSpecError:
-    full_message = f"PostgreSQL {description} [{code}]: {message}" if code else f"PostgreSQL {description}: {message}"
+    redacted = redact_connection_secrets(message)
+    full_message = f"PostgreSQL {description} [{code}]: {redacted}" if code else f"PostgreSQL {description}: {redacted}"
     exc = error_class(full_message)
     exc.__cause__ = error
     return exc

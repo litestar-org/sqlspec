@@ -48,7 +48,7 @@ Synchronous SQLite adapter built on Python's standard library `sqlite3` with thr
 | `health_check_interval` | `float` | - | Minimum interval in seconds between connection liveness probes in `SqliteConnectionPool`. |
 | `enable_optimizations` | `bool` | - | Apply recommended SQLite `PRAGMA` settings (WAL journal mode, synchronous=NORMAL, busy_timeout) on connect. |
 | `enable_foreign_keys` | `bool` | `False` | Execute `PRAGMA foreign_keys = ON` when initializing each connection (defaults to `False`). |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `sqlite3.connect`. |
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `sqlite3.connect`. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.sqlite.config.SqliteConnectionParams -->
 
 ::: sqlspec.adapters.sqlite.SqliteDriverFeatures

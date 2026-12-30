@@ -182,7 +182,7 @@ class CockroachAsyncpgPoolConfig(CockroachAsyncpgConnectionConfig):
     record_class: NotRequired[type[Record]]
     """Custom ``asyncpg.Record`` subclass returned by raw queries."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``asyncpg.create_pool``."""
+    """Additional keyword arguments forwarded to ``asyncpg.create_pool``. Explicit options take precedence."""
 
 
 class _NativeStorageCSVOptions(TypedDict):

@@ -46,6 +46,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
     map_sqlstate_to_exception,
+    redact_connection_secrets,
 )
 from sqlspec.typing import import_optional_attr
 from sqlspec.utils.config_tools import normalize_connection_config
@@ -221,7 +222,9 @@ def build_connection_config(
     connection_config: "CockroachPsycopgPoolConfig | Mapping[str, Any] | None",
 ) -> dict[str, Any]:
     """Build normalized CockroachDB psycopg connection configuration, resolving aliases for libpq compatibility."""
-    config: dict[str, Any] = dict(normalize_connection_config(connection_config))
+    config: dict[str, Any] = dict(
+        normalize_connection_config(connection_config, none_significant_keys=("prepare_threshold",))
+    )
     conninfo = _pop_alias(config, ("conninfo", "dsn", "url", "connection_string"))
     if conninfo is not None:
         config["conninfo"] = conninfo
@@ -383,7 +386,10 @@ def build_native_import(table: str, uri: str, file_format: str, options: "dict[s
 
 def sanitize_native_storage_uri(uri: str) -> str:
     """Strip userinfo, query parameters, and fragments from a native storage URI for telemetry."""
-    parsed = urlsplit(uri)
+    try:
+        parsed = urlsplit(uri)
+    except ValueError:
+        return redact_connection_secrets(uri)
     if not parsed.scheme and not parsed.netloc:
         return uri
     netloc = parsed.netloc.rsplit("@", 1)[-1] if "@" in parsed.netloc else parsed.netloc
@@ -526,7 +532,7 @@ def create_mapped_exception(error: Any, *, logger: Any | None = None) -> SQLSpec
         "ReadOnlySqlTransaction",
         "ReadOnlySQLTransactionError",
     }:
-        mapped = ReadOnlyTransactionError(str(error))
+        mapped = ReadOnlyTransactionError(redact_connection_secrets(str(error)))
         mapped.__cause__ = error if isinstance(error, BaseException) else None
         return mapped
 
@@ -659,7 +665,8 @@ def _create_postgres_error(
     error: Any, code: "str | None", error_class: type[SQLSpecError], description: str
 ) -> SQLSpecError:
     """Create a SQLSpec exception wrapping a CockroachDB psycopg error."""
-    msg = f"PostgreSQL {description} [{code}]: {error}" if code else f"PostgreSQL {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"PostgreSQL {description} [{code}]: {redacted}" if code else f"PostgreSQL {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

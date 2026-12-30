@@ -35,6 +35,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -704,7 +705,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             connection_parameters["database"] = database
     extra = connection_config.get("extra")
     if type(extra) is dict or isinstance(extra, Mapping):
-        connection_parameters.update(_filter_connection_params(extra))
+        explicit_isolation = "isolation_level" in connection_config and connection_config["isolation_level"] is None
+        for key, value in _filter_connection_params(extra).items():
+            if key == "isolation_level" and explicit_isolation:
+                continue
+            connection_parameters.setdefault(key, value)
     return connection_parameters
 
 
@@ -1204,7 +1209,8 @@ def _create_aiosqlite_error(
         A new SQLSpec exception instance with the original as its cause
     """
     code_str = f"[code {code}]" if code else ""
-    msg = f"AIOSQLite {description} {code_str}: {error}" if code_str else f"AIOSQLite {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"AIOSQLite {description} {code_str}: {redacted}" if code_str else f"AIOSQLite {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = cast("BaseException", error)
     return exc

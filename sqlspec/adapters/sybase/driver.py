@@ -43,6 +43,7 @@ from sqlspec.driver._common import (
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream, rows_to_dicts
 from sqlspec.driver._sync import SyncDriverAdapterBase
+from sqlspec.exceptions import redact_connection_secrets
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -272,7 +273,7 @@ class SybaseDriver(SyncDriverAdapterBase):
             self._transaction_active = True
         except Exception as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to begin Sybase ASE transaction: {exc}"
+            msg = f"Failed to begin Sybase ASE transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -288,7 +289,7 @@ class SybaseDriver(SyncDriverAdapterBase):
             self._transaction_active = False
         except Exception as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to commit Sybase ASE transaction: {exc}"
+            msg = f"Failed to commit Sybase ASE transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc
@@ -302,7 +303,7 @@ class SybaseDriver(SyncDriverAdapterBase):
                 self.connection.rollback()
         except Exception as exc:
             mapped = create_mapped_exception(exc, logger=logger)
-            msg = f"Failed to rollback Sybase ASE transaction: {exc}"
+            msg = f"Failed to rollback Sybase ASE transaction: {redact_connection_secrets(str(exc))}"
             error = type(mapped)(msg)
             error.__cause__ = exc
             raise error from exc

@@ -221,7 +221,7 @@ class AsyncpgPoolConfig(AsyncpgConnectionConfig):
     record_class: NotRequired[type[Record]]
     """Custom ``asyncpg.Record`` subclass returned by raw queries."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded directly to ``asyncpg.create_pool``."""
+    """Additional keyword arguments forwarded directly to ``asyncpg.create_pool``. Explicit options take precedence."""
 
 
 class AsyncpgDriverFeatures(TypedDict):

@@ -2681,3 +2681,11 @@ def test_oracle_sync_connection_context_releases_captured_pool_after_close() -> 
     ctx.release_connection()
 
     pool.release.assert_called_once_with(conn)
+
+
+def test_oracle_derive_pool_override_extra_beats_inherited_key() -> None:
+    """Override extra beats inherited keys and is flattened into connection_config."""
+    parent = OracleSyncConfig(connection_config={"dsn": "localhost/XEPDB1", "expire_time": 10})
+    derived = parent.derive_pool(connection_config_overrides={"extra": {"expire_time": 3}})
+    assert derived.connection_config["expire_time"] == 3
+    assert "extra" not in derived.connection_config

@@ -52,6 +52,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
     _classify_timeout_or_cancellation,
     map_sqlstate_to_exception,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.typing import PGVECTOR_INSTALLED, Empty, import_optional_attr
@@ -2317,7 +2318,7 @@ def _convert_uuid_row(
 
 def _create_adbc_error(error: Any, error_class: type[SQLSpecError], description: str) -> SQLSpecError:
     """Create an ADBC error instance without raising it."""
-    msg = f"ADBC {description}: {error}"
+    msg = f"ADBC {description}: {redact_connection_secrets(str(error))}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc
@@ -3398,14 +3399,19 @@ def _build_or_augment_teradata_uri(config: dict[str, Any]) -> None:
         return
     if isinstance(uri, str) and all(value is None for value in (host, port, database, username, password)):
         return
-    parsed = urlsplit(uri) if isinstance(uri, str) else None
+    try:
+        parsed = urlsplit(uri) if isinstance(uri, str) else None
+        parsed_port = parsed.port if parsed is not None else None
+    except ValueError:
+        msg = "Invalid Teradata ADBC URI"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     if host is not None:
         host_text = _validate_uri_host(str(host), backend="Teradata")
     elif parsed is not None and parsed.hostname:
         host_text = _validate_uri_host(parsed.hostname, backend="Teradata")
     else:
         host_text = ""
-    resolved_port = port if port is not None else (parsed.port if parsed is not None else 1025)
+    resolved_port = port if port is not None else (parsed_port if parsed is not None else 1025)
     raw_auth = parsed.netloc.rsplit("@", 1)[0] if parsed is not None and "@" in parsed.netloc else ""
     raw_user, separator, raw_password = raw_auth.partition(":")
     if username is not None:

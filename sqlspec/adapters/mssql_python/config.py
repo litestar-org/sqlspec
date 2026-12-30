@@ -146,7 +146,7 @@ class MssqlPythonConnectionParams(TypedDict):
     token_provider: NotRequired[TokenProvider]
     """Callable or Entra ID credential provider supplying OAuth access tokens."""
     extra: NotRequired[dict[str, Any]]
-    """Additional connection attributes forwarded to ``mssql_python.connect``."""
+    """Additional connection attributes forwarded to ``mssql_python.connect``. Explicit options take precedence."""
 
 
 class MssqlPythonPoolParams(MssqlPythonConnectionParams):

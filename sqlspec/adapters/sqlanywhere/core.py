@@ -28,6 +28,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.logging import get_logger
@@ -577,7 +578,7 @@ def _create_error(
     state_part = f"sqlstate={sqlstate}" if sqlstate is not None else ""
     qualifier = ", ".join(part for part in (code_part, state_part) if part)
     prefix = f"SQL Anywhere {description} [{qualifier}]" if qualifier else f"SQL Anywhere {description}"
-    msg = f"{prefix}: {error}"
+    msg = f"{prefix}: {redact_connection_secrets(str(error))}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

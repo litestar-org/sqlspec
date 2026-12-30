@@ -1933,3 +1933,14 @@ def test_sqlanywhere_pool_reclaims_dead_thread_permit_and_checked_out(monkeypatc
         assert pool.checked_out() == 0
     finally:
         pool.close()
+
+
+@pytest.mark.parametrize("use_overrides_dict", [True, False])
+def test_sqlanywhere_derive_pool_override_extra_beats_inherited_pool_settings(use_overrides_dict: bool) -> None:
+    """Override extra beats inherited pool settings through both derive_pool call forms."""
+    primary = SqlanywhereConfig(connection_config={"host": "writer", "pool_max_size": 9})
+    if use_overrides_dict:
+        derived = primary.derive_pool(connection_config_overrides={"extra": {"pool_max_size": 3}})
+    else:
+        derived = primary.derive_pool(extra={"pool_max_size": 3})
+    assert derived._pool_max_size == 3

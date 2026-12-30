@@ -18,6 +18,7 @@ from sqlspec.adapters.sqlite.core import (
     create_mapped_exception,
     default_statement_config,
     is_read_only_sqlite_config,
+    normalize_connection_config,
     render_pragmas,
 )
 from sqlspec.adapters.sqlite.driver import SqliteDriver, SqliteExceptionHandler
@@ -83,7 +84,7 @@ class SqliteConnectionParams(TypedDict):
     enable_foreign_keys: NotRequired[bool]
     """Execute ``PRAGMA foreign_keys = ON`` when initializing each connection (defaults to ``False``)."""
     extra: NotRequired[dict[str, Any]]
-    """Additional keyword arguments forwarded to ``sqlite3.connect``."""
+    """Additional keyword arguments forwarded to ``sqlite3.connect``. Explicit options take precedence."""
 
 
 class SqliteFunctionConfig(TypedDict):
@@ -263,7 +264,7 @@ class SqliteConfig(SyncDatabaseConfig[SqliteConnection, SqliteConnectionPool, Sq
             **kwargs: Additional keyword arguments passed to the base configuration.
         """
         self._serialize_writes = False
-        config_dict: dict[str, Any] = dict(connection_config) if connection_config else {}
+        config_dict = normalize_connection_config(connection_config, none_significant_keys=("isolation_level",))
         database = (
             config_dict.pop("database", None)
             or config_dict.pop("db", None)
@@ -277,10 +278,7 @@ class SqliteConfig(SyncDatabaseConfig[SqliteConnection, SqliteConnectionPool, Sq
             config_dict["uri"] = True
         elif "database" in config_dict:
             database_path = str(config_dict["database"])
-            extra_config = config_dict.get("extra")
             explicit_uri = config_dict.get("uri")
-            if explicit_uri is None and isinstance(extra_config, Mapping):
-                explicit_uri = extra_config.get("uri")
             if database_path.startswith("file:") and explicit_uri is None:
                 logger.debug("Database value starts with 'file:' but uri=True is not set; treating it as a filename")
 
@@ -330,7 +328,10 @@ class SqliteConfig(SyncDatabaseConfig[SqliteConnection, SqliteConnectionPool, Sq
         **overrides: Any,
     ) -> Self:
         """Clone an independent pool, defaulting read-only clones to deferred transactions."""
-        connection = {**self.connection_config, **(connection_config_overrides or {}), **overrides}
+        merged_overrides = normalize_connection_config(
+            {**(connection_config_overrides or {}), **overrides}, none_significant_keys=("isolation_level",)
+        )
+        connection = {**self.connection_config, **merged_overrides}
         features = dict(driver_features_overrides or {})
         if (
             is_read_only_sqlite_config(connection)

@@ -89,7 +89,7 @@ Pass `SqlanywhereConnectionParams` and `SqlanywherePoolParams` keys inside `conn
 | `dsn` | `str` | - | ODBC data source name. |
 | `links` | `str` | - | Network communications links protocol configuration. |
 | `cset` | `str` | - | Character set used for character data conversion. |
-| `extra` | `dict[str, Any]` | - | Additional connection parameters passed to the driver. |
+| `extra` | `dict[str, Any]` | - | Additional connection parameters passed to the driver. Explicit options take precedence. |
 | `pool_min_size` | `int` | - | Minimum number of connections maintained in the pool. |
 | `pool_max_size` | `int` | - | Maximum number of connections allowed in the pool. |
 | `pool_timeout` | `float` | - | Seconds to wait for a connection before timing out. |

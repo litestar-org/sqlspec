@@ -35,7 +35,7 @@ from sqlspec.driver._common import cache_hit_hooks_unchanged
 from sqlspec.driver._exception_handler import BaseSyncExceptionHandler
 from sqlspec.driver._stream import SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
-from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, redact_connection_secrets
 from sqlspec.typing import Empty
 from sqlspec.utils.serializers._json import to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -547,7 +547,7 @@ def _raise_driver_error(exc: BaseException, action: str) -> NoReturn:
     mapped = create_mapped_exception(exc)
     if type(mapped) is not SQLSpecError:
         raise mapped from exc
-    msg = f"Failed to {action}: {exc}"
+    msg = f"Failed to {action}: {redact_connection_secrets(str(exc))}"
     error = SQLSpecError(msg)
     error.__cause__ = exc
     raise error from exc

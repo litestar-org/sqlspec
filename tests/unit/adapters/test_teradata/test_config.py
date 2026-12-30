@@ -208,3 +208,13 @@ def test_invalid_replica_endpoints_fail_before_pool_creation(endpoint: str) -> N
 
     with pytest.raises(ImproperConfigurationError):
         TeradataConfig(connection_config={"host": "writer"}, replicas=[endpoint])
+
+
+@pytest.mark.parametrize("use_overrides_dict", [True, False])
+def test_derive_pool_override_extra_beats_inherited_pool_settings(use_overrides_dict: bool) -> None:
+    primary = TeradataConfig(connection_config={"host": "writer", "pool_max_size": 9})
+    if use_overrides_dict:
+        derived = primary.derive_pool(connection_config_overrides={"extra": {"pool_max_size": 3}})
+    else:
+        derived = primary.derive_pool(extra={"pool_max_size": 3})
+    assert derived._pool_max_size == 3

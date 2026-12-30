@@ -28,6 +28,7 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
     with_cause,
 )
 from sqlspec.utils.logging import get_logger
@@ -339,22 +340,23 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
         or _READ_ONLY_SQLSTATE_PATTERN.search(raw_message) is not None
         or error_number == _SYBASE_READ_ONLY
     ):
-        mapped_readonly = ReadOnlyTransactionError(raw_message)
+        mapped_readonly = ReadOnlyTransactionError(redact_connection_secrets(raw_message))
         mapped_readonly.__cause__ = error
         return mapped_readonly
 
+    redacted = redact_connection_secrets(raw_message)
     if error_number == _SYBASE_CONSTRAINT_547:
-        message = str(error)
+        message = raw_message
         if "check constraint" in message.lower():
-            return CheckViolationError(f"Sybase ASE error 547: check constraint violation. Original error: {error}")
+            return CheckViolationError(f"Sybase ASE error 547: check constraint violation. Original error: {redacted}")
         return ForeignKeyViolationError(
-            f"Sybase ASE error 547: foreign key constraint violation. Original error: {error}"
+            f"Sybase ASE error 547: foreign key constraint violation. Original error: {redacted}"
         )
     if error_number is not None:
         mapping = _ERROR_CODE_MAPPING.get(error_number)
         if mapping is not None:
             error_class, description = mapping
-            return error_class(f"Sybase ASE error {error_number}: {description}. Original error: {error}")
+            return error_class(f"Sybase ASE error {error_number}: {description}. Original error: {redacted}")
         if logger is not None:
             logger.debug("Unmapped Sybase ASE error number: %s", error_number)
 
@@ -364,14 +366,14 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
     exc_name = type(error).__name__
     if exc_name == "InterfaceError":
-        return DatabaseConnectionError(f"Sybase ASE interface error. Original error: {error}")
+        return DatabaseConnectionError(f"Sybase ASE interface error. Original error: {redacted}")
     if exc_name == "IntegrityError":
-        return IntegrityError(f"Sybase ASE integrity error. Original error: {error}")
+        return IntegrityError(f"Sybase ASE integrity error. Original error: {redacted}")
     if exc_name == "OperationalError":
-        return OperationalError(f"Sybase ASE operational error. Original error: {error}")
+        return OperationalError(f"Sybase ASE operational error. Original error: {redacted}")
     if exc_name == "DataError":
-        return DataError(f"Sybase ASE data error. Original error: {error}")
-    return SQLSpecError(f"Sybase ASE database error. Original error: {error}")
+        return DataError(f"Sybase ASE data error. Original error: {redacted}")
+    return SQLSpecError(f"Sybase ASE database error. Original error: {redacted}")
 
 
 def resolve_column_names(
@@ -656,9 +658,9 @@ def parse_sybase_replica_endpoint(endpoint: str) -> dict[str, Any]:
     try:
         parsed = urlsplit(endpoint if "://" in endpoint else "//" + endpoint)
         hostname, port = parsed.hostname, parsed.port
-    except ValueError as exc:
+    except ValueError:
         msg = "Invalid sybase replica endpoint"
-        raise with_cause(ImproperConfigurationError(msg), exc) from exc
+        raise with_cause(ImproperConfigurationError(msg), None) from None
     if not hostname or (parsed.scheme and parsed.scheme != "sybase"):
         msg = "Invalid sybase replica endpoint"
         raise ImproperConfigurationError(msg)
@@ -765,19 +767,20 @@ def _bool_to_int(value: bool) -> int:
 def _constraint_exception_from_message(error: BaseException) -> "SQLSpecError | None":
     """Classify Sybase ASE constraint messages when a driver omits the native error number."""
     message = str(error)
+    redacted = redact_connection_secrets(message)
     normalized = message.lower()
     if "unique key constraint" in normalized or "duplicate key" in normalized:
-        return UniqueViolationError(f"Sybase ASE unique constraint violation. Original error: {message}")
+        return UniqueViolationError(f"Sybase ASE unique constraint violation. Original error: {redacted}")
     if (
         "cannot insert the value null" in normalized
         or "does not allow nulls" in normalized
         or "does not allow null values" in normalized
     ):
-        return NotNullViolationError(f"Sybase ASE not-null constraint violation. Original error: {message}")
+        return NotNullViolationError(f"Sybase ASE not-null constraint violation. Original error: {redacted}")
     if "check constraint" in normalized:
-        return CheckViolationError(f"Sybase ASE check constraint violation. Original error: {message}")
+        return CheckViolationError(f"Sybase ASE check constraint violation. Original error: {redacted}")
     if "foreign key constraint" in normalized:
-        return ForeignKeyViolationError(f"Sybase ASE foreign key constraint violation. Original error: {message}")
+        return ForeignKeyViolationError(f"Sybase ASE foreign key constraint violation. Original error: {redacted}")
     return None
 
 

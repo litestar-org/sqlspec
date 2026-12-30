@@ -103,7 +103,7 @@ Pass `PsycopgConnectionParams` and `PsycopgPoolParams` keys inside `connection_c
 | `context` | `AdaptContext or None` | - | Custom Psycopg `AdaptContext` used for type adaptation. |
 | `row_factory` | `RowFactory[Any] or AsyncRowFactory[Any] or None` | - | Row factory applied to raw Psycopg connections or cursors. |
 | `cursor_factory` | `type[Cursor[Any] or AsyncCursor[Any]] or None` | - | Custom Psycopg `Cursor` or `AsyncCursor` class. |
-| `extra` | `dict[str, Any]` | - | Additional libpq keyword parameters forwarded to `connect`. |
+| `extra` | `dict[str, Any]` | - | Additional libpq keyword parameters forwarded to `connect`. Explicit options take precedence. |
 | `min_size` | `int` | - | Minimum number of connections kept open in `ConnectionPool` / `AsyncConnectionPool`. |
 | `max_size` | `int` | - | Maximum number of connections allowed in the pool. |
 | `connection_class` | `type[Connection[Any] or AsyncConnection[Any]]` | - | Custom Psycopg `Connection` or `AsyncConnection` subclass. |

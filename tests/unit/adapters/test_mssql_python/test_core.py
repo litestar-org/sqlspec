@@ -1,5 +1,7 @@
 """Unit tests for mssql_python adapter core helpers."""
 
+from types import MappingProxyType
+
 import pytest
 from mssql_python import Error as MssqlPythonError
 
@@ -258,7 +260,7 @@ def test_build_connection_config_extra_dict_and_arbitrary_options() -> None:
 
 
 def test_parse_odbc_connection_string_edge_cases() -> None:
-    """Parser handles leading/duplicate semicolons, empty values, trailing tokens, and unclosed braces."""
+    """Parser handles leading/duplicate semicolons and empty values, and rejects malformed segments."""
     parsed = parse_odbc_connection_string("; ;Server=host; ;Key= ;Driver={ODBC Driver} ;EmptyKey=  ")
     parsed_dict = dict(parsed)
 
@@ -266,10 +268,35 @@ def test_parse_odbc_connection_string_edge_cases() -> None:
     assert parsed_dict["Key"] == ""
     assert parsed_dict["Driver"] == "{ODBC Driver}"
     assert parsed_dict["EmptyKey"] == ""
-
-    assert parse_odbc_connection_string("Incomplete={no_close") == [("Incomplete", "{no_close")]
     assert parse_odbc_connection_string("Server=host;  ") == [("Server", "host")]
-    assert parse_odbc_connection_string("DanglingToken") == []
+
+    with pytest.raises(ImproperConfigurationError, match="unclosed"):
+        parse_odbc_connection_string("Incomplete={no_close")
+    with pytest.raises(ImproperConfigurationError, match="missing '='"):
+        parse_odbc_connection_string("DanglingToken")
+
+
+def test_build_connection_config_extra_precedence_and_mapping() -> None:
+    """Explicit top-level keys beat extra case-insensitively, and connect kwargs in extra are routed."""
+    connection_string, connect_kwargs = build_connection_config(
+        MappingProxyType({
+            "server": "primary.internal",
+            "extra": MappingProxyType({
+                "Server": "fallback.internal",
+                "host": "alias-fallback.internal",
+                "autocommit": True,
+                "PacketSize": 4096,
+            }),
+        })
+    )
+
+    assert connection_string.count("Server=") == 1
+    assert "Server=primary.internal;" in connection_string
+    assert "PacketSize=4096;" in connection_string
+    assert connect_kwargs == {"autocommit": True}
+
+    with pytest.raises(ImproperConfigurationError, match="must be a mapping"):
+        build_connection_config({"server": "primary.internal", "extra": "not-a-mapping"})
 
 
 def test_extract_error_number_from_attribute() -> None:

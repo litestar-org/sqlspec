@@ -104,7 +104,7 @@ class AiosqlitePoolParams(AiosqliteConnectionParams):
     enable_foreign_keys: NotRequired[bool]
     """Execute ``PRAGMA foreign_keys = ON`` on every pooled connection (defaults to ``False``)."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded directly to ``aiosqlite.connect``."""
+    """Additional keyword arguments forwarded directly to ``aiosqlite.connect``. Explicit options take precedence."""
 
 
 class AiosqliteFunctionConfig(TypedDict):
@@ -321,7 +321,7 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
             observability_config: Adapter-level observability overrides for lifecycle hooks and observers
             **kwargs: Additional keyword arguments passed to the base configuration.
         """
-        config_dict: dict[str, Any] = dict(connection_config) if connection_config else {}
+        config_dict = normalize_connection_config(connection_config, none_significant_keys=("isolation_level",))
         database = (
             config_dict.pop("database", None)
             or config_dict.pop("db", None)
@@ -336,14 +336,9 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
             config_dict["uri"] = True
         elif "database" in config_dict:
             database_path = str(config_dict["database"])
-            extra_config = config_dict.get("extra")
             explicit_uri = config_dict.get("uri")
-            if explicit_uri is None and isinstance(extra_config, Mapping):
-                explicit_uri = extra_config.get("uri")
             if database_path.startswith("file:") and explicit_uri is None:
                 logger.debug("Database value starts with 'file:' but uri=True is not set; treating it as a filename")
-
-        config_dict = normalize_connection_config(config_dict)
 
         statement_config = statement_config or default_statement_config
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)
@@ -393,7 +388,10 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
         **overrides: Any,
     ) -> Self:
         """Clone an independent pool, defaulting read-only clones to deferred transactions."""
-        connection = {**self.connection_config, **(connection_config_overrides or {}), **overrides}
+        merged_overrides = normalize_connection_config(
+            {**(connection_config_overrides or {}), **overrides}, none_significant_keys=("isolation_level",)
+        )
+        connection = {**self.connection_config, **merged_overrides}
         features = dict(driver_features_overrides or {})
         if (
             is_read_only_sqlite_config(connection)

@@ -112,7 +112,7 @@ Pass `DuckDBConnectionParams` and `DuckDBPoolParams` keys inside `connection_con
 | `binary_as_string` | `bool` | - | Interpret untyped Parquet binary columns as `VARCHAR` strings. |
 | `arrow_large_buffer_size` | `bool` | - | Emit 64-bit `LargeUtf8` and `LargeBinary` Arrow buffers on Arrow exports. |
 | `errors_as_json` | `bool` | - | Format DuckDB exception payloads as structured JSON strings. |
-| `extra` | `dict[str, Any]` | - | Additional DuckDB configuration options merged into `config`. |
+| `extra` | `dict[str, Any]` | - | Additional DuckDB configuration options merged into `config`. Explicit options take precedence. |
 | `pool_recycle_seconds` | `int` | `86400` | Maximum connection lifetime in seconds before recycling (defaults to `86400`; `0` disables). |
 | `health_check_interval` | `float` | - | Idle seconds between lightweight connection health checks. |
 | `max_idle_task_connections` | `int` | `8` | Maximum idle asyncio task connections retained for reuse (defaults to `8`; `0` disables). |

@@ -88,7 +88,7 @@ Pass `AsyncpgConnectionConfig` and `AsyncpgPoolConfig` keys inside `connection_c
 | `loop` | `AbstractEventLoop` | - | Explicit `asyncio` event loop passed to `asyncpg.create_pool`. |
 | `connection_class` | `type[AsyncpgConnection]` | - | Custom `asyncpg.Connection` subclass instantiated by the pool. |
 | `record_class` | `type[Record]` | - | Custom `asyncpg.Record` subclass returned by raw queries. |
-| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded directly to `asyncpg.create_pool`. |
+| `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded directly to `asyncpg.create_pool`. Explicit options take precedence. |
 <!-- GENERATED:END config-table:sqlspec.adapters.asyncpg.config.AsyncpgConnectionConfig,sqlspec.adapters.asyncpg.config.AsyncpgPoolConfig -->
 
 ### Driver Features

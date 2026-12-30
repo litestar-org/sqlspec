@@ -39,7 +39,7 @@ from sqlspec.core.config_runtime import (
 )
 from sqlspec.core.tenant import require_session_pooler
 from sqlspec.driver import AsyncPoolConnectionContext, AsyncPoolSessionFactory
-from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
+from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
 from sqlspec.utils.tenant import TenantContextPayload
@@ -179,7 +179,7 @@ class PsqlpyPoolParams(PsqlpyConnectionParams):
     configure: NotRequired["Callable[..., Any]"]
     """Optional pool connection configuration callback."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword options passed directly to ``psqlpy.ConnectionPool``."""
+    """Additional keyword options passed directly to ``psqlpy.ConnectionPool``. Explicit options take precedence."""
 
 
 class PsqlpyDriverFeatures(TypedDict):
@@ -660,7 +660,11 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         """Merge explicit connection identity overrides without losing DSN security settings."""
         fields: dict[str, str] = {}
         if dsn.startswith(("postgres://", "postgresql://")):
-            parsed = urlsplit(dsn)
+            try:
+                parsed = urlsplit(dsn)
+            except ValueError:
+                message = "Invalid PostgreSQL DSN endpoint"
+                raise with_cause(ImproperConfigurationError(message), None) from None
             authority = parsed.netloc.rsplit("@", 1)[-1]
             hosts = []
             ports = []

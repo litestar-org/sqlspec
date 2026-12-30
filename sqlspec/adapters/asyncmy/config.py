@@ -157,7 +157,7 @@ class AsyncmyConnectionParams(TypedDict):
     write_timeout: NotRequired[int | float]
     """Socket write timeout in seconds for outgoing packets."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional keyword arguments forwarded to ``asyncmy.connect`` / ``create_pool``."""
+    """Additional keyword arguments forwarded to ``asyncmy.connect`` / ``create_pool``. Explicit options take precedence."""
 
 
 class AsyncmyPoolParams(AsyncmyConnectionParams):

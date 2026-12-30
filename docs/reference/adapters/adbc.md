@@ -86,7 +86,7 @@ Apache Arrow Database Connectivity (ADBC) adapter supporting zero-copy Arrow ing
 | `mtls_private_key` | `str` | - | PEM-encoded client private key paired with `mtls_cert_chain`. |
 | `with_cookie_middleware` | `bool` | - | Enable stateful session cookie middleware on FlightSQL/GizmoSQL connections. |
 | `headers` | `dict[str, str]` | - | Custom gRPC metadata headers attached to FlightSQL or GizmoSQL requests. |
-| `extra` | `dict[str, Any]` | - | Additional driver options merged into `db_kwargs`. |
+| `extra` | `dict[str, Any]` | - | Additional driver options merged into `db_kwargs`. Explicit options take precedence. |
 | `region` | `str` | - | Snowflake cloud region identifier. |
 | `protocol` | `str` | - | Snowflake endpoint transport protocol. |
 | `application` | `str` | - | Client application identifier. |

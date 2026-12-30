@@ -206,7 +206,7 @@ class SpannerConnectionParams(TypedDict):
     proto_descriptors: "NotRequired[bytes]"
     """Serialized protobuf ``FileDescriptorSet`` bytes associated with the database."""
     extra: "NotRequired[dict[str, Any]]"
-    """Additional keyword arguments retained in normalized connection configuration."""
+    """Additional keyword arguments retained in normalized connection configuration. Explicit options take precedence."""
 
 
 class SpannerPoolParams(SpannerConnectionParams):

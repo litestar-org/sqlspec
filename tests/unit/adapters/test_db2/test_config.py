@@ -764,3 +764,15 @@ def test_db2_replica_overrides_rejects_false_and_malformed_endpoints(bad_spec: A
 
     with pytest.raises(ImproperConfigurationError):
         _build_db2_replica_overrides(bad_spec, {"database": "SAMPLE"})
+
+
+def test_db2_derive_pool_override_extra_keeps_extra_nested_and_rejects_modeled_keys() -> None:
+    """derive_pool keeps unmodeled extra keywords nested and rejects modeled keys in extra."""
+    parent = Db2SyncConfig(
+        connection_config={"database": "SAMPLE", "hostname": "primary.internal", "extra": {"ClientApplName": "A"}}
+    )
+    derived = parent.derive_pool(connection_config_overrides={"extra": {"ClientApplName": "B"}})
+    assert derived.connection_config["extra"] == {"ClientApplName": "B"}
+
+    with pytest.raises(ImproperConfigurationError, match="must be configured with the 'port' parameter"):
+        parent.derive_pool(connection_config_overrides={"extra": {"port": 50001}})

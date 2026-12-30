@@ -27,6 +27,8 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
+    with_cause,
 )
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.logging import get_logger
@@ -245,7 +247,7 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
     if logger is not None and (sqlstate or sqlcode):
         logger.debug("Unmapped Db2 SQLSTATE: %s, SQLCODE: %s", sqlstate, sqlcode)
-    mapped_error = SQLSpecError(f"Db2 database error. Original error: {error}")
+    mapped_error = SQLSpecError(f"Db2 database error. Original error: {redact_connection_secrets(str(error))}")
     mapped_error.__cause__ = error
     return mapped_error
 
@@ -751,10 +753,11 @@ def _build_mapped_exception(
     Returns:
         SQLSpecError: The mapped exception.
     """
+    redacted = redact_connection_secrets(str(error))
     if sqlstate is not None:
-        mapped = error_cls(f"Db2 SQLSTATE {sqlstate}: {description}. Original error: {error}")
+        mapped = error_cls(f"Db2 SQLSTATE {sqlstate}: {description}. Original error: {redacted}")
     else:
-        mapped = error_cls(f"Db2 SQLCODE {sqlcode}: {description}. Original error: {error}")
+        mapped = error_cls(f"Db2 SQLCODE {sqlcode}: {description}. Original error: {redacted}")
     mapped.__cause__ = error
     return mapped
 
@@ -888,15 +891,20 @@ def _parse_db2_dsn(dsn: str) -> dict[str, Any]:
         msg = "Db2 connection parameter 'dsn' contains disallowed control characters"
         raise ImproperConfigurationError(msg)
     if "://" in dsn:
-        parsed = urlsplit(dsn)
+        try:
+            parsed = urlsplit(dsn)
+            port = parsed.port
+        except ValueError:
+            msg = "Invalid Db2 DSN"
+            raise with_cause(ImproperConfigurationError(msg), None) from None
         if parsed.username is not None:
             params["user"] = unquote(parsed.username)
         if parsed.password is not None:
             params["password"] = unquote(parsed.password)
         if parsed.hostname is not None:
             params["hostname"] = parsed.hostname
-        if parsed.port is not None:
-            params["port"] = parsed.port
+        if port is not None:
+            params["port"] = port
         path = parsed.path.lstrip("/")
         if path:
             params["database"] = unquote(path)

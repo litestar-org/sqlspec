@@ -120,7 +120,7 @@ class DuckDBConnectionParams(TypedDict):
     errors_as_json: NotRequired[bool]
     """Format DuckDB exception payloads as structured JSON strings."""
     extra: NotRequired["dict[str, Any]"]
-    """Additional DuckDB configuration options merged into ``config``."""
+    """Additional DuckDB configuration options merged into ``config``. Explicit options take precedence."""
 
 
 class DuckDBPoolParams(DuckDBConnectionParams):

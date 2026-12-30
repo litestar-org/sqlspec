@@ -33,6 +33,7 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
 )
 from sqlspec.utils.config_tools import parse_mysql_dsn
 from sqlspec.utils.logging import get_logger
@@ -1098,7 +1099,8 @@ def _create_mysql_error(
 ) -> SQLSpecError:
     """Create a MySQL error instance without raising it."""
     code_str = f"[{sqlstate or code}]" if sqlstate or code else ""
-    msg = f"MySQL {description} {code_str}: {error}" if code_str else f"MySQL {description}: {error}"
+    redacted = redact_connection_secrets(str(error))
+    msg = f"MySQL {description} {code_str}: {redacted}" if code_str else f"MySQL {description}: {redacted}"
     exc = error_class(msg)
     exc.__cause__ = error
     return exc

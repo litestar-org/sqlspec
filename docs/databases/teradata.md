@@ -91,7 +91,7 @@ Derived readers keep native aliases, hooks, query bands, and pool bounds. Each s
 | `cop` | `bool or str` | - | Enable COP discovery. |
 | `coplast` | `bool or str` | - | Retry last COP entry. |
 | `https_port` | `int or str` | - | HTTPS port for TLS/OAuth connections. |
-| `extra` | `dict[str, Any]` | - | Additional vendor options. |
+| `extra` | `dict[str, Any]` | - | Additional vendor options. Explicit options take precedence. |
 | `pool_min_size` | `int` | - | Minimum number of connections maintained in the pool. |
 | `pool_max_size` | `int` | - | Maximum number of connections allowed in the pool. |
 | `pool_timeout` | `float` | - | Seconds to wait for a connection before timing out. |

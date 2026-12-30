@@ -35,6 +35,8 @@ from sqlspec.exceptions import (
     SQLParsingError,
     SQLSpecError,
     UniqueViolationError,
+    redact_connection_secrets,
+    with_cause,
 )
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
@@ -244,7 +246,9 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
         SQLSpecError: Mapped domain exception with ``__cause__`` set to ``error``.
     """
     if isinstance(error, (PydrdaDisconnectByPeer, OSError)):
-        mapped_disconnect = DatabaseConnectionError(f"Db2 DRDA connection lost. Original error: {error}")
+        mapped_disconnect = DatabaseConnectionError(
+            f"Db2 DRDA connection lost. Original error: {redact_connection_secrets(str(error))}"
+        )
         mapped_disconnect.__cause__ = error
         return mapped_disconnect
 
@@ -277,7 +281,7 @@ def create_mapped_exception(error: BaseException, *, logger: "Logger | None" = N
 
     if logger is not None and (sqlstate or sqlcode):
         logger.debug("Unmapped Db2 DRDA SQLSTATE: %s, SQLCODE: %s", sqlstate, sqlcode)
-    mapped_error = SQLSpecError(f"Db2 database error. Original error: {error}")
+    mapped_error = SQLSpecError(f"Db2 database error. Original error: {redact_connection_secrets(str(error))}")
     mapped_error.__cause__ = error
     return mapped_error
 
@@ -1016,7 +1020,7 @@ def _parse_bool_query_value(value: str, key: str) -> bool:
         return True
     if normalized in _FALSE_VALUES:
         return False
-    msg = f"Invalid boolean value {value!r} for pydrda DSN query parameter {key!r}"
+    msg = f"Invalid boolean value for pydrda DSN query parameter {key!r}"
     raise ImproperConfigurationError(msg)
 
 
@@ -1024,13 +1028,13 @@ def _parse_float_query_value(value: str, key: str) -> float:
     """Parse a numeric DSN query parameter value."""
     text = value.strip()
     if not text:
-        msg = f"Invalid numeric value {value!r} for pydrda DSN query parameter {key!r}"
+        msg = f"Invalid numeric value for pydrda DSN query parameter {key!r}"
         raise ImproperConfigurationError(msg)
     try:
         return float(text)
-    except ValueError as exc:
-        msg = f"Invalid numeric value {value!r} for pydrda DSN query parameter {key!r}"
-        raise ImproperConfigurationError(msg) from exc
+    except ValueError:
+        msg = f"Invalid numeric value for pydrda DSN query parameter {key!r}"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
 
 
 def _parse_drda_dsn(dsn: Any) -> dict[str, Any]:
@@ -1058,7 +1062,13 @@ def _parse_drda_dsn(dsn: Any) -> dict[str, Any]:
         msg = "pydrda 'dsn' must use the 'db2://' or 'pydrda://' scheme; IBM CLI KEY=VALUE strings are not supported"
         raise ImproperConfigurationError(msg)
 
-    parsed = urlsplit(stripped)
+    try:
+        parsed = urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        msg = "Invalid pydrda DSN"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
+
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_DSN_SCHEMES:
         msg = f"Unsupported pydrda DSN scheme {parsed.scheme!r}; expected 'db2://' or 'pydrda://'"
@@ -1073,11 +1083,6 @@ def _parse_drda_dsn(dsn: Any) -> dict[str, Any]:
         _reject_control_chars(host, "host")
         result["host"] = host
 
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        msg = f"Invalid port in pydrda DSN: {exc}"
-        raise ImproperConfigurationError(msg) from exc
     if port is not None:
         result["port"] = port
 
@@ -1178,10 +1183,11 @@ def _build_mapped_exception(
     Returns:
         SQLSpecError: Mapped exception with ``__cause__`` set to ``error``.
     """
+    redacted = redact_connection_secrets(str(error))
     if sqlstate is not None:
-        mapped = error_cls(f"Db2 SQLSTATE {sqlstate}: {description}. Original error: {error}")
+        mapped = error_cls(f"Db2 SQLSTATE {sqlstate}: {description}. Original error: {redacted}")
     else:
-        mapped = error_cls(f"Db2 SQLCODE {sqlcode}: {description}. Original error: {error}")
+        mapped = error_cls(f"Db2 SQLCODE {sqlcode}: {description}. Original error: {redacted}")
     mapped.__cause__ = error
     return mapped
 

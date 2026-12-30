@@ -2,6 +2,7 @@
 
 import contextlib
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -27,13 +28,14 @@ from sqlspec.exceptions import (
     SQLSpecError,
     TransactionError,
     UniqueViolationError,
+    redact_connection_secrets,
 )
 from sqlspec.typing import ArrowException
 from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.serializers._json import from_json, to_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator
 
     from sqlspec.core.statement import StatementConfig
 
@@ -189,46 +191,47 @@ def resolve_dialect_from_dbms_name(dbms_name: str | None) -> str:
 
 def create_mapped_exception(error: BaseException, *, logger: Any | None = None) -> SQLSpecError:
     """Map an arrow-odbc exception to SQLSpec's exception hierarchy."""
+    redacted = redact_connection_secrets(str(error))
     if (
         getattr(error, "sqlstate", None) == "25006"
         or "25006" in str(error)
         or (_is_sql_server_diagnostic(str(error)) and extract_native_error_number(error) in {3906, 3908, 978})
     ):
-        mapped_readonly = ReadOnlyTransactionError(str(error))
+        mapped_readonly = ReadOnlyTransactionError(redacted)
         mapped_readonly.__cause__ = error
         return mapped_readonly
     _ = logger
     if isinstance(error, ArrowException):
-        return DataError(f"PyArrow data error. Original error: {error}")
+        return DataError(f"PyArrow data error. Original error: {redacted}")
     message = str(error)
     if _is_sql_server_diagnostic(message):
         error_number = extract_native_error_number(error)
         if error_number is not None:
             if error_number == _MSSQL_CONSTRAINT_ERROR_CODE and "check constraint" in message.lower():
                 return CheckViolationError(
-                    f"ODBC SQL Server error {error_number}: check constraint violation. Original error: {error}"
+                    f"ODBC SQL Server error {error_number}: check constraint violation. Original error: {redacted}"
                 )
             mapping = _ERROR_CODE_MAPPING.get(error_number)
             if mapping is not None:
                 error_class, description = mapping
-                return error_class(f"ODBC SQL Server error {error_number}: {description}. Original error: {error}")
+                return error_class(f"ODBC SQL Server error {error_number}: {description}. Original error: {redacted}")
 
     sqlstate = _extract_sqlstate(message)
     if sqlstate is not None:
         if sqlstate in _LOCK_TIMEOUT_SQLSTATES and _is_db2_lock_timeout(message):
-            return QueryTimeoutError(f"ODBC error {sqlstate}: lock timeout. Original error: {error}")
+            return QueryTimeoutError(f"ODBC error {sqlstate}: lock timeout. Original error: {redacted}")
         specific = _SPECIFIC_SQLSTATE_MAPPING.get(sqlstate)
         if specific is not None:
             error_class, description = specific
-            return error_class(f"ODBC error {sqlstate}: {description}. Original error: {error}")
+            return error_class(f"ODBC error {sqlstate}: {description}. Original error: {redacted}")
         mapped = _SQLSTATE_CLASS_MAPPING.get(sqlstate[:_SQLSTATE_CLASS_CODE_LEN])
         if mapped is not None:
             error_class, description = mapped
-            return error_class(f"ODBC error {sqlstate}: {description}. Original error: {error}")
+            return error_class(f"ODBC error {sqlstate}: {description}. Original error: {redacted}")
 
     if "Incorrect syntax near" in message:
-        return SQLParsingError(f"ODBC SQL parsing error. Original error: {error}")
-    return SQLSpecError(f"ODBC database error. Original error: {error}")
+        return SQLParsingError(f"ODBC SQL parsing error. Original error: {redacted}")
+    return SQLSpecError(f"ODBC database error. Original error: {redacted}")
 
 
 def apply_driver_features(
@@ -283,13 +286,14 @@ _CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
 }
 
 
-def build_connection_config(params: dict[str, Any], *, dialect: str | None = None) -> tuple[str, dict[str, Any]]:
+def build_connection_config(params: "Mapping[str, Any]", *, dialect: "str | None" = None) -> tuple[str, dict[str, Any]]:
     """Build arrow-odbc connection arguments with explicit-field precedence and key deduplication.
 
     When both ``connection_string`` and discrete connection fields are provided,
     discrete fields override matching options in ``connection_string``, new fields
-    are appended, and keys are deduplicated. When only ``connection_string`` is provided,
-    it passes through unchanged.
+    are appended, and keys are deduplicated. Explicit top-level keys take
+    precedence over ``extra`` entries by canonical ODBC keyword. When only
+    ``connection_string`` is provided, it passes through unchanged.
 
     For the ``db2`` dialect, host and port render as the IBM CLI ``Hostname`` and
     ``Port`` keywords, ``Protocol=TCPIP`` is added when a host is present and no
@@ -298,7 +302,7 @@ def build_connection_config(params: dict[str, Any], *, dialect: str | None = Non
     ``Server`` and ``Port`` keywords.
 
     Args:
-        params: Raw connection configuration.
+        params: Raw connection configuration mapping.
         dialect: The resolved SQLSpec dialect of the target database.
 
     Returns:
@@ -306,12 +310,23 @@ def build_connection_config(params: dict[str, Any], *, dialect: str | None = Non
 
     Raises:
         ImproperConfigurationError: If required connection parameters are missing,
-            or a SQL Server-only option is configured for Db2.
+            ``extra`` is not a mapping, or a SQL Server-only option is configured
+            for Db2.
     """
     config = dict(params)
     extra = config.pop("extra", None)
-    if isinstance(extra, dict):
-        config.update(extra)
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        is_db2 = (dialect or "").lower() == "db2"
+        present_canonical = {_canonical_merge_key(str(k), is_db2=is_db2) for k, v in config.items() if v is not None}
+        for extra_key, extra_value in extra.items():
+            canonical = _canonical_merge_key(str(extra_key), is_db2=is_db2)
+            if canonical not in present_canonical:
+                config[str(extra_key)] = extra_value
+                if extra_value is not None:
+                    present_canonical.add(canonical)
 
     login_timeout = config.pop("login_timeout", None)
     if login_timeout is not None and "login_timeout_sec" not in config:
@@ -725,6 +740,20 @@ def _is_db2_lock_timeout(message: str) -> bool:
 def _is_sql_server_diagnostic(message: str) -> bool:
     lowered = message.lower()
     return any(marker in lowered for marker in _SQL_SERVER_DIAGNOSTIC_MARKERS)
+
+
+def _canonical_merge_key(raw_key: str, *, is_db2: bool) -> str:
+    lowered = raw_key.lower()
+    if lowered in _USER_CREDENTIAL_KEYS:
+        return "user"
+    if lowered in _PASSWORD_CREDENTIAL_KEYS:
+        return "password"
+    if lowered in {"login_timeout", "login_timeout_sec"}:
+        return "login_timeout_sec"
+    if lowered in {"host", "hostname", "server", "address", "addr"}:
+        return "server"
+    lookup = _DB2_CANONICAL_KEY_LOOKUP if is_db2 else _CANONICAL_KEY_LOOKUP
+    return lookup.get(lowered, raw_key).lower()
 
 
 def _pop_credential_alias(config: "dict[str, Any]", aliases: tuple[str, ...], target_key: str) -> "str | None":

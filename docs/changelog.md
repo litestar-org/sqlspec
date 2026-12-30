@@ -7,6 +7,18 @@ important operational fixes.
 
 ## Recent Updates
 
+### Unreleased
+
+**Changed:**
+
+* Explicit connection options now take precedence over the same key in `extra` across adapters, and `extra` accepts any `Mapping`. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+* `parse_odbc_connection_string()` raises `ImproperConfigurationError` for malformed segments that were previously ignored. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+
+**Fixed:**
+
+* Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+* `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
+
 ### v0.79.0 - Core caching, migration, catalog, storage, and adapter fixes
 
 **Changed:**

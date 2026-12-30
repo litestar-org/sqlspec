@@ -44,7 +44,7 @@ from sqlspec.driver import (
     SyncPoolConnectionContext,
     SyncPoolSessionFactory,
 )
-from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.exceptions import ImproperConfigurationError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 
 if TYPE_CHECKING:
@@ -594,9 +594,9 @@ def _parse_replica_port(port_str: str) -> int:
     """Parse a TCP port string from a replica endpoint shorthand."""
     try:
         return int(port_str)
-    except ValueError as exc:
-        msg = f"Invalid pydrda replica port: {port_str!r}"
-        raise ImproperConfigurationError(msg) from exc
+    except ValueError:
+        msg = "Invalid pydrda replica port"
+        raise with_cause(ImproperConfigurationError(msg), None) from None
 
 
 def _build_pydrda_replica_overrides(spec_input: "str | Mapping[str, Any]") -> dict[str, Any]:
@@ -615,7 +615,7 @@ def _build_pydrda_replica_overrides(spec_input: "str | Mapping[str, Any]") -> di
             elif endpoint.endswith("]"):
                 parsed = {"host": endpoint[1:-1]}
             else:
-                msg = f"Invalid pydrda replica endpoint: {spec_input!r}"
+                msg = "Invalid pydrda replica endpoint"
                 raise ImproperConfigurationError(msg)
         elif endpoint.count(":") == 1:
             host, _, port = endpoint.partition(":")
