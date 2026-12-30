@@ -385,7 +385,7 @@ async def test_async_cursor_store_renew_returning_commit_contract(
             return []
 
         @asynccontextmanager
-        async def _store_connection(self, *, read_only: bool = False) -> Any:
+        async def _store_connection(self, *, read_only: bool = False) -> AsyncIterator[Any]:
             _ = read_only
             yield _StoreConnection(_ConnWithCommit() if has_commit else _ConnWithoutCommit(), owned)
 

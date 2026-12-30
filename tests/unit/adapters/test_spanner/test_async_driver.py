@@ -447,7 +447,7 @@ async def test_async_driver_load_from_arrow_stages_real_ingest_and_rejects_expli
 @pytest.mark.parametrize(
     "exc_factory",
     [
-        pytest.param(lambda: api_exceptions.Aborted("aborted"), id="api-call-error"),
+        pytest.param(lambda: api_exceptions.Aborted("aborted"), id="api-call-error"),  # type: ignore[no-untyped-call]
         pytest.param(lambda: spanner_driver_module.SpannerGoogleAPIError("api error"), id="google-api-error"),
     ],
 )

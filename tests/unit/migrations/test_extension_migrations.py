@@ -895,13 +895,22 @@ async def test_driver_in_transaction_async_skips_sync_probe_when_overridden() ->
         async def rollback(self) -> None:
             pass
 
-        async def dispatch_execute(self, statement: Any) -> Any:
+        async def dispatch_execute(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
             return None
 
-        async def dispatch_execute_many(self, statement: Any) -> Any:
+        async def dispatch_execute_many(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
             return None
 
-        async def dispatch_execute_script(self, statement: Any) -> Any:
+        async def dispatch_execute_script(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
+            return None
+
+        def with_cursor(self, connection: Any) -> Any:
+            return connection
+
+        def handle_database_exceptions(self) -> Any:
             return None
 
     assert await _driver_in_transaction_async(_ProbeDriver()) is False

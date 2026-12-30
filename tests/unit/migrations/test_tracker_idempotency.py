@@ -1064,7 +1064,7 @@ def up(context=None):
 
         async def _check_after_ensure_async(driver: Any) -> None:
             await orig_ensure_async(driver)
-            assert driver._connection_in_transaction() is True
+            assert await driver._connection_in_transaction_async() is True
             probe_conn = sqlite3.connect(str(db_path), timeout=0.01)
             try:
                 with pytest.raises(sqlite3.OperationalError):
@@ -1252,7 +1252,7 @@ async def test_sqlite_locked_schema_migration_and_rollback_keep_outer_write_lock
 
         async def _wrapped_migrate_async(driver: Any) -> None:
             await orig_migrate_async(driver)
-            assert driver._connection_in_transaction() is True
+            assert await driver._connection_in_transaction_async() is True
             _assert_write_lock_held()
 
         monkeypatch.setattr(cmds_async.tracker, "_migrate_schema_if_needed", _wrapped_migrate_async)

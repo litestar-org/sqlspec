@@ -751,4 +751,5 @@ async def test_asyncmy_provide_pool_delegates_to_locked_base(monkeypatch: pytest
     assert AsyncmyConfig.provide_pool is not AsyncDatabaseConfig.provide_pool
     results = await asyncio.gather(config.provide_pool(), config.provide_pool())
     assert created == 1
-    assert results == [pool, pool]
+    assert results[0] is pool
+    assert results[1] is pool
