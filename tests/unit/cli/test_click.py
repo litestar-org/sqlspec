@@ -8,10 +8,11 @@ import click
 import pytest
 from click.testing import CliRunner
 
+import sqlspec
 from sqlspec._click import COMMAND_ORDER, alias_group, group_command
 from sqlspec.exceptions import MissingDependencyError
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(sqlspec.__file__).resolve().parents[1]
 
 
 def _run_python(code: str, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

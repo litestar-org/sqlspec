@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 
+import sqlspec
 from sqlspec.utils import _console as console_mod
 from sqlspec.utils._console import Confirm, LazyConsole, Prompt, _PlainConsole, _strip_rich_markup, create_table, escape
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(sqlspec.__file__).resolve().parents[1]
 
 
 def _block_rich(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,7 @@ from litestar.cli.commands.sessions import sessions_group
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.stores.memory import MemoryStore
 
+import sqlspec as sqlspec_pkg
 from sqlspec import SQLSpec
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.adapters.sqlite.litestar import SqliteStore
@@ -111,7 +112,7 @@ def test_database_group_command_order_in_help() -> None:
 
 def test_litestar_group_without_rich_click() -> None:
     """Plugin CLI registration supports db, database, and command options when rich_click is absent."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = Path(sqlspec_pkg.__file__).resolve().parents[1]
     script = f"""
 import sys
 from pathlib import Path
@@ -144,6 +145,30 @@ for args, expected in (
     res = runner.invoke(cli, args, obj=env)
     assert res.exit_code == 0, f"{{args}} failed: {{res.output}}"
     assert expected in res.output, f"{{expected!r}} not in {{res.output}}"
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_database_group_raises_litestar_missing_dependency_without_click() -> None:
+    """Accessing database_group without Click raises Litestar's MissingDependencyException for litestar[cli]."""
+    repo_root = Path(sqlspec_pkg.__file__).resolve().parents[1]
+    script = f"""
+import sys
+
+sys.path.insert(0, {str(repo_root)!r})
+for mod in ("click", "rich", "rich_click"):
+    sys.modules[mod] = None
+
+from litestar.exceptions import MissingDependencyException
+import sqlspec.extensions.litestar as ext
+
+try:
+    _ = ext.database_group
+except MissingDependencyException as exc:
+    assert "litestar[cli]" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected MissingDependencyException")
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"

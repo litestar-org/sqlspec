@@ -5,9 +5,15 @@ from typing import TYPE_CHECKING, Any
 
 from litestar.exceptions import MissingDependencyException
 
-from sqlspec._click import COMMAND_ORDER, alias_group, click
+from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
+
+try:
+    from sqlspec._click import COMMAND_ORDER, alias_group, click
+except MissingDependencyError as exc:
+    package_name = "click"
+    raise MissingDependencyException(package_name, extra="cli") from exc
+
 from sqlspec.cli import add_migration_commands
-from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 from sqlspec.utils.concurrency import run_async
 
