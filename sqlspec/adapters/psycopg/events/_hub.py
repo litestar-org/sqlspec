@@ -19,6 +19,13 @@ from weakref import WeakKeyDictionary
 from sqlspec.adapters.psycopg._typing import PsycopgComposed, PsycopgIdentifier, PsycopgSQL
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
+from sqlspec.extensions.events._postgres import (
+    close_derived_listener_pool_async,
+    close_derived_listener_pool_sync,
+    dispatch_and_record_queue_depth,
+    get_or_create_consumer_queue,
+    register_pool_destroying_hook,
+)
 from sqlspec.extensions.events._store import (
     dispatch_listener_queues,
     normalize_event_channel_name,
@@ -32,10 +39,7 @@ from sqlspec.utils.type_guards import has_notifies
 if TYPE_CHECKING:
     from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("PsycopgAsyncListenerHub", "PsycopgSyncListenerHub")
 
@@ -159,13 +163,7 @@ class PsycopgAsyncListenerHub:
             _record_listener_lifecycle(self._config, self._backend_name, "release", is_async=True)
         listener_config = self._listener_config
         self._listener_config = None
-        if (
-            listener_config is not None
-            and listener_config is not self._config
-            and callable(getattr(listener_config, "close_pool", None))
-        ):
-            with contextlib.suppress(Exception):
-                await listener_config.close_pool()
+        await close_derived_listener_pool_async(listener_config, self._config)
         self._shutting_down = False
         self._stopping = False
 
@@ -177,14 +175,12 @@ class PsycopgAsyncListenerHub:
         if task is None:  # pragma: no cover
             msg = "PsycopgAsyncListenerHub.dequeue requires an active asyncio task"
             raise RuntimeError(msg)
-        queues = self._queues.get(channel)
-        if queues is None:
-            return None
-        queue = queues.get(task)
-        if queue is None:
-            queue = asyncio.Queue(maxsize=self._listener_queue_capacity or 0)
-            queues[task] = queue
-        return queue
+        return cast(
+            "asyncio.Queue[str] | None",
+            get_or_create_consumer_queue(
+                self._queues, channel, task, capacity=self._listener_queue_capacity, queue_factory=asyncio.Queue
+            ),
+        )
 
     def _resolve_listener_config(self) -> "PsycopgAsyncConfig":
         if self._listener_config is None:
@@ -255,11 +251,9 @@ class PsycopgAsyncListenerHub:
         self._register_pool_destroying()
 
     def _register_pool_destroying(self) -> None:
-        if self._pool_destroying_registered:
-            return
-        runtime = self._config.get_observability_runtime()
-        runtime.register_lifecycle_hook("on_pool_destroying", self._pool_destroying_hook)
-        self._pool_destroying_registered = True
+        self._pool_destroying_registered = register_pool_destroying_hook(
+            self._config, self._pool_destroying_hook, registered=self._pool_destroying_registered
+        )
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> "Any":
         return self.shutdown()
@@ -289,17 +283,14 @@ class PsycopgAsyncListenerHub:
             return
 
     def _dispatch(self, channel: str, payload: str) -> None:
-        queues = self._queues.get(channel)
-        if queues is None:
-            return
-        dispatch_listener_queues(
+        dispatch_and_record_queue_depth(
             self._config,
-            list(queues.values()),
+            self._queues,
+            channel,
             payload,
             capacity=self._listener_queue_capacity,
             empty_error=asyncio.QueueEmpty,
         )
-        self._record_queue_depth()
 
     def _record_queue_depth(self) -> None:
         record_listener_queue_depth(self._config, list(self._queues.values()))
@@ -419,13 +410,7 @@ class PsycopgSyncListenerHub:
             _record_listener_lifecycle(self._config, self._backend_name, "release", is_async=False)
         listener_config = self._listener_config
         self._listener_config = None
-        if (
-            listener_config is not None
-            and listener_config is not self._config
-            and callable(getattr(listener_config, "close_pool", None))
-        ):
-            with contextlib.suppress(Exception):
-                listener_config.close_pool()
+        close_derived_listener_pool_sync(listener_config, self._config)
         self._connection = None
         self._stopping = threading.Event()
         self._command_queue = stdlib_queue.Queue()
@@ -436,15 +421,16 @@ class PsycopgSyncListenerHub:
 
     def _get_consumer_queue(self, channel: str) -> "stdlib_queue.Queue[str] | None":
         with self._lock:
-            queues = self._queues.get(channel)
-            if queues is None:
-                return None
-            thread = threading.current_thread()
-            queue = queues.get(thread)
-            if queue is None:
-                queue = stdlib_queue.Queue(maxsize=self._listener_queue_capacity or 0)
-                queues[thread] = queue
-            return queue
+            return cast(
+                "stdlib_queue.Queue[str] | None",
+                get_or_create_consumer_queue(
+                    self._queues,
+                    channel,
+                    threading.current_thread(),
+                    capacity=self._listener_queue_capacity,
+                    queue_factory=stdlib_queue.Queue,
+                ),
+            )
 
     def _resolve_listener_config(self) -> "PsycopgSyncConfig":
         if self._listener_config is None:
@@ -510,11 +496,9 @@ class PsycopgSyncListenerHub:
         self._register_pool_destroying()
 
     def _register_pool_destroying(self) -> None:
-        if self._pool_destroying_registered:
-            return
-        runtime = self._config.get_observability_runtime()
-        runtime.register_lifecycle_hook("on_pool_destroying", self._pool_destroying_hook)
-        self._pool_destroying_registered = True
+        self._pool_destroying_registered = register_pool_destroying_hook(
+            self._config, self._pool_destroying_hook, registered=self._pool_destroying_registered
+        )
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> None:
         self.shutdown()

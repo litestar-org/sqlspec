@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Iterator
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, overload
 
 from mypy_extensions import mypyc_attr
-from sqlglot import exp as _sqlglot_exp
+from sqlglot import exp
 
 from sqlspec.adapters.spanner._typing import (
     SpannerAsyncConnection,
@@ -49,7 +49,7 @@ from sqlspec.adapters.spanner.core import (
 from sqlspec.adapters.spanner.data_dictionary import SpannerAsyncDataDictionary, SpannerSyncDataDictionary
 from sqlspec.core.parameters._registry import register_driver_profile
 from sqlspec.driver._async import AsyncDriverAdapterBase
-from sqlspec.driver._common import ExecutionResult, validate_load_from_storage_kwargs
+from sqlspec.driver._common import ExecutionResult
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler, BaseSyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream, SyncRowStream
 from sqlspec.driver._sync import SyncDriverAdapterBase
@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from sqlspec.core.filters import StatementFilter
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import SchemaT, StatementParameters
 
 __all__ = (
@@ -508,28 +508,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         finally:
             _pending_spanner_options.reset(token)
 
-    def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute query and stream Arrow results to storage."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def load_from_arrow(
         self,
         table: str,
@@ -606,7 +584,7 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         with exc_handler:
             if overwrite:
                 dialect_str = str(self.dialect) if self.dialect else "spanner"
-                table_sql = _sqlglot_exp.to_table(table, dialect=dialect_str).sql(dialect=dialect_str, identify=True)
+                table_sql = exp.to_table(table, dialect=dialect_str).sql(dialect=dialect_str, identify=True)
                 delete_sql = f"DELETE FROM {table_sql} WHERE TRUE"
                 if isinstance(self.connection, SpannerTransaction):
                     writer = cast("_SpannerWriteProtocol", self.connection)
@@ -641,40 +619,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         telemetry_payload["destination"] = table
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
-
-    def load_from_storage(
-        self,
-        table: str,
-        source: "StorageDestination",
-        *,
-        file_format: "StorageFormat",
-        partitioner: "dict[str, object] | None" = None,
-        overwrite: bool = False,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Load artifacts from storage into Spanner table."""
-        validate_load_from_storage_kwargs(kwargs)
-        return super().load_from_storage(
-            table,
-            source,
-            file_format=file_format,
-            partitioner=partitioner,
-            overwrite=overwrite,
-            storage_options=kwargs.get("storage_options"),
-            stage_table=kwargs.get("stage_table"),
-            conflict_keys=kwargs.get("conflict_keys"),
-            on_conflict=kwargs.get("on_conflict", "update"),
-            exclude_update_columns=kwargs.get("exclude_update_columns"),
-            drop_stage_table=kwargs.get("drop_stage_table", True),
-            drop_indexes=kwargs.get("drop_indexes", False),
-            concurrent_indexes=kwargs.get("concurrent_indexes", False),
-            checkpoint_table=kwargs.get("checkpoint_table"),
-            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-            max_workers=kwargs.get("max_workers", 1),
-            executor=kwargs.get("executor", "thread"),
-            arrow_schema=kwargs.get("arrow_schema"),
-            type_casts=kwargs.get("type_casts"),
-        )
 
     def collect_rows(self, cursor: "SpannerSyncConnection", fetched: "list[Any]") -> "tuple[list[Any], list[str], int]":
         """Collect Spanner rows for the direct execution path.
@@ -762,7 +706,6 @@ class SpannerSyncDriver(SyncDriverAdapterBase):
         if not records:
             return
         chunks = self._chunk_mutation_rows(column_list, records)
-        mutation_fn = getattr(self.connection, method_name)
         exc_handler = self.handle_database_exceptions()
         with exc_handler:
             for idx, chunk in enumerate(chunks):
@@ -1221,30 +1164,6 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         finally:
             _pending_spanner_options.reset(token)
 
-    async def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute query and stream Arrow results to storage asynchronously."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = await self._select_for_storage(
-            statement, *parameters, statement_config=statement_config, **kwargs
-        )
-        async_pipeline = self._storage_pipeline()
-        telemetry_payload = await self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=async_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     async def load_from_arrow(
         self,
         table: str,
@@ -1332,7 +1251,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         async with exc_handler:
             if overwrite:
                 dialect_str = str(self.dialect) if self.dialect else "spanner"
-                table_sql = _sqlglot_exp.to_table(table, dialect=dialect_str).sql(dialect=dialect_str, identify=True)
+                table_sql = exp.to_table(table, dialect=dialect_str).sql(dialect=dialect_str, identify=True)
                 delete_sql = f"DELETE FROM {table_sql} WHERE TRUE"
                 if isinstance(self.connection, SpannerAsyncTransaction):
                     writer = cast("_SpannerAsyncWriteProtocol", self.connection)
@@ -1367,40 +1286,6 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         telemetry_payload["destination"] = table
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
-
-    async def load_from_storage(
-        self,
-        table: str,
-        source: "StorageDestination",
-        *,
-        file_format: "StorageFormat",
-        partitioner: "dict[str, object] | None" = None,
-        overwrite: bool = False,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Load artifacts from storage into Spanner table asynchronously."""
-        validate_load_from_storage_kwargs(kwargs)
-        return await super().load_from_storage(
-            table,
-            source,
-            file_format=file_format,
-            partitioner=partitioner,
-            overwrite=overwrite,
-            storage_options=kwargs.get("storage_options"),
-            stage_table=kwargs.get("stage_table"),
-            conflict_keys=kwargs.get("conflict_keys"),
-            on_conflict=kwargs.get("on_conflict", "update"),
-            exclude_update_columns=kwargs.get("exclude_update_columns"),
-            drop_stage_table=kwargs.get("drop_stage_table", True),
-            drop_indexes=kwargs.get("drop_indexes", False),
-            concurrent_indexes=kwargs.get("concurrent_indexes", False),
-            checkpoint_table=kwargs.get("checkpoint_table"),
-            checkpoint_phase=kwargs.get("checkpoint_phase", "default"),
-            max_workers=kwargs.get("max_workers", 1),
-            executor=kwargs.get("executor", "thread"),
-            arrow_schema=kwargs.get("arrow_schema"),
-            type_casts=kwargs.get("type_casts"),
-        )
 
     def collect_rows(
         self, cursor: "SpannerAsyncConnection", fetched: "list[Any]"

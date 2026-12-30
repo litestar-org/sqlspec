@@ -288,7 +288,7 @@ class InsertFromSelectMixin:
             raise SQLBuilderError(msg)
 
         builder = cast("QueryBuilder", self)
-        select_expr: exp.Expr | None = builder._embed_subquery(select_builder, alias_hint="insert_src")
+        select_expr: exp.Expr | None = builder._embed_subquery(select_builder)
 
         if select_expr is not None and isinstance(select_expr, (exp.Select, exp.SetOperation)):
             select_with = select_expr.args.get("with_")

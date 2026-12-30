@@ -85,7 +85,7 @@ def build_statement_config_from_profile(
     """
     parameter_config = _style_config_from_profile(profile, parameter_overrides, json_serializer, json_deserializer)
 
-    from sqlspec.core.statement import StatementConfig as _StatementConfig
+    from sqlspec.core.statement import StatementConfig
 
     statement_kwargs: dict[str, Any] = {}
     if profile.default_dialect is not None:
@@ -96,7 +96,7 @@ def build_statement_config_from_profile(
         statement_kwargs.update(statement_overrides)
 
     filtered_statement_kwargs = {k: v for k, v in statement_kwargs.items() if v is not None}
-    return _StatementConfig(parameter_config=parameter_config, **filtered_statement_kwargs)
+    return StatementConfig(parameter_config=parameter_config, **filtered_statement_kwargs)
 
 
 def _style_config_from_profile(

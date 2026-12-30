@@ -26,17 +26,15 @@ from psycopg.types.json import set_json_loads as cockroach_psycopg_set_json_load
 from psycopg_pool import AsyncConnectionPool as CockroachPsycopgAsyncConnectionPool
 from psycopg_pool import ConnectionPool as CockroachPsycopgConnectionPool
 
+from sqlspec.driver._session import AsyncDriverSessionContext, SyncDriverSessionContext
 from sqlspec.typing import import_optional_attr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from types import TracebackType
     from typing import TypeAlias
 
     from psycopg.crdb import AsyncCrdbConnection, CrdbConnection
 
     from sqlspec.adapters.cockroach_psycopg.driver import CockroachPsycopgAsyncDriver, CockroachPsycopgSyncDriver
-    from sqlspec.core import StatementConfig
 
     CockroachSyncConnection: TypeAlias = CrdbConnection[Any]
     CockroachAsyncConnection: TypeAlias = AsyncCrdbConnection[Any]
@@ -79,172 +77,54 @@ _COCKROACH_PSYCOPG_SYNC_DRIVER_CLS: "type[CockroachPsycopgSyncDriver] | None" = 
 _COCKROACH_PSYCOPG_ASYNC_DRIVER_CLS: "type[CockroachPsycopgAsyncDriver] | None" = None
 
 
-class CockroachPsycopgSyncSessionContext:
+class CockroachPsycopgSyncSessionContext(SyncDriverSessionContext):
     """Sync context manager for CockroachDB psycopg sessions."""
 
-    __slots__ = (
-        "_acquire_connection",
-        "_connection",
-        "_driver",
-        "_driver_features",
-        "_prepare_driver",
-        "_release_connection",
-        "_statement_config",
-    )
+    __slots__ = ()
 
-    def __init__(
-        self,
-        acquire_connection: "Callable[[], Any]",
-        release_connection: "Callable[..., Any]",
-        statement_config: "StatementConfig | Callable[[], StatementConfig]",
-        driver_features: "dict[str, Any]",
-        prepare_driver: "Callable[[CockroachPsycopgSyncDriver], CockroachPsycopgSyncDriver]",
-    ) -> None:
-        self._acquire_connection = acquire_connection
-        self._release_connection = release_connection
-        self._statement_config = statement_config
-        self._driver_features = driver_features
-        self._prepare_driver = prepare_driver
-        self._connection: Any = None
-        self._driver: CockroachPsycopgSyncDriver | None = None
+    if TYPE_CHECKING:
 
-    def __enter__(self) -> "CockroachPsycopgSyncDriver":
-        driver_cls = _resolve_cockroach_psycopg_sync_driver()
-        self._connection = self._acquire_connection()
-        try:
-            statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
-            self._driver = driver_cls(
-                connection=self._connection, statement_config=statement_config, driver_features=self._driver_features
-            )
-            return self._prepare_driver(self._driver)
-        except BaseException as exc:
-            self.__exit__(type(exc), exc, exc.__traceback__)
-            raise
+        def __enter__(self) -> "CockroachPsycopgSyncDriver": ...
 
-    def __exit__(
-        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
-    ) -> "bool | None":
-        driver = self._driver
-        rollback_exc: BaseException | None = None
-        try:
+    def _resolve_driver_class(self) -> "type[CockroachPsycopgSyncDriver]":
+        return _resolve_cockroach_psycopg_sync_driver()
+
+    def _cleanup_driver(self, driver: Any, *, error: bool) -> None:
+        driver._close_open_streams(error=error)
+        if (
+            getattr(driver, "_transaction_active", False)
+            or getattr(driver, "_connection_in_transaction", lambda: False)()
+        ):
             try:
-                if driver is not None:
-                    driver._close_open_streams(error=exc_type is not None)
-                if driver is not None and (
-                    getattr(driver, "_transaction_active", False)
-                    or getattr(driver, "_connection_in_transaction", lambda: False)()
-                ):
-                    try:
-                        driver.rollback()
-                    except BaseException as exc:
-                        rollback_exc = exc
-                        if exc_type is None:
-                            raise
-            except BaseException as exc:
-                if rollback_exc is None:
-                    rollback_exc = exc
-                raise
-            finally:
-                self._driver = None
-                if self._connection is not None:
-                    release_type = exc_type if exc_type is not None else (type(rollback_exc) if rollback_exc else None)
-                    release_val = exc_val if exc_val is not None else rollback_exc
-                    release_tb = (
-                        exc_tb if exc_tb is not None else (rollback_exc.__traceback__ if rollback_exc else None)
-                    )
-                    self._release_connection(
-                        self._connection, exc_type=release_type, exc_val=release_val, exc_tb=release_tb
-                    )
-                    self._connection = None
-        finally:
-            self._driver = None
-            if driver is not None:
-                driver._mark_closed()
-        return None
+                driver.rollback()
+            except BaseException:
+                if not error:
+                    raise
 
 
-class CockroachPsycopgAsyncSessionContext:
+class CockroachPsycopgAsyncSessionContext(AsyncDriverSessionContext):
     """Async context manager for CockroachDB psycopg sessions."""
 
-    __slots__ = (
-        "_acquire_connection",
-        "_connection",
-        "_driver",
-        "_driver_features",
-        "_prepare_driver",
-        "_release_connection",
-        "_statement_config",
-    )
+    __slots__ = ()
 
-    def __init__(
-        self,
-        acquire_connection: "Callable[[], Any]",
-        release_connection: "Callable[..., Any]",
-        statement_config: "StatementConfig | Callable[[], StatementConfig]",
-        driver_features: "dict[str, Any]",
-        prepare_driver: "Callable[[CockroachPsycopgAsyncDriver], CockroachPsycopgAsyncDriver]",
-    ) -> None:
-        self._acquire_connection = acquire_connection
-        self._release_connection = release_connection
-        self._statement_config = statement_config
-        self._driver_features = driver_features
-        self._prepare_driver = prepare_driver
-        self._connection: Any = None
-        self._driver: CockroachPsycopgAsyncDriver | None = None
+    if TYPE_CHECKING:
 
-    async def __aenter__(self) -> "CockroachPsycopgAsyncDriver":
-        driver_cls = _resolve_cockroach_psycopg_async_driver()
-        self._connection = await self._acquire_connection()
-        try:
-            statement_config = self._statement_config() if callable(self._statement_config) else self._statement_config
-            self._driver = driver_cls(
-                connection=self._connection, statement_config=statement_config, driver_features=self._driver_features
-            )
-            return self._prepare_driver(self._driver)
-        except BaseException as exc:
-            await self.__aexit__(type(exc), exc, exc.__traceback__)
-            raise
+        async def __aenter__(self) -> "CockroachPsycopgAsyncDriver": ...
 
-    async def __aexit__(
-        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
-    ) -> "bool | None":
-        driver = self._driver
-        rollback_exc: BaseException | None = None
-        try:
+    def _resolve_driver_class(self) -> "type[CockroachPsycopgAsyncDriver]":
+        return _resolve_cockroach_psycopg_async_driver()
+
+    async def _cleanup_driver(self, driver: Any, *, error: bool) -> None:
+        await driver._close_open_streams(error=error)
+        if (
+            getattr(driver, "_transaction_active", False)
+            or getattr(driver, "_connection_in_transaction", lambda: False)()
+        ):
             try:
-                if driver is not None:
-                    await driver._close_open_streams(error=exc_type is not None)
-                if driver is not None and (
-                    getattr(driver, "_transaction_active", False)
-                    or getattr(driver, "_connection_in_transaction", lambda: False)()
-                ):
-                    try:
-                        await driver.rollback()
-                    except BaseException as exc:
-                        rollback_exc = exc
-                        if exc_type is None:
-                            raise
-            except BaseException as exc:
-                if rollback_exc is None:
-                    rollback_exc = exc
-                raise
-            finally:
-                self._driver = None
-                if self._connection is not None:
-                    release_type = exc_type if exc_type is not None else (type(rollback_exc) if rollback_exc else None)
-                    release_val = exc_val if exc_val is not None else rollback_exc
-                    release_tb = (
-                        exc_tb if exc_tb is not None else (rollback_exc.__traceback__ if rollback_exc else None)
-                    )
-                    await self._release_connection(
-                        self._connection, exc_type=release_type, exc_val=release_val, exc_tb=release_tb
-                    )
-                    self._connection = None
-        finally:
-            self._driver = None
-            if driver is not None:
-                driver._mark_closed()
-        return None
+                await driver.rollback()
+            except BaseException:
+                if not error:
+                    raise
 
 
 def _resolve_cockroach_psycopg_sync_driver() -> "type[CockroachPsycopgSyncDriver]":

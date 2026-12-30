@@ -7,7 +7,7 @@ import ssl
 import threading
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -58,12 +58,9 @@ from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.typing import ALLOYDB_CONNECTOR_INSTALLED, CLOUD_SQL_CONNECTOR_INSTALLED, import_optional_attr
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.serializers import from_json, to_json
-from sqlspec.utils.tenant import TenantContextPayload
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import AbstractContextManager
-    from uuid import UUID
 
     from sqlspec.core import StatementConfig
     from sqlspec.core.tenant import SyncTenantStrategy, TenantStrategyShorthand
@@ -437,64 +434,6 @@ class Pg8000Config(SyncDatabaseConfig[Pg8000Connection, Pg8000ConnectionPool, Pg
         except Exception as exc:
             _raise_mapped_connection_error(exc)
             raise
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: None = None,
-        bypass_tenant: Literal[False] = False,
-        **kwargs: Any,
-    ) -> Pg8000SessionContext: ...
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractContextManager[Pg8000Driver]": ...
-
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "Pg8000SessionContext | AbstractContextManager[Pg8000Driver]":
-        """Provide a driver session context manager.
-
-        Args:
-            *args: Additional positional arguments.
-            statement_config: Optional statement configuration override.
-            tenant: Tenant identity or payload bound until session cleanup; None inherits the current scope.
-            bypass_tenant: Explicitly bypass tenant setup for this session.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            A pg8000 driver session context manager.
-        """
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
-            return self._provide_sync_tenant_session(
-                TenantContextPayload.bypass(), *args, statement_config=statement_config, **kwargs
-            )
-        if tenant is not None:
-            return self._provide_sync_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
-        handler = _Pg8000SessionConnectionHandler(self)
-        return Pg8000SessionContext(
-            acquire_connection=handler.acquire_connection,
-            release_connection=handler.release_connection,
-            statement_config=statement_config or self._default_runtime_statement_config,
-            driver_features=self.driver_features,
-            prepare_driver=self._prepare_driver,
-        )
 
     def derive_direct_config(self) -> Self:
         """Derive a session-mode pg8000 configuration targeting ``direct_dsn`` when configured.

@@ -10,7 +10,13 @@ from starlette.middleware import Middleware
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.core._cursor import resolve_plugin_cursor_settings
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import resolve_plugin_config, resolve_plugin_state
+from sqlspec.extensions._web_common import (
+    ensure_unique_state_keys,
+    extract_extension_settings,
+    resolve_plugin_config,
+    resolve_plugin_state,
+    validate_tenant_extractor,
+)
 from sqlspec.extensions.starlette._state import CommitMode, SQLSpecConfigState
 from sqlspec.extensions.starlette._utils import (
     get_or_create_db_session,
@@ -29,7 +35,7 @@ from sqlspec.extensions.starlette.middleware import (
     get_request_resource_async,
     has_tenant_strategy,
 )
-from sqlspec.utils.config_tools import normalize_extension_status_codes, resolve_extension_commit_mode
+from sqlspec.utils.config_tools import normalize_extension_status_codes
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.routing import validate_routing_middleware_settings
 from sqlspec.utils.sync_tools import ensure_async_
@@ -432,48 +438,16 @@ class SQLSpecPlugin:
         config: Any, framework_config: "dict[str, Any]", *, default_sqlcommenter_framework: str
     ) -> "dict[str, Any]":
         """Build normalized Starlette/FastAPI settings from a framework config mapping."""
-        pool_key = framework_config.get("pool_key", DEFAULT_POOL_KEY)
-        if not config.supports_connection_pooling and pool_key == DEFAULT_POOL_KEY:
-            pool_key = f"_{DEFAULT_POOL_KEY}_{id(config)}"
-        connection_key = framework_config.get("connection_key", DEFAULT_CONNECTION_KEY)
-        session_key = framework_config.get("session_key", DEFAULT_SESSION_KEY)
-        correlation_headers = framework_config.get("correlation_headers")
-        return {
-            "connection_key": connection_key,
-            "pool_key": pool_key,
-            "session_key": session_key,
-            "replica_connection_key": framework_config.get(
-                "replica_connection_key",
-                "db_replica_connection" if connection_key == DEFAULT_CONNECTION_KEY else f"{connection_key}_replica",
-            ),
-            "replica_pool_key": framework_config.get(
-                "replica_pool_key", "db_replica_pool" if pool_key == DEFAULT_POOL_KEY else f"{pool_key}_replica"
-            ),
-            "replica_session_key": framework_config.get(
-                "replica_session_key",
-                "db_replica_session" if session_key == DEFAULT_SESSION_KEY else f"{session_key}_replica",
-            ),
-            "routing_session_key": framework_config.get("routing_session_key"),
-            "default_routing_mode": framework_config.get("default_routing_mode", "auto"),
-            "enable_routing_middleware": framework_config.get("enable_routing_middleware", True),
-            "routing_header": framework_config.get("routing_header"),
-            "primary_pin_cookie": framework_config.get("primary_pin_cookie"),
-            "primary_pin_secret": framework_config.get("primary_pin_secret"),
-            "commit_mode": resolve_extension_commit_mode(config, framework_config, DEFAULT_COMMIT_MODE),
-            "extra_commit_statuses": framework_config.get("extra_commit_statuses"),
-            "extra_rollback_statuses": framework_config.get("extra_rollback_statuses"),
-            "disable_di": framework_config.get("disable_di", False),
-            "enable_correlation_middleware": framework_config.get("enable_correlation_middleware", True),
-            "correlation_header": framework_config.get("correlation_header", "x-request-id"),
-            "correlation_headers": tuple(correlation_headers) if correlation_headers is not None else None,
-            "auto_trace_headers": framework_config.get("auto_trace_headers", True),
-            "enable_sqlcommenter_middleware": framework_config.get("enable_sqlcommenter_middleware", True),
-            "tenant_extractor": framework_config.get("tenant_extractor"),
-            "sqlcommenter_framework": framework_config.get("sqlcommenter_framework", default_sqlcommenter_framework),
-            "pagination_cursor_secret": framework_config.get("pagination_cursor_secret"),
-            "pagination_cursor_ttl": framework_config.get("pagination_cursor_ttl"),
-            "pagination_cursor_encrypted": framework_config.get("pagination_cursor_encrypted"),
-        }
+        return extract_extension_settings(
+            config,
+            framework_config,
+            default_connection_key=DEFAULT_CONNECTION_KEY,
+            default_pool_key=DEFAULT_POOL_KEY,
+            default_session_key=DEFAULT_SESSION_KEY,
+            default_commit_mode=DEFAULT_COMMIT_MODE,
+            default_sqlcommenter_framework=default_sqlcommenter_framework,
+            include_cursor_settings=True,
+        )
 
     def _config_state(self, config: Any, settings: "dict[str, Any]") -> SQLSpecConfigState:
         """Create configuration state object.
@@ -488,9 +462,7 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: A tenant extractor is configured without a tenant strategy.
         """
-        if settings.get("tenant_extractor") is not None and not has_tenant_strategy(config):
-            msg = "tenant_extractor requires driver_features['tenant_strategy'] on the same configuration"
-            raise ImproperConfigurationError(msg)
+        validate_tenant_extractor(config, settings.get("tenant_extractor"))
         enable_routing, routing_header, primary_pin_cookie, primary_pin_secret = validate_routing_middleware_settings(
             enable_routing_middleware=settings.get("enable_routing_middleware", True),
             routing_header=settings.get("routing_header"),
@@ -530,26 +502,11 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: If duplicate keys found.
         """
-        all_keys: set[str] = set()
-        for state in self._config_states:
-            keys = [
-                key
-                for key in (
-                    state.connection_key,
-                    state.pool_key,
-                    state.session_key,
-                    state.replica_connection_key,
-                    state.replica_pool_key,
-                    state.replica_session_key,
-                    state.routing_session_key,
-                )
-                if key is not None
-            ]
-            duplicates = all_keys.intersection(keys)
-            if duplicates or len(keys) != len(set(keys)):
-                msg = f"Duplicate state keys found: {duplicates or keys}"
-                raise ImproperConfigurationError(msg)
-            all_keys.update(keys)
+        ensure_unique_state_keys(
+            self._config_states,
+            include_pool_keys=True,
+            error_formatter=lambda duplicates, keys: f"Duplicate state keys found: {duplicates or keys}",
+        )
 
     def _add_correlation_middleware(self, app: "Starlette") -> None:
         """Add correlation middleware if any config enables it.

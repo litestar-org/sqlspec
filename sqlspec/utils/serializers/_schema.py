@@ -1056,10 +1056,10 @@ class SchemaSerializer:
         if is_attrs_instance(sample):
             return (AttrsDumper.for_type(type(sample)), True)
         if isinstance(sample, Mapping):
-            return (cls._mapping, True)
+            return (dict, True)
         if has_dict_attribute(sample):
             return (cls._dict_attr, True)
-        return (cls._mapping, True)
+        return (dict, True)
 
     def dump_one(self, item: Any) -> "dict[str, Any]":
         """Dump a single schema object into a dictionary."""
@@ -1095,10 +1095,6 @@ class SchemaSerializer:
     @staticmethod
     def _dict_attr(value: Any) -> "dict[str, Any]":
         return dict(value.__dict__)
-
-    @staticmethod
-    def _mapping(value: Any) -> "dict[str, Any]":
-        return dict(value)
 
 
 def get_collection_serializer(

@@ -23,11 +23,11 @@ if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable
 
+from sqlspec.utils._lock import Lock as _Lock
+
 try:
-    from librt.threading import Lock as _Lock
     from librt.time import time as _now
 except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
     from time import time as _now
 
 __all__ = ("SqliteConnectionPool",)

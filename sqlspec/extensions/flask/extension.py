@@ -10,7 +10,14 @@ from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions._web_common import has_tenant_strategy, resolve_plugin_config, resolve_plugin_state
+from sqlspec.extensions._web_common import (
+    derive_replica_keys,
+    ensure_unique_state_keys,
+    resolve_plugin_config,
+    resolve_plugin_state,
+    select_teardown_exception,
+    validate_tenant_extractor,
+)
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
 from sqlspec.extensions.flask._state import FlaskConfigState
 from sqlspec.extensions.flask._utils import get_or_create_db_session, get_request_tenant, set_request_tenant
@@ -408,9 +415,16 @@ class SQLSpecPlugin:
         enable_sqlcommenter = bool(flask_config.get("enable_sqlcommenter_middleware", True))
 
         is_async = isinstance(config, (AsyncDatabaseConfig, NoPoolAsyncConfig))
-        if flask_config.get("tenant_extractor") is not None and not has_tenant_strategy(config):
-            msg = "tenant_extractor requires driver_features['tenant_strategy'] on the same configuration"
-            raise ImproperConfigurationError(msg)
+        validate_tenant_extractor(config, flask_config.get("tenant_extractor"))
+        replica_connection_key, _, replica_session_key = derive_replica_keys(
+            flask_config,
+            connection_key=connection_key,
+            pool_key=None,
+            session_key=session_key,
+            default_connection_key=f"sqlspec_connection_{DEFAULT_SESSION_KEY}",
+            default_pool_key=None,
+            default_session_key=DEFAULT_SESSION_KEY,
+        )
 
         return FlaskConfigState(
             config=config,
@@ -427,16 +441,8 @@ class SQLSpecPlugin:
             correlation_headers=correlation_headers,
             auto_trace_headers=auto_trace_headers,
             enable_sqlcommenter_middleware=enable_sqlcommenter,
-            replica_session_key=flask_config.get(
-                "replica_session_key",
-                "db_replica_session" if session_key == DEFAULT_SESSION_KEY else f"{session_key}_replica",
-            ),
-            replica_connection_key=flask_config.get(
-                "replica_connection_key",
-                "db_replica_connection"
-                if connection_key == f"sqlspec_connection_{DEFAULT_SESSION_KEY}"
-                else f"{connection_key}_replica",
-            ),
+            replica_session_key=replica_session_key,
+            replica_connection_key=replica_connection_key,
             routing_session_key=flask_config.get("routing_session_key"),
             default_routing_mode=flask_config.get("default_routing_mode", "auto"),
             enable_routing_middleware=flask_config.get("enable_routing_middleware", True),
@@ -472,24 +478,13 @@ class SQLSpecPlugin:
         Raises:
             ImproperConfigurationError: If duplicate keys found.
         """
-        all_keys: set[str] = set()
-        for state in self._config_states:
-            keys = [
-                key
-                for key in (
-                    state.connection_key,
-                    state.session_key,
-                    state.replica_connection_key,
-                    state.replica_session_key,
-                    state.routing_session_key,
-                )
-                if key is not None
-            ]
-            duplicates = all_keys.intersection(keys)
-            if duplicates or len(keys) != len(set(keys)):
-                msg = f"Duplicate state keys found: {duplicates}. Use unique session_key values."
-                raise ImproperConfigurationError(msg)
-            all_keys.update(keys)
+        ensure_unique_state_keys(
+            self._config_states,
+            include_pool_keys=False,
+            error_formatter=lambda duplicates, _keys: (
+                f"Duplicate state keys found: {duplicates}. Use unique session_key values."
+            ),
+        )
 
     def _register_shutdown_hook(self) -> None:
         """Register shutdown hook for pool and portal cleanup."""
@@ -617,8 +612,7 @@ class SQLSpecPlugin:
                 else:
                     self._execute_rollback(session, config_state, connection=connection)
             except BaseException as exc:
-                if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                    primary_exc = exc
+                primary_exc = select_teardown_exception(primary_exc, exc)
 
         for config_state in self._routing_session_states:
             routing_key = config_state.routing_session_key
@@ -632,8 +626,7 @@ class SQLSpecPlugin:
                     else:
                         self._execute_rollback(facade, config_state)
                 except BaseException as exc:
-                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                        primary_exc = exc
+                    primary_exc = select_teardown_exception(primary_exc, exc)
         if primary_exc is not None:
             raise primary_exc
         return response
@@ -1179,8 +1172,7 @@ class _StreamedResponseFinalizer:
                         else:
                             self._plugin._execute_rollback(resource, config_state)
                 except BaseException as exc:
-                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                        primary_exc = exc
+                    primary_exc = select_teardown_exception(primary_exc, exc)
                 finally:
                     exit_info = (
                         exc_info
@@ -1199,8 +1191,7 @@ class _StreamedResponseFinalizer:
                         with TenantContext.bind(captured_payload):
                             context.__exit__(*exit_info)
             except BaseException as exc:
-                if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                    primary_exc = exc
+                primary_exc = select_teardown_exception(primary_exc, exc)
         for config_state, session, connection, conn_ctx, captured_payload, has_captured_payload in entries:
             try:
                 try:
@@ -1215,8 +1206,7 @@ class _StreamedResponseFinalizer:
                         else:
                             self._plugin._execute_rollback(session, config_state, connection=connection)
                 except BaseException as exc:
-                    if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                        primary_exc = exc
+                    primary_exc = select_teardown_exception(primary_exc, exc)
                 finally:
                     exit_info = (
                         exc_info
@@ -1231,8 +1221,7 @@ class _StreamedResponseFinalizer:
                         config_state, session, connection, conn_ctx, captured_payload, has_captured_payload, exit_info
                     )
             except BaseException as exc:
-                if primary_exc is None or (isinstance(primary_exc, Exception) and not isinstance(exc, Exception)):
-                    primary_exc = exc
+                primary_exc = select_teardown_exception(primary_exc, exc)
         if primary_exc is not None:
             raise primary_exc
 
@@ -1245,8 +1234,8 @@ class _StreamedResponseFinalizer:
 
     def record_exception(self, exc: BaseException) -> None:
         """Record a teardown exception so finalization rolls back instead of committing."""
-        current = self._exc_info[1]
-        if current is None or (isinstance(current, Exception) and not isinstance(exc, Exception)):
+        selected = select_teardown_exception(self._exc_info[1], exc)
+        if selected is exc:
             self._exc_info = (type(exc), exc, exc.__traceback__)
 
 

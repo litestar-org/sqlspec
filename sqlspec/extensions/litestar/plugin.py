@@ -53,21 +53,19 @@ from sqlspec.driver import DeferredAsyncSession, raise_async_connection_required
 from sqlspec.driver._routing import AsyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError, IntegrityError, NotFoundError
 from sqlspec.extensions._web_common import (
-    has_tenant_strategy,
+    derive_replica_keys,
+    prepare_config_state_metadata,
+    select_teardown_exception,
     should_auto_begin_on_write,
     should_commit_status,
-    tenant_receipt_key,
     uses_request_routing,
-    validate_commit_rollback_overlap,
 )
 from sqlspec.extensions.litestar._utils import (
-    _REQUEST_HOLDER,
     _SCOPE_NAMESPACE,
-    _current_task,
-    _RequestSessionHolder,
     delete_sqlspec_scope_state,
     get_sqlspec_scope_state,
     publish_request_session,
+    request_session_scope,
     set_sqlspec_scope_state,
 )
 from sqlspec.extensions.litestar.cli import database_group
@@ -167,7 +165,6 @@ __all__ = (
     "CorrelationMiddleware",
     "PluginConfigState",
     "SQLSpecPlugin",
-    "_OffsetPaginationSchemaPlugin",
     "integrity_error_handler",
     "not_found_error_handler",
 )
@@ -196,29 +193,6 @@ _NONE_TYPE: Final[type[None]] = type(None)
 _POOL_TYPE_ARG_INDEX: Final[int] = 1
 _LITESTAR_NUMPY_ARRAY_LOCK: Final[_Lock] = _Lock()
 _LITESTAR_NUMPY_ARRAY_TYPE: type[Any] | None = None
-
-
-class _RequestSessionScope:
-    """Slotted context manager installing a task-owned request session holder."""
-
-    __slots__ = ("_holder", "_token")
-
-    def __init__(self) -> None:
-        self._holder: Any = None
-        self._token: Any = None
-
-    def __enter__(self) -> Any:
-        holder = _RequestSessionHolder(_current_task())
-        self._holder = holder
-        self._token = _REQUEST_HOLDER.set(holder)
-        return holder
-
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        token = self._token
-        self._token = None
-        self._holder = None
-        if token is not None:
-            _REQUEST_HOLDER.reset(token)
 
 
 def not_found_error_handler(request: "Request[Any, Any, Any]", exc: NotFoundError) -> "Response[Any]":
@@ -406,7 +380,7 @@ class ConnectionCleanupMiddleware:
         if scope.get("type") not in _ASGI_SCOPE_TYPES or not self._targets:
             await self._app(scope, receive, send)
             return
-        with _RequestSessionScope():
+        with request_session_scope():
             await self._route_request(scope, receive, send)
 
     async def _route_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
@@ -549,22 +523,13 @@ class ConnectionCleanupMiddleware:
                         namespace.pop(target.stream_deferred_scope_key, None)
                         namespace.pop(target.lock_scope_key, None)
             except BaseException as exc:
-                primary_exc = self._select_teardown_exception(primary_exc, exc)
+                primary_exc = select_teardown_exception(primary_exc, exc)
 
         if primary_exc is not None:
             raise primary_exc
 
-    @staticmethod
-    def _select_teardown_exception(current: BaseException | None, candidate: BaseException) -> BaseException:
-        """Select the primary teardown exception to re-raise after completing all targets."""
-        if current is None:
-            return candidate
-        if isinstance(current, Exception) and not isinstance(candidate, Exception):
-            return candidate
-        return current
 
-
-@dataclass
+@dataclass(slots=True)
 class PluginConfigState:
     """Internal state for each database configuration."""
 
@@ -628,10 +593,17 @@ class PluginConfigState:
     def __post_init__(self) -> None:
         self.extra_commit_statuses = normalize_extension_status_codes(self.extra_commit_statuses)
         self.extra_rollback_statuses = normalize_extension_status_codes(self.extra_rollback_statuses)
-        validate_commit_rollback_overlap(self.extra_commit_statuses, self.extra_rollback_statuses)
-        self.is_async = bool(getattr(self.config, "is_async", False))
-        self.auto_begin_on_write = should_auto_begin_on_write(self.config, self.commit_mode)
-        self.has_tenant_strategy = has_tenant_strategy(self.config)
+        self.tenant_receipt_keys, self.is_async, self.auto_begin_on_write, self.has_tenant_strategy = (
+            prepare_config_state_metadata(
+                self.config,
+                session_key=self.session_key,
+                connection_key=self.connection_key,
+                commit_mode=self.commit_mode,
+                extra_commit_statuses=self.extra_commit_statuses,
+                extra_rollback_statuses=self.extra_rollback_statuses,
+                include_shared_fallback=False,
+            )
+        )
         self.uses_request_routing = uses_request_routing(self)
         self.routing_header_bytes = (
             self.routing_header.lower().encode("ascii") if self.routing_header is not None else None
@@ -654,13 +626,6 @@ class PluginConfigState:
             self.routing_session_ctx_key = f"{self.routing_session_key}_ctx"
             self.routing_session_tenant_key = tenant_payload_key(self.routing_session_key)
             self.routing_session_deferred_key = f"{self.routing_session_key}_deferred"
-        self.tenant_receipt_keys = tuple(
-            dict.fromkeys(
-                tenant_receipt_key(key)
-                for key in (self.session_key, self.connection_key, getattr(self.config, "bind_key", None))
-                if isinstance(key, str) and key
-            )
-        )
         self.dependency_keys = (
             self.connection_key,
             self.pool_key,
@@ -1762,22 +1727,24 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             primary_pin_secret=litestar_config.get("primary_pin_secret"),
         )
 
+        replica_connection_key, replica_pool_key, replica_session_key = derive_replica_keys(
+            litestar_config,
+            connection_key=connection_key,
+            pool_key=pool_key,
+            session_key=session_key,
+            default_connection_key=DEFAULT_CONNECTION_KEY,
+            default_pool_key=DEFAULT_POOL_KEY,
+            default_session_key=DEFAULT_SESSION_KEY,
+        )
+
         return {
             "tenant_settings": TenantResolutionSettings.from_extension_config(litestar_config),
             "connection_key": connection_key,
             "pool_key": pool_key,
             "session_key": session_key,
-            "replica_connection_key": litestar_config.get(
-                "replica_connection_key",
-                "db_replica_connection" if connection_key == DEFAULT_CONNECTION_KEY else f"{connection_key}_replica",
-            ),
-            "replica_pool_key": litestar_config.get(
-                "replica_pool_key", "db_replica_pool" if pool_key == DEFAULT_POOL_KEY else f"{pool_key}_replica"
-            ),
-            "replica_session_key": litestar_config.get(
-                "replica_session_key",
-                "db_replica_session" if session_key == DEFAULT_SESSION_KEY else f"{session_key}_replica",
-            ),
+            "replica_connection_key": replica_connection_key,
+            "replica_pool_key": replica_pool_key,
+            "replica_session_key": replica_session_key,
             "routing_session_key": litestar_config.get("routing_session_key"),
             "default_routing_mode": litestar_config.get("default_routing_mode", "auto"),
             "enable_routing_middleware": enable_routing,

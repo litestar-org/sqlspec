@@ -923,28 +923,6 @@ class OracleSyncDriver(SyncDriverAdapterBase):
         self._log_pipeline_skip("asyncio_thin_required", stack)
         return super().execute_stack(stack, continue_on_error=continue_on_error)
 
-    def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder | SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream Arrow-formatted output to storage (sync)."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def load_from_arrow(
         self,
         table: str,
@@ -2153,30 +2131,6 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             return await super().execute_stack(stack, continue_on_error=continue_on_error)
 
         return await self._execute_stack_native(stack, continue_on_error=continue_on_error)
-
-    async def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder | SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and write Arrow-compatible output to storage (async)."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = await self._select_for_storage(
-            statement, *parameters, statement_config=statement_config, **kwargs
-        )
-        async_pipeline = self._storage_pipeline()
-        telemetry_payload = await self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=async_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
 
     async def load_from_arrow(
         self,

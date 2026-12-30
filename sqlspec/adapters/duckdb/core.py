@@ -209,7 +209,6 @@ def format_identifier(identifier: str) -> str:
     return ".".join(quote_identifier(part) for part in parts)
 
 
-_TIME_TO_ISO: Final = time_iso_convert
 _DECIMAL_TO_STRING: Final = build_decimal_converter(mode="string")
 
 
@@ -653,8 +652,8 @@ def build_profile() -> "DriverParameterProfile":
         json_serializer_strategy="helper",
         custom_type_coercions={
             bool: _identity,
-            datetime: _TIME_TO_ISO,
-            date: _TIME_TO_ISO,
+            datetime: time_iso_convert,
+            date: time_iso_convert,
             Decimal: _DECIMAL_TO_STRING,
             **build_uuid_coercions(),
         },

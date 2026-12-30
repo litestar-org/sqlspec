@@ -84,7 +84,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import Statement
     from sqlspec.driver._common import ExecutionResult, StreamT
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import ArrowReturnFormat, StatementParameters
 
 __all__ = ("AdbcCursor", "AdbcDriver", "AdbcExceptionHandler", "AdbcSessionContext")
@@ -742,10 +742,6 @@ class AdbcDriver(SyncDriverAdapterBase):
         with self.with_cursor(self.connection) as cursor:
             cursor.execute(f'SET search_path TO {quoted_schema}, "$user", public')
 
-    def set_migration_non_transactional_schema(self, schema: str) -> None:
-        """Set the PostgreSQL search path for non-transactional migration SQL."""
-        self.set_migration_session_schema(schema)
-
     def reset_migration_session_schema(self) -> None:
         """Reset PostgreSQL search path after non-transactional migration SQL."""
         if not self._is_postgres:
@@ -947,29 +943,6 @@ class AdbcDriver(SyncDriverAdapterBase):
             raise RuntimeError(msg)  # pragma: no cover
 
         return arrow_result
-
-    def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder | SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Stream query results to storage via the Arrow fast path."""
-
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
 
     def load_from_arrow(
         self,

@@ -6,16 +6,13 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.pymssql._typing import PYMSSQL_MODULE, PymssqlConnection
 from sqlspec.driver._pool import SyncTaskConnectionPool, ping_sync_connection
-from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ("PymssqlConnectionPool",)
 
-logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pymssql"
-pymssql = PYMSSQL_MODULE
 
 
 @mypyc_attr(allow_interpreted_subclasses=False)
@@ -55,7 +52,7 @@ class PymssqlConnectionPool(SyncTaskConnectionPool):
         return cast("PymssqlConnection", super().new_connection())
 
     def _open_connection(self) -> PymssqlConnection:
-        return cast("PymssqlConnection", pymssql.connect(**self._connection_parameters))
+        return cast("PymssqlConnection", PYMSSQL_MODULE.connect(**self._connection_parameters))
 
     def _is_connection_alive(self, connection: PymssqlConnection) -> bool:
         return ping_sync_connection(connection)

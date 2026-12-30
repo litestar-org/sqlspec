@@ -2,7 +2,6 @@
 
 import contextlib
 import inspect
-import time
 from typing import TYPE_CHECKING, Any, Final
 
 from mypy_extensions import mypyc_attr
@@ -24,14 +23,12 @@ from sqlspec.driver._pool import (
     SyncTaskConnectionPool,
     ping_sync_connection,
 )
-from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 __all__ = ("PydrdaAsyncConnectionPool", "PydrdaAsyncPoolConnectionContext", "PydrdaSyncConnectionPool")
 
-logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "pydrda"
 _MISSING: Final[object] = object()
 
@@ -183,9 +180,6 @@ class PydrdaAsyncConnectionPool(AsyncBoundedConnectionPool):
     def get_connection(self) -> "PydrdaAsyncPoolConnectionContext":
         """Return an async context manager that acquires and releases a pooled connection."""
         return PydrdaAsyncPoolConnectionContext(self)
-
-    def _monotonic_time(self) -> float:
-        return time.monotonic()
 
     def _closed_pool_message(self) -> str:
         return "pyDRDA async connection pool is closed"

@@ -16,12 +16,8 @@ from uuid import UUID
 from mypy_extensions import mypyc_attr
 
 from sqlspec.core.parameters._types import TypedParameter
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.serializers._json import to_json
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "ParamTypeMatcher",

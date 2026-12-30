@@ -29,6 +29,7 @@ from sqlspec.data_dictionary import (
     ensure_system_metadata_request,
     system_metadata_gated_result,
 )
+from sqlspec.data_dictionary.dialects._enterprise import prepare_scoped_lookup
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
 
 if TYPE_CHECKING:
@@ -151,19 +152,18 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return driver.select(
-                self.get_query("columns", "by_schema", mode=self.mode),
+                self.get_query("columns", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=ColumnMetadata,
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return driver.select(
-            self.get_query("columns", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("columns", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=ColumnMetadata,
         )
@@ -172,19 +172,18 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return driver.select(
-                self.get_query("indexes", "by_schema", mode=self.mode),
+                self.get_query("indexes", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=IndexMetadata,
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
         return driver.select(
-            self.get_query("indexes", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("indexes", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=IndexMetadata,
         )
@@ -193,18 +192,18 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return driver.select(
-                self.get_query("foreign_keys", "by_schema", mode=self.mode),
+                self.get_query("foreign_keys", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=ForeignKeyMetadata,
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return driver.select(
-            self.get_query("foreign_keys", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("foreign_keys", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=ForeignKeyMetadata,
         )
@@ -213,21 +212,14 @@ class SpannerSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> MetadataResult:
         """Get constraint metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="constraints")
-            rows = driver.select(
-                self.get_query("constraints", "by_schema", mode=self.mode),
-                schema_name=_typed_str(schema_name),
-                table_name=_typed_str(None),
-            )
-        else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="constraints")
-            rows = driver.select(
-                self.get_query("constraints", "by_table", mode=self.mode),
-                table_name=_typed_str(table),
-                schema_name=_typed_str(schema_name),
-            )
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "constraints", table, schema, resolve_table=False
+        )
+        rows = driver.select(
+            self.get_query("constraints", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
+            schema_name=_typed_str(schema_name),
+        )
         return self._build_domain_result("constraints", rows)
 
     def get_sequences(
@@ -398,19 +390,18 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return await driver.select(
-                self.get_query("columns", "by_schema", mode=self.mode),
+                self.get_query("columns", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=ColumnMetadata,
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return await driver.select(
-            self.get_query("columns", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("columns", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=ColumnMetadata,
         )
@@ -419,19 +410,18 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return await driver.select(
-                self.get_query("indexes", "by_schema", mode=self.mode),
+                self.get_query("indexes", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=IndexMetadata,
             )
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
         return await driver.select(
-            self.get_query("indexes", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("indexes", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=IndexMetadata,
         )
@@ -440,18 +430,18 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
             return await driver.select(
-                self.get_query("foreign_keys", "by_schema", mode=self.mode),
+                self.get_query("foreign_keys", query_name, mode=self.mode),
                 schema_name=_typed_str(schema_name),
                 schema_type=ForeignKeyMetadata,
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return await driver.select(
-            self.get_query("foreign_keys", "by_table", mode=self.mode),
-            table_name=_typed_str(table),
+            self.get_query("foreign_keys", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
             schema_name=_typed_str(schema_name),
             schema_type=ForeignKeyMetadata,
         )
@@ -460,21 +450,14 @@ class SpannerAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> MetadataResult:
         """Get constraint metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="constraints")
-            rows = await driver.select(
-                self.get_query("constraints", "by_schema", mode=self.mode),
-                schema_name=_typed_str(schema_name),
-                table_name=_typed_str(None),
-            )
-        else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="constraints")
-            rows = await driver.select(
-                self.get_query("constraints", "by_table", mode=self.mode),
-                table_name=_typed_str(table),
-                schema_name=_typed_str(schema_name),
-            )
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "constraints", table, schema, resolve_table=False
+        )
+        rows = await driver.select(
+            self.get_query("constraints", query_name, mode=self.mode),
+            table_name=_typed_str(table_name),
+            schema_name=_typed_str(schema_name),
+        )
         return self._build_domain_result("constraints", rows)
 
     async def get_sequences(

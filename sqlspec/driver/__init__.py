@@ -1,7 +1,8 @@
 """Driver protocols and base classes for database adapters."""
 
-from importlib import import_module
 from typing import TYPE_CHECKING, Any
+
+from sqlspec.utils._lazy import lazy_exports
 
 if TYPE_CHECKING:
     from typing import TypeAlias
@@ -141,20 +142,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+_lazy_getattr, _lazy_dir = lazy_exports(__name__, globals(), _EXPORTS)
+
+
 def __getattr__(name: str) -> Any:
     if name == "DriverAdapterProtocol":
         value = __getattr__("SyncDriverAdapterBase") | __getattr__("AsyncDriverAdapterBase")
         globals()[name] = value
         return value
-    target = _EXPORTS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    module_name, attribute = target
-    value = getattr(import_module(module_name), attribute)
-    globals()[name] = value
-    return value
+    return _lazy_getattr(name)
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _EXPORTS.keys() | {"DriverAdapterProtocol"})
+    return sorted(set(_lazy_dir()) | {"DriverAdapterProtocol"})

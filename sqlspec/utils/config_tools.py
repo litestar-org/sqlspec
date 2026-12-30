@@ -721,6 +721,8 @@ def _is_shared_directory(path: Path, current_uid: int) -> bool:
     """Return True when ``path`` is world-writable and either sticky or owned by a different user."""
     try:
         path_stat = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
     mode = getattr(path_stat, "st_mode", 0)

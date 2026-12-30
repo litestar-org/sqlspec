@@ -7,7 +7,7 @@ import re
 import sys
 import weakref
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from mypy_extensions import mypyc_attr
@@ -44,13 +44,10 @@ from sqlspec.driver import AsyncPoolConnectionContext, AsyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError, with_cause
 from sqlspec.extensions.events import EventRuntimeHints
 from sqlspec.utils.config_tools import normalize_connection_config
-from sqlspec.utils.tenant import TenantContextPayload
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from contextlib import AbstractAsyncContextManager
     from types import TracebackType
-    from uuid import UUID
 
     from sqlspec.core import StatementConfig
     from sqlspec.core.tenant import AsyncTenantStrategy, TenantStrategyShorthand
@@ -438,64 +435,6 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         connection = await pool.connection()
         await self._ensure_connection(connection)
         return connection
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: None = None,
-        bypass_tenant: Literal[False] = False,
-        **kwargs: Any,
-    ) -> "PsqlpySessionContext": ...
-
-    @overload
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractAsyncContextManager[PsqlpyDriver]": ...
-
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "PsqlpySessionContext | AbstractAsyncContextManager[PsqlpyDriver]":
-        """Provide an async driver session context manager.
-
-        Args:
-            *args: Additional arguments.
-            statement_config: Optional statement configuration override.
-            tenant: Tenant identity or payload bound until session cleanup; None inherits the current scope.
-            bypass_tenant: Explicitly bypass tenant setup for this session.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            A PsqlpyDriver session context manager.
-        """
-        if bypass_tenant:
-            if tenant is not None:
-                msg = "provide_session() cannot combine tenant with bypass_tenant=True"
-                raise ImproperConfigurationError(msg)
-            return self._provide_async_tenant_session(
-                TenantContextPayload.bypass(), *args, statement_config=statement_config, **kwargs
-            )
-        if tenant is not None:
-            return self._provide_async_tenant_session(tenant, *args, statement_config=statement_config, **kwargs)
-        factory = _PsqlpySessionFactory(self)
-        return PsqlpySessionContext(
-            acquire_connection=factory.acquire_connection,
-            release_connection=factory.release_connection,
-            statement_config=statement_config or self._default_runtime_statement_config,
-            driver_features=self.driver_features,
-            prepare_driver=self._prepare_driver,
-        )
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         """Get the signature namespace for Psqlpy types.

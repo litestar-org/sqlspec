@@ -9,14 +9,12 @@ from mypy_extensions import mypyc_attr
 from sqlspec.adapters.sqlanywhere._typing import SQLANYDB_MODULE, SqlanywhereConnection
 from sqlspec.driver._pool import SyncTaskConnectionPool, ping_sync_connection
 from sqlspec.exceptions import OperationalError
-from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ("SqlanywhereConnectionPool",)
 
-logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "sqlanywhere"
 
 

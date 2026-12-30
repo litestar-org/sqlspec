@@ -689,41 +689,6 @@ class DatabricksDriver(SyncDriverAdapterBase):
         """Return a lazy Cloud Fetch Arrow-backed row stream."""
         return SyncRowStream(_DatabricksArrowStreamSource(self, statement, chunk_size))
 
-    def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: StatementConfig | None = None,
-        partitioner: dict[str, object] | None = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Stream a Databricks query to storage through the Arrow bridge.
-
-        Args:
-            statement: SQL query string or ``SQL`` object to export.
-            destination: Target storage path or URI.
-            *parameters: Positional query parameters or statement filters.
-            statement_config: Optional statement configuration override.
-            partitioner: Optional partitioner metadata attached to job telemetry.
-            format_hint: Optional output storage format hint (for example ``"parquet"``).
-            telemetry: Optional inbound telemetry mapping merged into the job telemetry.
-            **kwargs: Additional options forwarded to the underlying Arrow selection helper.
-
-        Returns:
-            ``StorageBridgeJob`` describing the completed export and telemetry.
-        """
-        self._require_capability("arrow_export_enabled")
-        result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        payload = self._write_storage_result(
-            result, destination, format_hint=format_hint, pipeline=self._storage_pipeline()
-        )
-        self._attach_partition_telemetry(payload, partitioner)
-        return self._storage_job(payload, telemetry)
-
     def has_schema(self, schema: str) -> bool:
         """Check whether a Databricks schema exists via ``system.information_schema`` with ``SHOW SCHEMAS`` fallback.
 

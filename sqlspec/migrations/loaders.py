@@ -20,6 +20,7 @@ from sqlspec.exceptions import MigrationError, with_cause
 from sqlspec.loader import SQLFileLoader as CoreSQLFileLoader
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.version import extract_migration_version
+from sqlspec.utils.config_tools import _is_shared_directory
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import await_
 from sqlspec.utils.uuids import uuid4
@@ -598,20 +599,6 @@ def _is_trusted_root_dir(path: Path, current_uid: "int | None", *, allow_missing
         )
         return False
     return True
-
-
-def _is_shared_directory(path: Path, current_uid: int) -> bool:
-    """Return True when ``path`` is world-writable and either sticky or owned by a different user."""
-    try:
-        path_stat = path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    mode = getattr(path_stat, "st_mode", 0)
-    if not mode & stat.S_IWOTH:
-        return False
-    return bool(mode & stat.S_ISVTX) or path_stat.st_uid != current_uid
 
 
 def _is_sticky_world_writable(path: Path) -> bool:

@@ -24,12 +24,7 @@ from sqlspec.adapters.arrow_odbc import (
 from sqlspec.adapters.arrow_odbc._typing import ArrowOdbcError
 from sqlspec.adapters.arrow_odbc.core import _ODBC_KEY_PATTERN, _format_connection_value
 from sqlspec.adapters.arrow_odbc.data_dictionary import ArrowOdbcDataDictionary
-from sqlspec.adapters.arrow_odbc.driver import (
-    _DB2_PLAIN_IDENTIFIER,
-    ArrowOdbcStreamSource,
-    _db2_table_reference,
-    _reader_to_table,
-)
+from sqlspec.adapters.arrow_odbc.driver import _DB2_PLAIN_IDENTIFIER, ArrowOdbcStreamSource, _db2_table_reference
 from sqlspec.core import SQL, ArrowResult, LimitOffsetFilter, OrderByFilter
 from sqlspec.data_dictionary import DDLResult, MetadataFidelity, MetadataSource, MetadataSupport
 from sqlspec.exceptions import (
@@ -48,6 +43,7 @@ from sqlspec.exceptions import (
     TransactionError,
     UniqueViolationError,
 )
+from sqlspec.utils.arrow_helpers import coerce_arrow_reader_to_table
 
 if TYPE_CHECKING:
     from sqlspec.adapters.arrow_odbc._typing import ArrowOdbcConnection
@@ -418,7 +414,7 @@ def test_arrow_odbc_select_to_arrow_reader_skips_table_materialization(monkeypat
         msg = "reader formats should not materialize via _reader_to_table"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("sqlspec.adapters.arrow_odbc.driver._reader_to_table", fail_reader_to_table)
+    monkeypatch.setattr("sqlspec.adapters.arrow_odbc.driver.coerce_arrow_reader_to_table", fail_reader_to_table)
 
     result = driver.select_to_arrow("SELECT 1 AS x", return_format="reader")
 
@@ -435,7 +431,7 @@ def test_arrow_odbc_select_stream_uses_native_batches(monkeypatch: pytest.Monkey
         msg = "select_stream should not materialize via _reader_to_table"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("sqlspec.adapters.arrow_odbc.driver._reader_to_table", fail_reader_to_table)
+    monkeypatch.setattr("sqlspec.adapters.arrow_odbc.driver.coerce_arrow_reader_to_table", fail_reader_to_table)
 
     with driver.select_stream("SELECT 1 AS x", native_only=True, chunk_size=2) as stream:
         rows = list(stream)
@@ -835,9 +831,9 @@ def test_arrow_odbc_driver_chunk_size_returns_slot() -> None:
     connection = FakeConnection()
     driver = ArrowOdbcDriver(cast("ArrowOdbcConnection", connection), driver_features={"chunk_size": 8192})
 
-    assert driver._chunk_size() == 8192
+    assert driver._chunk_size_val == 8192
     driver.driver_features["chunk_size"] = 99999  # pyright: ignore[reportPrivateUsage]
-    assert driver._chunk_size() == 8192
+    assert driver._chunk_size_val == 8192
 
 
 def test_arrow_odbc_read_batches_uses_cached_slots() -> None:
@@ -1209,7 +1205,7 @@ def test_reader_to_table_preserves_schema_on_empty_iterable_reader() -> None:
         def __iter__(self) -> Iterator[pa.RecordBatch]:
             return iter(())
 
-    table = _reader_to_table(EmptyIterableReader())
+    table = coerce_arrow_reader_to_table(EmptyIterableReader())
     assert table.num_rows == 0
     assert table.column_names == ["id", "name"]
 

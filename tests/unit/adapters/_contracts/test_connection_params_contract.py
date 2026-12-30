@@ -628,7 +628,7 @@ _STANDALONE_POOL_STRIPS: tuple[tuple[str, str, str, str, str], ...] = (
     ("mysqlconnector", "sync", "sqlspec.adapters.mysqlconnector.config", "mysql", "connector.connect"),
     ("mysqlconnector", "async", "sqlspec.adapters.mysqlconnector.config", "mysqlconnector_aio", "connect"),
     ("mssql_python", "sync", "sqlspec.adapters.mssql_python.pool", "MSSQL_PYTHON_MODULE", "connect"),
-    ("pymssql", "sync", "sqlspec.adapters.pymssql.pool", "pymssql", "connect"),
+    ("pymssql", "sync", "sqlspec.adapters.pymssql.pool", "PYMSSQL_MODULE", "connect"),
     ("sybase", "sync", "sqlspec.adapters.sybase.pool", "PYMSSQL_MODULE", "connect"),
     ("sqlanywhere", "sync", "sqlspec.adapters.sqlanywhere.pool", "SQLANYDB_MODULE", "connect"),
     ("oracledb", "sync", "oracledb", "connect", ""),

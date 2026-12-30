@@ -282,7 +282,7 @@ def parse_column_expression(
             msg = f"Invalid column expression: {column_input!r}"
             raise SQLBuilderError(msg)
         if builder is not None:
-            return _scalar_subquery(builder._embed_subquery(column_input, alias_hint="subquery"))
+            return _scalar_subquery(builder._embed_subquery(column_input))
 
     if isinstance(column_input, SQL):
         extracted = extract_sql_object_expression(column_input, builder)
@@ -609,7 +609,7 @@ def resolve_value_expression(value: Any, builder: Any, alias_hint: str) -> exp.E
     elif isinstance(value, (Column, FunctionColumn, ColumnExpression)):
         expression = value.sqlglot_expression.copy()
     elif isinstance(value, QueryBuilder):
-        return _scalar_subquery(builder._embed_subquery(value, alias_hint=alias_hint))
+        return _scalar_subquery(builder._embed_subquery(value))
     elif isinstance(value, SQL):
         expression = extract_sql_object_expression(value, builder=builder)
     else:

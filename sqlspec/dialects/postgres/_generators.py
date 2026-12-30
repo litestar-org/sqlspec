@@ -24,11 +24,7 @@ from sqlspec.dialects.postgres._operators import (
     is_postgres_extension_operator,
     postgres_extension_operator,
 )
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("PGTextSearchGenerator", "PGVectorGenerator", "ParadeDBGenerator", "postgres_extension_dispatch")
 

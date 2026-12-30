@@ -24,11 +24,11 @@ if TYPE_CHECKING:
 
     from sqlspec.observability._runtime import ObservabilityRuntime
 
+from sqlspec.utils._lock import Lock as _Lock
+
 try:
-    from librt.threading import Lock as _Lock
     from librt.time import time as _time
 except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
     from time import time as _time
 
 __all__ = (

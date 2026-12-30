@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, cast, final
 
 from mypy_extensions import i16, i32, i64, mypyc_attr
 
-from sqlspec.utils.serializers import _json as _serializers_json
+from sqlspec.utils.serializers import _json
 
 if TYPE_CHECKING:
     from librt.strings import (
@@ -386,7 +386,7 @@ def _to_librt_buffer(data: "bytes | bytearray | memoryview") -> "bytes | bytearr
 
 
 def _default_json_bytes_encoder(value: Any) -> bytes:
-    encoded: Any = _serializers_json.to_json(value, as_bytes=True)
+    encoded: Any = _json.to_json(value, as_bytes=True)
     return encoded if type(encoded) is bytes else bytes(encoded)
 
 

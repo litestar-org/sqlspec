@@ -8,7 +8,7 @@ from math import isfinite
 from typing import Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
-from sqlglot import exp as _exp
+from sqlglot import exp
 
 import sqlspec.exceptions
 from sqlspec.core.parameters._alignment import (
@@ -217,37 +217,37 @@ class _NullPlaceholderTransformer:
         self._qmark_position = 0
 
     def __call__(self, node: Any) -> Any:
-        if isinstance(node, _exp.Placeholder):
+        if isinstance(node, exp.Placeholder):
             placeholder_value = node.this
             if placeholder_value is None:
                 current_position = self._qmark_position
                 self._qmark_position += 1
                 if current_position in self._null_positions:
-                    return _exp.Null()
+                    return exp.Null()
                 return node
 
             normalized_text = str(placeholder_value).lstrip("$")
             if normalized_text.isascii() and normalized_text.isdigit():
                 param_index = int(normalized_text) - 1
                 if param_index in self._null_positions:
-                    return _exp.Null()
+                    return exp.Null()
                 shift = bisect.bisect_left(self._sorted_null_positions, param_index)
                 new_param_num = param_index - shift + 1
-                return _exp.Placeholder(this=f"${new_param_num}")
+                return exp.Placeholder(this=f"${new_param_num}")
             return node
 
-        if isinstance(node, _exp.Parameter) and node.this is not None:
-            parameter_text = node.this.name if isinstance(node.this, _exp.Var) else str(node.this)
+        if isinstance(node, exp.Parameter) and node.this is not None:
+            parameter_text = node.this.name if isinstance(node.this, exp.Var) else str(node.this)
             normalized_text = parameter_text.lstrip("@:$")
             if normalized_text.isascii() and normalized_text.isdigit():
                 param_index = int(normalized_text) - 1
                 if param_index in self._null_positions:
-                    return _exp.Null()
+                    return exp.Null()
                 shift = bisect.bisect_left(self._sorted_null_positions, param_index)
                 new_param_num = param_index - shift + 1
-                return _exp.Parameter(this=str(new_param_num))
+                return exp.Parameter(this=str(new_param_num))
             if normalized_text in self._null_names:
-                return _exp.Null()
+                return exp.Null()
             return node
 
         return node
@@ -266,11 +266,11 @@ class _PlaceholderLiteralTransformer:
 
     def __call__(self, node: Any) -> Any:
         parameters = self._parameters
-        if isinstance(node, _exp.Placeholder) and self._is_sequence:
+        if isinstance(node, exp.Placeholder) and self._is_sequence:
             sequence_parameters = cast("Sequence[Any]", parameters)
             placeholder_value = node.this
             if placeholder_value is not None:
-                raw_text = placeholder_value.name if isinstance(placeholder_value, _exp.Var) else str(placeholder_value)
+                raw_text = placeholder_value.name if isinstance(placeholder_value, exp.Var) else str(placeholder_value)
                 normalized_text = raw_text.lstrip("$:")
                 if normalized_text.isascii() and normalized_text.isdigit():
                     index_value = int(normalized_text) - 1
@@ -285,9 +285,9 @@ class _PlaceholderLiteralTransformer:
                 return _create_literal_expression(literal_value, self._json_serializer)
             return node
 
-        if isinstance(node, _exp.Parameter):
+        if isinstance(node, exp.Parameter):
             param_name = (
-                node.this.name if isinstance(node.this, _exp.Var) else str(node.this) if node.this is not None else ""
+                node.this.name if isinstance(node.this, exp.Var) else str(node.this) if node.this is not None else ""
             )
 
             if self._is_mapping:
@@ -346,39 +346,39 @@ def _create_literal_expression(value: Any, json_serializer: "Callable[[Any], str
     while isinstance(value, Enum):
         value = value.value
     if value is None:
-        return _exp.Null()
+        return exp.Null()
     if isinstance(value, bool):
-        return _exp.Boolean(this=value)
+        return exp.Boolean(this=value)
     if isinstance(value, Decimal):
         if not Decimal.is_finite(value):
             msg = "Cannot inline a non-finite number as a SQL literal"
             raise sqlspec.exceptions.SQLSpecError(msg)
-        return _exp.Literal.number(Decimal.__str__(value))
+        return exp.Literal.number(Decimal.__str__(value))
     if isinstance(value, float):
         native_float = float(value)
         if not isfinite(native_float):
             msg = "Cannot inline a non-finite number as a SQL literal"
             raise sqlspec.exceptions.SQLSpecError(msg)
-        return _exp.Literal.number(float.__repr__(native_float))
+        return exp.Literal.number(float.__repr__(native_float))
     if isinstance(value, int):
-        return _exp.Literal.number(int.__repr__(int(value)))
+        return exp.Literal.number(int.__repr__(int(value)))
     if isinstance(value, str):
         text_value = str.__str__(value)
         if "\x00" in text_value:
             msg = "Cannot inline a string containing NUL characters as a SQL literal"
             raise sqlspec.exceptions.SQLSpecError(msg)
-        return _exp.Literal.string(text_value)
+        return exp.Literal.string(text_value)
     if isinstance(value, (list, tuple)):
         items = [_create_literal_expression(item, json_serializer) for item in value]
-        return _exp.Array(expressions=items)
+        return exp.Array(expressions=items)
     if isinstance(value, dict):
         json_value = json_serializer(value)
         if "\x00" in json_value:
             msg = "Cannot inline a string containing NUL characters as a SQL literal"
             raise sqlspec.exceptions.SQLSpecError(msg)
-        return _exp.Literal.string(json_value)
+        return exp.Literal.string(json_value)
     text_value = str(value)
     if "\x00" in text_value:
         msg = "Cannot inline a string containing NUL characters as a SQL literal"
         raise sqlspec.exceptions.SQLSpecError(msg)
-    return _exp.Literal.string(text_value)
+    return exp.Literal.string(text_value)

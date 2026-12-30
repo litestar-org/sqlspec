@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Sized
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+from asyncmy.constants import SERVER_STATUS
 from mypy_extensions import mypyc_attr
 
 from sqlspec.adapters.asyncmy._typing import (
@@ -68,7 +69,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, StatementConfig
     from sqlspec.driver._common import ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
 
 __all__ = ("AsyncmyCursor", "AsyncmyDriver", "AsyncmyExceptionHandler")
 
@@ -299,31 +300,6 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
         """
         return AsyncmyExceptionHandler()
 
-    async def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream Arrow-formatted results into storage."""
-
-        self._require_capability("arrow_export_enabled")
-        arrow_result = await self._select_for_storage(
-            statement, *parameters, statement_config=statement_config, **kwargs
-        )
-        async_pipeline = self._storage_pipeline()
-        telemetry_payload = await self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=async_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     async def load_from_arrow(
         self,
         table: str,
@@ -500,7 +476,7 @@ class AsyncmyDriver(AsyncDriverAdapterBase):
             True when the server reports an open transaction.
         """
         try:
-            return bool(self.connection.server_status & 1)
+            return bool(self.connection.server_status & SERVER_STATUS.SERVER_STATUS_IN_TRANS)
         except AttributeError:
             return False
 

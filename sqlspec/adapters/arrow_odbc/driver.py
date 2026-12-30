@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult
     from sqlspec.core.statement import SQL, Statement, StatementConfig
     from sqlspec.driver._common import ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
     from sqlspec.typing import ArrowRecordBatchReader, ArrowReturnFormat, StatementParameters
 
 __all__ = ("ArrowOdbcCursor", "ArrowOdbcDriver", "ArrowOdbcExceptionHandler", "resolve_dialect_from_dbms_name")
@@ -91,13 +91,13 @@ class ArrowOdbcStreamSource:
             with handler:
                 raw_reader = self._driver._read_arrow_batches(self._sql, self._parameters, self._chunk_size)
                 self._raw_reader = raw_reader
-                self._reader = iter(self._driver._normalize_reader(_to_pyarrow_reader(raw_reader)))
+                self._reader = iter(self._driver._normalize_reader(coerce_arrow_reader(raw_reader)))
         else:
 
             def _start_op() -> Any:
                 raw_reader = self._driver._read_arrow_batches(self._sql, self._parameters, self._chunk_size)
                 self._raw_reader = raw_reader
-                self._reader = iter(self._driver._normalize_reader(_to_pyarrow_reader(raw_reader)))
+                self._reader = iter(self._driver._normalize_reader(coerce_arrow_reader(raw_reader)))
                 return self._reader
 
             self._driver._run_with_exception_handler(handler, _start_op)
@@ -234,8 +234,8 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
         parameters = _odbc_parameters(prepared_parameters, naive_utc_datetimes=self._dialect == "db2")
 
         if statement.returns_rows():
-            reader = self._read_arrow_batches(sql, parameters, self._chunk_size())
-            table = self._normalize_table(_reader_to_table(reader))
+            reader = self._read_arrow_batches(sql, parameters, self._chunk_size_val)
+            table = self._normalize_table(coerce_arrow_reader_to_table(reader))
             rows = table.to_pylist()
             column_names = table.column_names
             return self.create_execution_result(
@@ -429,7 +429,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             sql, prepared_parameters = _inline_mssql_pagination_parameters(
                 sql, prepared_parameters, compiled_statement.parameter_profile, config
             )
-        resolved_batch_size = batch_size or self._chunk_size()
+        resolved_batch_size = batch_size or self._chunk_size_val
         table: Any | None = None
         arrow_result: ArrowResult | None = None
 
@@ -443,7 +443,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
                         resolved_batch_size,
                     )
                     if return_format in {"reader", "batches"}:
-                        arrow_reader = self._normalize_reader(_to_pyarrow_reader(reader))
+                        arrow_reader = self._normalize_reader(coerce_arrow_reader(reader))
                         arrow_result = build_arrow_result_from_reader(
                             prepared_statement,
                             arrow_reader,
@@ -452,7 +452,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
                             arrow_schema=arrow_schema,
                         )
                     else:
-                        table = self._normalize_table(_reader_to_table(reader))
+                        table = self._normalize_table(coerce_arrow_reader_to_table(reader))
             else:
 
                 def _select_op() -> tuple[Any, Any]:
@@ -462,7 +462,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
                         resolved_batch_size,
                     )
                     if return_format in {"reader", "batches"}:
-                        ar = self._normalize_reader(_to_pyarrow_reader(r))
+                        ar = self._normalize_reader(coerce_arrow_reader(r))
                         res = build_arrow_result_from_reader(
                             prepared_statement,
                             ar,
@@ -471,7 +471,7 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
                             arrow_schema=arrow_schema,
                         )
                         return None, res
-                    tbl = self._normalize_table(_reader_to_table(r))
+                    tbl = self._normalize_table(coerce_arrow_reader_to_table(r))
                     return tbl, None
 
                 res = self._run_with_exception_handler(exc_handler, _select_op)
@@ -492,35 +492,13 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             arrow_schema=arrow_schema,
         )
 
-    def select_to_storage(
-        self,
-        statement: "Statement | QueryBuilder",
-        destination: "StorageDestination",
-        /,
-        *parameters: "StatementParameters | StatementFilter",
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and stream Arrow-compatible results to storage."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def bulk_insert_arrow(self, target_table: str, source: Any, *, chunk_size: int | None = None) -> None:
         """Insert an Arrow table or reader into a database table."""
         ensure_pyarrow()
         if hasattr(source, "get_data") and callable(source.get_data):
             source = source.get_data()
 
-        resolved_chunk_size = chunk_size or self._chunk_size()
+        resolved_chunk_size = chunk_size or self._chunk_size_val
         exc_handler = self.handle_database_exceptions()
         inserted = False
         with self.with_cursor(self.connection):
@@ -530,7 +508,11 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
                 if is_table and hasattr(self.connection, "from_table_to_db"):
                     self.connection.from_table_to_db(source=source, target=target_table, chunk_size=resolved_chunk_size)
                     return True
-                reader = _table_to_reader(source, resolved_chunk_size) if is_table else source
+                reader = (
+                    arrow_table_to_return_format(source, return_format="reader", batch_size=resolved_chunk_size)
+                    if is_table
+                    else source
+                )
                 if hasattr(self.connection, "insert_into_table"):
                     self.connection.insert_into_table(reader=reader, table=target_table, chunk_size=resolved_chunk_size)
                     return True
@@ -677,9 +659,6 @@ class ArrowOdbcDriver(SyncDriverAdapterBase):
             max_binary_size=self._max_binary_size_val,
             fetch_concurrently=use_concurrent,
         )
-
-    def _chunk_size(self) -> int:
-        return self._chunk_size_val
 
     def _normalize_table(self, table: Any) -> Any:
         """Rename implicit-uppercase columns of an Arrow table when lowercasing is enabled."""
@@ -832,18 +811,6 @@ def _odbc_parameters(parameters: Any, *, naive_utc_datetimes: bool = False) -> "
             return None
         return [_unwrap_parameter(value, naive_utc_datetimes) for value in parameters]
     return [_unwrap_parameter(parameters, naive_utc_datetimes)]
-
-
-def _reader_to_table(reader: Any) -> Any:
-    return coerce_arrow_reader_to_table(reader)
-
-
-def _to_pyarrow_reader(reader: Any) -> "ArrowRecordBatchReader":
-    return coerce_arrow_reader(reader)
-
-
-def _table_to_reader(table: Any, chunk_size: int) -> Any:
-    return arrow_table_to_return_format(table, return_format="reader", batch_size=chunk_size)
 
 
 register_driver_profile("arrow_odbc", driver_profile)

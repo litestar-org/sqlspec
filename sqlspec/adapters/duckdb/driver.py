@@ -3,7 +3,7 @@
 import contextlib
 import weakref
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, final
 
 from mypy_extensions import mypyc_attr
 from sqlglot import exp
@@ -48,7 +48,6 @@ from sqlspec.driver._sync import SyncDriverAdapterBase
 from sqlspec.exceptions import SQLSpecError, with_cause
 from sqlspec.typing import PYARROW_INSTALLED, ArrowReturnFormat, StatementParameters
 from sqlspec.utils.arrow_helpers import arrow_reader_with_deferred_close, arrow_table_from_positional_rows
-from sqlspec.utils.logging import get_logger
 from sqlspec.utils.module_loader import ensure_pyarrow
 from sqlspec.utils.text import quote_identifier
 from sqlspec.utils.uuids import uuid4
@@ -69,8 +68,6 @@ if TYPE_CHECKING:
     from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
 
 __all__ = ("DuckDBCursor", "DuckDBDriver", "DuckDBExceptionHandler", "DuckDBSessionContext")
-
-logger: Final = get_logger("sqlspec.adapters.duckdb")
 
 
 @mypyc_attr(allow_interpreted_subclasses=True)
@@ -241,12 +238,7 @@ class DuckDBDriver(SyncDriverAdapterBase):
         if prepared_parameters:
             parsed_expression = cached_statement.expression or statement._get_shared_expression()
             if isinstance(parsed_expression, exp.Insert) and not parsed_expression.args.get("returning"):
-                try:
-                    bulk_result = self._execute_bulk_insert_many(
-                        parsed_expression, prepared_parameters, compiled_sql=sql
-                    )
-                except TypeError:
-                    bulk_result = self._execute_bulk_insert_many(parsed_expression, prepared_parameters)
+                bulk_result = self._execute_bulk_insert_many(parsed_expression, prepared_parameters, compiled_sql=sql)
                 if bulk_result is not None:
                     return self.create_execution_result(
                         cursor,

@@ -25,10 +25,7 @@ if TYPE_CHECKING:
 
     from sqlspec.storage.pipeline import StorageTelemetry
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = ("ObservabilityRuntime", "compute_sql_hash")
 

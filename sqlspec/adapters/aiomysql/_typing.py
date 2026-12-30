@@ -11,12 +11,12 @@ import aiomysql as _aiomysql
 from aiomysql import Connection
 from aiomysql import Error as _AiomysqlError
 from aiomysql import MySQLError as _AiomysqlMySQLError
-from aiomysql import Pool as _AiomysqlPool
+from aiomysql import Pool as AiomysqlPool
 from aiomysql import ProgrammingError as AiomysqlProgrammingError
 from aiomysql import SSCursor as AiomysqlSSCursor
 from aiomysql.cursors import RE_INSERT_VALUES as AIOMYSQL_INSERT_VALUES_PATTERN
-from aiomysql.cursors import Cursor as _AiomysqlCursor
-from aiomysql.cursors import DictCursor as _AiomysqlDictCursor
+from aiomysql.cursors import Cursor as AiomysqlRawCursor
+from aiomysql.cursors import DictCursor as AiomysqlDictCursor
 from pymysql.constants import FIELD_TYPE as _PYMYSQL_FIELD_TYPE
 
 from sqlspec.driver._session import AsyncDriverSessionContext
@@ -54,18 +54,12 @@ if TYPE_CHECKING:
 
     AiomysqlConnection: TypeAlias = AiomysqlConnectionProtocol
     AiomysqlModule: TypeAlias = AiomysqlModuleProtocol
-    AiomysqlRawCursor: TypeAlias = _AiomysqlCursor
-    AiomysqlDictCursor: TypeAlias = _AiomysqlDictCursor
     AiomysqlFieldType: TypeAlias = AiomysqlFieldTypeProtocol
-    AiomysqlPool: TypeAlias = _AiomysqlPool
     AiomysqlPymysqlMySQLError: TypeAlias = _PymysqlMySQLError
 else:
     AiomysqlConnection = Connection
     AiomysqlModule = _aiomysql
-    AiomysqlRawCursor = _AiomysqlCursor
-    AiomysqlDictCursor = _AiomysqlDictCursor
     AiomysqlFieldType = _PYMYSQL_FIELD_TYPE
-    AiomysqlPool = _AiomysqlPool
     AiomysqlPymysqlError = _AiomysqlError
     AiomysqlPymysqlMySQLError = _AiomysqlMySQLError
 

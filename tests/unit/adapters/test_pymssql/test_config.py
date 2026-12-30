@@ -233,7 +233,7 @@ def test_tenant_config_providers_capture_and_cleanup(
         calls.append("connect")
         return TenantConnection(calls)
 
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", connect)
     config = PymssqlConfig(driver_features={"tenant_strategy": strategy})
     assert config.driver_features["tenant_strategy"] is strategy
     if failure == "prepare" and provider == "provide_session":
@@ -260,7 +260,7 @@ def test_tenant_config_providers_capture_and_cleanup(
 @pytest.mark.parametrize("provider", ["provide_connection", "provide_session"])
 def test_tenant_config_rejects_missing_context_before_connect(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", lambda *args, **kwargs: calls.append("connect"))
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", lambda *args, **kwargs: calls.append("connect"))
     config = PymssqlConfig(driver_features={"tenant_strategy": RecordingTenantStrategy("custom", calls)})
     with pytest.raises(TenantContextError), getattr(config, provider)():
         pass
@@ -296,7 +296,7 @@ def test_tenant_config_nested_sessions_have_distinct_connections(monkeypatch: py
         connections.append(connection)
         return connection
 
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", connect)
     config = PymssqlConfig(driver_features={"tenant_strategy": RecordingTenantStrategy("custom", calls)})
     with TenantContext.scope("a"), config.provide_session() as first, config.provide_session() as second:
         assert first.connection is connections[0]
@@ -309,7 +309,7 @@ def test_tenant_config_nested_sessions_have_distinct_connections(monkeypatch: py
 
 def test_tenant_connection_hook_failure_closes_acquired_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", lambda **kwargs: TenantConnection(calls))
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", lambda **kwargs: TenantConnection(calls))
 
     def fail_hook(connection: Any) -> None:
         raise RuntimeError("hook")
@@ -349,12 +349,12 @@ def test_read_intent_shorthand_requires_target_database() -> None:
 def test_replica_native_checkout_errors_are_mapped(monkeypatch: pytest.MonkeyPatch, provider: str, code: int) -> None:
     from sqlspec.exceptions import ReadOnlyTransactionError, ReplicaUnavailableError
 
-    error = _pymssql_pool.pymssql.OperationalError(code, b"availability group error")
+    error = _pymssql_pool.PYMSSQL_MODULE.OperationalError(code, b"availability group error")
 
     def connect(**kwargs: Any) -> Any:
         raise error
 
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", connect)
     config = PymssqlConfig(connection_config={"server": "listener", "database": "app"})
     expected = ReplicaUnavailableError if code == 976 else ReadOnlyTransactionError
     try:
@@ -369,9 +369,9 @@ def test_replica_native_checkout_errors_are_mapped(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(
     ("driver_exc_factory", "expected_mapped"),
     [
-        (lambda: _pymssql_pool.pymssql.OperationalError(20009, b"Unable to connect"), DatabaseConnectionError),
-        (lambda: _pymssql_pool.pymssql.InterfaceError("Connection broken"), DatabaseConnectionError),
-        (lambda: _pymssql_pool.pymssql.OperationalError("Server lost"), OperationalError),
+        (lambda: _pymssql_pool.PYMSSQL_MODULE.OperationalError(20009, b"Unable to connect"), DatabaseConnectionError),
+        (lambda: _pymssql_pool.PYMSSQL_MODULE.InterfaceError("Connection broken"), DatabaseConnectionError),
+        (lambda: _pymssql_pool.PYMSSQL_MODULE.OperationalError("Server lost"), OperationalError),
     ],
 )
 def test_pymssql_read_replica_failover_maps_connection_errors(
@@ -386,7 +386,7 @@ def test_pymssql_read_replica_failover_maps_connection_errors(
             raise driver_exc
         return healthy_conn
 
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", connect)
     config = PymssqlConfig(connection_config={"server": "writer", "database": "app"}, replicas=["r1", "r2"])
     try:
         with getattr(config, method)() as acquired:
@@ -409,7 +409,7 @@ def test_pymssql_read_replica_failover_maps_connection_errors(
 def test_pymssql_hook_runtime_error_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     """User hook RuntimeError propagates through provide_replica_session without failover."""
     hook_conn = FakeConnection()
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", lambda **_kwargs: hook_conn)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", lambda **_kwargs: hook_conn)
 
     def failing_hook(_conn: Any) -> None:
         raise RuntimeError("hook boom")
@@ -439,7 +439,7 @@ def test_pymssql_enable_pooling_false_uses_and_closes_standalone_connection(
         opened.append(conn)
         return conn
 
-    monkeypatch.setattr(_pymssql_pool.pymssql, "connect", connect)
+    monkeypatch.setattr(_pymssql_pool.PYMSSQL_MODULE, "connect", connect)
     config = PymssqlConfig(connection_config={"server": "localhost"}, driver_features={"enable_pooling": False})
     try:
         with getattr(config, provider)():

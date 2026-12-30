@@ -6,10 +6,7 @@ import re
 import sys
 from typing import Any, Final
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "compute_sql_hash",

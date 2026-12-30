@@ -3,25 +3,17 @@
 from typing import ClassVar, NotRequired
 
 from sqlspec.adapters.bigquery.config import BigQueryConfig
-from sqlspec.adapters.bigquery.core import _bigquery_partition_clauses, _positive_int_or_none, resolve_dataset_id
+from sqlspec.adapters.bigquery.core import (
+    _bigquery_additive_target,
+    _bigquery_partition_clauses,
+    _positive_int_or_none,
+    resolve_dataset_id,
+)
 from sqlspec.config import EventsConfig
 from sqlspec.extensions.events import BaseEventQueueStore
 from sqlspec.migrations.schema import SchemaTarget
 
 __all__ = ("BigQueryEventQueueStore", "BigQueryEventsConfig")
-
-
-def _bigquery_additive_target(target: SchemaTarget) -> SchemaTarget:
-    """Mark NOT NULL and defaulted columns as unsafe, because ALTER TABLE ADD COLUMN cannot add them."""
-    unsafe = {c.name.casefold() for c in target.create_table.columns if c.not_null or c.default is not None}
-    return SchemaTarget(
-        target.table_name,
-        target.create_table,
-        schema=target.schema,
-        create_statement=target.create_statement,
-        constraint_columns=target.constraint_columns,
-        unsafe_add_columns=target.unsafe_add_columns | unsafe,
-    )
 
 
 class BigQueryEventsConfig(EventsConfig):
@@ -47,6 +39,7 @@ class BigQueryEventQueueStore(BaseEventQueueStore[BigQueryConfig]):
     integer_type = "INT64"
     timestamp_default = "CURRENT_TIMESTAMP()"
     create_index = False
+    wrap_create_if_not_exists = False
     extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({
         "partition_expiration_days",
         "partitioning",
@@ -63,10 +56,6 @@ class BigQueryEventQueueStore(BaseEventQueueStore[BigQueryConfig]):
         dataset_id = resolve_dataset_id(config)
         if dataset_id and "." not in self._table_name:
             self._table_name = f"{dataset_id}.{self._table_name}"
-
-    def create_statements(self) -> "list[str]":
-        """Return DDL statement for table creation."""
-        return [self._table_ddl()]
 
     def _table_clause(self) -> str:
         """Return BigQuery CLUSTER BY clause for query optimization."""

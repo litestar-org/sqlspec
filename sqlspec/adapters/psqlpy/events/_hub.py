@@ -17,8 +17,13 @@ from weakref import WeakKeyDictionary
 
 from sqlspec.core.statement import SQL
 from sqlspec.extensions.events._buffer import resolve_listener_queue_capacity
+from sqlspec.extensions.events._postgres import (
+    close_derived_listener_pool_async,
+    dispatch_and_record_queue_depth,
+    get_or_create_consumer_queue,
+    register_pool_destroying_hook,
+)
 from sqlspec.extensions.events._store import (
-    dispatch_listener_queues,
     normalize_event_channel_name,
     record_listener_queue_depth,
     record_postgres_listener_lifecycle,
@@ -242,13 +247,7 @@ class PsqlpyListenerHub:
             _record_listener_lifecycle(self._config, self._backend_name, "release")
         listener_config = self._listener_config
         self._listener_config = None
-        if (
-            listener_config is not None
-            and listener_config is not self._config
-            and callable(getattr(listener_config, "close_pool", None))
-        ):
-            with contextlib.suppress(Exception):
-                await listener_config.close_pool()
+        await close_derived_listener_pool_async(listener_config, self._config)
         self._shutting_down = False
 
     def is_subscribed(self, channel: str) -> bool:
@@ -261,14 +260,12 @@ class PsqlpyListenerHub:
         if task is None:  # pragma: no cover
             msg = "PsqlpyListenerHub.dequeue requires an active asyncio task"
             raise RuntimeError(msg)
-        queues = self._queues.get(channel)
-        if queues is None:
-            return None
-        queue = queues.get(task)
-        if queue is None:
-            queue = asyncio.Queue(maxsize=self._listener_queue_capacity or 0)
-            queues[task] = queue
-        return queue
+        return cast(
+            "asyncio.Queue[str] | None",
+            get_or_create_consumer_queue(
+                self._queues, channel, task, capacity=self._listener_queue_capacity, queue_factory=asyncio.Queue
+            ),
+        )
 
     async def _subscribe_locked(
         self, channel: str, *, consumer_task: "asyncio.Task[Any] | None" = None
@@ -406,11 +403,9 @@ class PsqlpyListenerHub:
         return listener
 
     def _register_pool_destroying(self) -> None:
-        if self._pool_destroying_registered:
-            return
-        runtime = self._config.get_observability_runtime()
-        runtime.register_lifecycle_hook("on_pool_destroying", self._pool_destroying_hook)
-        self._pool_destroying_registered = True
+        self._pool_destroying_registered = register_pool_destroying_hook(
+            self._config, self._pool_destroying_hook, registered=self._pool_destroying_registered
+        )
 
     def _pool_destroying_hook(self, _context: "dict[str, Any]") -> "Any":
         return self.shutdown()
@@ -460,17 +455,14 @@ class PsqlpyListenerHub:
             return
         if payload.startswith(_READY_PAYLOAD_PREFIX):
             return
-        queues = self._queues.get(channel)
-        if queues is None:
-            return
-        dispatch_listener_queues(
+        dispatch_and_record_queue_depth(
             self._config,
-            list(queues.values()),
+            self._queues,
+            channel,
             payload,
             capacity=self._listener_queue_capacity,
             empty_error=asyncio.QueueEmpty,
         )
-        self._record_queue_depth()
 
     def _record_queue_depth(self) -> None:
         record_listener_queue_depth(self._config, self._queues.values())

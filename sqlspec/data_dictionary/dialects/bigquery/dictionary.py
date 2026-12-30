@@ -21,8 +21,8 @@ from sqlspec.data_dictionary import (
     ObjectIdentity,
     TableMetadata,
     VersionInfo,
-    get_data_dictionary_loader,
 )
+from sqlspec.data_dictionary.dialects._enterprise import require_domain_query_text
 from sqlspec.data_dictionary.dialects.bigquery.config import (
     format_bigquery_information_schema_tables,
     format_bigquery_schema_prefix,
@@ -554,11 +554,7 @@ def _quote_bigquery_path(*parts: str | None) -> str:
 
 
 def _get_domain_query_text(domain: str, query_name: str) -> str:
-    query_text = get_data_dictionary_loader().get_domain_query_text("bigquery", domain, query_name)
-    if query_text is None:
-        msg = f"Missing BigQuery data-dictionary query {domain}/{query_name}"
-        raise RuntimeError(msg)
-    return query_text
+    return require_domain_query_text("bigquery", domain, query_name, label="BigQuery")
 
 
 def _bigquery_capability_for_domain(domain: str) -> "MetadataCapability":

@@ -151,6 +151,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "classification": "compile_now",
         "reason": "Dialect-aware secondary index DDL builders and slotted without-indexes context managers compile cleanly.",
     },
+    "sqlspec/data_dictionary/dialects/_enterprise.py": {
+        "classification": "hard_block",
+        "reason": "Cross-module enterprise data-dictionary base stays interpreted to avoid mypyc segfaults.",
+    },
     "sqlspec/data_dictionary/dialects/postgres/config.py": {
         "classification": "compile_now",
         "reason": "Shared Postgres JSON type helper for ADBC-as-Postgres, asyncpg, psqlpy, and psycopg dictionaries.",
@@ -352,6 +356,10 @@ HOT_SURFACE_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     "sqlspec/extensions/events/_channel.py": {
         "classification": "compile_now",
         "reason": "Event channel iteration now uses explicit iterator classes and passes compiled-wheel channel smoke.",
+    },
+    "sqlspec/extensions/events/_postgres.py": {
+        "classification": "keep_interpreted",
+        "reason": "Shared PostgreSQL event backend and listener helpers remain interpreted because adapter backends subclass them.",
     },
     "sqlspec/extensions/events/_store.py": {
         "classification": "keep_interpreted",
@@ -816,8 +824,10 @@ PRESERVED_EXCLUSIONS: frozenset[str] = frozenset({
     "sqlspec/storage/_arrow_payload.py",
     "sqlspec/storage/_arrow_stream.py",
     "sqlspec/adapters/**/data_dictionary.py",
+    "sqlspec/data_dictionary/dialects/_enterprise.py",
     "sqlspec/data_dictionary/dialects/**/dictionary.py",
     "sqlspec/migrations/commands.py",
+    "sqlspec/extensions/events/_postgres.py",
     "sqlspec/extensions/events/_store.py",
     "sqlspec/extensions/adk/converters.py",
     "sqlspec/config.py",

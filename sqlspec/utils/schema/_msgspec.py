@@ -20,6 +20,7 @@ from mypy_extensions import mypyc_attr
 from sqlspec._typing import NODEFAULT
 from sqlspec.typing import MSGSPEC_INSTALLED, MsgspecValidationError, UnsetType, convert
 from sqlspec.utils import module_loader
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.schema import _numpy
 from sqlspec.utils.schema._coercers import (
     _convert_to_date,
@@ -32,11 +33,6 @@ from sqlspec.utils.schema._coercers import (
 from sqlspec.utils.schema._numpy import _convert_numpy_to_list, _is_list_type_target
 from sqlspec.utils.type_guards import is_msgspec_struct
 from sqlspec.utils.uuids import uuid_from_bytes, uuid_from_string
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "MSGSPEC_CODEC",

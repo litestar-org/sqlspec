@@ -8,6 +8,7 @@ runtime-visible and backwards coherent. Move small pure helpers into compiled
 modules only after proving the boundary with installed-wheel smoke coverage.
 """
 
+import asyncio
 import datetime as dt
 import importlib
 import sys
@@ -139,11 +140,6 @@ DRIVER_FEATURE_LIFECYCLE_HOOKS: Final[dict[str, str | None]] = {
     "on_session_end": "session",
 }
 
-_ReadSelectionReceipt = ReadSelectionReceipt
-_ReadSyncContext = ReadSyncContext
-_ReadAsyncContext = ReadAsyncContext
-_DriverFeatureHookWrapper = DriverFeatureHookWrapper
-_get_reusable_primary_session = get_reusable_primary_session
 _UNSET: Final = object()
 _SESSION_CONTEXT_DRIVER_PARAM: Final["dict[type[Any], str | None]"] = {}
 _STATELESS_SESSION_FACTORIES: Final["dict[type[Any], bool]"] = {}
@@ -1093,6 +1089,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
     _session_factory_class: "ClassVar[type[Any]]"
     _session_context_class: "ClassVar[type[Any]]"
     _default_statement_config: "ClassVar[StatementConfig]"
+    _default_dialect: "ClassVar[str]" = "sqlite"
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = False
     supports_transactions: "ClassVar[bool]" = True
@@ -1129,6 +1126,36 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
     _storage_capabilities: "StorageCapabilities | None"
     observability_config: "ObservabilityConfig | None"
     _observability_runtime: "ObservabilityRuntime | None"
+
+    def __init__(
+        self,
+        *,
+        connection_config: "dict[str, Any] | None" = None,
+        connection_instance: "Any" = None,
+        migration_config: "dict[str, Any] | MigrationConfig | None" = None,
+        statement_config: "StatementConfig | None" = None,
+        driver_features: "dict[str, Any] | None" = None,
+        bind_key: "str | None" = None,
+        extension_config: "ExtensionConfigs | None" = None,
+        observability_config: "ObservabilityConfig | None" = None,
+        replicas: "ReplicasInput | None" = None,
+        is_replica: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self._reject_unexpected_kwargs(kwargs)
+        self._init_config_state(
+            connection_config=connection_config,
+            connection_instance=connection_instance,
+            migration_config=migration_config,
+            statement_config=statement_config,
+            driver_features=driver_features,
+            bind_key=bind_key,
+            extension_config=extension_config,
+            observability_config=observability_config,
+            replicas=replicas,
+            is_replica=is_replica,
+            default_dialect=self._default_dialect,
+        )
 
     @property
     def is_replica(self) -> bool:
@@ -1733,8 +1760,8 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         if entry is not None and entry.mode == "replica":
             msg = "No read replica is configured for the requested bind"
             raise ReplicaUnavailableError(msg)
-        receipt = _ReadSelectionReceipt()
-        reused = _get_reusable_primary_session(self, session=session, kwargs=kwargs)
+        receipt = ReadSelectionReceipt()
+        reused = get_reusable_primary_session(self, session=session, kwargs=kwargs)
         context: Any
         if reused is not None:
             context = nullcontext(reused)
@@ -1742,18 +1769,18 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
             provider = self.provide_session if session else self.provide_connection
             context = provider(*args, **kwargs)
         if self.is_async:
-            return _ReadAsyncContext(
+            return ReadAsyncContext(
                 self._primary_read_async(cast("AbstractAsyncContextManager[Any]", context), receipt), receipt
             )
-        return _ReadSyncContext(self._primary_read_sync(cast("AbstractContextManager[Any]", context), receipt), receipt)
+        return ReadSyncContext(self._primary_read_sync(cast("AbstractContextManager[Any]", context), receipt), receipt)
 
     def _primary_read_sync(
-        self, context: "AbstractContextManager[Any]", receipt: "_ReadSelectionReceipt"
+        self, context: "AbstractContextManager[Any]", receipt: "ReadSelectionReceipt"
     ) -> PrimaryReadSyncContext:
         return PrimaryReadSyncContext(self, context, receipt)
 
     def _primary_read_async(
-        self, context: "AbstractAsyncContextManager[Any]", receipt: "_ReadSelectionReceipt"
+        self, context: "AbstractAsyncContextManager[Any]", receipt: "ReadSelectionReceipt"
     ) -> PrimaryReadAsyncContext:
         return PrimaryReadAsyncContext(self, context, receipt)
 
@@ -2004,7 +2031,7 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         ]
         expects_argument = bool(positional_params)
 
-        return _DriverFeatureHookWrapper(callback, context_key, expects_argument)
+        return DriverFeatureHookWrapper(callback, context_key, expects_argument)
 
     def _prepare_driver(self, driver: DriverT) -> DriverT:
         """Attach observability runtime to driver instances before returning them."""
@@ -2241,7 +2268,13 @@ class DatabaseConfigProtocol(ABC, Generic[ConnectionT, PoolT, DriverT]):
         """Build the session context manager shared by pooled configs."""
         handler = self._resolve_session_handler()
         context_cls = self._session_context_class
-        resolved_statement_config = statement_config or self.statement_config or self._default_statement_config
+        default_runtime = getattr(self, "_default_runtime_statement_config", None)
+        if statement_config is not None:
+            resolved_statement_config: Any = statement_config
+        elif callable(default_runtime):
+            resolved_statement_config = default_runtime
+        else:
+            resolved_statement_config = self.statement_config or self._default_statement_config
         driver_param = _SESSION_CONTEXT_DRIVER_PARAM.get(context_cls, _UNSET)
         if driver_param is _UNSET:
             driver_param = _resolve_session_context_driver_param(context_cls)
@@ -2403,7 +2436,83 @@ class _AsyncMigrationMixin:
         await commands.fix(dry_run, update_database, yes)
 
 
-class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]):
+class _SyncReadRoutingMixin:
+    """Shared sync read-routing helpers narrowing return types for concrete configs."""
+
+    __slots__ = ()
+
+    def provide_replica_connection(
+        self: Any, *args: Any, replica_group: str | None = None, **kwargs: Any
+    ) -> "AbstractContextManager[Any]":
+        """Provide a replica connection with this config's execution mode."""
+        return cast(
+            "AbstractContextManager[Any]",
+            DatabaseConfigProtocol.provide_replica_connection(self, *args, replica_group=replica_group, **kwargs),
+        )
+
+    def provide_replica_session(
+        self: Any,
+        *args: Any,
+        replica_group: str | None = None,
+        statement_config: "StatementConfig | None" = None,
+        tenant: "str | UUID | TenantContextPayload | None" = None,
+        bypass_tenant: bool = False,
+        **kwargs: Any,
+    ) -> "AbstractContextManager[Any]":
+        """Provide a replica session with this config's execution mode."""
+        return cast(
+            "AbstractContextManager[Any]",
+            DatabaseConfigProtocol.provide_replica_session(
+                self,
+                *args,
+                replica_group=replica_group,
+                statement_config=statement_config,
+                tenant=tenant,
+                bypass_tenant=bypass_tenant,
+                **kwargs,
+            ),
+        )
+
+
+class _AsyncReadRoutingMixin:
+    """Shared async read-routing helpers narrowing return types for concrete configs."""
+
+    __slots__ = ()
+
+    def provide_replica_connection(
+        self: Any, *args: Any, replica_group: str | None = None, **kwargs: Any
+    ) -> "AbstractAsyncContextManager[Any]":
+        """Provide a replica connection with this config's execution mode."""
+        return cast(
+            "AbstractAsyncContextManager[Any]",
+            DatabaseConfigProtocol.provide_replica_connection(self, *args, replica_group=replica_group, **kwargs),
+        )
+
+    def provide_replica_session(
+        self: Any,
+        *args: Any,
+        replica_group: str | None = None,
+        statement_config: "StatementConfig | None" = None,
+        tenant: "str | UUID | TenantContextPayload | None" = None,
+        bypass_tenant: bool = False,
+        **kwargs: Any,
+    ) -> "AbstractAsyncContextManager[Any]":
+        """Provide a replica session with this config's execution mode."""
+        return cast(
+            "AbstractAsyncContextManager[Any]",
+            DatabaseConfigProtocol.provide_replica_session(
+                self,
+                *args,
+                replica_group=replica_group,
+                statement_config=statement_config,
+                tenant=tenant,
+                bypass_tenant=bypass_tenant,
+                **kwargs,
+            ),
+        )
+
+
+class NoPoolSyncConfig(_SyncMigrationMixin, _SyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]):
     """Base class for sync database configurations that do not implement a pool."""
 
     __slots__ = ()
@@ -2413,36 +2522,6 @@ class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, 
         "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "SyncMigrationTracker")
     )
 
-    def __init__(
-        self,
-        *,
-        connection_config: dict[str, Any] | None = None,
-        connection_instance: "Any" = None,
-        migration_config: "dict[str, Any] | MigrationConfig | None" = None,
-        statement_config: "StatementConfig | None" = None,
-        driver_features: "dict[str, Any] | None" = None,
-        bind_key: "str | None" = None,
-        extension_config: "ExtensionConfigs | None" = None,
-        observability_config: "ObservabilityConfig | None" = None,
-        replicas: "ReplicasInput | None" = None,
-        is_replica: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        self._reject_unexpected_kwargs(kwargs)
-        self._init_config_state(
-            connection_config=connection_config,
-            connection_instance=connection_instance,
-            migration_config=migration_config,
-            statement_config=statement_config,
-            driver_features=driver_features,
-            bind_key=bind_key,
-            extension_config=extension_config,
-            observability_config=observability_config,
-            replicas=replicas,
-            is_replica=is_replica,
-            default_dialect="sqlite",
-        )
-
     def create_connection(self) -> ConnectionT:
         """Create a database connection."""
         raise NotImplementedError
@@ -2451,36 +2530,26 @@ class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, 
         """Provide a database connection context manager."""
         raise NotImplementedError
 
-    def provide_replica_connection(
-        self, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractContextManager[ConnectionT]":
-        """Provide a replica connection with this config's execution mode."""
-        return cast(
-            "AbstractContextManager[ConnectionT]",
-            super().provide_replica_connection(*args, replica_group=replica_group, **kwargs),
-        )
-
-    def provide_replica_session(
+    def provide_session(
         self,
         *args: Any,
-        replica_group: str | None = None,
         statement_config: "StatementConfig | None" = None,
         tenant: "str | UUID | TenantContextPayload | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> "AbstractContextManager[DriverT]":
-        """Provide a replica session with this config's execution mode."""
-        return cast(
-            "AbstractContextManager[DriverT]",
-            super().provide_replica_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            ),
-        )
+        """Provide a database session context manager."""
+        raise NotImplementedError
+
+    def create_pool(self) -> None:
+        if not self._replica_pools_initialized:
+            self._create_replica_pools_sync()
+
+    def close_pool(self) -> None:
+        self._close_pools_sync()
+
+    def provide_pool(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
     def provide_routing_session(
         self: "NoPoolSyncConfig[ConnectionT, SyncDriverT]",
@@ -2504,29 +2573,10 @@ class NoPoolSyncConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, 
             **kwargs,
         )
 
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractContextManager[DriverT]":
-        """Provide a database session context manager."""
-        raise NotImplementedError
 
-    def create_pool(self) -> None:
-        if not self._replica_pools_initialized:
-            self._create_replica_pools_sync()
-
-    def close_pool(self) -> None:
-        self._close_pools_sync()
-
-    def provide_pool(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]):
+class NoPoolAsyncConfig(
+    _AsyncMigrationMixin, _AsyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, None, DriverT]
+):
     """Base class for async database configurations that do not implement a pool."""
 
     __slots__ = ()
@@ -2536,36 +2586,6 @@ class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
         "type[Any]", _LazyMigrationTrackerDescriptor("sqlspec.migrations.tracker", "AsyncMigrationTracker")
     )
 
-    def __init__(
-        self,
-        *,
-        connection_config: "dict[str, Any] | None" = None,
-        connection_instance: "Any" = None,
-        migration_config: "dict[str, Any] | MigrationConfig | None" = None,
-        statement_config: "StatementConfig | None" = None,
-        driver_features: "dict[str, Any] | None" = None,
-        bind_key: "str | None" = None,
-        extension_config: "ExtensionConfigs | None" = None,
-        observability_config: "ObservabilityConfig | None" = None,
-        replicas: "ReplicasInput | None" = None,
-        is_replica: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        self._reject_unexpected_kwargs(kwargs)
-        self._init_config_state(
-            connection_config=connection_config,
-            connection_instance=connection_instance,
-            migration_config=migration_config,
-            statement_config=statement_config,
-            driver_features=driver_features,
-            bind_key=bind_key,
-            extension_config=extension_config,
-            observability_config=observability_config,
-            replicas=replicas,
-            is_replica=is_replica,
-            default_dialect="sqlite",
-        )
-
     async def create_connection(self) -> ConnectionT:
         """Create a database connection."""
         raise NotImplementedError
@@ -2574,36 +2594,26 @@ class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
         """Provide a database connection context manager."""
         raise NotImplementedError
 
-    def provide_replica_connection(
-        self, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractAsyncContextManager[ConnectionT]":
-        """Provide a replica connection with this config's execution mode."""
-        return cast(
-            "AbstractAsyncContextManager[ConnectionT]",
-            super().provide_replica_connection(*args, replica_group=replica_group, **kwargs),
-        )
-
-    def provide_replica_session(
+    def provide_session(
         self,
         *args: Any,
-        replica_group: str | None = None,
         statement_config: "StatementConfig | None" = None,
         tenant: "str | UUID | TenantContextPayload | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> "AbstractAsyncContextManager[DriverT]":
-        """Provide a replica session with this config's execution mode."""
-        return cast(
-            "AbstractAsyncContextManager[DriverT]",
-            super().provide_replica_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            ),
-        )
+        """Provide a database session context manager."""
+        raise NotImplementedError
+
+    async def create_pool(self) -> None:
+        if not self._replica_pools_initialized:
+            await self._create_replica_pools_async()
+
+    async def close_pool(self) -> None:
+        await self._close_pools_async()
+
+    def provide_pool(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
     def provide_routing_session(
         self: "NoPoolAsyncConfig[ConnectionT, AsyncDriverT]",
@@ -2627,32 +2637,14 @@ class NoPoolAsyncConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
             **kwargs,
         )
 
-    def provide_session(
-        self,
-        *args: Any,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractAsyncContextManager[DriverT]":
-        """Provide a database session context manager."""
-        raise NotImplementedError
 
-    async def create_pool(self) -> None:
-        if not self._replica_pools_initialized:
-            await self._create_replica_pools_async()
-
-    async def close_pool(self) -> None:
-        await self._close_pools_async()
-
-    def provide_pool(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]):
+class SyncDatabaseConfig(
+    _SyncMigrationMixin, _SyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]
+):
     """Base class for sync database configurations with connection pooling."""
 
     __slots__ = ("_pool_lock",)
+    _default_dialect: "ClassVar[str]" = "postgres"
     is_async: "ClassVar[bool]" = False
     supports_connection_pooling: "ClassVar[bool]" = True
     migration_tracker_type: "ClassVar[type[Any]]" = cast(
@@ -2674,8 +2666,7 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
         is_replica: bool = False,
         **kwargs: Any,
     ) -> None:
-        self._reject_unexpected_kwargs(kwargs)
-        self._init_config_state(
+        super().__init__(
             connection_config=connection_config,
             connection_instance=connection_instance,
             migration_config=migration_config,
@@ -2686,7 +2677,7 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
             observability_config=observability_config,
             replicas=replicas,
             is_replica=is_replica,
-            default_dialect="postgres",
+            **kwargs,
         )
         self._pool_lock = threading.Lock()
 
@@ -2741,59 +2732,6 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
         """Provide a database connection context manager."""
         return cast("AbstractContextManager[ConnectionT]", self._build_connection_context(*args, **kwargs))
 
-    def provide_replica_connection(
-        self, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractContextManager[ConnectionT]":
-        """Provide a replica connection with this config's execution mode."""
-        return cast(
-            "AbstractContextManager[ConnectionT]",
-            super().provide_replica_connection(*args, replica_group=replica_group, **kwargs),
-        )
-
-    def provide_replica_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractContextManager[DriverT]":
-        """Provide a replica session with this config's execution mode."""
-        return cast(
-            "AbstractContextManager[DriverT]",
-            super().provide_replica_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            ),
-        )
-
-    def provide_routing_session(
-        self: "SyncDatabaseConfig[ConnectionT, PoolT, SyncDriverT]",
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "SyncRoutingSession[SyncDriverT]":
-        """Construct a lazy session that routes each operation safely."""
-        from sqlspec.driver._routing import SyncRoutingSession
-
-        return SyncRoutingSession(
-            self,
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
     def provide_session(
         self,
         *args: Any,
@@ -2828,6 +2766,28 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
             self._build_session_context(*args, statement_config=statement_config, **kwargs),
         )
 
+    def provide_routing_session(
+        self: "SyncDatabaseConfig[ConnectionT, PoolT, SyncDriverT]",
+        *args: Any,
+        replica_group: str | None = None,
+        statement_config: "StatementConfig | None" = None,
+        tenant: "str | UUID | TenantContextPayload | None" = None,
+        bypass_tenant: bool = False,
+        **kwargs: Any,
+    ) -> "SyncRoutingSession[SyncDriverT]":
+        """Construct a lazy session that routes each operation safely."""
+        from sqlspec.driver._routing import SyncRoutingSession
+
+        return SyncRoutingSession(
+            self,
+            *args,
+            replica_group=replica_group,
+            statement_config=statement_config,
+            tenant=tenant,
+            bypass_tenant=bypass_tenant,
+            **kwargs,
+        )
+
     @abstractmethod
     def _create_pool(self) -> PoolT:
         """Actual pool creation implementation."""
@@ -2839,10 +2799,13 @@ class SyncDatabaseConfig(_SyncMigrationMixin, DatabaseConfigProtocol[ConnectionT
         raise NotImplementedError
 
 
-class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]):
+class AsyncDatabaseConfig(
+    _AsyncMigrationMixin, _AsyncReadRoutingMixin, DatabaseConfigProtocol[ConnectionT, PoolT, DriverT]
+):
     """Base class for async database configurations with connection pooling."""
 
     __slots__ = ("_pool_lock",)
+    _default_dialect: "ClassVar[str]" = "postgres"
     is_async: "ClassVar[bool]" = True
     supports_connection_pooling: "ClassVar[bool]" = True
     migration_tracker_type: "ClassVar[type[Any]]" = cast(
@@ -2864,8 +2827,7 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
         is_replica: bool = False,
         **kwargs: Any,
     ) -> None:
-        self._reject_unexpected_kwargs(kwargs)
-        self._init_config_state(
+        super().__init__(
             connection_config=connection_config,
             connection_instance=connection_instance,
             migration_config=migration_config,
@@ -2876,10 +2838,8 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
             observability_config=observability_config,
             replicas=replicas,
             is_replica=is_replica,
-            default_dialect="postgres",
+            **kwargs,
         )
-        import asyncio
-
         self._pool_lock = asyncio.Lock()
 
     async def create_pool(self) -> PoolT:
@@ -2933,59 +2893,6 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
         """Provide a database connection context manager."""
         return cast("AbstractAsyncContextManager[ConnectionT]", self._build_connection_context(*args, **kwargs))
 
-    def provide_replica_connection(
-        self, *args: Any, replica_group: str | None = None, **kwargs: Any
-    ) -> "AbstractAsyncContextManager[ConnectionT]":
-        """Provide a replica connection with this config's execution mode."""
-        return cast(
-            "AbstractAsyncContextManager[ConnectionT]",
-            super().provide_replica_connection(*args, replica_group=replica_group, **kwargs),
-        )
-
-    def provide_replica_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AbstractAsyncContextManager[DriverT]":
-        """Provide a replica session with this config's execution mode."""
-        return cast(
-            "AbstractAsyncContextManager[DriverT]",
-            super().provide_replica_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            ),
-        )
-
-    def provide_routing_session(
-        self: "AsyncDatabaseConfig[ConnectionT, PoolT, AsyncDriverT]",
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: "StatementConfig | None" = None,
-        tenant: "str | UUID | TenantContextPayload | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AsyncRoutingSession[AsyncDriverT]":
-        """Construct a lazy session that routes each operation safely."""
-        from sqlspec.driver._routing import AsyncRoutingSession
-
-        return AsyncRoutingSession(
-            self,
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
     def provide_session(
         self,
         *args: Any,
@@ -3018,6 +2925,28 @@ class AsyncDatabaseConfig(_AsyncMigrationMixin, DatabaseConfigProtocol[Connectio
         return cast(
             "AbstractAsyncContextManager[DriverT]",
             self._build_session_context(*args, statement_config=statement_config, **kwargs),
+        )
+
+    def provide_routing_session(
+        self: "AsyncDatabaseConfig[ConnectionT, PoolT, AsyncDriverT]",
+        *args: Any,
+        replica_group: str | None = None,
+        statement_config: "StatementConfig | None" = None,
+        tenant: "str | UUID | TenantContextPayload | None" = None,
+        bypass_tenant: bool = False,
+        **kwargs: Any,
+    ) -> "AsyncRoutingSession[AsyncDriverT]":
+        """Construct a lazy session that routes each operation safely."""
+        from sqlspec.driver._routing import AsyncRoutingSession
+
+        return AsyncRoutingSession(
+            self,
+            *args,
+            replica_group=replica_group,
+            statement_config=statement_config,
+            tenant=tenant,
+            bypass_tenant=bypass_tenant,
+            **kwargs,
         )
 
     @abstractmethod
@@ -3222,12 +3151,12 @@ class ReplicaGroup(Generic[ConfigT]):
         causal_token: str | None,
         staleness: float | None,
     ) -> Any:
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         if self._is_async:
-            return _ReadAsyncContext(
+            return ReadAsyncContext(
                 self._provide_async(session, args, kwargs, primary, causal_token, staleness, receipt), receipt
             )
-        return _ReadSyncContext(
+        return ReadSyncContext(
             self._provide_sync(session, args, kwargs, primary, causal_token, staleness, receipt), receipt
         )
 
@@ -3264,7 +3193,7 @@ class ReplicaGroup(Generic[ConfigT]):
         primary: "DatabaseConfigProtocol[Any, Any, Any] | None",
         causal_token: str | None,
         staleness: float | None,
-        receipt: _ReadSelectionReceipt,
+        receipt: ReadSelectionReceipt,
     ) -> "Generator[Any]":
         last_error: Exception | None = None
         for index in self._selector.select_order(self._breaker, max_staleness_seconds=staleness):
@@ -3299,7 +3228,7 @@ class ReplicaGroup(Generic[ConfigT]):
         if self._fallback_to_primary and primary is not None:
             if last_error is not None and not primary._allow_replica_fallback(last_error):
                 raise last_error
-            reused = _get_reusable_primary_session(primary, session=session, kwargs=kwargs)
+            reused = get_reusable_primary_session(primary, session=session, kwargs=kwargs)
             if reused is not None:
                 receipt.config = primary
                 yield reused
@@ -3321,7 +3250,7 @@ class ReplicaGroup(Generic[ConfigT]):
         primary: "DatabaseConfigProtocol[Any, Any, Any] | None",
         causal_token: str | None,
         staleness: float | None,
-        receipt: _ReadSelectionReceipt,
+        receipt: ReadSelectionReceipt,
     ) -> "AsyncGenerator[Any]":
         last_error: Exception | None = None
         for index in self._selector.select_order(self._breaker, max_staleness_seconds=staleness):
@@ -3358,7 +3287,7 @@ class ReplicaGroup(Generic[ConfigT]):
         if self._fallback_to_primary and primary is not None:
             if last_error is not None and not primary._allow_replica_fallback(last_error):
                 raise last_error
-            reused = _get_reusable_primary_session(primary, session=session, kwargs=kwargs)
+            reused = get_reusable_primary_session(primary, session=session, kwargs=kwargs)
             if reused is not None:
                 receipt.config = primary
                 yield reused

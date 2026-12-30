@@ -1603,6 +1603,7 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
         partitioner: "dict[str, object] | None" = None,
         format_hint: "StorageFormat | None" = None,
         telemetry: "StorageTelemetry | None" = None,
+        **kwargs: Any,
     ) -> "StorageBridgeJob":
         """Stream a SELECT statement directly into storage.
 
@@ -1614,11 +1615,19 @@ class SyncDriverAdapterBase(CommonDriverAttributesMixin):
             partitioner: Optional partitioner configuration.
             format_hint: Optional format hint for storage.
             telemetry: Optional telemetry dict to merge.
+            **kwargs: Additional keyword arguments forwarded to ``_select_for_storage``.
 
         Returns:
             StorageBridgeJob with execution telemetry.
         """
-        self._raise_storage_not_implemented("select_to_storage")
+        self._require_capability("arrow_export_enabled")
+        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
+        sync_pipeline = self._storage_pipeline()
+        telemetry_payload = self._write_storage_result(
+            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
+        )
+        self._attach_partition_telemetry(telemetry_payload, partitioner)
+        return self._storage_job(telemetry_payload, telemetry)
 
     def without_indexes(
         self, table: str, *, schema: str | None = None, concurrent: bool = False

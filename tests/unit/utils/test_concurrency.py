@@ -70,7 +70,6 @@ def _reset_loop_registry(monkeypatch: pytest.MonkeyPatch) -> Any:
 def test_shim_modules_reexport_concurrency_surface() -> None:
     """sync_tools and portal shims preserve exact exports and object identity."""
     assert sync_tools_shim.async_ is pool_mod.async_
-    assert sync_tools_shim._AsyncWrapper is pool_mod._AsyncWrapper
     assert sync_tools_shim.CapacityLimiter is pool_mod.CapacityLimiter
     assert portal_shim.PortalProvider is portal_mod.PortalProvider
     assert portal_shim.Portal is portal_mod.Portal

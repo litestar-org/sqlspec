@@ -9,12 +9,8 @@ from sqlspec.observability._common import resolve_db_system
 from sqlspec.observability._config import ObservabilityConfig, StatementObserver
 from sqlspec.observability._observer import StatementEvent
 from sqlspec.typing import Counter, Histogram
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.module_loader import ensure_prometheus
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = ("PrometheusStatementObserver", "enable_metrics")
 
@@ -164,9 +160,6 @@ class PrometheusStatementObserver:
                     values.append("" if event.storage_backend is None else event.storage_backend)
                 case "transaction_state":
                     values.append("" if event.transaction_state is None else event.transaction_state)
-                case _:
-                    value = getattr(event, name, None)
-                    values.append("" if value is None else str(value))
         return tuple(values)
 
 

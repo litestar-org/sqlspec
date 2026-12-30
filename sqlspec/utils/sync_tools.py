@@ -3,7 +3,6 @@
 Compatibility shim re-exporting :mod:`sqlspec.utils.concurrency._pool`.
 """
 
-from sqlspec.utils.concurrency import _pool
 from sqlspec.utils.concurrency._pool import (
     ASYNC_THREAD_LIMIT_ENV,
     DEFAULT_ASYNC_THREAD_LIMIT,
@@ -22,10 +21,6 @@ from sqlspec.utils.concurrency._pool import (
     shutdown_default_async_executor,
     with_ensure_async_,
 )
-
-_AsyncWrapper = _pool._AsyncWrapper
-_AwaitWrapper = _pool._AwaitWrapper
-_RunWrapper = _pool._RunWrapper
 
 __all__ = (
     "ASYNC_THREAD_LIMIT_ENV",

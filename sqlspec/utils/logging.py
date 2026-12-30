@@ -7,15 +7,11 @@ SQLSpec provides StructuredFormatter for JSON-formatted logs if desired.
 
 import logging
 from logging import LogRecord
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import Any, Final, cast
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.utils.correlation import CorrelationContext
-from sqlspec.utils.correlation import correlation_id_var as _correlation_id_var
-
-if TYPE_CHECKING:
-    from contextvars import ContextVar
+from sqlspec.utils.correlation import CorrelationContext, correlation_id_var
 
 __all__ = (
     "POOL_LOGGER_NAME",
@@ -60,9 +56,6 @@ from other SQLSpec logs::
 
 _BASE_RECORD_KEYS: "frozenset[str] | None" = None
 _TO_JSON_FN: "Any | None" = None
-
-
-correlation_id_var: "ContextVar[str | None]" = _correlation_id_var
 
 
 def set_correlation_id(correlation_id: "str | None") -> None:

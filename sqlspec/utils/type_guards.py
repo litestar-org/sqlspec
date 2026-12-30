@@ -86,10 +86,7 @@ if TYPE_CHECKING:
     )
     from sqlspec.typing import DataclassProtocol, SupportedSchemaModel
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "_reset_msgspec_rename_caches",

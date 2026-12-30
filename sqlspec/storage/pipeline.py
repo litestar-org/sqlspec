@@ -30,6 +30,7 @@ from sqlspec.storage.registry import (
     _is_absolute_local_path,
     storage_registry,
 )
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.serializers._json import to_json, to_jsonl
 from sqlspec.utils.serializers._schema import get_serializer_metrics, serialize_collection
 from sqlspec.utils.sync_tools import async_, exit_async_context
@@ -39,11 +40,6 @@ from sqlspec.utils.type_guards import (
     supports_direct_stream_write,
 )
 from sqlspec.utils.uuids import uuid4
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator

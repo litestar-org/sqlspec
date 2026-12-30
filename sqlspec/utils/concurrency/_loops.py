@@ -20,10 +20,7 @@ from sqlspec.utils.module_loader import import_optional
 if TYPE_CHECKING:
     import contextvars
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "EAGER_TASKS_ENV",

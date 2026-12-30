@@ -14,6 +14,7 @@ from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions._web_common import has_tenant_strategy
 from sqlspec.extensions.starlette._utils import (
     _get_connected_db_session,
+    _state_dict,
     get_or_create_db_session_async,
     get_scope_tenant,
     get_state_value,
@@ -543,7 +544,7 @@ class SQLSpecTenantRequestMiddleware:
 
 async def ensure_request_connection_async(request: "Request", config_state: "SQLSpecConfigState") -> Any:
     """Acquire the deferred request connection asynchronously if not yet checked out."""
-    state_data = _request_state_dict(request.state)
+    state_data = _state_dict(request.state)
     if config_state.connection_key in state_data:
         return state_data[config_state.connection_key]
     holder = _ensure_request_holder(state_data)
@@ -558,7 +559,7 @@ def ensure_request_connection_sync(request: "Request", config_state: "SQLSpecCon
     Raises:
         ImproperConfigurationError: The configuration is asynchronous and its connection is not open.
     """
-    state_data = _request_state_dict(request.state)
+    state_data = _state_dict(request.state)
     if config_state.connection_key in state_data:
         return state_data[config_state.connection_key]
     holder = _ensure_request_holder(state_data)
@@ -577,7 +578,7 @@ def create_deferred_request_session(request: "Request", config_state: "SQLSpecCo
     Returns:
         A deferred session bound to the request's pending connection.
     """
-    state_data = _request_state_dict(request.state)
+    state_data = _state_dict(request.state)
     holder = _ensure_request_holder(state_data)
     if holder is None:
         get_state_value(request.state, config_state.connection_key)
@@ -598,7 +599,7 @@ def create_deferred_request_session(request: "Request", config_state: "SQLSpecCo
 
 def get_request_resource(request: "Request", config_state: "SQLSpecConfigState", key: str, kind: str) -> Any:
     """Return a lazy read or routing resource owned by the request lease stack."""
-    state_data = _request_state_dict(request.state)
+    state_data = _state_dict(request.state)
     current = state_data.get(key)
     if current is not None:
         return current
@@ -636,7 +637,7 @@ async def get_request_resource_async(
     request: "Request", config_state: "SQLSpecConfigState", key: str, kind: str
 ) -> Any:
     """Acquire one request-owned resource under its per-slot asynchronous lock."""
-    state_data = _request_state_dict(request.state)
+    state_data = _state_dict(request.state)
     current = state_data.get(key)
     if current is not None:
         return current
@@ -895,10 +896,6 @@ class _RequestResourceSlot:
         self.key = key
         self.kind = kind
 
-    @staticmethod
-    def slot_key(resource_key: str) -> str:
-        return f"_sqlspec_resource_{resource_key}"
-
     def acquire_sync(self) -> Any:
         return self._holder.ensure_sync_stack().enter_context(self._captured_sync_resource())
 
@@ -1051,18 +1048,7 @@ def _scope_state_dict(scope: "Scope") -> dict[str, Any]:
         return state_data
     if isinstance(raw_state, dict):
         return raw_state
-    try:
-        return cast("dict[str, Any]", object.__getattribute__(raw_state, "_state"))
-    except AttributeError:
-        return cast("dict[str, Any]", raw_state.__dict__)
-
-
-def _request_state_dict(state: Any) -> dict[str, Any]:
-    """Return the underlying dictionary for a Starlette ``request.state`` instance."""
-    try:
-        return cast("dict[str, Any]", object.__getattribute__(state, "_state"))
-    except AttributeError:
-        return cast("dict[str, Any]", state.__dict__)
+    return _state_dict(raw_state)
 
 
 def _ensure_request_holder(state_data: dict[str, Any]) -> "_RequestResourceHolder | None":

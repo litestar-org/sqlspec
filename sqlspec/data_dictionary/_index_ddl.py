@@ -88,7 +88,7 @@ def build_drop_index_sql(
     Returns:
         Dialect-specific ``DROP INDEX`` SQL string, or ``None`` when unsupported.
     """
-    norm = _canonical_index_dialect(dialect)
+    norm = normalize_adapter_dialect_name(dialect)
     if norm in _INDEXLESS_DIALECTS:
         return None
     idx_name = str(index_meta.get("index_name") or index_meta.get("name") or "").strip()
@@ -143,7 +143,7 @@ def build_create_index_sql(
     Returns:
         Dialect-specific ``CREATE INDEX`` SQL string, or ``None`` when the index cannot be rebuilt from its metadata.
     """
-    norm = _canonical_index_dialect(dialect)
+    norm = normalize_adapter_dialect_name(dialect)
     if norm in _INDEXLESS_DIALECTS:
         return None
     raw_ddl = (
@@ -197,7 +197,7 @@ class SyncWithoutIndexesContext:
         self._rebuild_statements: list[str] = []
 
     def __enter__(self) -> Self:
-        dialect = _canonical_index_dialect(str(getattr(self._driver, "dialect", "") or ""))
+        dialect = normalize_adapter_dialect_name(str(getattr(self._driver, "dialect", "") or ""))
         if dialect in _INDEXLESS_DIALECTS:
             return self
         ensure_teradata_ddl_outside_transaction(self._driver, "index drop and rebuild")
@@ -282,7 +282,7 @@ class AsyncWithoutIndexesContext:
         self._rebuild_statements: list[str] = []
 
     async def __aenter__(self) -> Self:
-        dialect = _canonical_index_dialect(str(getattr(self._driver, "dialect", "") or ""))
+        dialect = normalize_adapter_dialect_name(str(getattr(self._driver, "dialect", "") or ""))
         if dialect in _INDEXLESS_DIALECTS:
             return self
         ensure_teradata_ddl_outside_transaction(self._driver, "index drop and rebuild")
@@ -370,7 +370,7 @@ def ensure_teradata_ddl_outside_transaction(driver: Any, operation: str) -> None
     Raises:
         TransactionError: When ``driver`` is a Teradata driver with an open transaction.
     """
-    if _canonical_index_dialect(str(getattr(driver, "dialect", "") or "")) != "teradata":
+    if normalize_adapter_dialect_name(str(getattr(driver, "dialect", "") or "")) != "teradata":
         return
     if not _is_driver_in_transaction(driver):
         return
@@ -380,11 +380,6 @@ def ensure_teradata_ddl_outside_transaction(driver: Any, operation: str) -> None
         "session, before running it."
     )
     raise TransactionError(msg)
-
-
-def _canonical_index_dialect(dialect: str | None) -> str:
-    """Normalize an adapter or dialect string for index DDL generation."""
-    return normalize_adapter_dialect_name(dialect)
 
 
 def _quote_index_part(part: str, dialect: str) -> str:

@@ -27,12 +27,8 @@ from mypy_extensions import i64, mypyc_attr
 
 from sqlspec.core.cache import CacheKey, LRUCache
 from sqlspec.exceptions import SQLParsingError
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "MAX_CACHEABLE_SCRIPT_BYTES",
@@ -950,7 +946,7 @@ class StatementSplitter:
             kw_upper = token.value.upper()
 
             if token.type == TokenType.KEYWORD or (is_tsql and token.type == TokenType.OTHER and kw_upper == "CASE"):
-                skip_kw_until_idx = _update_legacy_block_stack(
+                skip_kw_until_idx = _update_block_stack(
                     dialect_name,
                     token,
                     kw_upper,
@@ -2555,7 +2551,7 @@ def _nested_block_comment_token(text: str, position: int, line: int, column: int
     return Token(type=TokenType.COMMENT_BLOCK, value=text[position:idx], line=line, column=column, position=position)
 
 
-def _update_legacy_block_stack(
+def _update_block_stack(
     dialect_name: str,
     token: Token,
     kw_upper: str,

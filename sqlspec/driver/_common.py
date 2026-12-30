@@ -120,6 +120,7 @@ from sqlspec.exceptions import (
 from sqlspec.observability._common import get_trace_context, redact_sql_literals, resolve_db_system
 from sqlspec.observability._runtime import ObservabilityRuntime
 from sqlspec.protocols import StatementProtocol
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.arrow_helpers import (
     arrow_batch_to_rows,
     arrow_table_needs_parameter_preparation,
@@ -130,7 +131,7 @@ from sqlspec.utils.arrow_helpers import (
     records_to_arrow_table,
 )
 from sqlspec.utils.logging import get_logger, log_with_context
-from sqlspec.utils.schema import to_schema as _to_schema
+from sqlspec.utils.schema import to_schema
 from sqlspec.utils.serializers._json import from_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_guards import (
@@ -141,11 +142,6 @@ from sqlspec.utils.type_guards import (
     is_mapping_like,
     is_statement_filter,
 )
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     import weakref
@@ -2451,7 +2447,7 @@ class CommonDriverAttributesMixin:
         Returns:
             Converted data in the specified schema type, or original data if schema_type is None.
         """
-        return _to_schema(data, schema_type=schema_type, normalize_nested=normalize_nested)
+        return to_schema(data, schema_type=schema_type, normalize_nested=normalize_nested)
 
     def create_execution_result(
         self,

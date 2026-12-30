@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import pytest
 
-from sqlspec.adapters.databricks import pool as pool_module
 from sqlspec.adapters.databricks.pool import DatabricksConnectionPool
 from sqlspec.exceptions import (
     DatabaseConnectionError,
@@ -155,7 +154,7 @@ def test_idle_health_check_select_1_reuses_healthy_handle(
 ) -> None:
     """Run SELECT 1 on a temporary cursor when idle duration exceeds health_check_interval."""
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(pool_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
     pool = DatabricksConnectionPool(BASE_PARAMS, max_size=2, recycle_seconds=0, health_check_interval=10.0)
     first = cast("Any", pool.acquire())
     pool.release(first)
@@ -188,7 +187,7 @@ def test_idle_health_check_replaces_broken_handle(
 ) -> None:
     """Discard idle handle when SELECT 1 health check fails and replace within max_size."""
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(pool_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
     pool = DatabricksConnectionPool(BASE_PARAMS, max_size=1, recycle_seconds=0, health_check_interval=5.0)
     first = cast("Any", pool.acquire())
     pool.release(first)
@@ -461,7 +460,7 @@ def test_fork_guard_precedes_all_pool_operations(
     pool = DatabricksConnectionPool(BASE_PARAMS, max_size=2)
     leased = pool.acquire()
     standalone = pool.new_connection()
-    monkeypatch.setattr(pool_module.os, "getpid", lambda: -1)
+    monkeypatch.setattr("os.getpid", lambda: -1)
 
     operations: dict[str, Any] = {
         "check_pid": pool.check_pid,
@@ -594,7 +593,7 @@ def test_recycles_expired_connection_on_acquire_and_release(
 ) -> None:
     """Discard expired connections when age reaches recycle_seconds."""
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(pool_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
     pool = DatabricksConnectionPool(BASE_PARAMS, max_size=2, recycle_seconds=10, health_check_interval=60.0)
     first = cast("Any", pool.acquire())
     pool.release(first)

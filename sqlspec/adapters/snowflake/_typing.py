@@ -1,20 +1,17 @@
 """Snowflake cursor and session context types."""
 
 import contextlib
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from mypy_extensions import mypyc_attr
 
 from sqlspec.driver._session import SyncDriverSessionContext
 
 if TYPE_CHECKING:
-    from snowflake.connector.connection import SnowflakeConnection as _SnowflakeConnection
-    from snowflake.connector.cursor import SnowflakeCursor as _SnowflakeRawCursor
+    from snowflake.connector.connection import SnowflakeConnection
+    from snowflake.connector.cursor import SnowflakeCursor as SnowflakeRawCursor
 
     from sqlspec.adapters.snowflake.driver import SnowflakeDriver
-
-    SnowflakeConnection: TypeAlias = _SnowflakeConnection
-    SnowflakeRawCursor: TypeAlias = _SnowflakeRawCursor
 else:
     SnowflakeConnection = Any
     SnowflakeRawCursor = Any

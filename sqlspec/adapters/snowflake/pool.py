@@ -1,8 +1,6 @@
 """Bounded exclusive Snowflake connection pooling."""
 
 import contextlib
-import os
-import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast, final
 
@@ -65,12 +63,6 @@ class SnowflakeConnectionPool(SyncBoundedConnectionPool):
     def discard_connection(self, connection: "SnowflakeConnection") -> None:
         """Close a standalone connection and free its slot."""
         self._discard_standalone(connection)
-
-    def _current_pid(self) -> int:
-        return os.getpid()
-
-    def _monotonic_time(self) -> float:
-        return time.monotonic()
 
     def _create_connection(self) -> "SnowflakeConnection":
         connector = import_optional("snowflake.connector")

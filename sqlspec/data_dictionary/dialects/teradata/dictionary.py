@@ -1,32 +1,27 @@
 """Shared Teradata Vantage data dictionary implementation."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.data_dictionary import (
-    ColumnMetadata,
-    ForeignKeyMetadata,
-    IndexMetadata,
-    MetadataCapabilityProfile,
-    MetadataResult,
-    TableMetadata,
+from sqlspec.data_dictionary import ColumnMetadata, ForeignKeyMetadata, IndexMetadata, MetadataResult
+from sqlspec.data_dictionary.dialects._enterprise import (
+    EnterpriseSyncDataDictionaryBase,
+    build_enterprise_column_metadata,
+    build_enterprise_foreign_key_metadata,
+    build_enterprise_index_metadata,
 )
 from sqlspec.data_dictionary.dialects.teradata.config import (
     TERADATA_COLUMN_TYPE_CODES,
-    TERADATA_CONFIG,
+    TERADATA_METADATA_DOMAINS,
     TeradataVersionInfo,
-    build_teradata_metadata_capability_profile,
     extract_teradata_version_value,
-    list_teradata_available_features,
-    resolve_teradata_feature_flag,
 )
-from sqlspec.driver import SyncDataDictionaryBase
 from sqlspec.exceptions import SQLSpecError
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable
 
     from sqlspec.driver import SyncDriverAdapterBase
 
@@ -50,140 +45,34 @@ def parse_teradata_version(row: "dict[str, Any] | None") -> "TeradataVersionInfo
 
 def build_column_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
     """Convert Teradata DBC.ColumnsV query rows to column metadata."""
-    return [
-        ColumnMetadata(
-            schema_name=str(r.get("schema_name", "")),
-            table_name=str(r.get("table_name", "")),
-            column_name=str(r.get("column_name", "")),
-            data_type=str(r.get("data_type") or "UNKNOWN"),
-            is_nullable=r.get("is_nullable") in (True, 1, "YES", "yes"),
-            column_default=str(r["column_default"]) if r.get("column_default") is not None else None,
-            ordinal_position=int(r.get("ordinal_position", 1)),
-            max_length=int(r.get("max_length", 0)) if r.get("max_length") is not None else 0,
-            numeric_precision=int(r.get("numeric_precision", 0)) if r.get("numeric_precision") is not None else 0,
-            numeric_scale=int(r.get("numeric_scale", 0)) if r.get("numeric_scale") is not None else 0,
-            is_primary=bool(r.get("is_primary")),
-            is_unique=bool(r.get("is_unique")),
-            is_identity=bool(r.get("is_identity")),
-            identity_generation=str(r["identity_generation"])
-            if r.get("identity_generation")
-            else ("ALWAYS" if r.get("is_identity") else None),
-            is_generated=bool(r.get("is_generated")),
-            generation_expression=str(r["generation_expression"])
-            if r.get("generation_expression") is not None
-            else None,
-            is_hidden=bool(r.get("is_hidden")),
-        )
-        for r in rows
-    ]
+    return build_enterprise_column_metadata(rows, default_data_type="UNKNOWN")
 
 
 def build_index_metadata(rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
     """Group per-column Teradata DBC.IndicesV rows into index metadata."""
-    indexes_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r in rows:
-        key = (str(r.get("schema_name", "")), str(r.get("table_name", "")), str(r.get("index_name", "")))
-        if key not in indexes_map:
-            indexes_map[key] = {
-                "schema_name": key[0],
-                "table_name": key[1],
-                "index_name": key[2],
-                "columns": [],
-                "is_unique": bool(r.get("is_unique", 0)),
-                "is_primary": bool(r.get("is_primary", 0)),
-                "catalog_name_generated": bool(r.get("catalog_name_generated", 0)),
-            }
-        col_name = str(r.get("column_name", ""))
-        if col_name:
-            indexes_map[key]["columns"].append(col_name)
-
-    return cast("list[IndexMetadata]", list(indexes_map.values()))
+    return build_enterprise_index_metadata(rows, include_catalog_name_generated=True)
 
 
 def build_foreign_key_metadata(rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
     """Convert Teradata DBC.All_RI_ChildrenV query rows to foreign key metadata."""
-    return [
-        ForeignKeyMetadata(
-            table_name=str(r.get("table_name", "")),
-            column_name=str(r.get("column_name", "")),
-            referenced_table=str(r.get("referenced_table", r.get("referenced_table_name", ""))),
-            referenced_column=str(r.get("referenced_column", r.get("referenced_column_name", ""))),
-            constraint_name=str(r.get("constraint_name", "")),
-            schema=str(r["schema_name"]) if r.get("schema_name") else None,
-            referenced_schema=str(r["referenced_schema"]) if r.get("referenced_schema") else None,
-        )
-        for r in rows
-    ]
+    return build_enterprise_foreign_key_metadata(rows, nullable_schemas=True)
 
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
-class TeradataSyncDataDictionary(SyncDataDictionaryBase):
+class TeradataSyncDataDictionary(EnterpriseSyncDataDictionaryBase):
     """Synchronous Teradata Vantage data dictionary."""
 
     dialect: ClassVar[str] = "teradata"
-
-    def get_metadata_capabilities(
-        self, driver: "SyncDriverAdapterBase", domains: "Sequence[str] | None" = None
-    ) -> MetadataCapabilityProfile:
-        """Return the Teradata metadata capability profile."""
-        _ = driver
-        return build_teradata_metadata_capability_profile(type(self).__name__, domains)
-
-    def get_version(self, driver: "SyncDriverAdapterBase") -> "TeradataVersionInfo | None":
-        """Detect and cache the Teradata server version."""
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cast("TeradataVersionInfo | None", cached_version)
-
-        version_row = driver.select_one_or_none(self.get_query("version", "current"))
-        version_info = parse_teradata_version(version_row)
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "missing")
-        else:
-            self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
-
-    def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
-        """Check whether the connected Teradata server supports a feature."""
-        version_info = self.get_version(driver)
-        return resolve_teradata_feature_flag(feature, version_info)
-
-    def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
-        """Return the optimal Teradata SQL type for a logical category."""
-        _ = driver
-        return TERADATA_CONFIG.get_optimal_type(type_category)
-
-    def list_available_features(self) -> "list[str]":
-        """List feature flags defined for the Teradata dialect."""
-        return list_teradata_available_features()
-
-    def get_tables(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> "list[TableMetadata]":
-        """Return tables in topological dependency order from a single Teradata catalog query."""
-        schema_name = self.resolve_schema(schema)
-        self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="tables")
-        return cast(
-            "list[TableMetadata]",
-            driver.select(
-                self.get_query("tables", "by_schema"),
-                schema_name=schema_name,
-                table_name=None,
-                schema_type=TableMetadata,
-            ),
-        )
+    _supported_domains: ClassVar[tuple[str, ...]] = TERADATA_METADATA_DOMAINS
+    _log_version_detection: ClassVar[bool] = True
+    _feature_prefer_version: ClassVar[bool] = True
 
     def get_columns(
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Return column metadata for a table or entire Teradata schema."""
         schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="columns")
-            rows = driver.select(self.get_query("columns", "by_table"), schema_name=schema_name, table_name=table_name)
+        rows = self._select_table_or_schema_rows(driver, "columns", table, schema)
         if table is not None and rows and any(row.get("data_type") in (None, "", "UNKNOWN") for row in rows):
             try:
                 details = driver.select(
@@ -217,51 +106,10 @@ class TeradataSyncDataDictionary(SyncDataDictionaryBase):
             rows = enriched
         return build_column_metadata(rows)
 
-    def get_indexes(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> "list[IndexMetadata]":
-        """Return index metadata for a table or entire Teradata schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="indexes")
-            rows = driver.select(self.get_query("indexes", "by_table"), schema_name=schema_name, table_name=table_name)
-        return build_index_metadata(rows)
-
-    def get_foreign_keys(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> "list[ForeignKeyMetadata]":
-        """Return foreign key metadata for a table or entire Teradata schema."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self.get_query("foreign_keys", "by_schema"), schema_name=schema_name, table_name=None)
-        else:
-            table_name = self.resolve_identifier(table)
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table_name, operation="foreign_keys")
-            rows = driver.select(
-                self.get_query("foreign_keys", "by_table"), schema_name=schema_name, table_name=table_name
-            )
-        return build_foreign_key_metadata(rows)
-
-    def get_constraints(
-        self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
-    ) -> MetadataResult:
-        """Get Teradata constraint metadata."""
-        schema_name = self.resolve_schema(schema)
-        table_name = self.resolve_identifier(table) if table is not None else None
-        query = self.get_query("constraints", "by_table" if table_name else "by_schema")
-        rows = driver.select(query, schema_name=schema_name, table_name=table_name)
-        return MetadataResult("constraints", items=tuple(rows))
-
     def get_views(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> MetadataResult:
         """Get Teradata view metadata."""
         schema_name = self.resolve_schema(schema)
-        query = self.get_query("views", "by_schema")
-        rows = driver.select(query, schema_name=schema_name, view_name=None)
+        rows = driver.select(self.get_query("views", "by_schema"), schema_name=schema_name, view_name=None)
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in rows:
             identity = (str(row.get("schema_name", "")), str(row.get("view_name", "")))
@@ -274,15 +122,14 @@ class TeradataSyncDataDictionary(SyncDataDictionaryBase):
             views.append(view)
         return MetadataResult("views", items=tuple(views))
 
-    def get_objects(self, driver: "SyncDriverAdapterBase", schema: "str | None" = None) -> MetadataResult:
-        """Get tables, views, and procedures from the Teradata catalog."""
-        rows = driver.select(
-            self.get_query("objects", "by_schema"), schema_name=self.resolve_schema(schema), object_name=None
-        )
-        return MetadataResult("objects", items=tuple(rows))
+    def _parse_version_row(self, row: "dict[str, Any] | None") -> "TeradataVersionInfo | None":
+        return parse_teradata_version(row)
 
-    def get_schemas(self, driver: "SyncDriverAdapterBase") -> MetadataResult:
-        """Get Teradata schema metadata."""
-        query = self.get_query("schemas", "by_schema")
-        rows = driver.select(query, schema_name=None)
-        return MetadataResult("schemas", items=tuple(rows))
+    def _build_columns(self, rows: "Iterable[dict[str, Any]]") -> "list[ColumnMetadata]":
+        return build_column_metadata(rows)
+
+    def _build_indexes(self, rows: "Iterable[dict[str, Any]]") -> "list[IndexMetadata]":
+        return build_index_metadata(rows)
+
+    def _build_foreign_keys(self, rows: "Iterable[dict[str, Any]]") -> "list[ForeignKeyMetadata]":
+        return build_foreign_key_metadata(rows)

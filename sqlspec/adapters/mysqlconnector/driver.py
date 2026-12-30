@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult
     from sqlspec.core.statement import SQL, StatementConfig
     from sqlspec.driver._common import ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
 
 __all__ = (
     "MysqlConnectorAsyncCursor",
@@ -245,27 +245,6 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
     def handle_database_exceptions(self) -> "MysqlConnectorSyncExceptionHandler":
         return MysqlConnectorSyncExceptionHandler()
 
-    def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     def load_from_arrow(
         self,
         table: str,
@@ -362,13 +341,6 @@ class MysqlConnectorSyncDriver(SyncDriverAdapterBase):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve rowcount from mysql-connector cursor for the direct execution path."""
         return resolve_rowcount(cursor)
-
-    def _execute_cursor_statement(self, statement: str, parameters: Any = None) -> None:
-        with self.with_cursor(self.connection) as cursor:
-            if parameters is None:
-                cursor.execute(statement)
-            else:
-                cursor.execute(statement, parameters)
 
     def _execute_cursor_statement_unprepared(self, statement: str, parameters: Any = None) -> None:
         options = self._cursor_options
@@ -549,29 +521,6 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
     def handle_database_exceptions(self) -> "MysqlConnectorAsyncExceptionHandler":
         return MysqlConnectorAsyncExceptionHandler()
 
-    async def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        self._require_capability("arrow_export_enabled")
-        arrow_result = await self._select_for_storage(
-            statement, *parameters, statement_config=statement_config, **kwargs
-        )
-        async_pipeline = self._storage_pipeline()
-        telemetry_payload = await self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=async_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
-
     async def load_from_arrow(
         self,
         table: str,
@@ -655,19 +604,6 @@ class MysqlConnectorAsyncDriver(AsyncDriverAdapterBase):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve rowcount from mysql-connector cursor for the direct execution path."""
         return resolve_rowcount(cursor)
-
-    async def _execute_cursor_statement(self, statement: str, parameters: Any = None) -> None:
-        cursor_context = self.with_cursor(self.connection)
-        cursor = await cursor_context.__aenter__()
-        cursor_error: BaseException | None = None
-        try:
-            if parameters is None:
-                await cursor.execute(statement)
-            else:
-                await cursor.execute(statement, parameters)
-        except BaseException as exc:
-            cursor_error = exc
-        await exit_async_context(cursor_context, cursor_error)
 
     async def _execute_cursor_statement_unprepared(self, statement: str, parameters: Any = None) -> None:
         options = self._cursor_options

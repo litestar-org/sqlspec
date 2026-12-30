@@ -14,6 +14,11 @@ from sqlspec.data_dictionary import (
     VersionInfo,
     get_data_dictionary_loader,
 )
+from sqlspec.data_dictionary.dialects._enterprise import (
+    detect_cached_version_async,
+    detect_cached_version_sync,
+    prepare_scoped_lookup,
+)
 from sqlspec.data_dictionary.dialects.sqlite.config import (
     format_sqlite_schema_prefix,
     list_sqlite_available_features,
@@ -57,26 +62,7 @@ class SqliteSyncDataDictionary(SyncDataDictionaryBase):
         Returns:
             SQLite version information or None if detection fails.
         """
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cached_version
-
-        version_value = driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None)
-            return None
-
-        config = self.get_dialect_config()
-        version_info = self.parse_version_with_pattern(config.version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
+        return detect_cached_version_sync(self, driver)
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
         """Check if SQLite database supports a specific feature.
@@ -124,16 +110,15 @@ class SqliteSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema, including generated-column expressions."""
-        schema_name = self.resolve_schema(schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
         schema_prefix = format_sqlite_schema_prefix(schema_name)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            query_text = self._get_domain_query_text("columns", "by_schema").format(schema_prefix=schema_prefix)
+        query_text = self._get_domain_query_text("columns", query_name).format(schema_prefix=schema_prefix)
+        if table_name is None:
             rows = driver.select(query_text, schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
-            query_text = self._get_domain_query_text("columns", "by_table").format(schema_prefix=schema_prefix)
-            rows = driver.select(query_text, table_name=table, schema_name=schema_name)
+            rows = driver.select(query_text, table_name=table_name, schema_name=schema_name)
         if any(str(row.get("extra") or "").endswith("generated") for row in rows):
             table_sql = self._get_table_sql(driver, schema_name, table)
             parsed_expressions: dict[str, dict[str, str]] = {}
@@ -151,31 +136,29 @@ class SqliteSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
+        )
         schema_prefix = format_sqlite_schema_prefix(schema_name)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            query_text = self._get_domain_query_text("indexes", "by_schema").format(schema_prefix=schema_prefix)
+        query_text = self._get_domain_query_text("indexes", query_name).format(schema_prefix=schema_prefix)
+        if table_name is None:
             rows = driver.select(query_text, schema_name=schema_name)
-            return _sqlite_index_rows_to_metadata(rows, schema_name)
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
-        query_text = self._get_domain_query_text("indexes", "by_table").format(schema_prefix=schema_prefix)
-        rows = driver.select(query_text, table_name=table, schema_name=schema_name)
+        else:
+            rows = driver.select(query_text, table_name=table_name, schema_name=schema_name)
         return _sqlite_index_rows_to_metadata(rows, schema_name)
 
     def get_foreign_keys(
         self, driver: "SyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = driver.select(self._get_domain_query_text("foreign_keys", "by_schema"), schema_name=schema_name)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
+            rows = driver.select(self._get_domain_query_text("foreign_keys", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
             rows = driver.select(
-                self._get_domain_query_text("foreign_keys", "by_table"), table_name=table, schema_name=schema_name
+                self._get_domain_query_text("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
             )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 
@@ -296,26 +279,7 @@ class SqliteAsyncDataDictionary(AsyncDataDictionaryBase):
         Returns:
             SQLite version information or None if detection fails.
         """
-        cached, cached_version = self._get_driver_cached_version(driver)
-        if cached:
-            return cached_version
-
-        version_value = await driver.select_value_or_none(self.get_query("version", "current"))
-        if not version_value:
-            self._log_version_unavailable(type(self).dialect, "missing")
-            self._cache_driver_version(driver, None)
-            return None
-
-        config = self.get_dialect_config()
-        version_info = self.parse_version_with_pattern(config.version_pattern, str(version_value))
-        if version_info is None:
-            self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self._cache_driver_version(driver, None)
-            return None
-
-        self._log_version_detected(type(self).dialect, version_info)
-        self._cache_driver_version(driver, version_info)
-        return version_info
+        return await detect_cached_version_async(self, driver)
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:
         """Check if SQLite database supports a specific feature.
@@ -363,16 +327,15 @@ class SqliteAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ColumnMetadata]":
         """Get column information for a table or schema, including generated-column expressions."""
-        schema_name = self.resolve_schema(schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "columns", table, schema, resolve_table=False
+        )
         schema_prefix = format_sqlite_schema_prefix(schema_name)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
-            query_text = self._get_domain_query_text("columns", "by_schema").format(schema_prefix=schema_prefix)
+        query_text = self._get_domain_query_text("columns", query_name).format(schema_prefix=schema_prefix)
+        if table_name is None:
             rows = await driver.select(query_text, schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
-            query_text = self._get_domain_query_text("columns", "by_table").format(schema_prefix=schema_prefix)
-            rows = await driver.select(query_text, table_name=table, schema_name=schema_name)
+            rows = await driver.select(query_text, table_name=table_name, schema_name=schema_name)
         if any(str(row.get("extra") or "").endswith("generated") for row in rows):
             table_sql = await self._get_table_sql(driver, schema_name, table)
             parsed_expressions: dict[str, dict[str, str]] = {}
@@ -390,33 +353,29 @@ class SqliteAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[IndexMetadata]":
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_schema(schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "indexes", table, schema, resolve_table=False
+        )
         schema_prefix = format_sqlite_schema_prefix(schema_name)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
-            query_text = self._get_domain_query_text("indexes", "by_schema").format(schema_prefix=schema_prefix)
+        query_text = self._get_domain_query_text("indexes", query_name).format(schema_prefix=schema_prefix)
+        if table_name is None:
             rows = await driver.select(query_text, schema_name=schema_name)
-            return _sqlite_index_rows_to_metadata(rows, schema_name)
-
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
-        query_text = self._get_domain_query_text("indexes", "by_table").format(schema_prefix=schema_prefix)
-        rows = await driver.select(query_text, table_name=table, schema_name=schema_name)
+        else:
+            rows = await driver.select(query_text, table_name=table_name, schema_name=schema_name)
         return _sqlite_index_rows_to_metadata(rows, schema_name)
 
     async def get_foreign_keys(
         self, driver: "AsyncDriverAdapterBase", table: "str | None" = None, schema: "str | None" = None
     ) -> "list[ForeignKeyMetadata]":
         """Get foreign key metadata, including ON DELETE / ON UPDATE actions."""
-        schema_name = self.resolve_schema(schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
-            rows = await driver.select(
-                self._get_domain_query_text("foreign_keys", "by_schema"), schema_name=schema_name
-            )
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self, driver, "foreign_keys", table, schema, resolve_table=False
+        )
+        if table_name is None:
+            rows = await driver.select(self._get_domain_query_text("foreign_keys", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
             rows = await driver.select(
-                self._get_domain_query_text("foreign_keys", "by_table"), table_name=table, schema_name=schema_name
+                self._get_domain_query_text("foreign_keys", query_name), table_name=table_name, schema_name=schema_name
             )
         return [ForeignKeyMetadata.from_row(row) for row in rows]
 

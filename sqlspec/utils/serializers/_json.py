@@ -29,10 +29,7 @@ from sqlspec.utils.type_guards import dataclass_to_dict, is_attrs_instance, is_d
 if TYPE_CHECKING:
     from typing import Self
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "DEFAULT_TYPE_ENCODERS",

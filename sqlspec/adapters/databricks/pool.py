@@ -1,8 +1,6 @@
 """Bounded exclusive Databricks connection pooling."""
 
 import contextlib
-import os
-import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast, final
 
@@ -67,12 +65,6 @@ class DatabricksConnectionPool(SyncBoundedConnectionPool):
     def discard_connection(self, connection: "DatabricksConnection") -> None:
         """Close a standalone connection and free its slot."""
         self._discard_standalone(connection)
-
-    def _current_pid(self) -> int:
-        return os.getpid()
-
-    def _monotonic_time(self) -> float:
-        return time.monotonic()
 
     def _create_connection(self) -> "DatabricksConnection":
         connector = import_optional("databricks.sql")

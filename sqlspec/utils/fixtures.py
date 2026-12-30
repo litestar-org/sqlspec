@@ -1371,9 +1371,9 @@ class _FixtureStatementBuilder:
 def _get_storage_registry() -> Any:
     if storage_registry is not None:
         return storage_registry
-    from sqlspec.storage.registry import storage_registry as _storage_registry
+    from sqlspec.storage import registry
 
-    return _storage_registry
+    return registry.storage_registry
 
 
 def _postgres_vector_kind(data_type: str) -> "str | None":
@@ -2118,11 +2118,6 @@ def _pg_vector_decoder(data_type: str) -> "Callable[[Any], Any]":
     return _decode_pg_vector
 
 
-def _decode_mysql_vector(value: Any) -> Any:
-    """Format vector values as MySQL string literal."""
-    return _decode_pg_vector(value)
-
-
 def _decode_oracle_vector(data_type: str) -> "Callable[[Any], Any]":
     """Return decoder converting vector values to array.array for Oracle."""
     typecode = "f" if "32" in data_type else "d"
@@ -2197,7 +2192,7 @@ def _column_value_decoder(family: str, data_type: str) -> "Callable[[Any], Any] 
         if family == "postgres":
             return _pg_vector_decoder(normalized_type)
         if family == "mysql":
-            return _decode_mysql_vector
+            return _decode_pg_vector
         if family == "oracle":
             return _decode_oracle_vector(normalized_type)
         if family in {"spanner", "spangres"}:

@@ -1,7 +1,9 @@
 """Lazy dialect configuration exports and built-in dialect registration."""
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
+
+from sqlspec.utils._lazy import lazy_exports
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary.dialects.bigquery.config import BIGQUERY_CONFIG
@@ -70,16 +72,4 @@ def register_default_dialects() -> None:
         import_module(module_path)
 
 
-def __getattr__(name: str) -> Any:
-    target = _EXPORTS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    module_path, attr_name = target
-    value = getattr(import_module(module_path), attr_name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_EXPORTS))
+__getattr__, __dir__ = lazy_exports(__name__, globals(), _EXPORTS)

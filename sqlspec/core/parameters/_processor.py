@@ -33,12 +33,8 @@ from sqlspec.core.parameters._types import (
 )
 from sqlspec.core.parameters._validator import ParameterValidator, unescape_qmark_operator
 from sqlspec.exceptions import SQLSpecError
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.dispatch import _NO_MATCH, TypeDispatcher
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 __all__ = (
     "ParameterProcessor",

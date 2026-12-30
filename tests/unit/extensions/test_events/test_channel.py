@@ -226,7 +226,7 @@ def test_event_channel_runtime_hints_for_asyncmy(tmp_path) -> None:
     db_path = tmp_path / "fake_asyncmy.db"
     config = _FakeAsyncmyConfig(connection_config={"database": str(db_path)})
     channel = AsyncEventChannel(config)
-    assert channel._poll_interval_default == pytest.approx(0.25)
+    assert channel._event_poll_interval == pytest.approx(0.25)
     assert channel._adapter_name == "asyncmy"
     backend = channel._backend
     assert backend._lease_seconds == 5
@@ -238,7 +238,7 @@ def test_event_channel_runtime_hints_for_duckdb(tmp_path) -> None:
     config = _FakeDuckDBConfig(connection_config={"database": str(tmp_path / "duck.db")})
     channel = SyncEventChannel(config)
     assert channel._adapter_name == "duckdb"
-    assert channel._poll_interval_default == pytest.approx(0.15)
+    assert channel._event_poll_interval == pytest.approx(0.15)
 
 
 def test_event_channel_extension_config_overrides_hints(tmp_path) -> None:
@@ -248,7 +248,7 @@ def test_event_channel_extension_config_overrides_hints(tmp_path) -> None:
         extension_config={"events": {"poll_interval": 3.5, "lease_seconds": 42, "retention_seconds": 99}},
     )
     channel = SyncEventChannel(config)
-    assert channel._poll_interval_default == pytest.approx(3.5)
+    assert channel._event_poll_interval == pytest.approx(3.5)
     backend = channel._backend
     assert backend._lease_seconds == 42
     assert backend._retention_seconds == 99

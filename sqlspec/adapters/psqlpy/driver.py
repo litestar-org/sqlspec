@@ -12,13 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mypy_extensions import mypyc_attr
 
-from sqlspec.adapters.psqlpy._typing import (
-    PsqlpyConnectionExecuteError,
-    PsqlpyCursor,
-    PsqlpyDatabaseError,
-    PsqlpyError,
-    PsqlpySessionContext,
-)
+from sqlspec.adapters.psqlpy._typing import PsqlpyCursor, PsqlpyError, PsqlpySessionContext
 from sqlspec.adapters.psqlpy.core import (
     _CAST_DIALECTS,
     PsqlpyStreamSource,
@@ -267,7 +261,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
 
         try:
             await self.connection.execute("BEGIN")
-        except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, Exception) as e:
+        except Exception as e:
             raise with_cause(create_mapped_exception(e), e) from e
         columnar_error: Exception | None = None
         try:
@@ -288,7 +282,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             return
         try:
             await self.connection.execute("COMMIT")
-        except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, Exception) as e:
+        except Exception as e:
             raise with_cause(create_mapped_exception(e), e) from e
         finally:
             self._transaction_active = False
@@ -300,7 +294,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             return
         try:
             await self.connection.execute("ROLLBACK")
-        except (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, Exception) as e:
+        except Exception as e:
             raise with_cause(create_mapped_exception(e), e) from e
         finally:
             self._transaction_active = False

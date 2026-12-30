@@ -18,11 +18,6 @@ from sqlspec.utils.type_guards import is_async_readable, is_readable
 __all__ = ("OracleOutputConverter",)
 
 
-def _numpy_module() -> Any:
-    """Return the ``numpy`` module when installed, otherwise ``None``."""
-    return import_optional("numpy")
-
-
 @final
 @mypyc_attr(allow_interpreted_subclasses=False, acyclic=True)
 class OracleOutputConverter:
@@ -87,7 +82,7 @@ class OracleOutputConverter:
         if not NUMPY_INSTALLED:
             return value
 
-        np = _numpy_module()
+        np = import_optional("numpy")
         if np is None:
             return value
 

@@ -16,6 +16,7 @@ from uuid import UUID
 
 from mypy_extensions import mypyc_attr
 
+from sqlspec._typing import _stdlib_cursor_decode, _stdlib_cursor_encode
 from sqlspec.exceptions import ImproperConfigurationError, InvalidCursorError, with_cause
 
 try:
@@ -407,22 +408,6 @@ def decode_cursor(
         msg = "Invalid pagination cursor: malformed token"
         raise with_cause(InvalidCursorError(msg), exc) from exc
     return DecodedCursor(values, payload["d"] == "b")
-
-
-def _stdlib_cursor_encode(payload: "dict[str, Any]") -> bytes:
-    """Encode cursor payload deterministically using stdlib JSON with raw UTF-8 output."""
-    import json
-
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode(
-        "utf-8"
-    )
-
-
-def _stdlib_cursor_decode(raw_bytes: bytes) -> Any:
-    """Decode UTF-8 JSON cursor bytes using stdlib JSON."""
-    import json
-
-    return json.loads(raw_bytes.decode("utf-8"))
 
 
 msgspec_cursor_encode: Callable[[dict[str, Any]], bytes] = (

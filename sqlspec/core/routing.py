@@ -10,11 +10,7 @@ from typing import Any, Final, Literal, Protocol, TypeAlias, final
 from mypy_extensions import mypyc_attr
 
 from sqlspec.exceptions import ImproperConfigurationError
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 try:
     from librt.random import Random as _Random

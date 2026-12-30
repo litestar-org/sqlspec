@@ -542,7 +542,7 @@ except ImportError:
 class DTODataStub(Protocol[T]):
     """Placeholder implementation."""
 
-    __slots__ = ("_backend", "_data_as_builtins")
+    __slots__ = ("_backend",)
 
     def __init__(self, backend: Any, data_as_builtins: Any) -> None:
         """Initialize."""

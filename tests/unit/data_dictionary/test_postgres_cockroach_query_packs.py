@@ -16,6 +16,7 @@ from sqlspec.data_dictionary import (
     SystemMetadataResult,
     VersionInfo,
 )
+from sqlspec.data_dictionary.dialects._enterprise import require_domain_sql
 from sqlspec.data_dictionary.dialects.cockroachdb import (
     COCKROACH_METADATA_DOMAINS,
     CockroachDBAsyncDataDictionary,
@@ -695,7 +696,7 @@ async def test_cockroachdb_async_domain_methods_and_foreign_keys() -> None:
 def test_cockroachdb_missing_domain_query_raises_runtime_error() -> None:
     """Missing CockroachDB query pack lookup raises a contextual RuntimeError."""
     with pytest.raises(RuntimeError, match="Missing CockroachDB data-dictionary query: nonexistent/missing"):
-        cockroachdb_dictionary_module._cockroach_domain_sql("nonexistent", "missing")
+        require_domain_sql("cockroachdb", "nonexistent", "missing", label="CockroachDB")
 
 
 def test_postgres_indexes_by_table_separates_key_and_included_columns() -> None:

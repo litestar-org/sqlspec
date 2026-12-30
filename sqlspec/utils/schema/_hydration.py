@@ -37,10 +37,7 @@ from sqlspec.utils.type_guards import is_attrs_schema, is_dataclass, is_pydantic
 if TYPE_CHECKING:
     from sqlspec.data_dictionary._types import ForeignKeyMetadata
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "SCHEMA_CONVERTER_REGISTRY",

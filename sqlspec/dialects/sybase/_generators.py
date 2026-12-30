@@ -13,11 +13,7 @@ from sqlspec.dialects.sybase._transforms import (
     render_charindex,
     render_ilike,
 )
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "SQLANYWHERE_DEFAULT_TYPE_LENGTHS",
@@ -173,7 +169,7 @@ def sybase_datatype_sql(gen: "generator.Generator", expression: exp.DataType) ->
 
 
 def sybase_columndef_sql(gen: "generator.Generator", expression: exp.ColumnDef) -> str:
-    """Render a Sybase ASE column definition."""
+    """Render a Sybase ASE column definition using the base generator instead of TSQL overrides."""
     return generator.Generator.columndef_sql(gen, expression)
 
 
@@ -260,12 +256,12 @@ def sqlanywhere_datatype_sql(gen: "generator.Generator", expression: exp.DataTyp
 
 
 def sqlanywhere_create_sql(gen: "generator.Generator", expression: exp.Create) -> str:
-    """Render CREATE statements using native SQL Anywhere IF NOT EXISTS syntax."""
+    """Render CREATE statements using native base IF NOT EXISTS syntax instead of TSQL EXEC wrappers."""
     return generator.Generator.create_sql(gen, expression)
 
 
 def sqlanywhere_drop_sql(gen: "generator.Generator", expression: exp.Drop) -> str:
-    """Render DROP statements using native SQL Anywhere IF EXISTS syntax."""
+    """Render DROP statements using native base IF EXISTS syntax instead of TSQL OBJECT_ID guards."""
     return generator.Generator.drop_sql(gen, expression)
 
 

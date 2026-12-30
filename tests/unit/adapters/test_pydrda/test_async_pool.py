@@ -9,7 +9,6 @@ import drda
 import pytest
 
 from sqlspec.adapters.pydrda import _typing as typing_module
-from sqlspec.adapters.pydrda import pool as pool_module
 from sqlspec.adapters.pydrda.pool import (
     PydrdaAsyncConnectionPool,
     PydrdaAsyncPoolConnectionContext,
@@ -403,7 +402,7 @@ async def test_is_async_connection_open_edge_cases(conn_factory: Callable[[], An
 async def test_idle_health_ping_reuses_healthy_and_replaces_failing_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Health ping executes ``SYSIBM.SYSDUMMY1``, closes cursor outside ``except``, and rolls back UOW."""
     clock = FakeClock()
-    monkeypatch.setattr(pool_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
     fake_aio = _install_fake_drda_aio(monkeypatch)
     pool = PydrdaAsyncConnectionPool(
         {"host": "localhost", "database": "TESTDB"}, health_check_interval=10.0, recycle_seconds=0
@@ -436,7 +435,7 @@ async def test_idle_health_ping_reuses_healthy_and_replaces_failing_connection(m
 async def test_recycle_seconds_replaces_expired_connection_via_monotonic_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Connections older than ``recycle_seconds`` are closed and replaced on checkout."""
     clock = FakeClock()
-    monkeypatch.setattr(pool_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
     fake_aio = _install_fake_drda_aio(monkeypatch)
     pool = PydrdaAsyncConnectionPool(
         {"host": "localhost", "database": "TESTDB"}, recycle_seconds=60, health_check_interval=600.0
@@ -594,7 +593,7 @@ async def test_new_connection_sets_schema_and_runs_callbacks(
 async def test_health_ping_cancellation_closes_cursor_and_frees_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancellation during an idle health ping closes cursor and connection and frees pool capacity."""
     clock = FakeClock()
-    monkeypatch.setattr(pool_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
     _install_fake_drda_aio(monkeypatch)
     pool = PydrdaAsyncConnectionPool(
         {"host": "localhost", "database": "TESTDB"}, max_size=1, health_check_interval=10.0

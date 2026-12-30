@@ -19,6 +19,7 @@ from sqlspec.data_dictionary import (
     get_data_dictionary_loader,
     system_metadata_gated_result,
 )
+from sqlspec.data_dictionary.dialects._enterprise import prepare_scoped_lookup
 from sqlspec.data_dictionary.dialects.mssql.config import (
     MssqlVersionInfo,
     build_mssql_metadata_capability_profile,
@@ -144,22 +145,28 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Get column information for a table or schema."""
-        schema_name = self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "columns",
+            table,
+            schema,
+            schema_name=self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[ColumnMetadata]",
                 driver.select(
-                    self.get_domain_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                    self.get_domain_query("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return cast(
             "list[ColumnMetadata]",
             driver.select(
-                self.get_domain_query("columns", "by_table"),
+                self.get_domain_query("columns", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=ColumnMetadata,
             ),
         )
@@ -168,22 +175,28 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Get index metadata for a table or schema."""
-        schema_name = self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "indexes",
+            table,
+            schema,
+            schema_name=self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[IndexMetadata]",
                 driver.select(
-                    self.get_domain_query("indexes", "by_schema"), schema_name=schema_name, schema_type=IndexMetadata
+                    self.get_domain_query("indexes", query_name), schema_name=schema_name, schema_type=IndexMetadata
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
         return cast(
             "list[IndexMetadata]",
             driver.select(
-                self.get_domain_query("indexes", "by_table"),
+                self.get_domain_query("indexes", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=IndexMetadata,
             ),
         )
@@ -192,24 +205,30 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Get foreign key metadata."""
-        schema_name = self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "foreign_keys",
+            table,
+            schema,
+            schema_name=self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[ForeignKeyMetadata]",
                 driver.select(
-                    self.get_domain_query("foreign_keys", "by_schema"),
+                    self.get_domain_query("foreign_keys", query_name),
                     schema_name=schema_name,
                     schema_type=ForeignKeyMetadata,
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return cast(
             "list[ForeignKeyMetadata]",
             driver.select(
-                self.get_domain_query("foreign_keys", "by_table"),
+                self.get_domain_query("foreign_keys", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=ForeignKeyMetadata,
             ),
         )
@@ -218,15 +237,21 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
         self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> MetadataResult:
         """Get constraint metadata for a table or schema."""
-        schema_name = self.resolve_connection_schema(driver, schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "constraints",
+            table,
+            schema,
+            schema_name=self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
         capability = self.get_metadata_capabilities(driver, ("constraints",)).get("constraints")
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="constraints")
-            rows = driver.select(self.get_domain_query("constraints", "by_schema"), schema_name=schema_name)
+        if table_name is None:
+            rows = driver.select(self.get_domain_query("constraints", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="constraints")
             rows = driver.select(
-                self.get_domain_query("constraints", "by_table"), schema_name=schema_name, table_name=table
+                self.get_domain_query("constraints", query_name), schema_name=schema_name, table_name=table_name
             )
         return MetadataResult("constraints", capability=capability, items=tuple(rows))
 
@@ -544,22 +569,28 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Get column information for a table or schema."""
-        schema_name = await self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="columns")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "columns",
+            table,
+            schema,
+            schema_name=await self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[ColumnMetadata]",
                 await driver.select(
-                    self.get_domain_query("columns", "by_schema"), schema_name=schema_name, schema_type=ColumnMetadata
+                    self.get_domain_query("columns", query_name), schema_name=schema_name, schema_type=ColumnMetadata
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="columns")
         return cast(
             "list[ColumnMetadata]",
             await driver.select(
-                self.get_domain_query("columns", "by_table"),
+                self.get_domain_query("columns", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=ColumnMetadata,
             ),
         )
@@ -568,22 +599,28 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """Get index metadata for a table or schema."""
-        schema_name = await self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="indexes")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "indexes",
+            table,
+            schema,
+            schema_name=await self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[IndexMetadata]",
                 await driver.select(
-                    self.get_domain_query("indexes", "by_schema"), schema_name=schema_name, schema_type=IndexMetadata
+                    self.get_domain_query("indexes", query_name), schema_name=schema_name, schema_type=IndexMetadata
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="indexes")
         return cast(
             "list[IndexMetadata]",
             await driver.select(
-                self.get_domain_query("indexes", "by_table"),
+                self.get_domain_query("indexes", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=IndexMetadata,
             ),
         )
@@ -592,24 +629,30 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Get foreign key metadata."""
-        schema_name = await self.resolve_connection_schema(driver, schema)
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="foreign_keys")
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "foreign_keys",
+            table,
+            schema,
+            schema_name=await self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
+        if table_name is None:
             return cast(
                 "list[ForeignKeyMetadata]",
                 await driver.select(
-                    self.get_domain_query("foreign_keys", "by_schema"),
+                    self.get_domain_query("foreign_keys", query_name),
                     schema_name=schema_name,
                     schema_type=ForeignKeyMetadata,
                 ),
             )
-        self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="foreign_keys")
         return cast(
             "list[ForeignKeyMetadata]",
             await driver.select(
-                self.get_domain_query("foreign_keys", "by_table"),
+                self.get_domain_query("foreign_keys", query_name),
                 schema_name=schema_name,
-                table_name=table,
+                table_name=table_name,
                 schema_type=ForeignKeyMetadata,
             ),
         )
@@ -618,15 +661,21 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
         self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> MetadataResult:
         """Get constraint metadata for a table or schema."""
-        schema_name = await self.resolve_connection_schema(driver, schema)
+        schema_name, table_name, query_name = prepare_scoped_lookup(
+            self,
+            driver,
+            "constraints",
+            table,
+            schema,
+            schema_name=await self.resolve_connection_schema(driver, schema),
+            resolve_table=False,
+        )
         capability = (await self.get_metadata_capabilities(driver, ("constraints",))).get("constraints")
-        if table is None:
-            self._log_schema_introspect(driver, schema_name=schema_name, table_name=None, operation="constraints")
-            rows = await driver.select(self.get_domain_query("constraints", "by_schema"), schema_name=schema_name)
+        if table_name is None:
+            rows = await driver.select(self.get_domain_query("constraints", query_name), schema_name=schema_name)
         else:
-            self._log_table_describe(driver, schema_name=schema_name, table_name=table, operation="constraints")
             rows = await driver.select(
-                self.get_domain_query("constraints", "by_table"), schema_name=schema_name, table_name=table
+                self.get_domain_query("constraints", query_name), schema_name=schema_name, table_name=table_name
             )
         return MetadataResult("constraints", capability=capability, items=tuple(rows))
 

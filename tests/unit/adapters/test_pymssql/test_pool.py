@@ -19,7 +19,7 @@ def test_pool_connects_with_config_and_runs_hook(monkeypatch) -> None:
     connection = FakeConnection()
     fake_module = FakePymssqlModule(connection)
     seen: list[object] = []
-    monkeypatch.setattr(pool_module, "pymssql", fake_module)
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", fake_module)
 
     pool = PymssqlConnectionPool(
         {"server": "sql.example.test", "user": "sa"},
@@ -51,7 +51,7 @@ def test_pool_recycles_failed_health_check(monkeypatch) -> None:
             return connections.pop(0)
 
     fake_module = SequencedModule()
-    monkeypatch.setattr(pool_module, "pymssql", fake_module)
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", fake_module)
 
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, health_check_interval=0.5)
 
@@ -70,7 +70,7 @@ def test_pool_zero_health_check_interval_disables_health_check(monkeypatch) -> N
 
     connection = FakeConnection(FakeCursor(error=OSError("health checks should be disabled")))
     fake_module = FakePymssqlModule(connection)
-    monkeypatch.setattr(pool_module, "pymssql", fake_module)
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", fake_module)
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, health_check_interval=0)
 
     assert cast(object, pool.acquire()) is connection
@@ -86,7 +86,7 @@ def test_pool_close_removes_thread_local_connection(monkeypatch) -> None:
     from sqlspec.adapters.pymssql.pool import PymssqlConnectionPool
 
     connection = FakeConnection()
-    monkeypatch.setattr(pool_module, "pymssql", FakePymssqlModule(connection))
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", FakePymssqlModule(connection))
     pool = PymssqlConnectionPool({"server": "sql.example.test"})
 
     assert cast(object, pool.acquire()) is connection
@@ -106,7 +106,7 @@ def test_pool_close_closes_connections_opened_on_other_threads(monkeypatch) -> N
             self.connect_calls.append(kwargs)
             return FakeConnection()
 
-    monkeypatch.setattr(pool_module, "pymssql", SequencedModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", SequencedModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"})
     opened: list[FakeConnection] = []
     release_barrier = threading.Barrier(3)
@@ -140,7 +140,7 @@ def test_pool_prunes_dead_thread_connections_and_tracks_checked_out(monkeypatch)
             self.connect_calls.append(kwargs)
             return FakeConnection()
 
-    monkeypatch.setattr(pool_module, "pymssql", SequencedModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", SequencedModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"})
     worker_connections: list[FakeConnection] = []
 
@@ -168,7 +168,7 @@ def test_pool_registry_does_not_grow_across_replacements(monkeypatch) -> None:
             self.connect_calls.append(kwargs)
             return FakeConnection(FakeCursor(error=OSError("connection lost")))
 
-    monkeypatch.setattr(pool_module, "pymssql", SequencedModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", SequencedModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, health_check_interval=0.5)
 
     connections = []
@@ -192,7 +192,7 @@ def test_pool_reentrant_thread_checkout(monkeypatch: Any) -> None:
 
     connection = FakeConnection()
     fake_module = FakePymssqlModule(connection)
-    monkeypatch.setattr(pool_module, "pymssql", fake_module)
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", fake_module)
 
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0)
 
@@ -231,7 +231,7 @@ def test_pool_recovers_after_failed_acquisition_and_retires_failed_checkout(monk
                 raise outcome
             return outcome
 
-    monkeypatch.setattr(pool_module, "pymssql", RecoveringModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", RecoveringModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0, health_check_interval=0)
 
     try:
@@ -275,7 +275,7 @@ def test_pymssql_pool_discards_thread_connection_on_cancelled_error(monkeypatch:
             self.connect_calls.append(kwargs)
             return connections.pop(0)
 
-    monkeypatch.setattr(pool_module, "pymssql", MultiConnectModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", MultiConnectModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0)
 
     try:
@@ -299,7 +299,7 @@ def test_pymssql_pool_nested_cancelled_error_preserves_thread_connection(monkeyp
     from sqlspec.adapters.pymssql.pool import PymssqlConnectionPool
 
     connection = FakeConnection()
-    monkeypatch.setattr(pool_module, "pymssql", FakePymssqlModule(connection))
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", FakePymssqlModule(connection))
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0)
 
     try:
@@ -325,7 +325,7 @@ def test_pymssql_pool_checkin_rolls_back_only_when_autocommit_off(
     """Outermost pool checkin rolls back uncommitted work only when autocommit_state is False."""
     connection = FakeConnection()
     connection.autocommit(autocommit)
-    monkeypatch.setattr(pool_module, "pymssql", FakePymssqlModule(connection))
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", FakePymssqlModule(connection))
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0, health_check_interval=0)
 
     try:
@@ -355,7 +355,7 @@ def test_pymssql_pool_failed_checkin_rollback_retires_connection(monkeypatch: py
             self.connect_calls.append(kwargs)
             return connections.pop(0)
 
-    monkeypatch.setattr(pool_module, "pymssql", MultiConnectModule())
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", MultiConnectModule())
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0, health_check_interval=0)
 
     try:
@@ -378,7 +378,7 @@ def test_pymssql_pool_nested_acquire_rolls_back_only_on_outermost_release(
     """Nested acquire/release pairs on the same thread roll back only when the outermost handle releases."""
     connection = FakeConnection()
     connection.autocommit(autocommit)
-    monkeypatch.setattr(pool_module, "pymssql", FakePymssqlModule(connection))
+    monkeypatch.setattr(pool_module, "PYMSSQL_MODULE", FakePymssqlModule(connection))
     pool = PymssqlConnectionPool({"server": "sql.example.test"}, recycle_seconds=0, health_check_interval=0)
 
     try:

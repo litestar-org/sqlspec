@@ -86,7 +86,7 @@ def test_event_channel_default_poll_interval(tmp_path) -> None:
     config = SqliteConfig(connection_config={"database": str(tmp_path / "test.db")})
     channel = SyncEventChannel(config)
 
-    assert channel._poll_interval_default == 1.0
+    assert channel._event_poll_interval == 1.0
 
 
 def test_event_channel_custom_poll_interval(tmp_path) -> None:
@@ -96,7 +96,7 @@ def test_event_channel_custom_poll_interval(tmp_path) -> None:
     )
     channel = SyncEventChannel(config)
 
-    assert channel._poll_interval_default == 0.5
+    assert channel._event_poll_interval == 0.5
 
 
 def test_event_channel_event_poll_interval_takes_precedence(tmp_path) -> None:
@@ -109,7 +109,6 @@ def test_event_channel_event_poll_interval_takes_precedence(tmp_path) -> None:
     channel = SyncEventChannel(config)
 
     assert channel._event_poll_interval == 2.5
-    assert channel._poll_interval_default == 2.5
     snapshot = channel._runtime.metrics_snapshot()
     assert snapshot["SqliteConfig.events.poll.interval"] == pytest.approx(2.5)
     assert snapshot["SqliteConfig.events.backend.poll_queue.resolved"] == pytest.approx(1.0)

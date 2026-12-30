@@ -87,11 +87,7 @@ if TYPE_CHECKING:
     from sqlspec.driver._common import AsyncExceptionHandler, SyncExceptionHandler
     from sqlspec.typing import ArrowRecordBatch, ArrowRecordBatchReader, ArrowTable
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
-
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "DB_TYPE_BLOB",
@@ -178,7 +174,6 @@ __all__ = (
     "has_oracle_transaction_priority",
     "inject_duality_view_etag",
     "is_oracle_standby_failover_error",
-    "is_oracle_standby_lag_error",
     "is_stateful_oracle_session_context",
     "mark_oracle_tagged_release",
     "normalize_column_names",
@@ -194,7 +189,6 @@ __all__ = (
     "oracle_df_to_arrow_table",
     "parse_sqlnet_ora",
     "parse_tnsnames_ora",
-    "prepare_session_checkout_pipeline",
     "prepare_session_checkout_with_probe",
     "prepare_session_release_pipeline",
     "read_oracle_lob_async",
@@ -1057,20 +1051,6 @@ def prepare_session_checkout_with_probe(
             with contextlib.suppress(AttributeError):
                 setattr(connection, name, value)
     return initial_settings_sql, initial_settings_binds, plsql, binds
-
-
-def prepare_session_checkout_pipeline(
-    connection: Any,
-    config: "OracleSessionContextConfig | Mapping[str, Any]",
-    *,
-    skip_alter_session: bool = False,
-    preserve_tagged_alter: bool = False,
-) -> tuple[str | None, dict[str, Any]]:
-    """Apply zero-round-trip connection fields and prepare optional checkout SQL."""
-    _, _, plsql, binds = prepare_session_checkout_with_probe(
-        connection, config, skip_alter_session=skip_alter_session, preserve_tagged_alter=preserve_tagged_alter
-    )
-    return plsql, binds
 
 
 def prepare_session_release_pipeline(
@@ -3064,14 +3044,9 @@ def rewrite_oracle_dsn_service_name(dsn: str, service_name: str) -> str:
     return prefix + target + "/" + service_name + ("?" + query if query_separator else "")
 
 
-def is_oracle_standby_lag_error(error: BaseException | None) -> bool:
-    """Return whether an Oracle error reports excessive standby data delay."""
-    return _oracle_standby_error_code(error) == ORA_STANDBY_MAX_DATA_DELAY
-
-
 def is_oracle_standby_failover_error(error: BaseException | None) -> bool:
     """Return whether an Oracle error reports standby lag or switchover."""
-    return _oracle_standby_error_code(error) in {3172, 16456}
+    return _oracle_standby_error_code(error) in {ORA_STANDBY_MAX_DATA_DELAY, 16456}
 
 
 def build_profile() -> "DriverParameterProfile":

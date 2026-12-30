@@ -31,10 +31,7 @@ if TYPE_CHECKING:
     from sqlspec.extensions.events._protocols import AsyncEventHandler, SyncEventHandler
     from sqlspec.observability._runtime import ObservabilityRuntime
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "AsyncEventChannel",
@@ -242,7 +239,6 @@ class SyncEventChannel:
         "_event_poll_interval",
         "_listeners",
         "_listeners_lock",
-        "_poll_interval_default",
         "_runtime",
     )
 
@@ -259,7 +255,6 @@ class SyncEventChannel:
         self._event_poll_interval = resolve_event_poll_interval(
             extension_settings.get("event_poll_interval"), extension_settings.get("poll_interval"), hints.poll_interval
         )
-        self._poll_interval_default = self._event_poll_interval
         backend, backend_label = _resolve_event_backend(
             config, extension_settings, self._adapter_name, hints, protocol_type=SyncEventBackendProtocol
         )
@@ -578,7 +573,6 @@ class AsyncEventChannel:
         "_event_poll_interval",
         "_listeners",
         "_listeners_lock",
-        "_poll_interval_default",
         "_runtime",
     )
 
@@ -595,7 +589,6 @@ class AsyncEventChannel:
         self._event_poll_interval = resolve_event_poll_interval(
             extension_settings.get("event_poll_interval"), extension_settings.get("poll_interval"), hints.poll_interval
         )
-        self._poll_interval_default = self._event_poll_interval
         backend, backend_label = _resolve_event_backend(
             config, extension_settings, self._adapter_name, hints, protocol_type=AsyncEventBackendProtocol
         )

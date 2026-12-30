@@ -34,9 +34,9 @@ from sqlspec.adapters.cockroach_asyncpg.tenant import (
     CockroachAsyncpgTenantLease,
     validate_cockroach_asyncpg_tenant_config,
 )
-from sqlspec.config import AsyncDatabaseConfig, ExtensionConfigs, _ReadAsyncContext, _ReadSelectionReceipt
+from sqlspec.config import AsyncDatabaseConfig, ExtensionConfigs
 from sqlspec.core.capabilities import TypeCoercionCapabilities
-from sqlspec.core.config_runtime import resolve_runtime_statement_config
+from sqlspec.core.config_runtime import ReadAsyncContext, ReadSelectionReceipt, resolve_runtime_statement_config
 from sqlspec.core.tenant import AsyncTenantStrategy, TenantStrategyShorthand
 from sqlspec.driver import AsyncPoolConnectionContext, AsyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError
@@ -480,7 +480,7 @@ class CockroachAsyncpgConfig(
                 read_only_session=True,
                 **kwargs,
             )
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         context = self.provide_session(
             *args,
             statement_config=statement_config,
@@ -491,14 +491,14 @@ class CockroachAsyncpgConfig(
             read_only_session=True,
             **kwargs,
         )
-        return _ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
+        return ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
 
     def provide_replica_connection(
         self, *args: Any, replica_group: str | None = None, **kwargs: Any
     ) -> "AbstractAsyncContextManager[Any]":
         """Provide a native connection inside a read-only transaction."""
         context = self.provide_replica_session(*args, replica_group=replica_group, **kwargs)
-        return _ReadAsyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
+        return ReadAsyncContext(self._replica_connection(context), cast("Any", context)._selection_receipt)
 
     def get_signature_namespace(self) -> "dict[str, Any]":
         namespace = super().get_signature_namespace()

@@ -1495,16 +1495,14 @@ class DropIndex(_SingleObjectDropBuilder):
         }
 
 
-class DropView(_SingleObjectDropBuilder):
-    """Builder for DROP VIEW [IF EXISTS] ... [CASCADE|RESTRICT]."""
+class _ViewDropBuilder(_SingleObjectDropBuilder):
+    """Shared base for DROP VIEW and DROP MATERIALIZED VIEW builders."""
 
     __slots__ = ()
-
-    _drop_kind: "ClassVar[str]" = "VIEW"
     _object_label: "ClassVar[str]" = "View"
 
     def __init__(self, view_name: str, dialect: "DialectType" = None) -> None:
-        """Initialize DROP VIEW with view name.
+        """Initialize view drop builder with view name.
 
         Args:
             view_name: Name of the view to drop
@@ -1513,8 +1511,17 @@ class DropView(_SingleObjectDropBuilder):
         super().__init__(view_name, dialect=dialect)
 
     def name(self, view_name: str) -> Self:
+        """Set the view name."""
         self._name = view_name
         return self
+
+
+class DropView(_ViewDropBuilder):
+    """Builder for DROP VIEW [IF EXISTS] ... [CASCADE|RESTRICT]."""
+
+    __slots__ = ()
+
+    _drop_kind: "ClassVar[str]" = "VIEW"
 
 
 class DropSchema(_SingleObjectDropBuilder):
@@ -1539,27 +1546,12 @@ class DropSchema(_SingleObjectDropBuilder):
         return self
 
 
-class DropMaterializedView(_SingleObjectDropBuilder):
+class DropMaterializedView(_ViewDropBuilder):
     """Builder for DROP MATERIALIZED VIEW [IF EXISTS] ... [CASCADE|RESTRICT]."""
 
     __slots__ = ()
 
     _drop_kind: "ClassVar[str]" = "MATERIALIZED VIEW"
-    _object_label: "ClassVar[str]" = "View"
-
-    def __init__(self, view_name: str, dialect: "DialectType" = None) -> None:
-        """Initialize DROP MATERIALIZED VIEW with view name.
-
-        Args:
-            view_name: Name of the materialized view to drop
-            dialect: SQL dialect to use
-        """
-        super().__init__(view_name, dialect=dialect)
-
-    def name(self, view_name: str) -> Self:
-        """Set the materialized view name."""
-        self._name = view_name
-        return self
 
 
 class CreateIndex(DDLBuilder, _IfNotExistsDDLMixin):

@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from sqlspec.core.result._base import ArrowResult, SQLResult
     from sqlspec.core.statement import SQL, StatementConfig
     from sqlspec.driver._common import CachedQuery, ExecutionResult
-    from sqlspec.storage.pipeline import StorageBridgeJob, StorageDestination, StorageFormat, StorageTelemetry
+    from sqlspec.storage.pipeline import StorageBridgeJob, StorageTelemetry
 
 __all__ = ("SqliteCursor", "SqliteDriver", "SqliteExceptionHandler", "SqliteSessionContext")
 
@@ -295,28 +295,6 @@ class SqliteDriver(SyncDriverAdapterBase):
             Synchronous SQLite exception handler exposing mapped errors via ``pending_exception``.
         """
         return SqliteExceptionHandler()
-
-    def select_to_storage(
-        self,
-        statement: "SQL | str",
-        destination: "StorageDestination",
-        /,
-        *parameters: Any,
-        statement_config: "StatementConfig | None" = None,
-        partitioner: "dict[str, object] | None" = None,
-        format_hint: "StorageFormat | None" = None,
-        telemetry: "StorageTelemetry | None" = None,
-        **kwargs: Any,
-    ) -> "StorageBridgeJob":
-        """Execute a query and write Arrow-compatible output to storage (sync)."""
-        self._require_capability("arrow_export_enabled")
-        arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
-        telemetry_payload = self._write_storage_result(
-            arrow_result, destination, format_hint=format_hint, pipeline=sync_pipeline
-        )
-        self._attach_partition_telemetry(telemetry_payload, partitioner)
-        return self._storage_job(telemetry_payload, telemetry)
 
     def load_from_arrow(
         self,

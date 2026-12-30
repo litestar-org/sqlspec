@@ -42,10 +42,7 @@ if TYPE_CHECKING:
     from sqlglot.optimizer.scope import Scope
     from sqlglot.schema import MappingSchema
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "SUBQUERY_PARAMETERS_META_KEY",
@@ -798,7 +795,7 @@ class QueryBuilder:
             simplify_expressions=self.simplify_expressions,
         )
 
-    def _embed_subquery(self, subquery: Any, alias_hint: str = "subquery") -> exp.Expr:
+    def _embed_subquery(self, subquery: Any) -> exp.Expr:
         """Extract an AST expression from a subquery builder and merge its parameters without collision."""
         subquery_expression: exp.Expr
         parameters: dict[str, Any] = dict(getattr(subquery, "parameters", None) or {})

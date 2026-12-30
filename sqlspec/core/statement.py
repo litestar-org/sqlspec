@@ -66,14 +66,10 @@ from sqlspec.core.sqlcommenter import create_sqlcommenter_statement_transformer,
 from sqlspec.exceptions import with_cause
 from sqlspec.observability._common import resolve_db_system
 from sqlspec.typing import Empty, EmptyEnum
+from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.type_guards import is_statement_filter, supports_where
 from sqlspec.utils.uuids import uuid4
-
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -456,10 +452,7 @@ class SQL:
         Returns:
             Parsed SQLGlot expression or None if not parsed
         """
-        state = self._processed_state
-        if isinstance(state, ProcessedState):
-            return state.ensure_owned_expression()
-        return self._ensure_owned_raw_expression()
+        return self.expression
 
     @property
     def is_many(self) -> bool:

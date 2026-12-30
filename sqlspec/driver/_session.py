@@ -149,6 +149,9 @@ class AsyncDriverSessionContext:
         msg = f"{type(self).__name__} must define _resolve_driver_class() or pass driver_class"
         raise NotImplementedError(msg)
 
+    async def _cleanup_driver(self, driver: Any, *, error: bool) -> None:
+        await driver._close_open_streams(error=error)
+
     async def __aenter__(self) -> Any:
         driver_cls = self._driver_class
         if driver_cls is None:
@@ -175,7 +178,7 @@ class AsyncDriverSessionContext:
         release_error: BaseException | None = None
         if driver is not None:
             try:
-                await driver._close_open_streams(error=exc_type is not None)
+                await self._cleanup_driver(driver, error=exc_type is not None)
             except BaseException as close_exc:
                 close_error = close_exc
                 if exc_type is None:

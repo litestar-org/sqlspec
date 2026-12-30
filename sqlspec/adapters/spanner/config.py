@@ -38,14 +38,9 @@ from sqlspec.adapters.spanner.core import (
     run_in_transaction_sync,
 )
 from sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
-from sqlspec.config import (
-    AsyncDatabaseConfig,
-    SyncDatabaseConfig,
-    _ReadAsyncContext,
-    _ReadSelectionReceipt,
-    _ReadSyncContext,
-)
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core import TypeCoercionCapabilities
+from sqlspec.core.config_runtime import ReadAsyncContext, ReadSelectionReceipt, ReadSyncContext
 from sqlspec.driver import (
     AsyncPoolConnectionContext,
     AsyncPoolSessionFactory,
@@ -543,8 +538,8 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             apply_defaults=True,
         )
         context = SpannerSyncConnectionContext(self, transaction=False, snapshot_kwargs=options)
-        receipt = _ReadSelectionReceipt()
-        return _ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
+        receipt = ReadSelectionReceipt()
+        return ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
 
     def provide_connection(
         self,
@@ -727,7 +722,7 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             transaction=False,
             apply_defaults=True,
         )
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         context = self.provide_session(
             *args,
             statement_config=statement_config,
@@ -742,7 +737,7 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
             **options,
         )
 
-        return _ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
+        return ReadSyncContext(self._primary_read_sync(context, receipt), receipt)
 
     @deprecated("0.72.0", removal_in="0.74.0", alternative="provide_replica_session", kind="method")
     def provide_read_session(self, *args: Any, **kwargs: Any) -> "AbstractContextManager[SpannerSyncDriver]":
@@ -1123,8 +1118,8 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             apply_defaults=True,
         )
         context = SpannerAsyncConnectionContext(self, transaction=False, snapshot_kwargs=options)
-        receipt = _ReadSelectionReceipt()
-        return _ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
+        receipt = ReadSelectionReceipt()
+        return ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
 
     def provide_connection(
         self,
@@ -1307,7 +1302,7 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             transaction=False,
             apply_defaults=True,
         )
-        receipt = _ReadSelectionReceipt()
+        receipt = ReadSelectionReceipt()
         context = self.provide_session(
             *args,
             statement_config=statement_config,
@@ -1322,7 +1317,7 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
             **options,
         )
 
-        return _ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
+        return ReadAsyncContext(self._primary_read_async(context, receipt), receipt)
 
     @deprecated("0.72.0", removal_in="0.74.0", alternative="provide_replica_session", kind="method")
     def provide_read_session(self, *args: Any, **kwargs: Any) -> "AbstractAsyncContextManager[SpannerAsyncDriver]":

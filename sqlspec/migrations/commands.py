@@ -2129,6 +2129,21 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
 
         return decorator
 
+    def _init_runtime(self, runner_cls: "type[CommandRunnerT]") -> None:
+        """Initialize migration tracker, context, and runner for sync or async commands."""
+        self.tracker = self._create_tracker()
+        context = MigrationContext.from_config(self.config)
+        context.extension_config = self.extension_configs
+        self.runner = runner_cls(
+            self.migrations_path,
+            self._discover_extension_migrations(),
+            context,
+            self.extension_configs,
+            runtime=self._runtime,
+            description_hints=self._template_settings.description_hints,
+        )
+        self.runner.project_root = self.project_root
+
 
 class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRunner]):
     """Synchronous migration commands."""
@@ -2140,19 +2155,7 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
             config: The SQLSpec configuration.
         """
         super().__init__(config)
-        self.tracker = self._create_tracker()
-        context = MigrationContext.from_config(self.config)
-        context.extension_config = self.extension_configs
-
-        self.runner = SyncMigrationRunner(
-            self.migrations_path,
-            self._discover_extension_migrations(),
-            context,
-            self.extension_configs,
-            runtime=self._runtime,
-            description_hints=self._template_settings.description_hints,
-        )
-        self.runner.project_root = self.project_root
+        self._init_runtime(SyncMigrationRunner)
 
     def init(self, directory: str, package: bool = True) -> None:
         """Initialize migration directory structure.
@@ -3417,19 +3420,7 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
             config: The SQLSpec configuration.
         """
         super().__init__(config)
-        self.tracker = self._create_tracker()
-        context = MigrationContext.from_config(self.config)
-        context.extension_config = self.extension_configs
-
-        self.runner = AsyncMigrationRunner(
-            self.migrations_path,
-            self._discover_extension_migrations(),
-            context,
-            self.extension_configs,
-            runtime=self._runtime,
-            description_hints=self._template_settings.description_hints,
-        )
-        self.runner.project_root = self.project_root
+        self._init_runtime(AsyncMigrationRunner)
 
     async def init(self, directory: str, package: bool = True) -> None:
         """Initialize migration directory structure.

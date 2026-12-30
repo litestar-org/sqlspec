@@ -16,14 +16,12 @@ from sqlspec.driver._pool import (
     ping_sync_connection,
 )
 from sqlspec.exceptions import with_cause
-from sqlspec.utils.logging import POOL_LOGGER_NAME, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 __all__ = ("Db2AsyncConnectionPool", "Db2AsyncPoolConnectionContext", "Db2SyncConnectionPool")
 
-logger: Final = get_logger(POOL_LOGGER_NAME)
 _ADAPTER_NAME: Final[str] = "db2"
 
 

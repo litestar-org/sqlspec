@@ -18,10 +18,7 @@ from sqlspec.exceptions import MissingDependencyError, SQLSpecError, with_cause
 if TYPE_CHECKING:
     from types import ModuleType
 
-try:
-    from librt.threading import Lock as _Lock
-except ImportError:
-    from threading import Lock as _Lock  # type: ignore[assignment]
+from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
     "OptionalDependencyFlag",
