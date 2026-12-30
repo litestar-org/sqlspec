@@ -15,7 +15,7 @@ important operational fixes.
 * Added warm-path caches for filtered SQL, count and pagination rewrites, named-parameter execution, and CTE builder compilation. Built-in filters now generate deterministic bind names and run in `WHERE`, `ORDER BY`, and pagination order. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055), [#1056](https://github.com/litestar-org/sqlspec/pull/1056))
 * Switched table metadata introspection to a single dependency-ordered catalog query across SQL Server, Db2, Teradata, SQL Anywhere, and Sybase. ([#1056](https://github.com/litestar-org/sqlspec/pull/1056))
 * Expanded unit test coverage across core compilation, builders, migrations, data dictionaries, storage, schema codecs, web extensions, and database adapters, added `Final` annotations across compiled module globals, and updated `tools/scripts/bench_subsystems.py` to freeze GC across rounds and wrap SQLite INSERT baselines in matching per-batch transactions. ([#1058](https://github.com/litestar-org/sqlspec/pull/1058))
-* Upgraded locked dependencies in `uv.lock` (`adbc-driver-db2` 0.3.3, `authlib` 1.10.0, `fastapi` 0.168.4, `griffelib` 2.5.0, `mkdocstrings-python` 2.0.12, `prek` 0.6.2, `pyarrow` 27.0.0, and `pyarrow-stubs` 26.0.1.20261221).
+* Upgraded locked dependencies in `uv.lock` (`adbc-driver-db2` 0.3.3, `authlib` 1.10.0, `fastapi` 0.168.4, `griffelib` 2.5.0, `mkdocstrings-python` 2.0.12, `prek` 0.6.2, and `pyarrow-stubs` 26.0.1.20261221). Excluded `pyarrow==27.0.0` across Arrow extras (`pyarrow>=14.0.1,!=27.0.0`) due to an upstream JSONL reader capacity regression on records larger than ~1 MiB ([apache/arrow#56351](https://github.com/apache/arrow/issues/56351)).
 
 **Fixed:**
 
