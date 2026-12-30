@@ -800,7 +800,7 @@ def test_arrow_odbc_reconcile_guard_accepts_db2_and_refuses_unsupported_dialect(
     unsupported = ArrowOdbcConfig(
         connection_config={"connection_string": "Driver=x"}, statement_config=StatementConfig(dialect="postgres")
     )
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"reconcile\.py"):
         validate_builtin_reconcile_adapter(unsupported)
 
 

@@ -2,11 +2,11 @@
 """Extended unit tests for EventChannel configuration and backend selection."""
 
 import asyncio
-import importlib
 import logging
 import threading
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -29,7 +29,7 @@ from sqlspec.extensions.events import (
     _channel,
     resolve_backend_name,
 )
-from sqlspec.extensions.events.migrations.reconcile import reconcile
+from sqlspec.extensions.events.migrations.reconcile import _resolve_store, reconcile
 from sqlspec.migrations.context import MigrationContext
 
 if TYPE_CHECKING:
@@ -508,9 +508,8 @@ def test_sync_table_listener_preserves_idle_poll_interval(
     assert not listener.thread.is_alive()
 
 
-async def test_events_migration_resolves_external_config_with_spanner_adapter_name() -> None:
-    """Events migration resolves Spanner store for external config setting adapter_name = 'spanner'."""
-    events_migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
+def test_events_reconciler_resolves_external_config_with_spanner_adapter_name() -> None:
+    """Events reconciler resolves Spanner store for external config setting adapter_name = 'spanner'."""
 
     class ExternalSpannerConfig(SpannerSyncConfig):
         adapter_name = "spanner"
@@ -519,25 +518,34 @@ async def test_events_migration_resolves_external_config_with_spanner_adapter_na
     config = ExternalSpannerConfig(
         connection_config={"project": "test-p", "instance_id": "test-i", "database_id": "test-d"}
     )
-    context = MigrationContext(config=config, dialect="spanner")
+    context = MigrationContext(
+        config=config, dialect="spanner", driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None))
+    )
 
-    up_sql = await events_migration.up(context)
-    down_sql = await events_migration.down(context)
+    store, _is_async, _backend_name, _needs_table = _resolve_store(context)
+    up_sql = store.create_statements()
+    down_sql = store.drop_statements()
 
     assert any("STRING(" in stmt and "INT64" in stmt for stmt in up_sql)
     assert any("DROP TABLE" in stmt and "sqlspec_event_queue" in stmt for stmt in down_sql)
 
 
-async def test_events_migration_resolves_subclass_via_mro_and_custom_store_classvar() -> None:
-    """Events migration resolves built-in subclasses via MRO and honors events_store_class."""
-    events_migration = importlib.import_module("sqlspec.extensions.events.migrations.0001_create_event_queue")
+def test_events_reconciler_resolves_subclass_via_mro_and_custom_store_classvar() -> None:
+    """Events reconciler resolves built-in subclasses via MRO and honors events_store_class."""
 
     class SubclassedSqliteConfig(SqliteConfig):
         pass
 
     SubclassedSqliteConfig.__module__ = "myapp.database.config"
     subclass_config = SubclassedSqliteConfig(connection_config={"database": ":memory:"})
-    subclass_up = await events_migration.up(MigrationContext(config=subclass_config, dialect="sqlite"))
+    sub_store, _is_async, _backend_name, _needs_table = _resolve_store(
+        MigrationContext(
+            config=subclass_config,
+            dialect="sqlite",
+            driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+        )
+    )
+    subclass_up = sub_store.create_statements()
     assert any("CREATE TABLE IF NOT EXISTS sqlspec_event_queue" in stmt for stmt in subclass_up)
 
     class CustomEventStore(BaseEventQueueStore[Any]):
@@ -545,12 +553,20 @@ async def test_events_migration_resolves_subclass_via_mro_and_custom_store_class
             return "CUSTOM_JSON", "CUSTOM_META", "CUSTOM_TS"
 
     class ThirdPartyConfig:
+        adapter_name = "sqlite"
         is_async = False
         extension_config: dict[str, Any] = {}
         events_store_class = CustomEventStore
 
     ThirdPartyConfig.__module__ = "third_party_pkg.config"
-    custom_up = await events_migration.up(MigrationContext(config=ThirdPartyConfig(), dialect="sqlite"))
+    custom_store, _is_async, _backend_name, _needs_table = _resolve_store(
+        MigrationContext(
+            config=ThirdPartyConfig(),
+            dialect="sqlite",
+            driver=cast("Any", SimpleNamespace(execute_script=lambda _sql: None)),
+        )
+    )
+    custom_up = custom_store.create_statements()
     assert any("CUSTOM_JSON" in stmt and "CUSTOM_META" in stmt for stmt in custom_up)
 
 

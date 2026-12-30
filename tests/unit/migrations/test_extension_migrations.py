@@ -391,34 +391,34 @@ def test_validate_builtin_reconcile_adapter_refusals_name_remedies() -> None:
         validate_builtin_reconcile_adapter(flightsql_driver)
     msg_flight = str(exc_flight.value)
     assert "flightsql" in msg_flight
-    assert 'migration_mode="versioned"' in msg_flight
+    assert "application migration" in msg_flight
     assert "reconcile.py" in msg_flight
     assert "gizmosql_backend" in msg_flight
 
     flightsql_uri = _make_adapter_stub("adbc", dialect="duckdb", connection_config={"uri": "grpc+tls://localhost:8815"})
     with pytest.raises(MigrationError) as exc_uri:
         validate_builtin_reconcile_adapter(flightsql_uri)
-    assert 'migration_mode="versioned"' in str(exc_uri.value)
+    assert "application migration" in str(exc_uri.value)
     assert "reconcile.py" in str(exc_uri.value)
 
     arrow_pg = _make_adapter_stub("arrow_odbc", dialect="postgres")
     with pytest.raises(MigrationError) as exc_arrow:
         validate_builtin_reconcile_adapter(arrow_pg)
     assert "arrow_odbc" in str(exc_arrow.value)
-    assert 'migration_mode="versioned"' in str(exc_arrow.value)
+    assert "application migration" in str(exc_arrow.value)
     assert "reconcile.py" in str(exc_arrow.value)
 
     unresolvable = _make_adapter_stub(None)
     with pytest.raises(MigrationError) as exc_none:
         validate_builtin_reconcile_adapter(unresolvable)
-    assert 'migration_mode="versioned"' in str(exc_none.value)
+    assert "application migration" in str(exc_none.value)
     assert "reconcile.py" in str(exc_none.value)
 
     custom = _make_adapter_stub("my_custom_adapter")
     with pytest.raises(MigrationError) as exc_custom:
         validate_builtin_reconcile_adapter(custom)
     assert "my_custom_adapter" in str(exc_custom.value)
-    assert 'migration_mode="versioned"' in str(exc_custom.value)
+    assert "application migration" in str(exc_custom.value)
     assert "reconcile.py" in str(exc_custom.value)
 
 
@@ -437,11 +437,10 @@ def test_is_sqlite_reconcile_target(conn_cfg: dict[str, Any], expected: bool) ->
     assert is_sqlite_reconcile_target(conn_cfg) is expected
 
 
-@pytest.mark.parametrize("mode", ["versioned", "reconcile"])
-def test_store_allowlists_accept_migration_mode(mode: ExtensionMigrationMode) -> None:
-    litestar_cfg: LitestarConfig = {"session_table": "sessions", "migration_mode": mode}
-    events_cfg: EventsConfig = {"migration_mode": mode}
-    adk_cfg: ADKConfig = {"migration_mode": mode}
+def test_store_allowlists_accept_reconcile_and_reject_builtin_versioned() -> None:
+    litestar_cfg: LitestarConfig = {"session_table": "sessions", "migration_mode": "reconcile"}
+    events_cfg: EventsConfig = {"migration_mode": "reconcile"}
+    adk_cfg: ADKConfig = {"migration_mode": "versioned"}
     ext_cfg: ExtensionConfigs = {"litestar": litestar_cfg, "events": events_cfg, "adk": adk_cfg}
     config = SqliteConfig(connection_config={"database": ":memory:"}, extension_config=ext_cfg)
     litestar_store = SqliteStore(config)
@@ -450,6 +449,53 @@ def test_store_allowlists_accept_migration_mode(mode: ExtensionMigrationMode) ->
     assert litestar_store.table_name == "sessions"
     assert events_store.table_name == "sqlspec_event_queue"
     assert adk_store.session_table == "adk_session"
+
+
+@pytest.mark.parametrize("extension_name", ["events", "litestar"])
+def test_builtin_extensions_reject_versioned_mode(extension_name: str, tmp_path: Path) -> None:
+    with pytest.raises(MigrationError, match="no longer supports migration_mode='versioned'"):
+        resolve_extension_migration_mode("versioned", None, extension_name=extension_name)
+
+    with pytest.raises(MigrationError, match="no longer supports migration_mode='versioned'"):
+        SqliteConfig(
+            connection_config={"database": ":memory:"},
+            extension_config={extension_name: {"migration_mode": "versioned"}},
+        )
+
+    ext_dir = _write_extension_dir(tmp_path / f"ext_{extension_name}")
+    cfg = SqliteConfig(connection_config={"database": ":memory:"})
+    with pytest.raises(MigrationError, match="no longer supports migration_mode='versioned'"):
+        cfg.add_extension_migrations(extension_name, ext_dir, migration_mode="versioned")
+
+
+def test_retained_builtin_rows_pass_verify_strict_and_drop_at_base(tmp_path: Path) -> None:
+    db_file = tmp_path / "retained_builtin.db"
+    core_dir = tmp_path / "core_migs"
+    core_dir.mkdir()
+    cfg = SqliteConfig(
+        connection_config={"database": str(db_file)},
+        migration_config={"script_location": str(core_dir), "include_extensions": ["events", "litestar"]},
+        extension_config={"events": {"queue_table": "app_events"}, "litestar": {"session_table": "app_sessions"}},
+    )
+    commands = SyncMigrationCommands(cfg)
+    commands.upgrade(echo=False)
+    with cfg.provide_session() as driver:
+        commands.tracker.ensure_tracking_table(driver)
+        commands.tracker.record_migration(driver, "ext_events_0001", "legacy events", 1, "legacy_ev_checksum")
+        commands.tracker.record_migration(driver, "ext_litestar_0001", "legacy litestar", 1, "legacy_ls_checksum")
+
+    report = commands.verify(strict=True, echo=False)
+    assert report["valid"] is True
+    assert report["orphaned_records"] == []
+
+    commands.downgrade(revision="base", echo=False)
+    with cfg.provide_session() as driver:
+        remaining_rows = [row["version_num"] for row in commands.tracker.get_applied_migrations(driver)]
+        tables = {str(t.get("table_name") or "").lower() for t in driver.data_dictionary.get_tables(driver)}
+    cfg.close_pool()
+    assert remaining_rows == []
+    assert "app_events" not in tables
+    assert "app_sessions" not in tables
 
 
 def test_store_allowlist_still_rejects_unknown_option() -> None:
@@ -545,7 +591,7 @@ def test_adbc_flightsql_refusals_require_explicit_non_sqlite_dialect() -> None:
         err_text = str(exc_info.value)
         assert "statement_config" in err_text
         assert "gizmosql_backend" in err_text
-        assert 'migration_mode="versioned"' in err_text
+        assert "application migration" in err_text
 
 
 def test_adbc_nontransactional_migrate_up_commits_reconciled_ddl(tmp_path: Path) -> None:

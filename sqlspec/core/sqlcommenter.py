@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, final
 from urllib.parse import quote, unquote
 
 from mypy_extensions import mypyc_attr
@@ -18,6 +18,7 @@ from sqlglot import exp
 
 from sqlspec.observability._common import get_trace_context
 from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from sqlspec.core.statement import StatementConfig
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
 from sqlspec.utils._lock import Lock as _Lock
 
 __all__ = (
-    "SQLCommenterAttributes",
     "SQLCommenterContext",
     "append_comment",
     "append_sqlcomment",
@@ -47,27 +47,6 @@ _QUOTE_CACHE_LIMIT: Final[int] = 1024
 _QUOTE_CACHE: dict[str, str] = {}
 _QUOTE_CACHE_LOCK: Final = _Lock()
 _STATEMENT_CONFIG_CLS: "type[StatementConfig] | None" = None
-
-
-class SQLCommenterAttributes(TypedDict, total=False):
-    """Structured attributes appended as SQL comments for query attribution."""
-
-    db_driver: str
-    """Database driver identifier (such as ``asyncpg`` or ``oracledb``)."""
-    framework: str
-    """Application web framework name (such as ``litestar`` or ``fastapi``)."""
-    route: str
-    """Matched HTTP route template or URL pattern."""
-    controller: str
-    """Controller or router class handling the active request."""
-    action: str
-    """Endpoint handler or action name handling the active request."""
-    correlation_id: str
-    """Request correlation identifier propagated from ``CorrelationContext``."""
-    traceparent: str
-    """W3C Trace Context ``traceparent`` header value for distributed tracing."""
-    tracestate: str
-    """W3C Trace Context ``tracestate`` vendor state string."""
 
 
 @final
@@ -327,6 +306,9 @@ def append_wire_sqlcomment(
 ) -> str:
     """Append wire-level sqlcommenter comment to compiled SQL text.
 
+    .. deprecated:: 0.80.0
+        Use :func:`format_wire_sqlcomment` instead. Will be removed in SQLSpec 0.81.0.
+
     Args:
         sql: Compiled SQL string.
         config: Optional ``StatementConfig`` carrying sqlcommenter settings.
@@ -338,6 +320,9 @@ def append_wire_sqlcomment(
     Returns:
         SQL string with wire-level sqlcommenter comment applied.
     """
+    warn_deprecation(
+        "0.80.0", "append_wire_sqlcomment", "function", removal_in="0.81.0", alternative="format_wire_sqlcomment"
+    )
     return format_wire_sqlcomment(
         sql,
         config,

@@ -62,7 +62,6 @@ __all__ = (
     "QueryCache",
     "StatementCacheHolder",
     "clear_all_caches",
-    "create_cache_key",
     "get_cache",
     "get_cache_config",
     "get_cache_instances",
@@ -783,32 +782,6 @@ class CachedStatement:
             self.parameter_profile,
             self.applied_wrap_types,
         ))
-
-
-def create_cache_key(namespace: str, key: str, dialect: str | None = None) -> str:
-    """Create optimized cache key using string concatenation.
-
-    .. deprecated:: 0.77.0
-        Will be removed in SQLSpec 0.80.0.
-
-    Args:
-        namespace: Cache namespace name.
-        key: Base cache key.
-        dialect: SQL dialect (optional).
-
-    Returns:
-        Optimized cache key string.
-    """
-    from sqlspec.utils.deprecation import warn_deprecation
-
-    warn_deprecation(
-        version="0.77.0",
-        deprecated_name="create_cache_key",
-        kind="function",
-        removal_in="0.80.0",
-        alternative="NamespacedCache",
-    )
-    return f"{namespace}:{dialect or 'default'}:{key}"
 
 
 @final

@@ -19,6 +19,7 @@ from sqlspec.data_dictionary._types import (
     MetadataCapabilityProfile,
     VersionInfo,
 )
+from sqlspec.utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from sqlspec.data_dictionary._types import TableMetadata
@@ -196,7 +197,13 @@ def list_teradata_available_features() -> list[str]:
 def merge_teradata_table_lists(
     ordered: list["TableMetadata"], all_tables: list["TableMetadata"]
 ) -> list["TableMetadata"]:
-    """Merge dependency-ordered Teradata tables with catalog remainder rows."""
+    """Merge dependency-ordered Teradata tables with catalog remainder rows.
+
+    Deprecated alias for :func:`merge_catalog_table_lists`.
+    """
+    warn_deprecation(
+        "0.80.0", "merge_teradata_table_lists", "function", removal_in="0.81.0", alternative="merge_catalog_table_lists"
+    )
     return merge_catalog_table_lists(ordered, all_tables)
 
 

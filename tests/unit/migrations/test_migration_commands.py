@@ -2218,3 +2218,34 @@ async def test_migration_batch_transaction_async_rolls_back_on_commit_failure() 
             driver.events.append("body")
 
     assert driver.events == ["begin", "body", "commit", "rollback"]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_upgrade_dry_run_previews_builtin_reconciler_sql_without_mutating(
+    tmp_path: Path, is_async: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """upgrade(dry_run=True) prints planned CREATE TABLE and index SQL for built-in reconcilers without writing."""
+    import sqlite3
+
+    db_file = tmp_path / "builtin_preview.db"
+    sqlite3.connect(db_file).close()
+    core_dir = tmp_path / "core_migs"
+    core_dir.mkdir()
+    cfg = _build_sqlite_mode_config(
+        db_file,
+        core_dir,
+        is_async=is_async,
+        include_extensions=["events", "litestar"],
+        extension_config={"events": {"queue_table": "prev_events"}, "litestar": {"session_table": "prev_sessions"}},
+    )
+    caplog.clear()
+    with caplog.at_level("INFO", logger="sqlspec.migrations.commands"):
+        await _run_upgrade(cfg, dry_run=True, use_logger=True, echo=False)
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any("Would execute:" in m and "prev_events" in m for m in messages)
+    assert any("Would execute:" in m and "CREATE INDEX" in m and "prev_events" in m for m in messages)
+    assert any("Would execute:" in m and "prev_sessions" in m for m in messages)
+    assert not any("not evaluated during dry run" in m for m in messages)
+    with sqlite3.connect(db_file) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == []
+    await _close_config_pool(cfg)

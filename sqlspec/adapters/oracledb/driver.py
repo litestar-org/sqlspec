@@ -41,7 +41,6 @@ from sqlspec.adapters.oracledb.core import (
     coerce_large_parameters_sync,
     coerce_many_parameters_async,
     coerce_many_parameters_sync,
-    coerce_oracle_df_to_arrow_table,
     coerce_pipeline_rows_async,
     collect_async_rows,
     collect_sync_rows,
@@ -56,6 +55,7 @@ from sqlspec.adapters.oracledb.core import (
     execute_raw_select_hit,
     execute_raw_select_hit_async,
     normalize_column_names,
+    oracle_df_to_arrow_table,
     resolve_dbms_cloud_source_uri,
     resolve_row_metadata,
     resolve_rowcount,
@@ -905,7 +905,7 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             )
         self._check_pending_exception(exc_handler)
 
-        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df)
+        arrow_table = oracle_df_to_arrow_table(oracle_df)
         column_names = normalize_column_names(arrow_table.column_names, self.driver_features)
         if column_names != arrow_table.column_names:
             arrow_table = arrow_table.rename_columns(column_names)
@@ -2101,7 +2101,7 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             )
         self._check_pending_exception(exc_handler)
 
-        arrow_table = coerce_oracle_df_to_arrow_table(oracle_df)
+        arrow_table = oracle_df_to_arrow_table(oracle_df)
         column_names = normalize_column_names(arrow_table.column_names, self.driver_features)
         if column_names != arrow_table.column_names:
             arrow_table = arrow_table.rename_columns(column_names)
@@ -3279,7 +3279,7 @@ def _fetch_dataframe_batches(
 
 def _coerce_oracle_arrow_batch_table(oracle_df: Any, driver_features: Any, arrow_schema: "ArrowSchema | None") -> Any:
     """Convert one Oracle DataFrame batch to an Arrow table with normalized columns."""
-    batch_table = coerce_oracle_df_to_arrow_table(oracle_df)
+    batch_table = oracle_df_to_arrow_table(oracle_df)
     column_names = normalize_column_names(batch_table.column_names, driver_features)
     if column_names != batch_table.column_names:
         batch_table = batch_table.rename_columns(column_names).replace_schema_metadata(batch_table.schema.metadata)

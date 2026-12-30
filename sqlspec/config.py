@@ -586,7 +586,7 @@ class LitestarConfig(TypedDict):
     """Create a missing session table during managed reconciliation. Default: True."""
 
     migration_mode: NotRequired[ExtensionMigrationMode]
-    """Extension migration strategy (``'versioned'`` or ``'reconcile'``). Default: ``'reconcile'``."""
+    """Deprecated in 0.80.0 for the built-in ``litestar`` extension; only ``'reconcile'`` is supported. Default: ``'reconcile'``."""
 
     replica_session_key: NotRequired[str]
     """Request key for a replica session."""
@@ -977,7 +977,7 @@ class EventsConfig(TypedDict):
     """Number of hash shards for queue table and index prefixing (e.g. Cloud Spanner). Defaults to 1."""
 
     migration_mode: NotRequired[ExtensionMigrationMode]
-    """Extension migration strategy (``'versioned'`` or ``'reconcile'``). Default: ``'reconcile'``."""
+    """Deprecated in 0.80.0 for the built-in ``events`` extension; only ``'reconcile'`` is supported. Default: ``'reconcile'``."""
 
 
 class OpenTelemetryConfig(TypedDict):

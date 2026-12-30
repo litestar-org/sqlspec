@@ -199,7 +199,7 @@ def test_litestar_reconcile_refuses_unresolvable_adapter_and_unclassified_flight
     fake_driver = MagicMock()
     unresolvable_config = SimpleNamespace(extension_config={"litestar": {"migration_mode": "reconcile"}})
 
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"reconcile\.py"):
         litestar_reconcile(MigrationContext(config=unresolvable_config, driver=fake_driver))
     fake_driver.execute.assert_not_called()
     fake_driver.execute_script.assert_not_called()
@@ -208,7 +208,7 @@ def test_litestar_reconcile_refuses_unresolvable_adapter_and_unclassified_flight
         connection_config={"driver_name": "adbc_driver_flightsql", "uri": "grpc://localhost:8815"},
         extension_config={"litestar": {"migration_mode": "reconcile"}},
     )
-    with pytest.raises(MigrationError, match='migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"reconcile\.py"):
         litestar_reconcile(MigrationContext(config=flightsql_config, driver=fake_driver))
     fake_driver.execute.assert_not_called()
     fake_driver.execute_script.assert_not_called()

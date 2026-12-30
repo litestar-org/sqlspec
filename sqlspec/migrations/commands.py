@@ -3,6 +3,7 @@
 This module provides the main command interface for database migrations.
 """
 
+import ast
 import asyncio
 import functools
 import gzip
@@ -11,7 +12,7 @@ import inspect
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NamedTuple, NoReturn, ParamSpec, TypeVar, cast, overload
@@ -25,6 +26,7 @@ from sqlspec.migrations.base import (
 )
 from sqlspec.migrations.checksum import AuditDirection, MigrationChecksums, match_migration_checksums
 from sqlspec.migrations.context import MigrationContext
+from sqlspec.migrations.loaders import _exec_reconcile_module
 from sqlspec.migrations.runner import (
     AsyncMigrationRunner,
     BaseMigrationRunner,
@@ -240,12 +242,18 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
         del operation, revision
 
     def report_reconciler_preview(
-        self, *, use_logger: bool = False, echo: bool = True, summary_only: bool = False
+        self,
+        *,
+        use_logger: bool = False,
+        echo: bool = True,
+        summary_only: bool = False,
+        planned_statements: "Mapping[str, Sequence[str]] | Sequence[str] | None" = None,
     ) -> None:
         """Emit read-only dry-run preview lines for configured extension reconcilers."""
         if not self.extension_reconcilers:
             return
         total = len(self.extension_reconcilers)
+        has_unpreviewed = False
         for index, descriptor in enumerate(self.extension_reconcilers, start=1):
             _output_info(
                 use_logger,
@@ -261,6 +269,51 @@ class MigrationCommandsCore(BaseMigrationCommands[CommandConfigT, Any], Generic[
                     f"[dim]({descriptor.module_path})[/]"
                 ),
             )
+            if isinstance(planned_statements, Mapping):
+                if descriptor.name not in planned_statements:
+                    has_unpreviewed = True
+                    continue
+                statements = planned_statements[descriptor.name]
+                if not statements:
+                    _output_info(
+                        use_logger,
+                        echo,
+                        summary_only,
+                        "  No schema changes needed for %s",
+                        descriptor.name,
+                        rich_message=f"  [dim]No schema changes needed for {descriptor.name}[/]",
+                    )
+                    continue
+                for statement in statements:
+                    _output_info(
+                        use_logger,
+                        echo,
+                        summary_only,
+                        "  Would execute: %s",
+                        statement,
+                        rich_message=f"  [dim]Would execute:[/] {statement}",
+                    )
+        if isinstance(planned_statements, Mapping):
+            if has_unpreviewed:
+                _output_info(
+                    use_logger,
+                    echo,
+                    summary_only,
+                    "Reconciler DDL is determined by live catalog inspection during upgrade and is not evaluated during dry run.",
+                    rich_message="[dim]Note: Reconciler DDL requires live catalog inspection and is not evaluated during dry run.[/]",
+                )
+            return
+        if planned_statements is not None:
+            for statement in planned_statements:
+                _output_info(
+                    use_logger,
+                    echo,
+                    summary_only,
+                    "  Would execute: %s",
+                    statement,
+                    rich_message=f"  [dim]Would execute:[/] {statement}",
+                )
+            return
         _output_info(
             use_logger,
             echo,
@@ -2276,8 +2329,12 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     )
 
                 if dry_run:
+                    planned_statements = self._preview_reconcilers(driver) if has_reconcilers else None
                     self.report_reconciler_preview(
-                        use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+                        use_logger=use_logger_value,
+                        echo=echo_value,
+                        summary_only=summary_value,
+                        planned_statements=planned_statements,
                     )
                 elif has_reconcilers:
                     self._run_reconcilers(
@@ -3001,6 +3058,32 @@ class SyncMigrationCommands(MigrationCommandsCore["SyncConfigT", SyncMigrationRu
                     )
             console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
+    def _preview_reconcilers(self, driver: Any) -> "dict[str, list[str]] | None":
+        """Collect dry-run SQL statements from reconcilers defining a preview callable."""
+        planned_by_ext: dict[str, list[str]] = {}
+        for descriptor in self.extension_reconcilers:
+            if not _module_defines_preview(descriptor.module_path):
+                continue
+            module = _exec_reconcile_module(
+                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
+            )
+            preview_fn = cast("Callable[[MigrationContext], Any]", module.__dict__.get("preview"))
+            if not callable(preview_fn):
+                continue
+            context = MigrationContext.from_config(self.config)
+            context.driver = driver
+            context.extension_config = dict(self.extension_configs.get(descriptor.name, {}))
+            result: Any = preview_fn(context)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                msg = (
+                    f"Extension reconciler '{descriptor.name}' preview() returned an awaitable on a synchronous driver."
+                )
+                raise MigrationError(msg)
+            planned_by_ext[descriptor.name] = [str(stmt) for stmt in result]
+        return planned_by_ext or None
+
     def _run_reconcilers(
         self, driver: Any, invoked: list[str], *, use_logger: bool, echo: bool, summary_only: bool
     ) -> None:
@@ -3541,8 +3624,12 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     )
 
                 if dry_run:
+                    planned_statements = await self._preview_reconcilers(driver) if has_reconcilers else None
                     self.report_reconciler_preview(
-                        use_logger=use_logger_value, echo=echo_value, summary_only=summary_value
+                        use_logger=use_logger_value,
+                        echo=echo_value,
+                        summary_only=summary_value,
+                        planned_statements=planned_statements,
                     )
                 elif has_reconcilers:
                     await self._run_reconcilers(
@@ -4274,6 +4361,27 @@ class AsyncMigrationCommands(MigrationCommandsCore["AsyncConfigT", AsyncMigratio
                     )
             console.print(f"[green]✓ Accepted updated checksums for {len(mismatches)} migration(s)[/]")
 
+    async def _preview_reconcilers(self, driver: Any) -> "dict[str, list[str]] | None":
+        """Collect dry-run SQL statements from reconcilers defining a preview callable."""
+        planned_by_ext: dict[str, list[str]] = {}
+        for descriptor in self.extension_reconcilers:
+            if not _module_defines_preview(descriptor.module_path):
+                continue
+            module = _exec_reconcile_module(
+                descriptor.module_path, extension_name=descriptor.name, project_root=self.project_root
+            )
+            preview_fn = cast("Callable[[MigrationContext], Any]", module.__dict__.get("preview"))
+            if not callable(preview_fn):
+                continue
+            context = MigrationContext.from_config(self.config)
+            context.driver = driver
+            context.extension_config = dict(self.extension_configs.get(descriptor.name, {}))
+            result: Any = preview_fn(context)
+            if inspect.isawaitable(result):
+                result = await result
+            planned_by_ext[descriptor.name] = [str(stmt) for stmt in result]
+        return planned_by_ext or None
+
     async def _run_reconcilers(
         self, driver: Any, invoked: list[str], *, use_logger: bool, echo: bool, summary_only: bool
     ) -> None:
@@ -4833,6 +4941,18 @@ async def _migration_batch_transaction_async(tracker: Any, driver: Any) -> "Asyn
             with suppress(Exception):
                 await driver.rollback()
         raise batch_error
+
+
+def _module_defines_preview(module_path: Path) -> bool:
+    """Return True when a reconciler module defines a top-level ``preview`` function without importing it."""
+    try:
+        source = module_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(module_path))
+    except (OSError, SyntaxError):
+        return False
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "preview" for node in tree.body
+    )
 
 
 def _output_info(

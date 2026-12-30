@@ -146,31 +146,41 @@ class BaseEventQueueStore(ABC, Generic[ConfigT]):
             return None
         return self._wrap_create_statement(index_statement, "index")
 
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion queue index on a synchronous driver without committing."""
+    def preview_companion_objects_sync(self, driver: Any) -> "list[str]":
+        """Return missing companion queue index DDL without executing statements."""
         statement = self.companion_index_statement()
         if statement is None:
-            return
+            return []
         target = self._index_existence_target()
         if target is not None:
             schema, table = target
             rows = driver.data_dictionary.get_indexes(driver, table=table, schema=schema)
             if metadata_has_index(rows, table, self._index_name(), schema_name=schema):
-                return
-        driver.execute_script(statement)
+                return []
+        return [statement]
 
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion queue index on an asynchronous driver without committing."""
+    async def preview_companion_objects_async(self, driver: Any) -> "list[str]":
+        """Return missing companion queue index DDL on an async driver without executing statements."""
         statement = self.companion_index_statement()
         if statement is None:
-            return
+            return []
         target = self._index_existence_target()
         if target is not None:
             schema, table = target
             rows = await driver.data_dictionary.get_indexes(driver, table=table, schema=schema)
             if metadata_has_index(rows, table, self._index_name(), schema_name=schema):
-                return
-        await driver.execute_script(statement)
+                return []
+        return [statement]
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """Create missing companion queue index on a synchronous driver without committing."""
+        for statement in self.preview_companion_objects_sync(driver):
+            driver.execute_script(statement)
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """Create missing companion queue index on an asynchronous driver without committing."""
+        for statement in await self.preview_companion_objects_async(driver):
+            await driver.execute_script(statement)
 
     def native_backend_targets(self, backend_name: str) -> tuple[str, ...]:
         """Return validated native object names, refusing invalid settings; the default returns none."""

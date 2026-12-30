@@ -416,9 +416,10 @@ async def test_ensure_schema_strict_refuses_not_null_without_default_and_preflig
         ensure_schema_sync(
             sync_driver, [missing_table_a, existing_table_b], manage_schema=True, commit=False, strict=True
         )
-    assert 'Add the column with an application migration, or set migration_mode="versioned" for this extension.' in str(
-        exc_info.value
-    )
+    message = str(exc_info.value)
+    assert "Add the column with an application migration:" in message
+    assert "ALTER TABLE" in message
+    assert "required_col" in message
     sync_driver.execute_script.assert_not_called()
     sync_driver.execute.assert_not_called()
 
@@ -492,9 +493,8 @@ def test_ensure_schema_strict_refuses_constrained_and_unsafe_missing_columns(
     message = str(exc_info.value)
     assert target.table_name in message
     assert expected_col in message
-    assert message.endswith(
-        'Add the column with an application migration, or set migration_mode="versioned" for this extension.'
-    )
+    assert "Add the column with an application migration:" in message
+    assert "ALTER TABLE" in message
 
 
 def test_ensure_schema_strict_refuses_nullability_narrowing_and_cross_family_type_drift() -> None:
@@ -506,9 +506,10 @@ def test_ensure_schema_strict_refuses_nullability_narrowing_and_cross_family_typ
     ]
     with pytest.raises(MigrationError) as exc_narrow:
         ensure_schema_sync(driver, [narrowed_target], manage_schema=True, commit=False, strict=True)
-    assert str(exc_narrow.value).endswith(
-        'Align the column with an application migration, or set migration_mode="versioned" for this extension.'
-    )
+    narrow_msg = str(exc_narrow.value)
+    assert "Align the column with an application migration:" in narrow_msg
+    assert "ALTER TABLE" in narrow_msg
+    assert "SET NOT NULL" in narrow_msg
 
     type_drift_target = SchemaTarget("widgets", sql.create_table("widgets").column("label", "TEXT"))
     driver.data_dictionary.get_columns.return_value = [
@@ -516,9 +517,10 @@ def test_ensure_schema_strict_refuses_nullability_narrowing_and_cross_family_typ
     ]
     with pytest.raises(MigrationError) as exc_text_int:
         ensure_schema_sync(driver, [type_drift_target], manage_schema=True, commit=False, strict=True)
-    assert str(exc_text_int.value).endswith(
-        'Align the column with an application migration, or set migration_mode="versioned" for this extension.'
-    )
+    text_int_msg = str(exc_text_int.value)
+    assert "Align the column with an application migration:" in text_int_msg
+    assert "ALTER TABLE" in text_int_msg
+    assert "TYPE TEXT" in text_int_msg
 
     blob_target = SchemaTarget("widgets", sql.create_table("widgets").column("payload", "BLOB"))
     driver.data_dictionary.get_columns.return_value = [
@@ -526,9 +528,10 @@ def test_ensure_schema_strict_refuses_nullability_narrowing_and_cross_family_typ
     ]
     with pytest.raises(MigrationError) as exc_blob_ts:
         ensure_schema_sync(driver, [blob_target], manage_schema=True, commit=False, strict=True)
-    assert str(exc_blob_ts.value).endswith(
-        'Align the column with an application migration, or set migration_mode="versioned" for this extension.'
-    )
+    blob_ts_msg = str(exc_blob_ts.value)
+    assert "Align the column with an application migration:" in blob_ts_msg
+    assert "ALTER TABLE" in blob_ts_msg
+    assert "TYPE BLOB" in blob_ts_msg
 
     widened_target = SchemaTarget("widgets", sql.create_table("widgets").column("label", "VARCHAR(50)", not_null=False))
     driver.data_dictionary.get_columns.return_value = [
@@ -748,3 +751,82 @@ def test_ensure_rejects_ambiguous_case_insensitive_matches(
 def test_type_token_strips_inline_modifiers_and_unsigned(raw_type: str, expected: str) -> None:
     """_type_token strips inline parenthesized modifiers and unsigned tokens."""
     assert _type_token(raw_type) == expected
+
+
+async def test_ensure_schema_dry_run_collects_planned_sql_without_executing() -> None:
+    create_target = SchemaTarget("fresh", sql.create_table("fresh").column("id", "INTEGER"))
+    alter_target = SchemaTarget(
+        "existing",
+        sql.create_table("existing").column("id", "INTEGER").column("note", "TEXT"),
+        retired_indexes=("idx_old", "idx_missing"),
+    )
+    sync_driver = MagicMock()
+    sync_driver.data_dictionary.get_tables.return_value = [{"table_name": "existing"}]
+    sync_driver.data_dictionary.get_columns.return_value = [{"column_name": "id"}]
+    sync_driver.data_dictionary.get_indexes.return_value = [{"table_name": "existing", "index_name": "idx_old"}]
+
+    sync_result = ensure_schema_sync(sync_driver, [create_target, alter_target], manage_schema=True, dry_run=True)
+
+    assert sync_result.created_tables == ["fresh"]
+    assert sync_result.added_columns == {"existing": ["note"]}
+    assert sync_result.dropped_indexes == {"existing": ["idx_old"]}
+    assert any("CREATE TABLE" in stmt and "fresh" in stmt for stmt in sync_result.planned_statements)
+    assert any("ALTER TABLE" in stmt and "note" in stmt for stmt in sync_result.planned_statements)
+    assert any("DROP INDEX" in stmt and "idx_old" in stmt for stmt in sync_result.planned_statements)
+    assert all("idx_missing" not in stmt for stmt in sync_result.planned_statements)
+    sync_driver.execute.assert_not_called()
+    sync_driver.execute_script.assert_not_called()
+    sync_driver.commit.assert_not_called()
+
+    async_driver = MagicMock()
+    async_driver.data_dictionary.get_tables = AsyncMock(return_value=[{"table_name": "existing"}])
+    async_driver.data_dictionary.get_columns = AsyncMock(return_value=[{"column_name": "id"}])
+    async_driver.data_dictionary.get_indexes = AsyncMock(
+        return_value=[{"table_name": "existing", "index_name": "idx_old"}]
+    )
+    async_driver.execute = AsyncMock()
+    async_driver.execute_script = AsyncMock()
+    async_driver.commit = AsyncMock()
+
+    async_result = await ensure_schema_async(
+        async_driver, [create_target, alter_target], manage_schema=True, dry_run=True
+    )
+
+    assert async_result.planned_statements == sync_result.planned_statements
+    async_driver.execute.assert_not_awaited()
+    async_driver.execute_script.assert_not_awaited()
+    async_driver.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expected_fragment"),
+    [
+        ("mysql", "DROP INDEX `idx_old` ON `widgets`"),
+        ("oracle", 'DROP INDEX "idx_old"'),
+        ("db2", 'DROP INDEX "idx_old"'),
+        ("sqlanywhere", 'DROP INDEX "widgets"."idx_old"'),
+        ("sybase", 'DROP INDEX "widgets"."idx_old"'),
+        ("teradata", 'DROP INDEX "idx_old" ON "widgets"'),
+    ],
+)
+def test_retired_indexes_never_emit_if_exists_on_unsupported_dialects(dialect: str, expected_fragment: str) -> None:
+    target = SchemaTarget(
+        "widgets", sql.create_table("widgets", dialect=dialect).column("id", "INT"), retired_indexes=("idx_old",)
+    )
+    driver = MagicMock()
+    driver.dialect = dialect
+    driver.data_dictionary.get_tables.return_value = [{"table_name": "widgets"}]
+    driver.data_dictionary.get_columns.return_value = [{"column_name": "id"}]
+    driver.data_dictionary.get_indexes.return_value = [{"table_name": "widgets", "index_name": "idx_old"}]
+
+    result = ensure_schema_sync(driver, [target], manage_schema=True, commit=False, dry_run=True)
+
+    assert result.dropped_indexes == {"widgets": ["idx_old"]}
+    assert result.planned_statements == [expected_fragment]
+    assert "IF EXISTS" not in result.planned_statements[0]
+    driver.execute_script.assert_not_called()
+
+    driver.data_dictionary.get_indexes.return_value = []
+    absent_result = ensure_schema_sync(driver, [target], manage_schema=True, commit=False)
+    assert absent_result.dropped_indexes == {}
+    driver.execute_script.assert_not_called()

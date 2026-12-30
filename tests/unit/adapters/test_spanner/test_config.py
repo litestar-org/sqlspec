@@ -245,16 +245,35 @@ def test_driver_features_defaults() -> None:
 
 
 def test_driver_feature_session_labels_are_routed_to_pool() -> None:
-    """Legacy driver feature session labels should configure pool session labels."""
+    """Legacy driver feature session labels warn and configure pool session labels."""
     labels = {"workload": "analytics"}
-    config = SpannerSyncConfig(
-        connection_config={"project": "p", "instance_id": "i", "database_id": "d"},
-        driver_features={"session_labels": labels},
-    )
+    with pytest.warns(DeprecationWarning, match='connection_config\\["session_labels"\\]'):
+        config = SpannerSyncConfig(
+            connection_config={"project": "p", "instance_id": "i", "database_id": "d"},
+            driver_features={"session_labels": labels},
+        )
 
     pool = config.provide_pool()
 
     assert pool.labels == labels
+    assert "session_labels" not in config.driver_features
+
+
+@pytest.mark.parametrize("config_type", [SpannerSyncConfig, SpannerAsyncConfig], ids=["sync", "async"])
+def test_provide_read_session_removed(config_type: type[SpannerSyncConfig | SpannerAsyncConfig]) -> None:
+    """Removed provide_read_session alias is absent from sync and async Spanner configs."""
+    assert not hasattr(config_type, "provide_read_session")
+
+
+@pytest.mark.parametrize("config_type", [SpannerSyncConfig, SpannerAsyncConfig], ids=["sync", "async"])
+def test_driver_feature_session_labels_none_warns(config_type: type[SpannerSyncConfig | SpannerAsyncConfig]) -> None:
+    """Passing session_labels=None in driver_features still emits a deprecation warning."""
+    with pytest.warns(DeprecationWarning, match="session_labels"):
+        config = config_type(
+            connection_config={"project": "p", "instance_id": "i", "database_id": "d"},
+            driver_features={"session_labels": None},
+        )
+
     assert "session_labels" not in config.driver_features
 
 

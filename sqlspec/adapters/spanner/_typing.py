@@ -5,7 +5,7 @@ compilation to avoid ABI boundary issues.
 """
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast
 
 from google.api_core import exceptions as spanner_exceptions
 from google.api_core.client_info import ClientInfo as SpannerClientInfo
@@ -23,7 +23,6 @@ from google.cloud.spanner_v1 import ExecuteSqlRequest as SpannerExecuteSqlReques
 from google.cloud.spanner_v1 import RequestOptions as SpannerRequestOptions
 from google.cloud.spanner_v1 import param_types as spanner_param_types
 from google.cloud.spanner_v1._async.batch import Batch as SpannerAsyncBatch
-from google.cloud.spanner_v1._async.batch import MutationGroups as SpannerAsyncMutationGroups
 from google.cloud.spanner_v1._async.client import Client as SpannerAsyncClient
 from google.cloud.spanner_v1._async.database import Database as SpannerAsyncDatabase
 from google.cloud.spanner_v1._async.database import SnapshotCheckout as SpannerAsyncSnapshotCheckout
@@ -32,13 +31,9 @@ from google.cloud.spanner_v1._async.pool import AbstractSessionPool as SpannerAs
 from google.cloud.spanner_v1._async.pool import BurstyPool as SpannerAsyncBurstyPool
 from google.cloud.spanner_v1._async.pool import FixedSizePool as SpannerAsyncFixedSizePool
 from google.cloud.spanner_v1._async.pool import PingingPool as SpannerAsyncPingingPool
-from google.cloud.spanner_v1._async.pool import TransactionPingingPool as SpannerAsyncTransactionPingingPool
-from google.cloud.spanner_v1._async.session import Session as SpannerAsyncSession
 from google.cloud.spanner_v1._async.snapshot import Snapshot as SpannerAsyncSnapshot
-from google.cloud.spanner_v1._async.streamed import StreamedResultSet as SpannerAsyncStreamedResultSet
 from google.cloud.spanner_v1._async.transaction import Transaction as SpannerAsyncTransaction
 from google.cloud.spanner_v1.batch import Batch as SpannerBatch
-from google.cloud.spanner_v1.batch import MutationGroups as SpannerMutationGroups
 from google.cloud.spanner_v1.data_types import Interval as SpannerInterval
 from google.cloud.spanner_v1.data_types import JsonObject as SpannerJsonObject
 from google.cloud.spanner_v1.database import Database as SpannerDatabase
@@ -48,15 +43,22 @@ from google.cloud.spanner_v1.pool import AbstractSessionPool as SpannerAbstractS
 from google.cloud.spanner_v1.pool import BurstyPool as SpannerBurstyPool
 from google.cloud.spanner_v1.pool import FixedSizePool as SpannerFixedSizePool
 from google.cloud.spanner_v1.pool import PingingPool as SpannerPingingPool
-from google.cloud.spanner_v1.pool import TransactionPingingPool as SpannerTransactionPingingPool
 from google.cloud.spanner_v1.transaction import DefaultTransactionOptions as SpannerDefaultTransactionOptions
 from google.cloud.spanner_v1.transaction import Transaction as SpannerTransaction
 from google.cloud.spanner_v1.types.type import TypeCode as SpannerTypeCode
+
+from sqlspec.utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from types import TracebackType
 
+    from google.cloud.spanner_v1._async.batch import MutationGroups as SpannerAsyncMutationGroups
+    from google.cloud.spanner_v1._async.pool import TransactionPingingPool as SpannerAsyncTransactionPingingPool
+    from google.cloud.spanner_v1._async.session import Session as SpannerAsyncSession
+    from google.cloud.spanner_v1._async.streamed import StreamedResultSet as SpannerAsyncStreamedResultSet
+    from google.cloud.spanner_v1.batch import MutationGroups as SpannerMutationGroups
+    from google.cloud.spanner_v1.pool import TransactionPingingPool as SpannerTransactionPingingPool
     from google.cloud.spanner_v1.snapshot import Snapshot
 
     from sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
@@ -288,6 +290,27 @@ class SpannerAsyncSessionContext:
                 if driver is not None:
                     driver._mark_closed()
         return None
+
+
+_DEPRECATED_EXPORTS: Final[dict[str, tuple[str, str]]] = {
+    "SpannerAsyncMutationGroups": ("google.cloud.spanner_v1._async.batch", "MutationGroups"),
+    "SpannerAsyncSession": ("google.cloud.spanner_v1._async.session", "Session"),
+    "SpannerAsyncStreamedResultSet": ("google.cloud.spanner_v1._async.streamed", "StreamedResultSet"),
+    "SpannerAsyncTransactionPingingPool": ("google.cloud.spanner_v1._async.pool", "TransactionPingingPool"),
+    "SpannerMutationGroups": ("google.cloud.spanner_v1.batch", "MutationGroups"),
+    "SpannerTransactionPingingPool": ("google.cloud.spanner_v1.pool", "TransactionPingingPool"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve deprecated Spanner typing exports lazily with a deprecation warning."""
+    target = _DEPRECATED_EXPORTS.get(name)
+    if target is None:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+    module_name, attr_name = target
+    warn_deprecation("0.80.0", name, "import", removal_in="0.81.0", alternative=f"{module_name}.{attr_name}")
+    return getattr(import_module(module_name), attr_name)
 
 
 def _get_sync_driver_type() -> "type[SpannerSyncDriver]":

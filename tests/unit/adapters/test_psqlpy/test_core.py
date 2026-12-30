@@ -12,6 +12,7 @@ from psqlpy import exceptions as psqlpy_exceptions
 from psqlpy.extra_types import JSONB
 from sqlglot import exp, parse_one
 
+from sqlspec.adapters.psqlpy import _typing as psqlpy_typing
 from sqlspec.adapters.psqlpy import core as psqlpy_core
 from sqlspec.adapters.psqlpy.core import (
     build_statement_config,
@@ -595,3 +596,20 @@ def test_psqlpy_declared_json_coercer_handles_containers_and_scalars(
     restored = pickle.loads(pickle.dumps(coercer))
     assert restored == coercer
     assert hash(restored) == hash(coercer)
+
+
+@pytest.mark.parametrize(
+    ("export_name", "expected_cls", "expected_match"),
+    [
+        ("RustPSQLDriverPyBaseError", psqlpy_exceptions.Error, "PsqlpyError"),
+        ("PsqlpyNotSupportedError", psqlpy_exceptions.NotSupportedError, "PsqlpyNotSupportedError"),
+    ],
+)
+def test_deprecated_psqlpy_typing_exports_warn(
+    export_name: str, expected_cls: type[BaseException], expected_match: str
+) -> None:
+    """Deprecated psqlpy typing exports emit DeprecationWarning and return the native exception class."""
+    with pytest.warns(DeprecationWarning, match=expected_match):
+        resolved = getattr(psqlpy_typing, export_name)
+
+    assert resolved is expected_cls

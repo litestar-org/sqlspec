@@ -131,6 +131,7 @@ from sqlspec.utils.arrow_helpers import (
     coerce_arrow_table,
     records_to_arrow_table,
 )
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.schema import (
     _TUPLE_HYDRATE_FALLBACK,
@@ -656,6 +657,9 @@ class DataDictionaryMixin:
     def get_cached_version(self, driver_id: int) -> "VersionCacheResult":
         """Get cached version info for a driver.
 
+        .. deprecated:: 0.80.0
+            Will be removed in SQLSpec 0.81.0.
+
         Args:
             driver_id: The id() of the driver instance.
 
@@ -663,9 +667,8 @@ class DataDictionaryMixin:
             Tuple of (was_cached, version_info). If was_cached is False,
             the caller should fetch the version and call cache_version().
         """
-        if driver_id in self._version_fetch_attempted:
-            return True, self._version_cache.get(driver_id)
-        return False, None
+        warn_deprecation("0.80.0", "DataDictionaryMixin.get_cached_version", "method", removal_in="0.81.0")
+        return self._read_legacy_version_cache(driver_id)
 
     def cache_version(self, driver_id: int, version: "VersionInfo | None") -> None:
         """Cache version info for a driver.
@@ -823,6 +826,12 @@ class DataDictionaryMixin:
             return _ddl_dialect_or_none(engine_family.strip().lower())
         return _ddl_dialect_or_none(type(self).dialect)
 
+    def _read_legacy_version_cache(self, driver_id: int) -> "VersionCacheResult":
+        """Read cached version info from the legacy id-keyed fallback dictionaries."""
+        if driver_id in self._version_fetch_attempted:
+            return True, self._version_cache.get(driver_id)
+        return False, None
+
     def _get_driver_cached_version(self, driver: Any, *, key_by_connection: bool = False) -> "VersionCacheResult":
         """Read cached version info from a driver slot or weak-reference fallback."""
         if key_by_connection:
@@ -860,11 +869,11 @@ class DataDictionaryMixin:
             try:
                 cached = driver_cache.get(driver, _UNFETCHED)
             except TypeError:
-                return self.get_cached_version(id(driver))
+                return self._read_legacy_version_cache(id(driver))
             if cached is not _UNFETCHED:
                 return True, cast("VersionInfo | None", cached)
             return False, None
-        return self.get_cached_version(id(driver))
+        return self._read_legacy_version_cache(id(driver))
 
     def _cache_driver_version(
         self, driver: Any, version: "VersionInfo | None", *, key_by_connection: bool = False

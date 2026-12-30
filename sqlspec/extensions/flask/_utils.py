@@ -6,7 +6,6 @@ from uuid import UUID
 
 from sqlspec.extensions._web_common import build_tenant_receipt_payload, lookup_tenant_receipt, tenant_receipt_key
 from sqlspec.extensions.flask._portal import PortalSession, call_portal_with_context
-from sqlspec.utils.deprecation import deprecated
 from sqlspec.utils.tenant._context import TenantContextPayload
 
 if TYPE_CHECKING:
@@ -17,7 +16,6 @@ if TYPE_CHECKING:
 __all__ = (
     "get_context_value",
     "get_or_create_db_session",
-    "get_or_create_session",
     "get_request_tenant",
     "has_context_value",
     "pop_context_value",
@@ -132,15 +130,6 @@ def get_request_tenant(config_state: "FlaskConfigState") -> Any:
 
     g_data = _context_dict(g)
     return lookup_tenant_receipt(config_state.tenant_receipt_keys, g_data.get)
-
-
-@deprecated("0.72.0", removal_in="0.74.0", alternative="get_or_create_db_session")
-def get_or_create_session(config_state: "FlaskConfigState", portal: "Portal | None") -> Any:
-    """Return the request's database session.
-
-    Deprecated alias of :func:`get_or_create_db_session`.
-    """
-    return get_or_create_db_session(config_state, portal)
 
 
 def _context_dict(target: Any) -> dict[str, Any]:

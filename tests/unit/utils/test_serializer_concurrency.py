@@ -6,6 +6,7 @@ from dataclasses import make_dataclass
 import msgspec
 import pytest
 
+from sqlspec.utils import type_guards as tg_module
 from sqlspec.utils.schema import _reset_schema_caches, to_schema
 from sqlspec.utils.serializers import (
     get_collection_serializer,
@@ -14,7 +15,6 @@ from sqlspec.utils.serializers import (
     serialize_collection,
     to_json,
 )
-from sqlspec.utils.type_guards import get_msgspec_rename_config
 
 
 def test_concurrent_serializer_schema_and_rename_caches() -> None:
@@ -39,7 +39,7 @@ def test_concurrent_serializer_schema_and_rename_caches() -> None:
             dc_obj = dc_cls(user_id=idx, display_name=f"d{idx}")
             encoded_dc = to_json(dc_obj)
             assert f'"user_id":{idx}' in encoded_dc
-            assert get_msgspec_rename_config(struct_cls) == "camel"
+            assert tg_module._MSGSPEC_RENAME_CACHE.get_config(struct_cls) == "camel"
             processed += 1
         return processed
 

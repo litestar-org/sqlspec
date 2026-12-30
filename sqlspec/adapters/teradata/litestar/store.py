@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from sqlspec.adapters.teradata._typing import TeradataCursor
 from sqlspec.adapters.teradata.core import TABLE_EXISTS_SQL, format_table_ref, resolve_rowcount, split_schema_and_table
 from sqlspec.adapters.teradata.migrations import build_guarded_drop_table
-from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex, SyncCursorSQLSpecStore
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 
@@ -14,11 +13,7 @@ if TYPE_CHECKING:
 
     from sqlspec.adapters.teradata.config import TeradataConfig
 
-__all__ = ("TeradataLitestarConfig", "TeradataStore")
-
-
-class TeradataLitestarConfig(LitestarConfig):
-    """Configuration for Teradata Vantage Litestar session store."""
+__all__ = ("TeradataStore",)
 
 
 class TeradataStore(SyncCursorSQLSpecStore["TeradataConfig"]):
@@ -52,20 +47,6 @@ class TeradataStore(SyncCursorSQLSpecStore["TeradataConfig"]):
     def __init__(self, config: "TeradataConfig") -> None:
         super().__init__(config)
 
-    def _table_ref(self) -> str:
-        return format_table_ref(self._table_name)
-
-    def _open_cursor_sync(self, conn: Any, *, dict_cursor: bool = False) -> "AbstractContextManager[Any]":
-        _ = dict_cursor
-        return TeradataCursor(conn)
-
-    def _resolve_rowcount(self, cursor: Any) -> int:
-        return resolve_rowcount(cursor)
-
-    def _commit_if_owned_sync(self, conn: Any, owned: bool) -> None:
-        if owned and getattr(conn, "autocommit", True) is False:
-            conn.commit()
-
     def get_companion_indexes(self) -> list[CompanionIndex]:
         schema, table = split_schema_and_table(self._table_name)
         name = f"idx_{table}_expires_at"
@@ -81,6 +62,20 @@ class TeradataStore(SyncCursorSQLSpecStore["TeradataConfig"]):
     def downgrade_drops(self) -> "list[DropStatement]":
         """Return the catalog-probed drop for the session table."""
         return [build_guarded_drop_table(self._table_name)]
+
+    def _table_ref(self) -> str:
+        return format_table_ref(self._table_name)
+
+    def _open_cursor_sync(self, conn: Any, *, dict_cursor: bool = False) -> "AbstractContextManager[Any]":
+        _ = dict_cursor
+        return TeradataCursor(conn)
+
+    def _resolve_rowcount(self, cursor: Any) -> int:
+        return resolve_rowcount(cursor)
+
+    def _commit_if_owned_sync(self, conn: Any, owned: bool) -> None:
+        if owned and getattr(conn, "autocommit", True) is False:
+            conn.commit()
 
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypeVar, cast
 
 from sqlspec.exceptions import ImproperConfigurationError, with_cause
 from sqlspec.utils.concurrency._loops import create_event_loop
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -598,7 +599,14 @@ class PortalManager:
 
     @classmethod
     def get_instance(cls) -> "PortalManager":
-        """Get the singleton instance."""
+        """Get the singleton instance.
+
+        .. deprecated:: 0.80.0
+            Use ``PortalManager()`` instead. Will be removed in SQLSpec 0.81.0.
+        """
+        warn_deprecation(
+            "0.80.0", "PortalManager.get_instance", "classmethod", removal_in="0.81.0", alternative="PortalManager()"
+        )
         return cls()
 
     def _register_atexit(self) -> None:

@@ -1364,7 +1364,7 @@ def test_native_oracle_target_resolution_and_refusals() -> None:
         missing_channels_store = OracleSyncEventQueueStore(
             OracleSyncConfig(connection_config={"dsn": "localhost/xe"}, extension_config={"events": events_cfg})
         )
-        with pytest.raises(MigrationError, match=r'aq_channels.*migration_mode="versioned"'):
+        with pytest.raises(MigrationError, match=r"aq_channels.*application migration"):
             missing_channels_store.native_backend_targets("aq")
 
     fixed_with_channels_store = OracleSyncEventQueueStore(
@@ -1399,7 +1399,7 @@ def test_native_oracle_target_resolution_and_refusals() -> None:
     old_cfg._oracle_version_cache.version = OracleVersionInfo(19, 0, 0, compatible="19.0.0")
     old_cfg._oracle_version_cache.resolved = True
     old_store = OracleSyncEventQueueStore(old_cfg)
-    with pytest.raises(MigrationError, match=r'Oracle 21c.*migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"Oracle 21c.*application migration"):
         old_store.native_backend_targets("aq")
     assert old_store.native_backend_targets("poll_queue") == ()
 
@@ -1819,7 +1819,7 @@ async def test_spanner_event_store_reconcile_companion_index_and_sharded_target(
     missing_shard_drv.data_dictionary.get_columns.return_value = [
         row for row in full_cols if row["column_name"] != "shard_id"
     ]
-    with pytest.raises(MigrationError, match=r'shard_id.*migration_mode="versioned"'):
+    with pytest.raises(MigrationError, match=r"shard_id.*ALTER TABLE"):
         ensure_schema_sync(
             missing_shard_drv, [target], manage_schema=True, create_schema=True, commit=False, strict=True
         )
@@ -1875,7 +1875,8 @@ def test_bigquery_event_queue_store_reconcile_additive_and_refusal() -> None:
     ]
     with pytest.raises(MigrationError, match="status") as exc_info:
         events_reconcile(MigrationContext(config=config, dialect="bigquery", driver=missing_default_drv))
-    assert 'migration_mode="versioned"' in str(exc_info.value)
+    assert "ALTER TABLE" in str(exc_info.value)
+    assert "application migration" in str(exc_info.value)
 
 
 def test_db2_event_stores_companion_index_reconcile() -> None:

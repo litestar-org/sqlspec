@@ -1107,7 +1107,7 @@ def test_adbc_connection_params_include_current_driver_manager_keys() -> None:
 
 
 def test_legacy_entrypoint_alias_normalizes_to_entrypoint() -> None:
-    """Legacy adbc_driver_manager_entrypoint should normalize to current entrypoint."""
+    """Legacy adbc_driver_manager_entrypoint should warn and normalize to current entrypoint."""
     config = AdbcConfig(
         connection_config={
             "driver_name": "/opt/lib/libadbc_driver_postgresql.so",
@@ -1115,7 +1115,8 @@ def test_legacy_entrypoint_alias_normalizes_to_entrypoint() -> None:
             "profile": "analytics",
         }
     )
-    resolved = _get_connection_config_dict(config)
+    with pytest.warns(DeprecationWarning, match="adbc_driver_manager_entrypoint"):
+        resolved = _get_connection_config_dict(config)
 
     assert resolved["entrypoint"] == "PostgreSQL"
     assert resolved["profile"] == "analytics"

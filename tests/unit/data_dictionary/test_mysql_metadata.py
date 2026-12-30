@@ -776,3 +776,15 @@ def test_mysql_and_mariadb_catalog_filter_contracts(
     assert query_text
     assert all(fragment in query_text for fragment in required_fragments)
     assert all(fragment not in query_text for fragment in forbidden_fragments)
+
+
+@pytest.mark.parametrize("dialect", ("mysql", "mariadb"))
+@pytest.mark.parametrize(
+    "query_name", ("event_by_name", "function_by_name", "procedure_by_name", "trigger_by_name", "view_by_name")
+)
+def test_mysql_and_mariadb_removed_ddl_by_name_queries(dialect: str, query_name: str) -> None:
+    """Unused *_by_name DDL queries are absent from MySQL and MariaDB query packs."""
+    query = DataDictionaryLoader().get_domain_query(dialect, "ddl", query_name)
+
+    assert query.is_supported is False
+    assert query.query_text is None

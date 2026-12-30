@@ -67,6 +67,7 @@ from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.arrow_helpers import build_record_batch_reader, coerce_arrow_stream_or_table
 from sqlspec.utils.correlation import CorrelationContext
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import import_optional
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import normalize_identifier, quote_identifier
@@ -1347,7 +1348,14 @@ def oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema
 
 
 def coerce_oracle_df_to_arrow_table(oracle_df: Any, pa_module: Any = None, arrow_schema: Any = None) -> "ArrowTable":
-    """Alias for :func:`oracle_df_to_arrow_table`."""
+    """Deprecated alias for :func:`oracle_df_to_arrow_table`."""
+    warn_deprecation(
+        "0.80.0",
+        "coerce_oracle_df_to_arrow_table",
+        "function",
+        removal_in="0.81.0",
+        alternative="oracle_df_to_arrow_table",
+    )
     return oracle_df_to_arrow_table(oracle_df, pa_module=pa_module, arrow_schema=arrow_schema)
 
 
@@ -3309,7 +3317,14 @@ def build_session_checkout_plsql(
 def build_session_context_plsql(
     config: "OracleSessionContextConfig | Mapping[str, Any]",
 ) -> "tuple[str | None, dict[str, Any]]":
-    """Return checkout PL/SQL block and bind parameters for :class:`OracleSessionContextConfig`."""
+    """Deprecated alias for :func:`build_session_checkout_plsql`."""
+    warn_deprecation(
+        "0.80.0",
+        "build_session_context_plsql",
+        "function",
+        removal_in="0.81.0",
+        alternative="build_session_checkout_plsql",
+    )
     return build_session_checkout_plsql(config)
 
 
@@ -3324,7 +3339,14 @@ def build_session_release_plsql(
 def build_session_reset_plsql(
     config: "OracleSessionContextConfig | Mapping[str, Any]",
 ) -> "tuple[str | None, dict[str, Any]]":
-    """Return release reset PL/SQL block and bind parameters for :class:`OracleSessionContextConfig`."""
+    """Deprecated alias for :func:`build_session_release_plsql`."""
+    warn_deprecation(
+        "0.80.0",
+        "build_session_reset_plsql",
+        "function",
+        removal_in="0.81.0",
+        alternative="build_session_release_plsql",
+    )
     return build_session_release_plsql(config)
 
 
@@ -3486,7 +3508,10 @@ def extract_duality_view_etag(row_or_doc: "Mapping[str, Any] | str | bytes") -> 
 
 
 def extract_duality_etag(payload: "Mapping[str, Any] | str | bytes") -> str | None:
-    """Alias for :func:`extract_duality_view_etag`."""
+    """Deprecated alias for :func:`extract_duality_view_etag`."""
+    warn_deprecation(
+        "0.80.0", "extract_duality_etag", "function", removal_in="0.81.0", alternative="extract_duality_view_etag"
+    )
     return extract_duality_view_etag(payload)
 
 

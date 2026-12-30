@@ -81,7 +81,7 @@ Litestar plugin, ASGI transaction and correlation middlewares, automatic HTTP `4
 | `enable_sqlcommenter_middleware` | `bool` | `True` | Control automatic SQLCommenter middleware registration. Default: True. When the driver's :class:`~sqlspec.core.statement.StatementConfig` has `enable_sqlcommenter=True`, the middleware is registered automatically. Set to `False` to explicitly disable middleware registration even when SQLCommenter is enabled on the driver config. |
 | `manage_schema` | `bool` | `True` | Apply additive session-table reconciliation. Default: True. |
 | `create_schema` | `bool` | `True` | Create a missing session table during managed reconciliation. Default: True. |
-| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Extension migration strategy (`'versioned'` or `'reconcile'`). Default: `'reconcile'`. |
+| `migration_mode` | `ExtensionMigrationMode` | `'reconcile'` | Deprecated in 0.80.0 for the built-in `litestar` extension; only `'reconcile'` is supported. Default: `'reconcile'`. |
 | `replica_session_key` | `str` | - | Request key for a replica session. |
 | `replica_connection_key` | `str` | - | Request key for a replica connection. |
 | `routing_session_key` | `str` | - | Request key for a routing session. |

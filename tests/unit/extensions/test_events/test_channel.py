@@ -22,6 +22,7 @@ from sqlspec.extensions.events import (
     EventRuntimeHints,
     SyncEventChannel,
     SyncTableEventQueue,
+    resolve_poll_interval,
 )
 from sqlspec.migrations.commands import AsyncMigrationCommands, SyncMigrationCommands
 
@@ -601,3 +602,9 @@ async def test_postgres_hybrid_backends_do_not_double_count_ack_and_nack(
         await getattr(async_backend, operation)("evt-1")
 
     assert counts == {expected_metric: 1.0}
+
+
+def test_resolve_poll_interval_emits_deprecation_warning() -> None:
+    """resolve_poll_interval emits a DeprecationWarning pointing to resolve_event_poll_interval."""
+    with pytest.warns(DeprecationWarning, match="resolve_event_poll_interval"):
+        assert resolve_poll_interval(None, 2.5) == 2.5

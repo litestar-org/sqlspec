@@ -236,7 +236,8 @@ def test_select_to_arrow_consumes_arrow_c_stream_pycapsule_sync() -> None:
 
     batches = coerce_oracle_df_to_arrow_batches(stream_df, pa)
     assert sum(b.num_rows for b in batches) == 2
-    assert coerce_oracle_df_to_arrow_table(stream_df, pa).num_rows == 2
+    with pytest.warns(DeprecationWarning, match="oracle_df_to_arrow_table"):
+        assert coerce_oracle_df_to_arrow_table(stream_df, pa).num_rows == 2
 
 
 async def test_select_to_arrow_consumes_arrow_c_stream_pycapsule_async() -> None:

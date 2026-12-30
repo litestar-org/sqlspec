@@ -21,9 +21,7 @@ from sqlspec.utils.schema import (
     to_schema,
     to_value_type,
     try_hydrate_tuple_row,
-    try_hydrate_tuple_row_to_msgspec,
     try_hydrate_tuple_rows,
-    try_hydrate_tuple_rows_to_msgspec,
 )
 from sqlspec.utils.schema._msgspec import MSGSPEC_CODEC, MsgspecCodec, _MsgspecPlan
 from sqlspec.utils.schema._numpy import NumpyConverter
@@ -338,8 +336,8 @@ class _PostInitStruct(msgspec.Struct):
 def test_tuple_hydration_rejects_array_like_tag_and_post_init(schema_type: type[msgspec.Struct]) -> None:
     """Structs with array_like, tag, tag_field, or __post_init__ must opt out of direct tuple hydration."""
     assert MSGSPEC_CODEC.get_plan(schema_type).tuple_plan is None
-    assert try_hydrate_tuple_row_to_msgspec((1, "a"), ["id", "name"], schema_type) is _TUPLE_HYDRATE_FALLBACK
-    assert try_hydrate_tuple_rows_to_msgspec([(1, "a")], ["id", "name"], schema_type) is None
+    assert try_hydrate_tuple_row((1, "a"), ["id", "name"], schema_type) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_rows([(1, "a")], ["id", "name"], schema_type) is None
 
 
 def test_post_init_and_array_like_preserve_msgspec_validation_error() -> None:
@@ -473,10 +471,10 @@ def test_single_row_tuple_hydration_bypasses_batch_wrapper(
     """Single-row tuple hydration calls hydrate_row directly without batch wrapper lists."""
 
     def fail_batch(*_args: Any, **_kwargs: Any) -> Any:
-        pytest.fail("try_hydrate_tuple_row_to_msgspec should not delegate to try_hydrate_tuple_rows_to_msgspec")
+        pytest.fail("try_hydrate_tuple_row should not delegate to try_hydrate_tuple_rows")
 
-    monkeypatch.setattr(schema_utils, "try_hydrate_tuple_rows_to_msgspec", fail_batch)
-    assert try_hydrate_tuple_row_to_msgspec(row, columns, schema_type) == expected
+    monkeypatch.setattr(schema_utils, "try_hydrate_tuple_rows", fail_batch)
+    assert try_hydrate_tuple_row(row, columns, schema_type) == expected
 
 
 def test_single_row_tuple_hydration_mapped_and_fallbacks() -> None:
@@ -491,14 +489,12 @@ def test_single_row_tuple_hydration_mapped_and_fallbacks() -> None:
         id: int
         name: str
 
-    assert try_hydrate_tuple_row_to_msgspec(("Ada", 1), ["name", "id"], _WithDefault) == _WithDefault(1, "Ada", True)
-    assert (
-        try_hydrate_tuple_row_to_msgspec({"id": 1, "name": "Ada"}, ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
-    )
-    assert try_hydrate_tuple_row_to_msgspec((1,), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
-    assert try_hydrate_tuple_row_to_msgspec((1, "Ada", 9), ["id", "name", "extra"], _Strict) is _TUPLE_HYDRATE_FALLBACK
-    assert try_hydrate_tuple_row_to_msgspec(("1", "Ada"), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
-    assert try_hydrate_tuple_row_to_msgspec((1,), ["id"], _WithDefault) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row(("Ada", 1), ["name", "id"], _WithDefault) == _WithDefault(1, "Ada", True)
+    assert try_hydrate_tuple_row({"id": 1, "name": "Ada"}, ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row((1,), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row((1, "Ada", 9), ["id", "name", "extra"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row(("1", "Ada"), ["id", "name"], _Strict) is _TUPLE_HYDRATE_FALLBACK
+    assert try_hydrate_tuple_row((1,), ["id"], _WithDefault) is _TUPLE_HYDRATE_FALLBACK
 
 
 @pytest.mark.parametrize(
@@ -534,7 +530,7 @@ def test_batch_tuple_hydration_coerces_only_failing_rows(
         return original_convert(*args, **kwargs)
 
     monkeypatch.setattr(schema_msgspec, "convert", spy_convert)
-    hydrated = try_hydrate_tuple_rows_to_msgspec(rows, columns, _DatedRow)
+    hydrated = try_hydrate_tuple_rows(rows, columns, _DatedRow)
 
     assert hydrated == [
         _DatedRow(1, dt.date(2026, 5, 1)),
@@ -603,7 +599,7 @@ def test_batch_tuple_hydration_mixed_coercion_across_arities(
         return original_convert(*args, **kwargs)
 
     monkeypatch.setattr(schema_msgspec, "convert", spy_convert)
-    assert try_hydrate_tuple_rows_to_msgspec(rows, columns, schema_type) == expected
+    assert try_hydrate_tuple_rows(rows, columns, schema_type) == expected
     assert convert_calls == 1
 
 
@@ -618,7 +614,7 @@ def test_batch_tuple_hydration_mixed_coercion_across_arities(
 )
 def test_batch_tuple_hydration_returns_none_on_structural_failures(columns: list[str], rows: list[Any]) -> None:
     """Batch hydration returns None only when structural preconditions fail."""
-    assert try_hydrate_tuple_rows_to_msgspec(rows, columns, _Arity2) is None
+    assert try_hydrate_tuple_rows(rows, columns, _Arity2) is None
 
 
 def test_msgspec_field_plan_precomputes_only_nested_fields() -> None:

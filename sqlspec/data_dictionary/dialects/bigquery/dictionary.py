@@ -28,6 +28,7 @@ from sqlspec.data_dictionary.dialects.bigquery.config import (
     format_bigquery_schema_prefix,
 )
 from sqlspec.driver import AsyncDataDictionaryBase, SyncDataDictionaryBase
+from sqlspec.utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -112,7 +113,11 @@ class BigQueryMetadataScope:
         return cls(project=project or schema_project, dataset=dataset or schema_dataset, region=region)
 
     def dataset_prefix(self) -> str:
-        """Return a quoted dataset prefix for legacy INFORMATION_SCHEMA SQL."""
+        """Return a quoted dataset prefix for legacy INFORMATION_SCHEMA SQL.
+
+        Deprecated in SQLSpec 0.80.0.
+        """
+        warn_deprecation("0.80.0", "BigQueryMetadataScope.dataset_prefix", "method", removal_in="0.81.0")
         if self.dataset is None:
             return ""
         if self.project is None:

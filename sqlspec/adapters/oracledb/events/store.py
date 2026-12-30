@@ -526,8 +526,8 @@ def _oracle_native_backend_targets(config: Any, settings: Mapping[str, Any], bac
     ):
         msg = (
             f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
-            f"(detected major version {cache.version.major}); upgrade to Oracle 21c+ or use "
-            'migration_mode="versioned".'
+            f"(detected major version {cache.version.major}); upgrade to Oracle 21c+ or manage the schema "
+            "with an application migration."
         )
         raise MigrationError(msg)
 
@@ -553,7 +553,7 @@ def _oracle_native_backend_targets(config: Any, settings: Mapping[str, Any], bac
     if has_channel_placeholder and not channels:
         msg = (
             "Oracle events aq_queue template contains '{channel}', which requires non-empty 'aq_channels' "
-            'during reconcile; configure aq_channels or use migration_mode="versioned".'
+            "during reconcile; configure aq_channels or manage the schema with an application migration."
         )
         raise MigrationError(msg)
     if channels and not has_channel_placeholder:

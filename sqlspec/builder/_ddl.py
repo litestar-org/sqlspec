@@ -43,6 +43,7 @@ from sqlspec.data_dictionary._types import (
 )
 from sqlspec.exceptions import SQLBuilderError, with_cause
 from sqlspec.utils.arrow_helpers import sql_type_for_category, sql_type_from_arrow_type
+from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.type_guards import has_sqlglot_expression
 
 if TYPE_CHECKING:
@@ -2160,6 +2161,12 @@ class CreateMaterializedView(DDLBuilder, _IfNotExistsDDLMixin):
         return self
 
     def refresh_mode(self, mode: str) -> Self:
+        """Set the materialized view refresh mode property.
+
+        .. deprecated:: 0.80.0
+            Will be removed in SQLSpec 0.81.0.
+        """
+        warn_deprecation("0.80.0", "CreateMaterializedView.refresh_mode", "method", removal_in="0.81.0")
         self._refresh_mode = mode
         return self
 

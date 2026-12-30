@@ -39,6 +39,7 @@ logger: Final = get_logger(__name__)
 
 _MIN_MODULE_NAME_LENGTH: Final = 2
 _MIN_LS_TREE_META_FIELDS: Final = 2
+_RECONCILE_ONLY_BUILTIN_EXTENSIONS: Final[frozenset[str]] = frozenset({"events", "litestar"})
 
 ExtensionMigrationMode = Literal["versioned", "reconcile"]
 DEFAULT_EXTENSION_MIGRATION_MODE: Final[ExtensionMigrationMode] = "reconcile"
@@ -83,7 +84,8 @@ def resolve_extension_migration_mode(
         extension_name: Extension identifier used in validation error messages.
 
     Raises:
-        MigrationError: Either ``settings["migration_mode"]`` or ``explicit_mode`` is invalid.
+        MigrationError: Either ``settings["migration_mode"]`` or ``explicit_mode`` is invalid,
+            or ``"versioned"`` is requested for a built-in extension that only supports reconciliation.
 
     Returns:
         Effective validated migration mode, defaulting to ``"reconcile"``.
@@ -114,7 +116,8 @@ def validate_builtin_reconcile_adapter(config: Any) -> str:
     if adapter_name is None:
         msg = (
             "Built-in extension reconciliation could not resolve an adapter for this configuration; "
-            'set migration_mode="versioned" or register a custom reconcile.py via add_extension_migrations.'
+            "register a custom reconcile.py via add_extension_migrations or manage the schema with an "
+            "application migration."
         )
         raise MigrationError(msg)
 
@@ -127,8 +130,8 @@ def validate_builtin_reconcile_adapter(config: Any) -> str:
             return "arrow_odbc"
         msg = (
             f"Built-in extension reconciliation does not support arrow_odbc with statement_config dialect "
-            f'{dialect or "unset"!r}; set migration_mode="versioned" or register a custom reconcile.py via '
-            "add_extension_migrations."
+            f"{dialect or 'unset'!r}; register a custom reconcile.py via add_extension_migrations or manage "
+            "the schema with an application migration."
         )
         raise MigrationError(msg)
 
@@ -169,14 +172,15 @@ def validate_builtin_reconcile_adapter(config: Any) -> str:
         msg = (
             f"Built-in extension reconciliation does not support {target_desc} with statement_config dialect "
             f"{dialect or 'unset'!r}; configure an explicit statement_config dialect or gizmosql_backend where "
-            'supported, set migration_mode="versioned", or register a custom reconcile.py via '
-            "add_extension_migrations."
+            "supported, register a custom reconcile.py via add_extension_migrations, or manage the schema with "
+            "an application migration."
         )
         raise MigrationError(msg)
 
     msg = (
         f"Built-in extension reconciliation does not support adapter '{adapter_name}'; "
-        'set migration_mode="versioned" or register a custom reconcile.py via add_extension_migrations.'
+        "register a custom reconcile.py via add_extension_migrations or manage the schema with an "
+        "application migration."
     )
     raise MigrationError(msg)
 
@@ -493,6 +497,12 @@ def _validate_migration_mode_value(value: object, *, extension_name: str) -> Ext
         msg = (
             f"Extension '{extension_name}' configured invalid migration_mode {value!r}; "
             "expected 'versioned' or 'reconcile'."
+        )
+        raise MigrationError(msg)
+    if value == "versioned" and extension_name in _RECONCILE_ONLY_BUILTIN_EXTENSIONS:
+        msg = (
+            f"Built-in extension '{extension_name}' no longer supports migration_mode='versioned' in SQLSpec 0.80.0; "
+            "remove migration_mode='versioned' to use automatic schema reconciliation."
         )
         raise MigrationError(msg)
     return cast("ExtensionMigrationMode", value)

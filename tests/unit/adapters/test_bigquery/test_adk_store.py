@@ -464,7 +464,8 @@ def test_bigquery_adk_reconcile_adds_nullable_column_and_refuses_not_null() -> N
 
     with pytest.raises(MigrationError, match="update_time") as exc_info:
         adk_reconcile(MigrationContext(config=config, dialect="bigquery", driver=bad_driver))
-    assert 'migration_mode="versioned"' in str(exc_info.value)
+    assert "application migration" in str(exc_info.value)
+    assert "ALTER TABLE" in str(exc_info.value)
 
 
 def _capture_client(monkeypatch: Any, store: BigQueryADKStore, capture: Any) -> None:
