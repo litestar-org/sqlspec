@@ -14,6 +14,11 @@ from sqlspec.dialects.sybase._transforms import (
     render_ilike,
 )
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "SQLANYWHERE_DEFAULT_TYPE_LENGTHS",
     "SQLANYWHERE_TRANSFORMS",
@@ -331,6 +336,7 @@ SQLANYWHERE_TRANSFORMS: Final[dict[type[exp.Expr], Callable[[Any, Any], str]]] =
     exp.ILike: render_ilike,
 }
 
+_OVERLAY_CACHE_LOCK: Final = _Lock()
 _sybase_overlay_cache: "tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None" = None
 _sqlanywhere_overlay_cache: "tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None" = None
 
@@ -341,9 +347,13 @@ def sybase_dispatch(base: "dict[type[exp.Expr], Callable[..., str]]") -> "dict[t
     cache = _sybase_overlay_cache
     if cache is not None and cache[0] is base:
         return cache[1]
-    overlay = {**base, **SYBASE_TRANSFORMS}
-    _sybase_overlay_cache = (base, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _sybase_overlay_cache
+        if cache is not None and cache[0] is base:
+            return cache[1]
+        overlay = {**base, **SYBASE_TRANSFORMS}
+        _sybase_overlay_cache = (base, overlay)
+        return overlay
 
 
 def sqlanywhere_dispatch(
@@ -354,9 +364,13 @@ def sqlanywhere_dispatch(
     cache = _sqlanywhere_overlay_cache
     if cache is not None and cache[0] is base:
         return cache[1]
-    overlay = {**base, **SQLANYWHERE_TRANSFORMS}
-    _sqlanywhere_overlay_cache = (base, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _sqlanywhere_overlay_cache
+        if cache is not None and cache[0] is base:
+            return cache[1]
+        overlay = {**base, **SQLANYWHERE_TRANSFORMS}
+        _sqlanywhere_overlay_cache = (base, overlay)
+        return overlay
 
 
 def _is_max_length_datatype(expression: exp.DataType) -> bool:

@@ -10,23 +10,47 @@ __all__ = ("coerce_teradata_row", "coerce_teradata_value", "extract_arrow_column
 
 
 _MAX_DECIMAL_PRECISION: Final = 76
+_MIN_DECIMAL_DESCRIPTION_LEN: Final = 6
 
 
 def coerce_teradata_value(value: Any, *, type_code: Any = None) -> Any:
     """Normalize native binary, LOB, numeric, and PERIOD values."""
-    type_name = str(type_code).upper()
-    if isinstance(value, (bytearray, memoryview)):
+    if value is None:
+        return None
+    value_type = type(value)
+    if (
+        value_type is int
+        or value_type is bool
+        or value_type is float
+        or value_type is Decimal
+        or value_type is date
+        or value_type is time
+        or value_type is datetime
+        or value_type is bytes
+    ):
+        return value
+    if value_type is bytearray or value_type is memoryview or isinstance(value, (bytearray, memoryview)):
         return bytes(value)
+    if value_type is str:
+        if type_code is not None:
+            type_name = str(type_code).upper()
+            if any(t in type_name for t in ("DECIMAL", "NUMBER", "NUMERIC")):
+                return Decimal(value)
+        return value
     if callable(getattr(value, "read", None)):
         value = value.read()
-        return (
-            value.decode()
-            if isinstance(value, bytes) and any(t in type_name for t in ("CLOB", "JSON", "XML"))
-            else value
-        )
-    if isinstance(value, str) and any(t in type_name for t in ("DECIMAL", "NUMBER", "NUMERIC")):
-        return Decimal(value)
-    if value is None or isinstance(value, (int, float, str, bytes, Decimal, date, time)):
+        if isinstance(value, bytes) and type_code is not None:
+            type_name = str(type_code).upper()
+            if any(t in type_name for t in ("CLOB", "JSON", "XML")):
+                return value.decode()
+        return value
+    if isinstance(value, str):
+        if type_code is not None:
+            type_name = str(type_code).upper()
+            if any(t in type_name for t in ("DECIMAL", "NUMBER", "NUMERIC")):
+                return Decimal(value)
+        return value
+    if isinstance(value, (int, float, bytes, Decimal, date, time)):
         return value
     return str(value)
 
@@ -61,12 +85,20 @@ def extract_arrow_column_types(
         elif code is int or type_name in {"INT", "INTEGER", "BIGINT", "SMALLINT", "BYTEINT"}:
             kind = "int64"
         elif code is Decimal or type_name in {"DECIMAL", "NUMBER", "NUMERIC"}:
-            p, s = col[4:6]
-            kind = (
-                f"decimal({p},{s})"
-                if isinstance(p, int) and isinstance(s, int) and 1 <= p <= _MAX_DECIMAL_PRECISION and 0 <= s <= p
-                else "decimal"
-            )
+            if len(col) >= _MIN_DECIMAL_DESCRIPTION_LEN:
+                p, s = col[4], col[5]
+                kind = (
+                    f"decimal({p},{s})"
+                    if isinstance(p, int)
+                    and not isinstance(p, bool)
+                    and isinstance(s, int)
+                    and not isinstance(s, bool)
+                    and 1 <= p <= _MAX_DECIMAL_PRECISION
+                    and 0 <= s <= p
+                    else "decimal"
+                )
+            else:
+                kind = "decimal"
         elif code is float or type_name in {"FLOAT", "DOUBLE", "REAL"}:
             kind = "float64"
         elif code in (bytes, bytearray, memoryview) or type_name in {"BYTE", "VARBYTE", "BLOB", "BINARY", "VARBINARY"}:

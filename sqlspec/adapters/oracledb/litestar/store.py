@@ -205,6 +205,7 @@ class OracleAsyncStore(_OracleLitestarStoreMixin, BaseSQLSpecStore["OracleAsyncC
                 if row is None:
                     return None
                 data_blob, expires_at = row
+                payload = _coerce_bytes_payload(await read_oracle_lob_async(data_blob))
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
@@ -214,7 +215,7 @@ class OracleAsyncStore(_OracleLitestarStoreMixin, BaseSQLSpecStore["OracleAsyncC
                             store_connection.owned,
                             lambda: cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key)),
                         )
-                return _coerce_bytes_payload(await read_oracle_lob_async(data_blob))
+                return payload
 
     async def set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
         data = self._value_to_bytes(value)
@@ -310,6 +311,7 @@ class OracleSyncStore(_OracleLitestarStoreMixin, BaseSyncSQLSpecStore["OracleSyn
                 if row is None:
                     return None
                 data_blob, expires_at = row
+                payload = _coerce_bytes_payload(read_oracle_lob_sync(data_blob))
                 if self._is_renewal_requested(renew_for) and expires_at is not None:
                     expires_in_seconds = _oracle_expiry_seconds(renew_for)
                     if expires_in_seconds is not None:
@@ -319,7 +321,7 @@ class OracleSyncStore(_OracleLitestarStoreMixin, BaseSyncSQLSpecStore["OracleSyn
                             store_connection.owned,
                             lambda: cursor.execute(update_sql, (expires_in_seconds, expires_in_seconds, key)),
                         )
-                return _coerce_bytes_payload(read_oracle_lob_sync(data_blob))
+                return payload
 
     def _set(self, key: str, value: "str | bytes", expires_in: "int | timedelta | None" = None) -> None:
         data = self._value_to_bytes(value)

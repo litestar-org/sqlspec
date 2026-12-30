@@ -1473,7 +1473,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         writer = cast("_SpannerAsyncWriteProtocol", self.connection)
         try:
             writer.delete(table, keyset)
-        except SpannerGoogleAPICallError as exc:
+        except (SpannerGoogleAPICallError, SpannerGoogleAPIError) as exc:
             raise with_cause(create_mapped_exception(exc), exc) from exc
 
     def bind_external_transaction(self) -> None:
@@ -1494,7 +1494,7 @@ class SpannerAsyncDriver(AsyncDriverAdapterBase):
         try:
             for chunk in chunks:
                 mutation_fn(table, column_list, chunk)
-        except SpannerGoogleAPICallError as exc:
+        except (SpannerGoogleAPICallError, SpannerGoogleAPIError) as exc:
             raise with_cause(create_mapped_exception(exc), exc) from exc
 
     def _execute_kwargs(self, *, for_read: bool = False, for_batch: bool = False) -> dict[str, Any]:

@@ -580,11 +580,9 @@ class _CountingParameterConverter(ParameterConverter):
         super().__init__()
         self.build_conversion_plan_calls = 0
 
-    def _build_conversion_plan(
-        self, param_info: "list[ParameterInfo]", target_style: "ParameterStyle"
-    ) -> "tuple[list[ParameterInfo], dict[str, int]]":
+    def _build_conversion_plan(self, param_info: "list[ParameterInfo]") -> "tuple[list[ParameterInfo], dict[str, int]]":
         self.build_conversion_plan_calls += 1
-        return super()._build_conversion_plan(param_info, target_style)
+        return super()._build_conversion_plan(param_info)
 
 
 def _counting_processor() -> "tuple[ParameterProcessor, _CountingParameterConverter]":
@@ -664,9 +662,7 @@ def test_renderer_sql_and_metadata_offsets_agree(converter: ParameterConverter) 
     sql = "SELECT * FROM users WHERE first_name = :first_name AND id = :id AND last_name = :last_name"
     params = {"first_name": "Alice", "id": 42, "last_name": "Smith"}
 
-    (plan_params, plan_unique) = converter._build_conversion_plan(
-        converter.validator.extract_parameters(sql), ParameterStyle.NUMERIC
-    )
+    (plan_params, plan_unique) = converter._build_conversion_plan(converter.validator.extract_parameters(sql))
     (num_sql, _) = converter.convert_placeholder_style(
         sql, params, ParameterStyle.NUMERIC, precomputed_plan=(plan_params, plan_unique)
     )
@@ -677,9 +673,7 @@ def test_renderer_sql_and_metadata_offsets_agree(converter: ParameterConverter) 
         extracted = num_sql[meta.position : meta.position + len(meta.placeholder_text)]
         assert extracted == meta.placeholder_text
 
-    (plan_params, plan_unique) = converter._build_conversion_plan(
-        converter.validator.extract_parameters(sql), ParameterStyle.QMARK
-    )
+    (plan_params, plan_unique) = converter._build_conversion_plan(converter.validator.extract_parameters(sql))
     (q_sql, _) = converter.convert_placeholder_style(
         sql, params, ParameterStyle.QMARK, precomputed_plan=(plan_params, plan_unique)
     )

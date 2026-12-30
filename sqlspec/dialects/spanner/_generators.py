@@ -25,6 +25,11 @@ from sqlglot.generators.postgres import PostgresGenerator
 
 from sqlspec.dialects.spanner._expressions import CosineDistance, DotProduct, EuclideanDistance, Search
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 __all__ = (
     "SPANGRES_TRANSFORMS",
     "SPANNER_TRANSFORMS",
@@ -76,6 +81,7 @@ _original_pg_table_transform = PostgresGenerator.TRANSFORMS.get(exp.Table)
 _original_pg_join_transform = PostgresGenerator.TRANSFORMS.get(exp.Join)
 _original_pg_anonymous_transform = PostgresGenerator.TRANSFORMS.get(exp.Anonymous)
 
+_OVERLAY_CACHE_LOCK: Final = _Lock()
 _spanner_overlay_cache: (
     tuple[dict[type[exp.Expr], Callable[..., str]], dict[type[exp.Expr], Callable[..., str]]] | None
 ) = None
@@ -90,9 +96,13 @@ def spanner_dispatch(base: dict[type[exp.Expr], Callable[..., str]]) -> dict[typ
     cache = _spanner_overlay_cache
     if cache is not None and cache[0] is base:
         return cache[1]
-    overlay = {**base, **SPANNER_TRANSFORMS}
-    _spanner_overlay_cache = (base, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _spanner_overlay_cache
+        if cache is not None and cache[0] is base:
+            return cache[1]
+        overlay = {**base, **SPANNER_TRANSFORMS}
+        _spanner_overlay_cache = (base, overlay)
+        return overlay
 
 
 def spangres_dispatch(base: dict[type[exp.Expr], Callable[..., str]]) -> dict[type[exp.Expr], Callable[..., str]]:
@@ -101,9 +111,13 @@ def spangres_dispatch(base: dict[type[exp.Expr], Callable[..., str]]) -> dict[ty
     cache = _spangres_overlay_cache
     if cache is not None and cache[0] is base:
         return cache[1]
-    overlay = {**base, **SPANGRES_TRANSFORMS}
-    _spangres_overlay_cache = (base, overlay)
-    return overlay
+    with _OVERLAY_CACHE_LOCK:
+        cache = _spangres_overlay_cache
+        if cache is not None and cache[0] is base:
+            return cache[1]
+        overlay = {**base, **SPANGRES_TRANSFORMS}
+        _spangres_overlay_cache = (base, overlay)
+        return overlay
 
 
 def _normalize_interval_expression(expression: exp.Expr) -> exp.Expr:

@@ -1096,3 +1096,19 @@ def test_dispatch_execute_many_bypasses_parquet_load_in_transaction_or_session(
     assert bulk_calls == []
     assert len(query_calls) == 1
     assert result.rowcount_override == 2
+
+
+def test_begin_failure_leaves_in_transaction_false() -> None:
+    """A failed BEGIN TRANSACTION leaves _in_transaction False and _session_id unset."""
+
+    class _FailingConn:
+        def query(self, _sql: str, **_kwargs: Any) -> Any:
+            raise RuntimeError("begin failed")
+
+    driver = BigQueryDriver(cast("Any", _FailingConn()))
+
+    with pytest.raises(RuntimeError, match="begin failed"):
+        driver.begin()
+
+    assert driver._connection_in_transaction() is False
+    assert driver._session_id is None

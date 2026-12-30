@@ -58,6 +58,7 @@ class PrometheusStatementObserver:
             disallowed_names = ", ".join(sorted(set(disallowed)))
             msg = f"High-cardinality Prometheus label names are not allowed: {disallowed_names}"
             raise ValueError(msg)
+        ensure_prometheus()
         self._label_names = resolved_labels
         self._lock = _Lock()
         self._children: dict[tuple[str, ...], tuple[Any, Any, Any]] = {}

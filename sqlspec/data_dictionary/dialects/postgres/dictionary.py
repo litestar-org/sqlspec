@@ -161,24 +161,24 @@ class PostgresSyncDataDictionary(SyncDataDictionaryBase):
         Returns:
             PostgreSQL version information or None if detection fails.
         """
-        cache_key = id(getattr(driver, "connection", None) or driver)
-        if cache_key in self._version_fetch_attempted:
-            return self._version_cache.get(cache_key)
+        cached, cached_version = self._get_driver_cached_version(driver, key_by_connection=True)
+        if cached:
+            return cached_version
 
         version_value = driver.select_value_or_none(self.get_query("version", "current"))
         if not version_value:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None, key_by_connection=True)
             return None
 
         version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None, key_by_connection=True)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(cache_key, version_info)
+        self._cache_driver_version(driver, version_info, key_by_connection=True)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -429,24 +429,24 @@ class PostgresAsyncDataDictionary(AsyncDataDictionaryBase):
         Returns:
             PostgreSQL version information or None if detection fails.
         """
-        cache_key = id(getattr(driver, "connection", None) or driver)
-        if cache_key in self._version_fetch_attempted:
-            return self._version_cache.get(cache_key)
+        cached, cached_version = self._get_driver_cached_version(driver, key_by_connection=True)
+        if cached:
+            return cached_version
 
         version_value = await driver.select_value_or_none(self.get_query("version", "current"))
         if not version_value:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None, key_by_connection=True)
             return None
 
         version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None, key_by_connection=True)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(cache_key, version_info)
+        self._cache_driver_version(driver, version_info, key_by_connection=True)
         return version_info
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:

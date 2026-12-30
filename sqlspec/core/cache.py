@@ -510,6 +510,24 @@ def clear_all_caches() -> None:
     clear_rebind_processor_cache()
     clear_type_coercion_caches()
     clear_null_pruning_transform_cache()
+    splitter_mod = sys.modules.get("sqlspec.core.splitter")
+    if splitter_mod is not None:
+        splitter_mod.clear_splitter_caches()
+    sqlcommenter_mod = sys.modules.get("sqlspec.core.sqlcommenter")
+    if sqlcommenter_mod is not None:
+        sqlcommenter_mod.clear_sqlcommenter_cache()
+    hashing_mod = sys.modules.get("sqlspec.core.hashing")
+    if hashing_mod is not None:
+        hashing_mod.clear_hashing_caches()
+    builder_base_mod = sys.modules.get("sqlspec.builder._base")
+    if builder_base_mod is not None:
+        builder_base_mod.clear_default_statement_config_cache()
+    driver_common_mod = sys.modules.get("sqlspec.driver._common")
+    if driver_common_mod is not None:
+        driver_common_mod.clear_passthrough_types_cache()
+    serializers_schema_mod = sys.modules.get("sqlspec.utils.serializers._schema")
+    if serializers_schema_mod is not None:
+        serializers_schema_mod.reset_serializer_cache()
     with _holders_lock:
         holders = list(_statement_cache_holders)
     for holder in holders:

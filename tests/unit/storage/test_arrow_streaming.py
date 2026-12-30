@@ -758,3 +758,31 @@ async def test_async_arrow_batch_iterator_serializes_aclose_behind_in_flight_nex
     assert first_item == "batch-1"
     await close_task
     assert events == ["next_done", "closed"]
+
+
+@pytest.mark.skipif(not PYARROW_INSTALLED, reason="PyArrow missing")
+def test_iter_streamed_arrow_batches_handles_invalid_arrow_file_magic_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Invalid ARROW1 payloads narrow open_file handling to Arrow exceptions and fall back cleanly."""
+    import io
+
+    from sqlspec.storage._arrow_stream import iter_streamed_arrow_batches
+
+    table = pyarrow_module.table({"value": [1, 2]})
+    stream_buf = io.BytesIO()
+    with pyarrow_module.ipc.new_stream(stream_buf, table.schema) as writer:
+        writer.write_table(table)
+    stream_bytes = stream_buf.getvalue()
+
+    with pytest.raises(pyarrow_module.ArrowInvalid):
+        list(iter_streamed_arrow_batches(iter([b"ARROW1\x00\x00not-a-valid-ipc-file"]), file_format="ipc"))
+
+    valid_batches = list(iter_streamed_arrow_batches(iter([stream_bytes]), file_format="ipc"))
+    assert [row for batch in valid_batches for row in batch.to_pylist()] == [{"value": 1}, {"value": 2}]
+
+    def _boom(_source: Any) -> Any:
+        msg = "unexpected open_file failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(pyarrow_module.ipc, "open_file", _boom)
+    with pytest.raises(RuntimeError, match="unexpected open_file failure"):
+        list(iter_streamed_arrow_batches(iter([b"ARROW1\x00\x00payload"]), file_format="ipc"))

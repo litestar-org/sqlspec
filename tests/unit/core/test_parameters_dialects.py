@@ -781,3 +781,24 @@ def test_normalize_parameter_key_rejects_non_ascii_digits(key: str) -> None:
     from sqlspec.core.parameters._alignment import normalize_parameter_key
 
     assert normalize_parameter_key(key) == ("named", key)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        (True, ("named", "True")),
+        (False, ("named", "False")),
+        ("0", ("named", "0")),
+        ("$0", ("named", "$0")),
+        ("$$1", ("named", "$$1")),
+        ("$1", ("index", 0)),
+        ("1", ("index", 0)),
+        (1, ("index", 0)),
+        (0, ("index", 0)),
+    ],
+)
+def test_normalize_parameter_key_edge_cases(key: Any, expected: tuple[str, int | str]) -> None:
+    """Boolean keys, zero strings, and double-dollar strings do not collide with positional indices."""
+    from sqlspec.core.parameters._alignment import normalize_parameter_key
+
+    assert normalize_parameter_key(key) == expected

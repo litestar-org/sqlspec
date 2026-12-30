@@ -589,3 +589,24 @@ def test_label_values_reads_event_fields_directly_without_as_dict(monkeypatch: p
         "",
         "autocommit",
     )
+
+
+@pytest.mark.parametrize("label_case", ["invalid", "valid"])
+def test_observer_validates_labels_before_ensure_prometheus(monkeypatch: pytest.MonkeyPatch, label_case: str) -> None:
+    """PrometheusStatementObserver raises ValueError for invalid labels before MissingDependencyError."""
+    from sqlspec.exceptions import MissingDependencyError
+    from sqlspec.extensions import prometheus
+
+    original = module_loader.module_available
+
+    def _missing(name: str) -> bool:
+        return False if name == "prometheus_client" else original(name)
+
+    monkeypatch.setattr(module_loader, "module_available", _missing)
+
+    if label_case == "invalid":
+        with pytest.raises(ValueError, match="High-cardinality Prometheus label names are not allowed"):
+            prometheus.PrometheusStatementObserver(label_names=("db_system", "sql"))
+    else:
+        with pytest.raises(MissingDependencyError, match="prometheus-client"):
+            prometheus.PrometheusStatementObserver(label_names=("db_system", "operation"))

@@ -82,7 +82,7 @@ class PsqlpyExceptionHandler(BaseAsyncExceptionHandler):
         if exc_type is None:
             return False
 
-        if issubclass(exc_type, (PsqlpyDatabaseError, PsqlpyConnectionExecuteError, PsqlpyError, TypeError)):
+        if issubclass(exc_type, (PsqlpyError, TypeError)):
             self.pending_exception = create_mapped_exception(exc_val)
             return True
         return False
@@ -423,7 +423,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                 await self.begin()
             qualified = format_table_identifier(table)
             exc_handler = self.handle_database_exceptions()
-            async with exc_handler, self.with_cursor(self.connection) as cursor:
+            async with self.with_cursor(self.connection) as cursor:
                 await self._run_with_exception_handler(exc_handler, cursor.execute, f"TRUNCATE TABLE {qualified}")
             self._check_pending_exception(exc_handler)
 
@@ -437,7 +437,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
             schema_name, table_name = split_schema_and_table(table)
             use_binary_wire = bool(self.driver_features.get("enable_pgcopy_binary", False))
             exc_handler = self.handle_database_exceptions()
-            async with exc_handler, self.with_cursor(self.connection) as cursor:
+            async with self.with_cursor(self.connection) as cursor:
                 copy_kwargs: dict[str, Any] = {"columns": columns}
                 if schema_name:
                     copy_kwargs["schema_name"] = schema_name
@@ -453,7 +453,11 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                         )
                         self._check_pending_exception(exc_handler)
                 else:
-                    json_columns = await self._resolve_json_columns(schema_name, table_name)
+                    json_columns = await self._run_with_exception_handler(
+                        exc_handler, self._resolve_json_columns, schema_name, table_name
+                    )
+                    self._check_pending_exception(exc_handler)
+                    resolved_json_columns = json_columns if json_columns is not None else set()
                     deserializer = cast(
                         "Callable[[str], Any]", self.driver_features.get("json_deserializer", from_json)
                     )
@@ -466,7 +470,7 @@ class PsqlpyDriver(AsyncDriverAdapterBase):
                                 exc_handler,
                                 cursor.copy_records_to_table,
                                 table_name,
-                                coerce_json_columns(records, columns, json_columns, deserializer=deserializer),
+                                coerce_json_columns(records, columns, resolved_json_columns, deserializer=deserializer),
                                 **copy_kwargs,
                             )
                             self._check_pending_exception(exc_handler)

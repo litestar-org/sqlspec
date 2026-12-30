@@ -108,6 +108,28 @@ def test_statement_config_replace_immutable_update() -> None:
     assert updated_config.parameter_config is original_config.parameter_config
 
 
+def test_statement_config_replace_parameter_validator_does_not_mutate_original() -> None:
+    """Replacing parameter_validator leaves the original config converter and validator untouched."""
+    from sqlspec.core.parameters import ParameterValidator
+
+    original_config = StatementConfig(parameter_config=DEFAULT_PARAMETER_CONFIG)
+    original_validator = original_config.parameter_validator
+    original_converter = original_config.parameter_converter
+    new_validator = ParameterValidator()
+
+    updated_config = original_config.replace(parameter_validator=new_validator)
+
+    assert updated_config.parameter_validator is new_validator
+    assert updated_config.parameter_converter.validator is new_validator
+    assert updated_config.parameter_converter is not original_converter
+    assert original_config.parameter_validator is original_validator
+    assert original_config.parameter_converter is original_converter
+    assert original_config.parameter_converter.validator is original_validator
+
+    same_validator_config = original_config.replace(parameter_validator=original_validator)
+    assert same_validator_config.parameter_converter is original_converter
+
+
 def test_statement_config_replace_invalid_attribute() -> None:
     """Test StatementConfig.replace() with invalid attribute raises TypeError."""
     config = StatementConfig(parameter_config=DEFAULT_PARAMETER_CONFIG)

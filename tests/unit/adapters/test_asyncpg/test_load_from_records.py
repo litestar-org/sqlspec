@@ -175,3 +175,13 @@ async def test_load_from_records_empty_records_with_overwrite(connection: AsyncM
     assert job.telemetry["rows_processed"] == 0
     connection.execute.assert_awaited_once()
     assert "TRUNCATE TABLE" in connection.execute.await_args[0][0]
+
+
+async def test_load_from_records_rejects_extra_keys_when_columns_specified(connection: AsyncMock) -> None:
+    """Mapping key checks still reject extra keys when explicit columns are supplied."""
+    driver = AsyncpgDriver(connection, driver_features=DRIVER_FEATURES)  # type: ignore[arg-type]
+
+    with pytest.raises(ImproperConfigurationError, match="share the same keys"):
+        await driver.load_from_records("events", [{"id": 1, "extra": 2}], columns=["id"])
+
+    connection.copy_records_to_table.assert_not_awaited()

@@ -1,13 +1,18 @@
 """Optional helpers for enabling OpenTelemetry spans via ObservabilityConfig."""
 
 from collections.abc import Callable
-from typing import Any
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from sqlspec.observability import ObservabilityConfig, TelemetryConfig
-from sqlspec.typing import trace
 from sqlspec.utils.module_loader import ensure_opentelemetry
 
+if TYPE_CHECKING:
+    from sqlspec.typing import trace as trace
+
 __all__ = ("enable_tracing",)
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {"trace": ("sqlspec.typing", "trace")}
 
 
 def enable_tracing(
@@ -37,15 +42,33 @@ def enable_tracing(
         msg = "Provide either tracer_provider or tracer_provider_factory, not both"
         raise ValueError(msg)
 
+    provider_factory = tracer_provider_factory or _wrap_provider(tracer_provider)
+    if provider_factory is None:
+        trace_mod = globals().get("trace") or __getattr__("trace")
+        provider_factory = trace_mod.get_tracer_provider
+
     telemetry = TelemetryConfig(
-        enable_spans=enable_spans,
-        provider_factory=tracer_provider_factory or _wrap_provider(tracer_provider) or trace.get_tracer_provider,
-        resource_attributes=resource_attributes,
+        enable_spans=enable_spans, provider_factory=provider_factory, resource_attributes=resource_attributes
     )
 
     config = base_config.copy() if base_config else ObservabilityConfig()
     config.telemetry = telemetry
     return config
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+    module_name, attribute = target
+    value = getattr(import_module(module_name), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_EXPORTS.keys())
 
 
 def _wrap_provider(provider: Any | None) -> Callable[[], Any] | None:

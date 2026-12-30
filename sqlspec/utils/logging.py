@@ -58,7 +58,7 @@ from other SQLSpec logs::
  logging.getLogger(SQL_LOGGER_NAME).setLevel(logging.INFO)
 """
 
-_BASE_RECORD_KEYS: "set[str] | None" = None
+_BASE_RECORD_KEYS: "frozenset[str] | None" = None
 _TO_JSON_FN: "Any | None" = None
 
 
@@ -231,17 +231,20 @@ def suppress_erroneous_sqlglot_log_messages() -> None:
             sqlglot_logger.addFilter(SqlglotCommandFallbackFilter())
 
 
-def _get_base_record_keys() -> "set[str]":
+def _get_base_record_keys() -> "frozenset[str]":
     """Get base LogRecord keys lazily to avoid mypyc module-level dict issues."""
     global _BASE_RECORD_KEYS
-    if _BASE_RECORD_KEYS is None:
-        _BASE_RECORD_KEYS = set(
+    cached = _BASE_RECORD_KEYS
+    if cached is None:
+        base_keys = set(
             logging.LogRecord(
                 name="sqlspec", level=logging.INFO, pathname="(unknown file)", lineno=0, msg="", args=(), exc_info=None
             ).__dict__.keys()
         )
-        _BASE_RECORD_KEYS.update({"message", "asctime"})
-    return _BASE_RECORD_KEYS
+        base_keys.update({"message", "asctime"})
+        cached = frozenset(base_keys)
+        _BASE_RECORD_KEYS = cached
+    return cached
 
 
 def _to_json_str(data: Any) -> str:

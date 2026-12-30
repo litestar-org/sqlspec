@@ -476,3 +476,56 @@ async def test_oracle_stores_set_binds_float_or_immediate_expiry_seconds(
         assert isinstance(bound["expires_in_seconds"], float)
     if expected_seconds == -0.000001:
         assert await store.get("session-1") is None
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_stores_read_lob_before_renewal_update_and_commit(is_async: bool) -> None:
+    """Sync and async Oracle stores read BLOB data before executing and committing renewal UPDATE."""
+    events: list[str] = []
+    config = MagicMock()
+    config.extension_config = {}
+    cursor = MagicMock()
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+
+    if is_async:
+
+        class _AsyncLob:
+            async def read(self) -> bytes:
+                events.append("lob_read")
+                return b"lob-bytes"
+
+        async def _async_execute(sql: str, _params: Any) -> None:
+            events.append("update_renew" if "UPDATE" in sql.upper() else "select")
+
+        async def _async_commit() -> None:
+            events.append("commit")
+
+        cursor.execute = _async_execute
+        cursor.fetchone = AsyncMock(return_value=(_AsyncLob(), datetime(2026, 5, 10, tzinfo=UTC)))
+        connection.commit = _async_commit
+        config.provide_connection.return_value.__aenter__.return_value = connection
+        store: OracleAsyncStore | OracleSyncStore = OracleAsyncStore(config)
+    else:
+
+        class _SyncLob:
+            def read(self) -> bytes:
+                events.append("lob_read")
+                return b"lob-bytes"
+
+        def _sync_execute(sql: str, _params: Any) -> None:
+            events.append("update_renew" if "UPDATE" in sql.upper() else "select")
+
+        def _sync_commit() -> None:
+            events.append("commit")
+
+        cursor.execute = _sync_execute
+        cursor.fetchone.return_value = (_SyncLob(), datetime(2026, 5, 10, tzinfo=UTC))
+        connection.commit = _sync_commit
+        config.provide_connection.return_value.__enter__.return_value = connection
+        store = OracleSyncStore(config)
+
+    result = await store.get("session-1", renew_for=60)
+
+    assert result == b"lob-bytes"
+    assert events == ["select", "lob_read", "update_renew", "commit"]

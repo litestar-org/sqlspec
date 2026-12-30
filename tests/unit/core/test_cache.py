@@ -1827,6 +1827,38 @@ def test_clear_all_caches_clears_rebind_and_type_coercion_caches() -> None:
     assert len(transformers_module._NULL_PRUNING_TRANSFORMS) == 0
 
 
+def test_clear_all_caches_clears_downstream_internal_caches_and_caps_default_configs() -> None:
+    """clear_all_caches clears splitter, sqlcommenter, hashing, builder config, and driver passthrough caches."""
+    import sqlspec.builder._base as builder_base
+    import sqlspec.core.hashing as hashing_module
+    import sqlspec.core.sqlcommenter as sqlcommenter_module
+    import sqlspec.driver._common as driver_common
+
+    sqlcommenter_module._quote_component("hello world/test")
+    hashing_module._get_arg_key("cache_test_key")
+    builder_base.QueryBuilder._get_default_statement_config("sqlite")
+    driver_common.parameter_values_need_processing(("abc",), {int: str})
+
+    assert len(sqlcommenter_module._QUOTE_CACHE) >= 1
+    assert len(hashing_module._ARG_KEY_CACHE) >= 1
+    assert len(builder_base._DEFAULT_STATEMENT_CONFIG_CACHE) >= 1
+    assert len(driver_common._PASSTHROUGH_TYPES_CACHE) >= 1
+
+    clear_all_caches()
+
+    assert len(sqlcommenter_module._QUOTE_CACHE) == 0
+    assert len(hashing_module._ARG_KEY_CACHE) == 0
+    assert len(builder_base._DEFAULT_STATEMENT_CONFIG_CACHE) == 0
+    assert len(driver_common._PASSTHROUGH_TYPES_CACHE) == 0
+
+    _ = tuple(
+        builder_base.QueryBuilder._get_default_statement_config(f"dialect_{idx}")
+        for idx in range(builder_base._DEFAULT_STATEMENT_CONFIG_CACHE_LIMIT + 5)
+    )
+    assert len(builder_base._DEFAULT_STATEMENT_CONFIG_CACHE) <= builder_base._DEFAULT_STATEMENT_CONFIG_CACHE_LIMIT
+    clear_all_caches()
+
+
 @requires_patchable_internals
 def test_query_cache_alternating_queries_lock_free_below_capacity_and_lru_at_capacity() -> None:
     """Alternating 2-query hits skip locking and _last_item mutation below capacity, then preserve LRU at capacity."""

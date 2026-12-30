@@ -894,19 +894,22 @@ class _RecordingRuntime:
 
 
 class _ScriptedQueue:
-    def __init__(self, results: "list[bool]") -> None:
+    def __init__(self, results: "list[bool]", runtime: _RecordingRuntime) -> None:
         self._results = results
+        self._runtime = runtime
 
     def ack(self, event_id: str) -> Any:
         del event_id
-        return self._result()
+        return self._record("ack")
 
     def nack(self, event_id: str) -> Any:
         del event_id
-        return self._result()
+        return self._record("nack")
 
-    def _result(self) -> bool:
-        return self._results.pop(0)
+    def _record(self, operation: str) -> bool:
+        owned = self._results.pop(0)
+        self._runtime.increment_metric(f"events.{operation}" if owned else f"events.{operation}.unowned")
+        return owned
 
 
 class _AsyncScriptedQueue(_ScriptedQueue):
@@ -928,7 +931,7 @@ class _AsyncScriptedQueue(_ScriptedQueue):
     ],
 )
 async def test_backend_counts_only_owned_settlements(backend_path: str, operation: str) -> None:
-    """Table-queue backends count ack and nack only when the queue owned the lease."""
+    """Table-queue backends delegate settlement metrics to the queue without double-counting."""
     pytest.importorskip("asyncpg")
     pytest.importorskip("psycopg")
     pytest.importorskip("psqlpy")
@@ -939,7 +942,7 @@ async def test_backend_counts_only_owned_settlements(backend_path: str, operatio
     backend = object.__new__(backend_class)
     runtime = _RecordingRuntime()
     backend._runtime = runtime
-    backend._queue = (_AsyncScriptedQueue if backend_class.supports_async else _ScriptedQueue)([False, True])
+    backend._queue = (_AsyncScriptedQueue if backend_class.supports_async else _ScriptedQueue)([False, True], runtime)
 
     for _ in range(2):
         result = getattr(backend, operation)("event-1")
@@ -967,3 +970,22 @@ def test_oracle_aq_backend_logs_backend_ready(config_name: str, mode: str, caplo
         and record.__dict__.get("extra_fields", {}).get("status") == "backend_ready"
     ]
     assert [fields["mode"] for fields in ready] == [mode]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("backend_name", ["notify", "notify_queue"])
+def test_psycopg_factory_allows_single_connection_pool_with_direct_dsn(mode: str, backend_name: str) -> None:
+    """Psycopg native listeners allow max_size < 2 when direct_dsn supplies a dedicated listener connection."""
+    pytest.importorskip("psycopg")
+    from sqlspec.adapters.psycopg.config import PsycopgAsyncConfig, PsycopgSyncConfig
+    from sqlspec.adapters.psycopg.events.backend import create_event_backend
+
+    config_cls = PsycopgAsyncConfig if mode == "async" else PsycopgSyncConfig
+    config = config_cls(
+        connection_config={"dbname": "test", "max_size": 1},
+        driver_features={"direct_dsn": "postgresql://direct:5432/db"},
+    )
+    backend = create_event_backend(config, backend_name, {})
+
+    assert backend is not None
+    assert backend.backend_name == backend_name

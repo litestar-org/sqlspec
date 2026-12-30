@@ -26,10 +26,14 @@ def normalize_parameter_key(key: Any) -> "tuple[str, int | str]":
     Returns:
         Tuple identifying the key type and canonical value for alignment checks.
     """
+    if isinstance(key, bool):
+        return ("named", str(key))
     if isinstance(key, str):
-        stripped_numeric = key.lstrip("$")
+        stripped_numeric = key.removeprefix("$")
         if stripped_numeric.isascii() and stripped_numeric.isdigit():
-            return ("index", int(stripped_numeric) - 1)
+            parsed_index = int(stripped_numeric)
+            if parsed_index > 0:
+                return ("index", parsed_index - 1)
         return ("named", key)
     if isinstance(key, int):
         if key > 0:

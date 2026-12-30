@@ -316,19 +316,20 @@ class OracleSyncDataDictionary(SyncDataDictionaryBase):
     def get_version(self, driver: "SyncDriverAdapterBase") -> "OracleVersionInfo | None":
         """Get Oracle database version information through the pool-scoped cache."""
         holder: OracleVersionCache | None = getattr(driver, "_oracle_version_cache", None)
-        driver_id = id(driver)
         if holder is not None:
             if holder.resolved:
                 return cast("OracleVersionInfo | None", holder.version)
-        elif driver_id in self._version_fetch_attempted:
-            return cast("OracleVersionInfo | None", self._version_cache.get(driver_id))
+        else:
+            cached, cached_version = self._get_driver_cached_version(driver)
+            if cached:
+                return cast("OracleVersionInfo | None", cached_version)
 
         version_info = self._fetch_version(driver)
         if holder is not None:
             holder.resolved = True
             holder.version = version_info
         else:
-            self.cache_version(driver_id, version_info)
+            self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -707,19 +708,20 @@ class OracleAsyncDataDictionary(AsyncDataDictionaryBase):
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "OracleVersionInfo | None":
         """Get Oracle database version information through the pool-scoped cache."""
         holder: OracleVersionCache | None = getattr(driver, "_oracle_version_cache", None)
-        driver_id = id(driver)
         if holder is not None:
             if holder.resolved:
                 return cast("OracleVersionInfo | None", holder.version)
-        elif driver_id in self._version_fetch_attempted:
-            return cast("OracleVersionInfo | None", self._version_cache.get(driver_id))
+        else:
+            cached, cached_version = self._get_driver_cached_version(driver)
+            if cached:
+                return cast("OracleVersionInfo | None", cached_version)
 
         version_info = await self._fetch_version(driver)
         if holder is not None:
             holder.resolved = True
             holder.version = version_info
         else:
-            self.cache_version(driver_id, version_info)
+            self._cache_driver_version(driver, version_info)
         return version_info
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:

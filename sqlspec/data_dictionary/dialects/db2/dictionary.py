@@ -184,12 +184,12 @@ class Db2SyncDataDictionary(SyncDataDictionaryBase):
         Returns:
             The parsed version, or ``None`` when the service level cannot be parsed.
         """
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("Db2VersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("Db2VersionInfo | None", cached_version)
 
         version_info = parse_db2_version(driver.select_one_or_none(self.get_query("version", "current")))
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -331,12 +331,12 @@ class Db2AsyncDataDictionary(AsyncDataDictionaryBase):
         Returns:
             The parsed version, or ``None`` when the service level cannot be parsed.
         """
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("Db2VersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("Db2VersionInfo | None", cached_version)
 
         version_info = parse_db2_version(await driver.select_one_or_none(self.get_query("version", "current")))
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:

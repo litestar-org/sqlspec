@@ -169,9 +169,7 @@ class ParameterConverter:
         )
         return converted_param_info
 
-    def _build_conversion_plan(
-        self, param_info: "list[ParameterInfo]", target_style: "ParameterStyle"
-    ) -> "tuple[list[ParameterInfo], dict[str, int]]":
+    def _build_conversion_plan(self, param_info: "list[ParameterInfo]") -> "tuple[list[ParameterInfo], dict[str, int]]":
         ordered_params = _ordered_parameter_info(param_info)
 
         unique_params: dict[str, int] = {}
@@ -255,7 +253,7 @@ class ParameterConverter:
             if precomputed_plan is not None:
                 ordered_params, unique_params = precomputed_plan
             else:
-                ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
+                ordered_params, unique_params = self._build_conversion_plan(param_info)
             explicit_indexes = _uses_explicit_indexes(param_info)
             for param in ordered_params:
                 explicit_index = _explicit_index(param) if explicit_indexes else -1
@@ -452,7 +450,7 @@ class ParameterConverter:
             if precomputed_plan is not None:
                 ordered_params, unique_params = precomputed_plan
             else:
-                ordered_params, unique_params = self._build_conversion_plan(param_info, target_style)
+                ordered_params, unique_params = self._build_conversion_plan(param_info)
             explicit_indexes = _uses_explicit_indexes(param_info)
             for param in ordered_params:
                 explicit_index = _explicit_index(param) if explicit_indexes else -1
@@ -669,11 +667,7 @@ class ParameterConverter:
         return aligned
 
     def _lookup_parameter_value(
-        self,
-        param: "ParameterInfo",
-        parameters: "ParameterMapping",
-        param_keys: "list[str]",
-        fallback_keys: "list[str] | None" = None,
+        self, param: "ParameterInfo", parameters: "ParameterMapping", fallback_keys: "list[str] | None" = None
     ) -> "tuple[object | None, bool, list[str] | None]":
         if param.name and param.name in parameters:
             return parameters[param.name], True, fallback_keys
@@ -968,7 +962,6 @@ class ParameterConverter:
         param_order: list[str] = []
 
         fallback_keys: list[str] | None = None
-        empty_keys: list[str] = []
         positional_keys: list[str] | None = None
         explicit_indexes = _uses_explicit_indexes(param_info)
         positional_ranks: dict[str, int] = {}
@@ -976,9 +969,7 @@ class ParameterConverter:
             param_key = param.placeholder_text if param.name else f"{param.placeholder_text}_{param.ordinal}"
             if param_key not in unique_params:
                 if param.style in _NAMED_STYLES:
-                    value, found, fallback_keys = self._lookup_parameter_value(
-                        param, parameters, empty_keys, fallback_keys
-                    )
+                    value, found, fallback_keys = self._lookup_parameter_value(param, parameters, fallback_keys)
                 else:
                     if positional_keys is None:
                         reserved_keys = self._named_placeholder_keys(param_info)

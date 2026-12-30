@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import logging
 import re
+import sys
 import time
 from abc import abstractmethod
 from pathlib import Path
@@ -2156,6 +2157,14 @@ async def _driver_in_transaction_async(driver: Any) -> bool:
     """
     if await driver._connection_in_transaction_async():
         return True
+    async_driver_mod = sys.modules.get("sqlspec.driver._async")
+    base_cls = getattr(async_driver_mod, "AsyncDriverAdapterBase", None) if async_driver_mod is not None else None
+    if (
+        base_cls is not None
+        and issubclass(type(driver), base_cls)
+        and type(driver)._connection_in_transaction_async is not base_cls._connection_in_transaction_async
+    ):
+        return False
     try:
         return bool(driver._connection_in_transaction())
     except NotImplementedError:

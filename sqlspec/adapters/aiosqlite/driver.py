@@ -39,7 +39,7 @@ from sqlspec.driver._async import AsyncDriverAdapterBase
 from sqlspec.driver._common import cache_hit_hooks_unchanged
 from sqlspec.driver._exception_handler import BaseAsyncExceptionHandler
 from sqlspec.driver._stream import AsyncRowStream
-from sqlspec.exceptions import DeadlockError, with_cause
+from sqlspec.exceptions import DeadlockError, ImproperConfigurationError, with_cause
 from sqlspec.utils.sync_tools import exit_async_context
 from sqlspec.utils.type_guards import resolve_row_format
 
@@ -99,7 +99,7 @@ class AiosqliteExceptionHandler(BaseAsyncExceptionHandler):
 class AiosqliteDriver(AsyncDriverAdapterBase):
     """AIOSQLite driver for async SQLite database operations."""
 
-    __slots__ = ("_data_dictionary", "_dispatches_without_cursor", "_rowid_target_cache")
+    __slots__ = ("_data_dictionary", "_dispatches_without_cursor", "_rowid_target_cache", "_transaction_active")
     dialect: "DialectType | None" = "sqlite"
     export_integers_may_widen: ClassVar[bool] = True
 
@@ -117,6 +117,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
         super().__init__(connection=connection, statement_config=statement_config, driver_features=driver_features)
         self._data_dictionary: AiosqliteDataDictionary | None = None
         self._rowid_target_cache: dict[Any, bool] = {}
+        self._transaction_active = False
         self._dispatches_without_cursor = _dispatch_hooks_unchanged(type(self))
         if cache_hit_hooks_unchanged(type(self), AiosqliteDriver):
             self._cache_hit_executor = execute_cache_hit
@@ -214,7 +215,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
         stmt = f"BEGIN {transaction_mode}" if transaction_mode else "BEGIN"
         if transaction_mode is not None and transaction_mode not in {"DEFERRED", "IMMEDIATE", "EXCLUSIVE"}:
             msg = "Transaction mode must be DEFERRED, IMMEDIATE, or EXCLUSIVE"
-            raise ValueError(msg)
+            raise ImproperConfigurationError(msg)
         begin_error: aiosqlite.Error | sqlite3.Error | None = None
         try:
             raw_conn = getattr(self.connection, "_conn", None)
@@ -231,6 +232,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
             begin_error = e
         if begin_error is not None:
             await _retry_begin_with_backoff(self.connection, begin_error, statement=stmt)
+        self._transaction_active = True
 
     async def commit(self) -> None:
         """Commit the current transaction."""
@@ -238,6 +240,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
             await end_transaction(self.connection, commit=True)
         except (aiosqlite.Error, sqlite3.Error) as e:
             raise with_cause(create_mapped_exception(e), e) from e
+        self._transaction_active = False
 
     async def rollback(self) -> None:
         """Rollback the current transaction."""
@@ -247,6 +250,7 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
         except (aiosqlite.Error, sqlite3.Error) as e:
             self._rowid_target_cache.clear()
             raise with_cause(create_mapped_exception(e), e) from e
+        self._transaction_active = False
 
     def with_cursor(self, connection: "AiosqliteConnection") -> "AiosqliteCursor":
         """Create async context manager for AIOSQLite cursor."""
@@ -461,12 +465,15 @@ class AiosqliteDriver(AsyncDriverAdapterBase):
             self._rowid_target_cache.clear()
 
     def _connection_in_transaction(self) -> bool:
-        """Check if connection is in transaction.
+        """Return whether ``begin()`` opened a transaction not yet ended.
+
+        Tracks transaction state without touching the underlying
+        ``sqlite3.Connection`` from the event-loop thread.
 
         Returns:
-            True if connection is in an active transaction.
+            True if the driver tracks an active transaction.
         """
-        return bool(self.connection.in_transaction)
+        return self._transaction_active
 
     async def _connection_in_transaction_async(self) -> bool:
         """Return whether the driver or underlying connection holds an open transaction."""

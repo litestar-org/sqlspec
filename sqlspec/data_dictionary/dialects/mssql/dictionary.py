@@ -91,24 +91,24 @@ class MssqlSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> MssqlVersionInfo | None:
         """Get SQL Server version information."""
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("MssqlVersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("MssqlVersionInfo | None", cached_version)
 
         row = driver.select_one_or_none(self.get_query_text("version", "current"))
         if not row:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         version_info = _mssql_version_from_row(row)
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -491,24 +491,24 @@ class MssqlAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> MssqlVersionInfo | None:
         """Get SQL Server version information."""
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return cast("MssqlVersionInfo | None", self._version_cache.get(driver_id))
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cast("MssqlVersionInfo | None", cached_version)
 
         row = await driver.select_one_or_none(self.get_query_text("version", "current"))
         if not row:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         version_info = _mssql_version_from_row(row)
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:

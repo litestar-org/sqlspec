@@ -435,16 +435,6 @@ class AiomysqlConfig(AsyncDatabaseConfig[AiomysqlConnection, "AiomysqlPool", Aio
             raise
         return connection
 
-    async def provide_pool(self, *args: Any, **kwargs: Any) -> "AiomysqlPool":
-        """Provide async pool instance.
-
-        Returns:
-            The async connection pool.
-        """
-        if not self.connection_instance:
-            self.connection_instance = await self.create_pool()
-        return self.connection_instance
-
     def get_signature_namespace(self) -> "dict[str, Any]":
         """Get the signature namespace for aiomysql types.
 

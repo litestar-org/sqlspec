@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import TYPE_CHECKING, Any, Final, cast, final
 
 from mypy_extensions import mypyc_attr
@@ -523,8 +523,6 @@ class SyncEventChannel:
                 _end_event_span(self._runtime, span, result="delivered")
                 try:
                     handler(event)
-                    if auto_ack:
-                        self._backend.ack(event.event_id)
                 except Exception as error:
                     self._runtime.increment_metric("events.handler.error")
                     if auto_ack and hasattr(self._backend, "nack"):
@@ -544,6 +542,26 @@ class SyncEventChannel:
                         event_id=event.event_id,
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
+                    continue
+                if auto_ack:
+                    try:
+                        self._backend.ack(event.event_id)
+                    except Exception as error:
+                        self._runtime.increment_metric("events.ack.error")
+                        log_with_context(
+                            logger,
+                            logging.WARNING,
+                            "event.listen",
+                            adapter_name=self._adapter_name,
+                            backend_name=self._backend_name,
+                            channel=channel,
+                            listener_id=listener_id,
+                            mode="sync",
+                            error_type=type(error).__name__,
+                            status="ack_error",
+                            event_id=event.event_id,
+                            event_type=_resolve_event_type(event.payload, event.metadata),
+                        )
         finally:
             with self._listeners_lock:
                 self._listeners.pop(listener_id, None)
@@ -875,8 +893,6 @@ class AsyncEventChannel:
                     result = handler(event)
                     if inspect.isawaitable(result):
                         await result
-                    if auto_ack:
-                        await self._backend.ack(event.event_id)
                 except Exception as error:
                     handler_error = error
                 if handler_error is not None:
@@ -898,6 +914,29 @@ class AsyncEventChannel:
                         event_id=event.event_id,
                         event_type=_resolve_event_type(event.payload, event.metadata),
                     )
+                    continue
+                if auto_ack:
+                    ack_error: Exception | None = None
+                    try:
+                        await self._backend.ack(event.event_id)
+                    except Exception as error:
+                        ack_error = error
+                    if ack_error is not None:
+                        self._runtime.increment_metric("events.ack.error")
+                        log_with_context(
+                            logger,
+                            logging.WARNING,
+                            "event.listen",
+                            adapter_name=self._adapter_name,
+                            backend_name=self._backend_name,
+                            channel=channel,
+                            listener_id=listener_id,
+                            mode="async",
+                            error_type=type(ack_error).__name__,
+                            status="ack_error",
+                            event_id=event.event_id,
+                            event_type=_resolve_event_type(event.payload, event.metadata),
+                        )
         finally:
             with self._listeners_lock:
                 self._listeners.pop(listener_id, None)
@@ -939,7 +978,6 @@ def _resolve_event_backend(
         Tuple of resolved backend and backend label.
     """
     _validate_adapter_event_settings(extension_settings, adapter_name, config=config)
-    queue_backend = build_queue_backend(config, extension_settings, adapter_name=adapter_name, hints=hints)
     backend_name = resolve_backend_name(config, extension_settings, adapter_name)
     native_backend = load_native_backend(config, backend_name, extension_settings, adapter_name=adapter_name)
     if native_backend is None:
@@ -953,6 +991,7 @@ def _resolve_event_backend(
                 fallback_backend="poll_queue",
                 status="backend_unavailable",
             )
+        queue_backend = build_queue_backend(config, extension_settings, adapter_name=adapter_name, hints=hints)
         return queue_backend, "poll_queue"
     if isinstance(native_backend, protocol_type):
         return native_backend, cast("str", native_backend.backend_name)
@@ -1165,6 +1204,8 @@ class _SyncEventIterator:
                     error_type=type(error).__name__,
                     status="malformed_payload",
                 )
+                if self._poll_interval > 0:
+                    sleep(self._poll_interval)
                 continue
             except Exception as error:
                 _end_event_span(self._runtime, span, error=error)
@@ -1237,6 +1278,8 @@ class _AsyncEventIterator:
                     error_type=type(error).__name__,
                     status="malformed_payload",
                 )
+                if self._poll_interval > 0:
+                    await asyncio.sleep(self._poll_interval)
                 continue
             except Exception as error:
                 _end_event_span(self._runtime, span, error=error)

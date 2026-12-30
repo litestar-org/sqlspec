@@ -35,6 +35,11 @@ from sqlspec.observability._common import resolve_db_system
 from sqlspec.utils.logging import get_logger, log_with_context
 from sqlspec.utils.uuids import uuid4
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import TracebackType
@@ -48,6 +53,7 @@ if TYPE_CHECKING:
 __all__ = ("AsyncMigrationTracker", "SyncMigrationTracker")
 
 logger: Final = get_logger("sqlspec.migrations.tracker")
+_CONSOLE_LOCK: Final = _Lock()
 _console: "Console | None" = None
 _MILLISECONDS_PER_SECOND: Final[int] = 1000
 _POSTGRES_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.05
@@ -988,9 +994,13 @@ def _validate_squash_applied_state(result: Any, squashed_version: str, replaced_
 
 def _get_console() -> "Console":
     global _console
-    if _console is None:
-        _console = cast("Console", importlib.import_module("rich.console").Console())
-    return _console
+    console = _console
+    if console is not None:
+        return console
+    with _CONSOLE_LOCK:
+        if _console is None:
+            _console = cast("Console", importlib.import_module("rich.console").Console())
+        return _console
 
 
 def _log_schema_current(driver: Any, version_table: str) -> None:

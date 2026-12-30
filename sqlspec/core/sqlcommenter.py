@@ -301,7 +301,7 @@ def format_wire_sqlcomment(
                 return sql
             static_attrs = getattr(config, "sqlcommenter_attributes", None) or {}
             use_traceparent = bool(getattr(config, "sqlcommenter_enable_traceparent", False))
-            use_context = bool(getattr(config, "sqlcommenter_enable_context", True))
+            use_context = bool(getattr(config, "sqlcommenter_enable_context", False))
             use_correlation_id = bool(getattr(config, "sqlcommenter_enable_correlation_id", False))
     else:
         static_attrs = attributes or {}
@@ -391,6 +391,13 @@ def create_sqlcommenter_statement_transformer(
         enable_context=enable_context,
         enable_correlation_id=enable_correlation_id,
     )
+
+
+def clear_sqlcommenter_cache() -> None:
+    """Clear cached percent-encoded sqlcommenter attribute components."""
+    global _QUOTE_CACHE
+    with _QUOTE_CACHE_LOCK:
+        _QUOTE_CACHE = {}
 
 
 def _resolve_statement_config_cls() -> "type[StatementConfig] | None":

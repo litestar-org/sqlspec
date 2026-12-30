@@ -171,24 +171,24 @@ class DuckDBSyncDataDictionary(SyncDataDictionaryBase):
         Returns:
             DuckDB version information or None if detection fails.
         """
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return self._version_cache.get(driver_id)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         version_value = driver.select_value_or_none(self.get_query("version", "current"))
         if not version_value:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -450,24 +450,24 @@ class DuckDBAsyncDataDictionary(AsyncDataDictionaryBase):
         Returns:
             DuckDB version information or None if detection fails.
         """
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return self._version_cache.get(driver_id)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         version_value = await driver.select_value_or_none(self.get_query("version", "current"))
         if not version_value:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         version_info = self.parse_version_with_pattern(self.get_dialect_config().version_pattern, str(version_value))
         if version_info is None:
             self._log_version_unavailable(type(self).dialect, "parse_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:

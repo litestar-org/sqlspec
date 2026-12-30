@@ -28,7 +28,7 @@ from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool
 from sqlspec.core import ParameterStyle
 from sqlspec.core.compiler import OperationType
 from sqlspec.data_dictionary.dialects.sqlite import SqliteAsyncDataDictionary
-from sqlspec.exceptions import SQLSpecError, UniqueViolationError
+from sqlspec.exceptions import ImproperConfigurationError, SQLSpecError, UniqueViolationError
 
 
 def test_rowid_eligibility_falls_back_when_table_list_is_unavailable() -> None:
@@ -410,7 +410,7 @@ async def test_aiosqlite_begin_honors_mode_and_rejects_invalid_mode() -> None:
     )
     await driver.begin(mode="DEFERRED")
     await driver.begin()
-    with pytest.raises(ValueError, match="Transaction mode"):
+    with pytest.raises(ImproperConfigurationError, match="Transaction mode"):
         await driver.begin(mode=cast("Any", "INVALID"))
     assert connection.statements == ["BEGIN DEFERRED", "BEGIN EXCLUSIVE"]
 
@@ -709,3 +709,46 @@ async def test_aiosqlite_data_dictionary_version_driver_query_fallback(
         cached = await dd.get_version(cast("Any", other_driver))
         assert cached is first
         assert other_driver.calls == []
+
+
+async def test_aiosqlite_connection_in_transaction_uses_tracked_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_connection_in_transaction tracks begin/commit/rollback without reading raw in_transaction."""
+    main_thread = threading.get_ident()
+    original_prop = aiosqlite.Connection.in_transaction
+
+    def _guard_main_thread(self: aiosqlite.Connection) -> bool:
+        if threading.get_ident() == main_thread:
+            raise AssertionError("in_transaction must not be read from the event-loop thread")
+        assert original_prop.fget is not None
+        return bool(original_prop.fget(self))
+
+    monkeypatch.setattr(aiosqlite.Connection, "in_transaction", property(_guard_main_thread))
+    conn = await aiosqlite.connect(":memory:")
+    try:
+        driver = AiosqliteDriver(connection=conn, statement_config=default_statement_config)
+        assert driver._connection_in_transaction() is False
+        await driver.begin()
+        assert driver._connection_in_transaction() is True
+        await driver.commit()
+        assert driver._connection_in_transaction() is False
+        await driver.begin()
+        assert driver._connection_in_transaction() is True
+        await driver.rollback()
+        assert driver._connection_in_transaction() is False
+    finally:
+        await conn.close()
+
+    class _FailingBeginConnection:
+        def __init__(self) -> None:
+            self.in_transaction = False
+
+        async def execute(self, sql: str, parameters: object = ()) -> None:
+            _ = sql, parameters
+            raise sqlite3.OperationalError("syntax error")
+
+    failing_driver = AiosqliteDriver(
+        connection=cast("Any", _FailingBeginConnection()), statement_config=default_statement_config
+    )
+    with pytest.raises(SQLSpecError):
+        await failing_driver.begin()
+    assert failing_driver._connection_in_transaction() is False

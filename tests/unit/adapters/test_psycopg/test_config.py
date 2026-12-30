@@ -26,6 +26,7 @@ from sqlspec.adapters.psycopg.config import (
 )
 from sqlspec.adapters.psycopg.core import build_statement_config, default_statement_config
 from sqlspec.adapters.psycopg.driver import PsycopgAsyncDriver, PsycopgSyncDriver
+from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
 from sqlspec.core import SQL, StatementConfig
 from sqlspec.core.config_runtime import build_postgres_extension_probe_names, resolve_postgres_extension_state
 from sqlspec.driver._common import _CLOSED_CONNECTION
@@ -1491,3 +1492,13 @@ def test_psycopg_free_threaded_runtime_log_once(
     matching = [record for record in caplog.records if expected_substring in record.getMessage()]
     assert len(matching) == 1
     assert matching[0].levelno == expected_level
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "base_cls"),
+    [(PsycopgSyncConfig, SyncDatabaseConfig), (PsycopgAsyncConfig, AsyncDatabaseConfig)],
+    ids=["sync", "async"],
+)
+def test_psycopg_inherits_base_provide_pool(config_cls: type[Any], base_cls: type[Any]) -> None:
+    """Psycopg configs inherit the locked base provide_pool implementation."""
+    assert config_cls.provide_pool is base_cls.provide_pool

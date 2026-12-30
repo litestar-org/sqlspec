@@ -1098,6 +1098,7 @@ class AsyncCursorSQLSpecStore(BaseSQLSpecStore[ConfigT]):
                         row = await self._fetch_one_async(conn, update_sql, (new_expires, key), dict_cursor=True)
                         if row is None:
                             return None
+                        await self._commit_if_owned_async(conn, store_connection.owned)
                         return self._coerce_bytes(self._row_value(row, "data", 0))
 
             sql = self._format_sql(type(self)._select_sql_template)
@@ -1228,7 +1229,9 @@ class AsyncCursorSQLSpecStore(BaseSQLSpecStore[ConfigT]):
 
     async def _commit_if_owned_async(self, conn: Any, owned: bool) -> None:
         if owned:
-            await conn.commit()
+            commit = getattr(conn, "commit", None)
+            if callable(commit):
+                await cast("Any", commit)()
 
     def _is_missing_table_error(self, exc: BaseException) -> bool:
         _ = exc
@@ -2020,13 +2023,20 @@ def _reconcile_schema_sync(store: "BaseSQLSpecStore[Any]", *, create_schema: boo
 
 
 async def _begin_async(session: Any) -> None:
-    if not session._connection_in_transaction():
+    if not await _session_in_transaction_async(session):
         await session.begin()
 
 
 def _begin_sync(session: Any) -> None:
     if not session._connection_in_transaction():
         session.begin()
+
+
+async def _session_in_transaction_async(session: Any) -> bool:
+    check_async = getattr(session, "_is_in_transaction_async", None)
+    if callable(check_async):
+        return bool(await cast("Any", check_async)())
+    return bool(session._connection_in_transaction())
 
 
 def _current_lease(config: Any) -> StoreLease:
@@ -2053,7 +2063,7 @@ async def _borrowed_session_async(lease: StoreLease, *, read_only: bool = False)
     if read_only:
         yield session
         return
-    began = not session._connection_in_transaction()
+    began = not await _session_in_transaction_async(session)
     if began:
         await session.begin()
     if not (began and lease.manual):

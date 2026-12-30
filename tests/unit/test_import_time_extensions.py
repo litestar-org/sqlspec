@@ -184,3 +184,24 @@ print("ok")
 """
     result = _run_import_probe(script)
     assert result.stdout.strip() == "ok"
+
+
+@pytest.mark.parametrize(
+    ("extension_module", "dependency_module"),
+    [("sqlspec.extensions.otel", "opentelemetry"), ("sqlspec.extensions.prometheus", "prometheus_client")],
+)
+def test_observability_extension_packages_import_lazily(extension_module: str, dependency_module: str) -> None:
+    """Importing observability extension packages leaves optional telemetry dependencies unloaded."""
+    script = f"""
+import importlib
+import sys
+
+importlib.import_module({extension_module!r})
+loaded = [
+    name for name in sys.modules if name == {dependency_module!r} or name.startswith({dependency_module!r} + ".")
+]
+assert not loaded, f"Unexpected modules loaded: {{loaded!r}}"
+print("ok")
+"""
+    result = _run_import_probe(script)
+    assert result.stdout.strip() == "ok"

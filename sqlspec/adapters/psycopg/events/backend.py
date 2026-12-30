@@ -392,16 +392,10 @@ class PsycopgSyncHybridEventsBackend:
             return self._dequeue_hinted(channel)
 
     def ack(self, event_id: str) -> None:
-        if self._queue.ack(event_id):
-            self._runtime.increment_metric("events.ack")
-        else:
-            self._runtime.increment_metric("events.ack.unowned")
+        self._queue.ack(event_id)
 
     def nack(self, event_id: str) -> None:
-        if self._queue.nack(event_id):
-            self._runtime.increment_metric("events.nack")
-        else:
-            self._runtime.increment_metric("events.nack.unowned")
+        self._queue.nack(event_id)
 
     def shutdown(self) -> None:
         hub = self._hub
@@ -570,16 +564,10 @@ class PsycopgAsyncHybridEventsBackend:
             return await self._dequeue_hinted(channel)
 
     async def ack(self, event_id: str) -> None:
-        if await self._queue.ack(event_id):
-            self._runtime.increment_metric("events.ack")
-        else:
-            self._runtime.increment_metric("events.ack.unowned")
+        await self._queue.ack(event_id)
 
     async def nack(self, event_id: str) -> None:
-        if await self._queue.nack(event_id):
-            self._runtime.increment_metric("events.nack")
-        else:
-            self._runtime.increment_metric("events.nack.unowned")
+        await self._queue.nack(event_id)
 
     async def shutdown(self) -> None:
         hub = self._hub
@@ -701,6 +689,10 @@ def create_event_backend(
 
 
 def _validate_listener_pool_capacity(config: "PsycopgAsyncConfig | PsycopgSyncConfig") -> None:
+    raw_features = config.driver_features
+    driver_features = raw_features if isinstance(raw_features, dict) else {}
+    if driver_features.get("direct_dsn"):
+        return
     max_size = config.connection_config.get("max_size")
     effective_max = max_size if max_size is not None else config.connection_config.get("min_size")
     if effective_max is not None and effective_max < _MIN_LISTENER_POOL_SIZE:

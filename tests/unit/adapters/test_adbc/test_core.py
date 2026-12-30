@@ -1559,3 +1559,57 @@ def test_sqlite_parameter_coercions_convert_decimal_time_and_list() -> None:
         get_statement_config("sqlite"), {"json_serializer": lambda v: f"custom:{len(v)}"}
     )
     assert custom_config.parameter_config.type_coercion_map[list](["a", "b"]) == "custom:2"
+
+
+def test_dispatch_select_stream_non_row_statement_skips_has_streams() -> None:
+    """Non-row-returning statements return None without marking has_streams or registering closers."""
+    from sqlspec.adapters.adbc.driver import AdbcDriver
+
+    driver = AdbcDriver(cast("Any", object()), dialect="sqlite")
+    statement = SQL("INSERT INTO items (id) VALUES (1)", statement_config=driver.statement_config)
+
+    assert driver.dispatch_select_stream(statement, chunk_size=10) is None
+    assert driver.has_streams is False
+    assert driver._stream_closers == []
+
+
+def test_stream_close_discards_closer_and_close_streams_is_idempotent() -> None:
+    """Closing a returned stream removes its closer from _stream_closers immediately."""
+    from sqlspec.adapters.adbc.driver import AdbcDriver
+
+    driver = AdbcDriver(cast("Any", object()), dialect="sqlite")
+    statement = SQL("SELECT 1", statement_config=driver.statement_config)
+    stream = driver.dispatch_select_stream(statement, chunk_size=10)
+
+    assert stream is not None
+    assert driver.has_streams is True
+    assert len(driver._stream_closers) == 1
+
+    stream.close()
+    assert driver._stream_closers == []
+    driver.close_streams()
+    stream.close()
+    assert driver._stream_closers == []
+
+
+def test_exception_handler_caches_pyarrow_conversion_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AdbcExceptionHandler resolves the pyarrow exception tuple once across repeated failures."""
+    import sqlspec.adapters.adbc.driver as adbc_driver_module
+    from sqlspec.adapters.adbc.driver import AdbcExceptionHandler
+
+    calls: list[tuple[str, str]] = []
+
+    class _FakeArrowError(Exception):
+        pass
+
+    def _fake_import_optional_attr(module_name: str, attr_name: str) -> Any:
+        calls.append((module_name, attr_name))
+        return _FakeArrowError if attr_name == "ArrowInvalid" else None
+
+    monkeypatch.setattr(adbc_driver_module, "_PYARROW_CONVERSION_ERRORS", None)
+    monkeypatch.setattr(adbc_driver_module, "import_optional_attr", _fake_import_optional_attr)
+
+    handler = AdbcExceptionHandler("sqlite")
+    assert handler._handle_exception(_FakeArrowError, _FakeArrowError("first")) is True
+    assert handler._handle_exception(_FakeArrowError, _FakeArrowError("second")) is True
+    assert calls == [("pyarrow", "ArrowInvalid"), ("pyarrow", "ArrowTypeError")]

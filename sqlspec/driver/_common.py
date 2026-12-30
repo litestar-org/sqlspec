@@ -64,7 +64,7 @@ from sqlspec.core.parameters._processor import (
     type_coercion_fallbacks,
     value_fingerprint,
 )
-from sqlspec.core.parameters._types import ParameterStyle, TypedParameter
+from sqlspec.core.parameters._types import ParameterStyle, TypedParameter, _CoercionMap
 from sqlspec.core.result._base import DMLResult, RowFormat, SQLResult
 from sqlspec.core.splitter import split_sql_script
 from sqlspec.core.sqlcommenter import format_wire_sqlcomment, strip_sqlcomment
@@ -142,7 +142,13 @@ from sqlspec.utils.type_guards import (
     is_statement_filter,
 )
 
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
+
 if TYPE_CHECKING:
+    import weakref
     from collections import OrderedDict, abc
     from types import TracebackType
 
@@ -617,6 +623,10 @@ class DataDictionaryDialectMixin:
         return sorted(features)
 
 
+_UNFETCHED: Final[object] = object()
+_FALLBACK_VERSION_CACHE_MAX_SIZE: Final[int] = 256
+
+
 @mypyc_attr(allow_interpreted_subclasses=True)
 @trait
 class DataDictionaryMixin:
@@ -632,6 +642,9 @@ class DataDictionaryMixin:
 
     _version_cache: "dict[int, VersionInfo | None]"
     _version_fetch_attempted: "set[int]"
+    _connection_version_cache: "weakref.WeakKeyDictionary[Any, VersionInfo | None]"
+    _fallback_connection_versions: "dict[int, tuple[object, VersionInfo | None]]"
+    _fallback_driver_versions: "weakref.WeakKeyDictionary[Any, VersionInfo | None]"
 
     def get_cached_version(self, driver_id: int) -> "VersionCacheResult":
         """Get cached version info for a driver.
@@ -654,6 +667,12 @@ class DataDictionaryMixin:
             driver_id: The id() of the driver instance.
             version: The version info to cache (can be None if detection failed).
         """
+        if (
+            driver_id not in self._version_fetch_attempted
+            and len(self._version_fetch_attempted) >= _FALLBACK_VERSION_CACHE_MAX_SIZE
+        ):
+            self._version_fetch_attempted.clear()
+            self._version_cache.clear()
         self._version_fetch_attempted.add(driver_id)
         if version is not None:
             self._version_cache[driver_id] = version
@@ -773,21 +792,130 @@ class DataDictionaryMixin:
         """
         engine_family = getattr(driver, "engine_family", None)
         if not isinstance(engine_family, str) or not engine_family.strip():
-            engine_cache = getattr(self, "_engine_version_cache", None)
-            if (type(engine_cache) is dict or isinstance(engine_cache, Mapping)) and id(driver) in engine_cache:
-                engine_family = getattr(engine_cache[id(driver)], "engine_family", None)
+            cached_engine = (
+                getattr(driver, "_dd_engine_version_cache", _UNFETCHED)
+                if issubclass(type(driver), CommonDriverAttributesMixin)
+                else _UNFETCHED
+            )
+            if cached_engine is not _UNFETCHED:
+                engine_family = getattr(cached_engine, "engine_family", None)
             else:
-                get_engine_version = getattr(self, "_get_engine_version", None)
-                if (
-                    callable(get_engine_version)
-                    and not getattr(driver, "is_async", False)
-                    and not inspect.iscoroutinefunction(get_engine_version)
-                ):
-                    with contextlib.suppress(Exception):
-                        engine_family = getattr(get_engine_version(driver), "engine_family", None)
+                engine_cache = getattr(self, "_engine_version_cache", None)
+                if (type(engine_cache) is dict or isinstance(engine_cache, Mapping)) and id(driver) in engine_cache:
+                    engine_family = getattr(engine_cache[id(driver)], "engine_family", None)
+                else:
+                    get_engine_version = getattr(self, "_get_engine_version", None)
+                    if (
+                        callable(get_engine_version)
+                        and not getattr(driver, "is_async", False)
+                        and not inspect.iscoroutinefunction(get_engine_version)
+                    ):
+                        with contextlib.suppress(Exception):
+                            engine_family = getattr(get_engine_version(driver), "engine_family", None)
         if isinstance(engine_family, str) and engine_family.strip():
             return _ddl_dialect_or_none(engine_family.strip().lower())
         return _ddl_dialect_or_none(type(self).dialect)
+
+    def _get_driver_cached_version(self, driver: Any, *, key_by_connection: bool = False) -> "VersionCacheResult":
+        """Read cached version info from a driver slot or weak-reference fallback."""
+        if key_by_connection:
+            conn = getattr(driver, "connection", None)
+            target = conn if conn is not None else driver
+            if (
+                issubclass(type(driver), CommonDriverAttributesMixin)
+                and getattr(driver, "_dd_version_connection", _UNFETCHED) is target
+                and (cached := getattr(driver, "_dd_version_cache", _UNFETCHED)) is not _UNFETCHED
+            ):
+                return True, cast("VersionInfo | None", cached)
+            conn_cache = getattr(self, "_connection_version_cache", None)
+            if conn_cache is not None:
+                try:
+                    cached = conn_cache.get(target, _UNFETCHED)
+                except TypeError:
+                    fallback = getattr(self, "_fallback_connection_versions", None)
+                    if fallback is not None:
+                        entry = fallback.get(id(target))
+                        if entry is not None and entry[0] is target:
+                            return True, entry[1]
+                    return False, None
+                if cached is not _UNFETCHED:
+                    return True, cast("VersionInfo | None", cached)
+            return False, None
+
+        if issubclass(type(driver), CommonDriverAttributesMixin):
+            cached = getattr(driver, "_dd_version_cache", _UNFETCHED)
+            if cached is not _UNFETCHED:
+                return True, cast("VersionInfo | None", cached)
+            return False, None
+
+        driver_cache = getattr(self, "_fallback_driver_versions", None)
+        if driver_cache is not None:
+            try:
+                cached = driver_cache.get(driver, _UNFETCHED)
+            except TypeError:
+                return self.get_cached_version(id(driver))
+            if cached is not _UNFETCHED:
+                return True, cast("VersionInfo | None", cached)
+            return False, None
+        return self.get_cached_version(id(driver))
+
+    def _cache_driver_version(
+        self, driver: Any, version: "VersionInfo | None", *, key_by_connection: bool = False
+    ) -> None:
+        """Store version info on a driver slot or weak-reference fallback."""
+        if key_by_connection:
+            conn = getattr(driver, "connection", None)
+            target = conn if conn is not None else driver
+            if issubclass(type(driver), CommonDriverAttributesMixin):
+                driver._dd_version_connection = target
+                driver._dd_version_cache = version
+            conn_cache = getattr(self, "_connection_version_cache", None)
+            if conn_cache is not None:
+                try:
+                    conn_cache[target] = version
+                except TypeError:
+                    fallback = getattr(self, "_fallback_connection_versions", None)
+                    if fallback is not None:
+                        if len(fallback) >= _FALLBACK_VERSION_CACHE_MAX_SIZE:
+                            fallback.pop(next(iter(fallback)))
+                        fallback[id(target)] = (target, version)
+            return
+
+        if issubclass(type(driver), CommonDriverAttributesMixin):
+            driver._dd_version_cache = version
+            return
+
+        driver_cache = getattr(self, "_fallback_driver_versions", None)
+        if driver_cache is not None:
+            try:
+                driver_cache[driver] = version
+            except TypeError:
+                self.cache_version(id(driver), version)
+            return
+        self.cache_version(id(driver), version)
+
+    def _get_driver_cached_engine_version(self, driver: Any) -> "tuple[bool, Any]":
+        """Read cached engine version metadata from a driver slot or bounded fallback."""
+        if issubclass(type(driver), CommonDriverAttributesMixin):
+            cached = getattr(driver, "_dd_engine_version_cache", _UNFETCHED)
+            if cached is not _UNFETCHED:
+                return True, cached
+            return False, None
+        engine_cache = getattr(self, "_engine_version_cache", None)
+        if isinstance(engine_cache, dict) and id(driver) in engine_cache:
+            return True, engine_cache[id(driver)]
+        return False, None
+
+    def _cache_driver_engine_version(self, driver: Any, engine_version: Any) -> None:
+        """Store engine version metadata on a driver slot or bounded fallback."""
+        if issubclass(type(driver), CommonDriverAttributesMixin):
+            driver._dd_engine_version_cache = engine_version
+            return
+        engine_cache = getattr(self, "_engine_version_cache", None)
+        if isinstance(engine_cache, dict):
+            if len(engine_cache) >= _FALLBACK_VERSION_CACHE_MAX_SIZE:
+                engine_cache.pop(next(iter(engine_cache)))
+            engine_cache[id(driver)] = engine_version
 
     def _transpile_ddl_result(self, result: "DDLResult", target_dialect: str | None = None) -> "DDLResult":
         """Transpile a supported DDLResult into ``target_dialect``.
@@ -2073,6 +2201,9 @@ class CommonDriverAttributesMixin:
         "_cache_hit_executor",
         "_cache_hit_state",
         "_cache_holder",
+        "_dd_engine_version_cache",
+        "_dd_version_cache",
+        "_dd_version_connection",
         "_execute_many_cache",
         "_execute_many_hit_executor",
         "_has_active_observability",
@@ -2118,6 +2249,9 @@ class CommonDriverAttributesMixin:
         self.statement_config = statement_config
         self.driver_features = driver_features or {}
         self._observability = observability
+        self._dd_version_cache: Any = _UNFETCHED
+        self._dd_version_connection: Any = None
+        self._dd_engine_version_cache: Any = _UNFETCHED
         self._pending_statement_profile: dict[str, Any] | None = None
         self._auto_begin_on_write = False
         self._transaction_depth = 0
@@ -4096,9 +4230,18 @@ class CommonDriverAttributesMixin:
 
 
 _PASSTHROUGH_TYPES_MAX_SIZE: Final[int] = 256
-_PASSTHROUGH_TYPES_CACHE: Final["dict[int, tuple[dict[type, Any], int, set[type]]]"] = {}
+_PASSTHROUGH_TYPES_LOCK: Final = _Lock()
+_PASSTHROUGH_TYPES_CACHE: "dict[int, tuple[dict[type, Any], int | tuple[tuple[type, Any], ...], frozenset[type]]]" = {}
 _DRIVER_CLASS_FLAGS_MAX_SIZE: Final[int] = 256
 _DRIVER_CLASS_FLAGS_CACHE: Final["dict[type, tuple[bool, bool, bool]]"] = {}
+
+
+def clear_passthrough_types_cache() -> None:
+    """Clear the cached passthrough type snapshots keyed by coercion map."""
+    global _PASSTHROUGH_TYPES_CACHE
+    with _PASSTHROUGH_TYPES_LOCK:
+        _PASSTHROUGH_TYPES_CACHE = {}
+
 
 _CACHE_HIT_HOOKS: Final[tuple[str, ...]] = (
     "_execute_cache_hit",
@@ -4385,17 +4528,39 @@ def parameter_values_need_processing(
             if dispatcher.resolve_type(value_type) is not None:
                 return True
         return False
-    active_passthrough = passthrough_types if passthrough_types is not None else _passthrough_types(type_coercion_map)
+    if passthrough_types is not None:
+        for value in values:
+            value_type = type(value)
+            if value_type in passthrough_types:
+                continue
+            if value_type is TypedParameter or value_type in type_coercion_map:
+                return True
+            if (
+                type_coercion_dispatcher(type_coercion_fallbacks(type_coercion_map)).resolve_type(value_type)
+                is not None
+            ):
+                return True
+            if len(passthrough_types) < _PASSTHROUGH_TYPES_MAX_SIZE:
+                passthrough_types.add(value_type)
+        return False
+
+    cached_passthrough = _passthrough_types(type_coercion_map)
+    discovered: list[type] | None = None
     for value in values:
         value_type = type(value)
-        if value_type in active_passthrough:
+        if value_type in cached_passthrough:
             continue
         if value_type is TypedParameter or value_type in type_coercion_map:
             return True
         if type_coercion_dispatcher(type_coercion_fallbacks(type_coercion_map)).resolve_type(value_type) is not None:
             return True
-        if len(active_passthrough) < _PASSTHROUGH_TYPES_MAX_SIZE:
-            active_passthrough.add(value_type)
+        if len(cached_passthrough) < _PASSTHROUGH_TYPES_MAX_SIZE:
+            if discovered is None:
+                discovered = [value_type]
+            else:
+                discovered.append(value_type)
+    if discovered is not None:
+        _record_passthrough_types(type_coercion_map, discovered)
     return False
 
 
@@ -4671,21 +4836,58 @@ def _validate_many_mapping_batch(
     return True
 
 
-def _passthrough_types(type_coercion_map: "dict[type, Any]") -> "set[type]":
-    """Return the value types already proven to need no coercion under ``type_coercion_map``.
+def _coercion_map_token(type_coercion_map: "dict[type, Any]") -> "int | tuple[tuple[type, Any], ...]":
+    """Return an O(1) version token for ``_CoercionMap`` or an item-identity snapshot for plain dicts."""
+    if type(type_coercion_map) is _CoercionMap:
+        return type_coercion_map._version
+    return tuple(type_coercion_map.items())
 
-    The set is remembered per map object and discarded when the map's size changes.
-    """
+
+def _coercion_map_matches(type_coercion_map: "dict[type, Any]", token: "int | tuple[tuple[type, Any], ...]") -> bool:
+    """Return True when ``type_coercion_map`` still matches a cached version token."""
+    if type(type_coercion_map) is _CoercionMap:
+        return isinstance(token, int) and type_coercion_map._version == token
+    if isinstance(token, int) or len(type_coercion_map) != len(token):
+        return False
+    for (cached_key, cached_value), (cur_key, cur_value) in zip(token, type_coercion_map.items(), strict=True):
+        if cached_key is not cur_key or cached_value is not cur_value:
+            return False
+    return True
+
+
+def _passthrough_types(type_coercion_map: "dict[type, Any]") -> "frozenset[type]":
+    """Return the immutable snapshot of value types proven to need no coercion under ``type_coercion_map``."""
     map_id = id(type_coercion_map)
-    map_len = len(type_coercion_map)
     cached = _PASSTHROUGH_TYPES_CACHE.get(map_id)
-    if cached is not None and cached[0] is type_coercion_map and cached[1] == map_len:
+    if cached is not None and cached[0] is type_coercion_map and _coercion_map_matches(type_coercion_map, cached[1]):
         return cached[2]
-    if len(_PASSTHROUGH_TYPES_CACHE) >= _PASSTHROUGH_TYPES_MAX_SIZE:
-        _PASSTHROUGH_TYPES_CACHE.clear()
-    passthrough_types: set[type] = set()
-    _PASSTHROUGH_TYPES_CACHE[map_id] = (type_coercion_map, map_len, passthrough_types)
-    return passthrough_types
+    return frozenset()
+
+
+def _record_passthrough_types(type_coercion_map: "dict[type, Any]", discovered: "list[type]") -> None:
+    """Swap a copy-on-write passthrough frozenset snapshot under the cold write lock."""
+    global _PASSTHROUGH_TYPES_CACHE
+    map_id = id(type_coercion_map)
+    token = _coercion_map_token(type_coercion_map)
+    with _PASSTHROUGH_TYPES_LOCK:
+        current_cache = _PASSTHROUGH_TYPES_CACHE
+        cached = current_cache.get(map_id)
+        if (
+            cached is not None
+            and cached[0] is type_coercion_map
+            and _coercion_map_matches(type_coercion_map, cached[1])
+        ):
+            base = cached[2]
+        else:
+            base = frozenset()
+        if len(base) >= _PASSTHROUGH_TYPES_MAX_SIZE:
+            return
+        merged = base.union(discovered)
+        if merged is base or len(merged) == len(base):
+            return
+        updated = {} if len(current_cache) >= _PASSTHROUGH_TYPES_MAX_SIZE else dict(current_cache)
+        updated[map_id] = (type_coercion_map, token, merged)
+        _PASSTHROUGH_TYPES_CACHE = updated
 
 
 def _resolve_fast_params(

@@ -32,6 +32,7 @@ from sqlspec.adapters.oracledb.events._hub import (
 )
 from sqlspec.adapters.oracledb.events.backend import OracleAsyncTxEventQEventBackend, OracleSyncTxEventQEventBackend
 from sqlspec.core.sqlcommenter import SQLCommenterContext
+from sqlspec.core.statement import SQL
 from sqlspec.exceptions import EventChannelError, ImproperConfigurationError, SQLSpecError
 from sqlspec.storage.pipeline import ResolvedStorageTarget
 from sqlspec.utils.correlation import CorrelationContext
@@ -989,3 +990,52 @@ def test_oracle_extract_wallet_bytes_into_enforces_limits(tmp_path: Path, case: 
     payload = _build_wallet_zip(case, _MAX_WALLET_ARCHIVE_ENTRIES, _MAX_WALLET_ARCHIVE_BYTES)
     with pytest.raises(ImproperConfigurationError):
         _extract_wallet_bytes_into(payload, tmp_path, tmp_path.resolve(), wallet_password=None)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_dispatch_execute_suspend_on_success_does_not_mutate_fetch_kwargs(is_async: bool) -> None:
+    """oracle_suspend_on_success copies _fetch_kwargs only when enabled without mutating cached defaults."""
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _SyncCursor:
+        description = None
+        rowcount = 0
+
+        def execute(self, _sql: str, _params: Any = None, **kwargs: Any) -> None:
+            captured_kwargs.append(kwargs)
+
+    class _AsyncCursor:
+        description = None
+        rowcount = 0
+
+        async def execute(self, _sql: str, _params: Any = None, **kwargs: Any) -> None:
+            captured_kwargs.append(kwargs)
+
+    stmt_config, features = apply_driver_features(default_statement_config, {})
+    suspend_config = stmt_config.replace(execution_args={"oracle_suspend_on_success": True})
+    normal_stmt = SQL("SELECT 1", statement_config=stmt_config)
+    suspend_stmt = SQL("SELECT 1", statement_config=suspend_config)
+
+    if is_async:
+        async_driver = OracleAsyncDriver(
+            connection=cast("Any", SimpleNamespace()), statement_config=stmt_config, driver_features=features
+        )
+        initial_fetch_kwargs = dict(async_driver._fetch_kwargs)
+        await async_driver.dispatch_execute(_AsyncCursor(), normal_stmt)
+        await async_driver.dispatch_execute(_AsyncCursor(), suspend_stmt)
+        await async_driver.dispatch_execute(_AsyncCursor(), normal_stmt)
+        assert async_driver._fetch_kwargs == initial_fetch_kwargs
+    else:
+        sync_driver = OracleSyncDriver(
+            connection=cast("Any", SimpleNamespace()), statement_config=stmt_config, driver_features=features
+        )
+        initial_fetch_kwargs = dict(sync_driver._fetch_kwargs)
+        sync_driver.dispatch_execute(_SyncCursor(), normal_stmt)
+        sync_driver.dispatch_execute(_SyncCursor(), suspend_stmt)
+        sync_driver.dispatch_execute(_SyncCursor(), normal_stmt)
+        assert sync_driver._fetch_kwargs == initial_fetch_kwargs
+
+    assert "suspend_on_success" not in captured_kwargs[0]
+    assert captured_kwargs[1]["suspend_on_success"] is True
+    assert "suspend_on_success" not in captured_kwargs[2]
+    assert "suspend_on_success" not in initial_fetch_kwargs

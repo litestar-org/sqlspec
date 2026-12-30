@@ -378,8 +378,7 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
                 and can_use_local_infile_records(arrow_table, records)
             )
             if use_infile:
-                payload = encode_records_for_local_infile(records)
-                await self._load_from_arrow_via_local_infile(table, columns, payload)
+                await self._load_from_arrow_via_local_infile(table, columns, records)
             else:
                 insert_sql = build_insert_statement(table, columns, escape_percent=True)
                 prepared_records = (
@@ -443,9 +442,11 @@ class AiomysqlDriver(AsyncDriverAdapterBase):
             cursor_error = exc
         await exit_async_context(cursor_context, cursor_error)
 
-    async def _load_from_arrow_via_local_infile(self, table: str, columns: "list[str]", payload: bytes) -> None:
-        """Write and upload a LOCAL INFILE payload while keeping temp-file cleanup cancel-safe."""
-        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, payload))
+    async def _load_from_arrow_via_local_infile(
+        self, table: str, columns: "list[str]", records: "list[tuple[Any, ...]]"
+    ) -> None:
+        """Encode, write, and upload a LOCAL INFILE payload while keeping temp-file cleanup cancel-safe."""
+        writer = asyncio.create_task(asyncio.to_thread(_write_local_infile_tempfile, records))
         pending_cancellation: asyncio.CancelledError | None = None
         while not writer.done():
             try:
@@ -503,12 +504,12 @@ def _raised_by_mysql_client(error: BaseException) -> bool:
     return isinstance(module_name, str) and module_name.partition(".")[0] in _MYSQL_CLIENT_PACKAGES
 
 
-def _write_local_infile_tempfile(payload: bytes) -> str:
-    """Write LOCAL INFILE payload to a temporary file."""
+def _write_local_infile_tempfile(records: "list[tuple[Any, ...]]") -> str:
+    """Encode and write a LOCAL INFILE payload to a temporary file."""
     fd, tmp_name = tempfile.mkstemp(suffix=".tsv")
     try:
         with os.fdopen(fd, "wb") as tmp:
-            tmp.write(payload)
+            tmp.write(encode_records_for_local_infile(records))
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise

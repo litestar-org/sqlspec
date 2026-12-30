@@ -588,3 +588,23 @@ def test_execute_many_uses_isolated_execute_many_cache(sqlite_sync_driver: Sqlit
     warm_result = sqlite_sync_driver.execute_many(insert_sql, [(4, "four"), (5, "five")])
     assert warm_result.rows_affected == 2
     assert sqlite_sync_driver.select_value("SELECT COUNT(*) FROM t_many_iso") == 5
+
+
+@pytest.mark.parametrize("use_coercion_map", [True, False], ids=["coercion-map", "plain-dict"])
+def test_passthrough_types_invalidates_on_in_place_replacement(use_coercion_map: bool) -> None:
+    """_passthrough_types never returns stale passthrough types after same-length in-place map replacement."""
+    from sqlspec.core.parameters._types import _CoercionMap
+    from sqlspec.driver import _common as driver_common
+
+    driver_common.clear_passthrough_types_cache()
+    coercion_map: dict[type, Any] = _CoercionMap({bytes: bytes.hex}) if use_coercion_map else {bytes: bytes.hex}
+
+    assert driver_common.parameter_values_need_processing(("abc",), coercion_map) is False
+    assert str in driver_common._passthrough_types(coercion_map)
+
+    coercion_map.clear()
+    coercion_map[str] = str.upper
+
+    assert driver_common._passthrough_types(coercion_map) == frozenset()
+    assert driver_common.parameter_values_need_processing(("abc",), coercion_map) is True
+    driver_common.clear_passthrough_types_cache()

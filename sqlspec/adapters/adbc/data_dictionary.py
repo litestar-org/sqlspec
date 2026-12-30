@@ -131,28 +131,28 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
         if dialect == "bigquery":
             return None
 
-        driver_id = id(driver)
-        if driver_id in self._version_fetch_attempted:
-            return self._version_cache.get(driver_id)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         try:
             version_query_dialect = "mysql" if dialect == "mariadb" else dialect
             version_value = driver.select_value_or_none(self._get_query(version_query_dialect, "version", "current"))
         except Exception:
             self._log_version_unavailable(dialect, "query_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         if not version_value:
             self._log_version_unavailable(dialect, "missing")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         try:
             config = get_dialect_config(dialect)
         except ValueError:
             self._log_version_unavailable(dialect, "unknown_dialect")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         if dialect == "oracle":
@@ -162,11 +162,11 @@ class AdbcDataDictionary(SyncDataDictionaryBase):
             version_info = self.parse_version_with_pattern(config.version_pattern, str(version_value))
         if version_info is None:
             self._log_version_unavailable(dialect, "parse_failed")
-            self.cache_version(driver_id, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(dialect, version_info)
-        self.cache_version(driver_id, version_info)
+        self._cache_driver_version(driver, version_info)
         return version_info
 
     def get_feature_flag(self, driver: "AdbcDriver", feature: str) -> bool:

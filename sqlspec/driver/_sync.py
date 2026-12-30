@@ -9,6 +9,7 @@ rather than raising inside ``__exit__`` across C-extension ABI boundaries.
 import contextlib
 import logging
 import sys
+import weakref
 from abc import abstractmethod
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, NoReturn, Self, TypeVar, cast, final, overload
@@ -2856,6 +2857,9 @@ class SyncDataDictionaryBase(DataDictionaryDialectMixin, DataDictionaryMixin):
     def __init__(self) -> None:
         self._version_cache: dict[int, VersionInfo | None] = {}
         self._version_fetch_attempted: set[int] = set()
+        self._connection_version_cache: weakref.WeakKeyDictionary[Any, VersionInfo | None] = weakref.WeakKeyDictionary()
+        self._fallback_connection_versions: dict[int, tuple[object, VersionInfo | None]] = {}
+        self._fallback_driver_versions: weakref.WeakKeyDictionary[Any, VersionInfo | None] = weakref.WeakKeyDictionary()
 
     def get_metadata_capabilities(
         self, driver: Any, domains: "Sequence[str] | None" = None

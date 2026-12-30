@@ -21,6 +21,7 @@ from sqlspec.adapters.psqlpy.core import (
     resolve_postgres_extension_state,
 )
 from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
+from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.core import SQL, StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError
@@ -1080,3 +1081,8 @@ def test_psqlpy_merge_derived_dsn_scheme_case_none_overrides_and_socket_port() -
     assert "host='/var/run/postgresql'" in sock_derived.connection_config["dsn"]
     assert "dbname='other'" in sock_derived.connection_config["dsn"]
     assert "port=" not in sock_derived.connection_config["dsn"]
+
+
+def test_psqlpy_inherits_base_provide_pool() -> None:
+    """PsqlpyConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
+    assert PsqlpyConfig.provide_pool is AsyncDatabaseConfig.provide_pool

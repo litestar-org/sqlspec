@@ -2,7 +2,7 @@
 
 from importlib import import_module, resources
 from importlib.resources import as_file
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -16,6 +16,11 @@ from sqlspec.data_dictionary._types import (
     MetadataSupport,
 )
 from sqlspec.utils.text import slugify
+
+try:
+    from librt.threading import Lock as _Lock
+except ImportError:
+    from threading import Lock as _Lock  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -309,6 +314,7 @@ class DataDictionaryLoader:
         return None
 
 
+_LOADER_LOCK: Final = _Lock()
 _loader_instance: DataDictionaryLoader | None = None
 
 
@@ -319,9 +325,13 @@ def get_data_dictionary_loader() -> DataDictionaryLoader:
         DataDictionaryLoader singleton.
     """
     global _loader_instance
-    if _loader_instance is None:
-        _loader_instance = DataDictionaryLoader()
-    return _loader_instance
+    loader = _loader_instance
+    if loader is not None:
+        return loader
+    with _LOADER_LOCK:
+        if _loader_instance is None:
+            _loader_instance = DataDictionaryLoader()
+        return _loader_instance
 
 
 def _normalize_domain_key(name: str) -> str:

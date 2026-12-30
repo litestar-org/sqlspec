@@ -10,7 +10,7 @@ import pytest
 from sqlspec.adapters.psqlpy import PsqlpyConfig
 from sqlspec.adapters.psqlpy import core as psqlpy_core
 from sqlspec.adapters.psqlpy.core import build_statement_config
-from sqlspec.adapters.psqlpy.driver import PsqlpyDriver
+from sqlspec.adapters.psqlpy.driver import PsqlpyDriver, PsqlpyExceptionHandler
 from sqlspec.core import SQL
 from sqlspec.core.sqlcommenter import SQLCommenterContext
 from sqlspec.exceptions import UniqueViolationError
@@ -247,3 +247,50 @@ async def test_psqlpy_driver_commit_and_rollback_guard_on_open_transaction(
     if expected_calls:
         conn.execute.assert_awaited_once_with(method.upper())
     assert driver._transaction_active is False  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_psqlpy_load_from_arrow_does_not_double_enter_exception_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """load_from_arrow enters PsqlpyExceptionHandler once per operation without nesting."""
+    import pyarrow as pa
+    from psqlpy.exceptions import ConnectionExecuteError
+
+    enter_count = 0
+    depth = 0
+    max_depth = 0
+    original_aenter = PsqlpyExceptionHandler.__aenter__
+    original_aexit = PsqlpyExceptionHandler.__aexit__
+
+    async def _counting_aenter(self: PsqlpyExceptionHandler) -> PsqlpyExceptionHandler:
+        nonlocal enter_count, depth, max_depth
+        enter_count += 1
+        depth += 1
+        max_depth = max(max_depth, depth)
+        return await original_aenter(self)
+
+    async def _counting_aexit(self: PsqlpyExceptionHandler, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool | None:
+        nonlocal depth
+        depth -= 1
+        return await original_aexit(self, exc_type, exc_val, exc_tb)
+
+    monkeypatch.setattr(PsqlpyExceptionHandler, "__aenter__", _counting_aenter)
+    monkeypatch.setattr(PsqlpyExceptionHandler, "__aexit__", _counting_aexit)
+    conn = SimpleNamespace(
+        execute=AsyncMock(),
+        fetch=AsyncMock(return_value=SimpleNamespace(result=lambda: [])),
+        copy_records_to_table=AsyncMock(),
+    )
+    driver = PsqlpyDriver(
+        connection=cast("Any", conn),
+        statement_config=build_statement_config(),
+        driver_features={"storage_capabilities": {"arrow_import_enabled": True}},
+    )
+    table = pa.table({"id": [1]})
+
+    await driver.load_from_arrow("items", table, overwrite=True)
+
+    assert enter_count == 3
+    assert max_depth == 1
+    conn.fetch.side_effect = ConnectionExecuteError("duplicate key value violates unique constraint items_pk")
+    with pytest.raises(UniqueViolationError):
+        await driver.load_from_arrow("items", table)
+    assert max_depth == 1

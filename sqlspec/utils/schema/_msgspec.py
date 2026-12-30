@@ -19,6 +19,7 @@ from mypy_extensions import mypyc_attr
 
 from sqlspec._typing import NODEFAULT
 from sqlspec.typing import MSGSPEC_INSTALLED, MsgspecValidationError, UnsetType, convert
+from sqlspec.utils import module_loader
 from sqlspec.utils.schema import _numpy
 from sqlspec.utils.schema._coercers import (
     _convert_to_date,
@@ -101,7 +102,8 @@ _USE_NATIVE_HYDRATION: bool = (__file__ or "").endswith(tuple(EXTENSION_SUFFIXES
 _CACHE_MISS: Final = object()
 _TUPLE_HYDRATE_FALLBACK: Final = object()
 _UNSET_SKIP_TYPES: Final[frozenset[type[Any]]] = frozenset({UnsetType})
-_UUID_UTILS_TYPE: "type[Any] | None" = None
+_UUID_UTILS_CACHE_LOCK: Final = _Lock()
+_UUID_UTILS_TYPE_CACHE: "tuple[int, type[Any] | None] | None" = None
 
 
 @final
@@ -119,12 +121,13 @@ class MsgspecCodec:
 
     def reset_cache(self) -> None:
         """Clear cached msgspec field plans, mapped layout plans, and JSON decoders."""
-        global _UUID_UTILS_TYPE
+        global _UUID_UTILS_TYPE_CACHE
         with self._lock:
             self._field_cache = {}
             self._mapped_plan_cache = {}
             self._decoder_cache = {}
-            _UUID_UTILS_TYPE = None
+        with _UUID_UTILS_CACHE_LOCK:
+            _UUID_UTILS_TYPE_CACHE = None
 
     def decode_json_value(self, value: "str | bytes | bytearray | memoryview", schema_type: Any) -> Any:
         """Decode a JSON string or buffer into a msgspec target.
@@ -1543,18 +1546,22 @@ def _materialize_non_dict_mappings(data: Any, *, is_batch: bool) -> Any:
 
 
 def _resolve_uuid_utils_type() -> "type[Any] | None":
-    """Return ``uuid_utils.UUID`` lazily when ``uuid_utils`` is already loaded in ``sys.modules``."""
-    global _UUID_UTILS_TYPE
-    if _UUID_UTILS_TYPE is not None:
-        return _UUID_UTILS_TYPE
+    """Return ``uuid_utils.UUID`` lazily, respecting dependency cache invalidation."""
+    global _UUID_UTILS_TYPE_CACHE
+    generation = module_loader._dependency_cache_generation
+    cached = _UUID_UTILS_TYPE_CACHE
+    if cached is not None and cached[0] == generation:
+        return cached[1]
     uuid_utils_mod = sys.modules.get("uuid_utils")
-    if uuid_utils_mod is None:
-        return None
-    uuid_cls = getattr(uuid_utils_mod, "UUID", None)
-    if isinstance(uuid_cls, type):
-        _UUID_UTILS_TYPE = uuid_cls
-        return uuid_cls
-    return None
+    uuid_cls = getattr(uuid_utils_mod, "UUID", None) if uuid_utils_mod is not None else None
+    resolved = uuid_cls if isinstance(uuid_cls, type) else None
+    with _UUID_UTILS_CACHE_LOCK:
+        current = _UUID_UTILS_TYPE_CACHE
+        if current is not None and current[0] == generation:
+            return current[1]
+        if module_loader._dependency_cache_generation == generation:
+            _UUID_UTILS_TYPE_CACHE = (generation, resolved)
+    return resolved
 
 
 MSGSPEC_CODEC: Final[MsgspecCodec] = MsgspecCodec()

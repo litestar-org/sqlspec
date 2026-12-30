@@ -155,10 +155,11 @@ def iter_streamed_arrow_batches(
             parts = [prefix]
             parts.extend(chunk for chunk in chunk_iter if chunk)
             payload = b"".join(parts)
+            parts.clear()
             ipc_reader: Any = None
             try:
                 ipc_reader = pa.ipc.open_file(pa.BufferReader(payload))
-            except Exception:
+            except (pa.ArrowInvalid, pa.ArrowException):
                 ipc_reader = None
             if ipc_reader is not None:
                 with ipc_reader:

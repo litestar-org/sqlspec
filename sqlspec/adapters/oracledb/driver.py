@@ -454,9 +454,11 @@ class OracleSyncDriver(SyncDriverAdapterBase):
             )
 
         execution_args = statement.statement_config.execution_args or {}
-        fetch_kwargs = dict(self._fetch_kwargs)
         if execution_args.get("oracle_suspend_on_success", False):
+            fetch_kwargs = dict(self._fetch_kwargs)
             fetch_kwargs["suspend_on_success"] = True
+        else:
+            fetch_kwargs = self._fetch_kwargs
         cursor.execute(sql, prepared_parameters or {}, **fetch_kwargs)
 
         is_select_like = statement.returns_rows() or self._should_force_select(statement, cursor)
@@ -1672,9 +1674,11 @@ class OracleAsyncDriver(AsyncDriverAdapterBase):
             )
 
         execution_args = statement.statement_config.execution_args or {}
-        fetch_kwargs = dict(self._fetch_kwargs)
         if execution_args.get("oracle_suspend_on_success", False):
+            fetch_kwargs = dict(self._fetch_kwargs)
             fetch_kwargs["suspend_on_success"] = True
+        else:
+            fetch_kwargs = self._fetch_kwargs
         await cursor.execute(sql, prepared_parameters or {}, **fetch_kwargs)
 
         is_select_like = statement.returns_rows() or self._should_force_select(statement, cursor)

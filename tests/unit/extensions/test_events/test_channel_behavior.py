@@ -713,3 +713,189 @@ async def test_event_spans_end_on_cancelled_error(tmp_path: Path) -> None:
         assert len(span_mgr.ended) == 3
     finally:
         await config.close_pool()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_run_listener_ack_error_records_ack_error_without_nacking(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, mode: str
+) -> None:
+    """An ack() failure after a successful handler records events.ack.error and never calls nack()."""
+    nacked: list[str] = []
+    handled: list[str] = []
+    event = _sample_event("evt-ack-fail", "jobs")
+
+    if mode == "sync":
+        config = SqliteConfig(connection_config={"database": str(tmp_path / "sync_ack_err.db")})
+        try:
+            channel = SyncEventChannel(config)
+            stop_event = threading.Event()
+            delivered = False
+
+            def _sync_dequeue(_channel: str, _poll_interval: float) -> EventMessage | None:
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return event
+                stop_event.set()
+                return None
+
+            def _sync_ack(_event_id: str) -> None:
+                stop_event.set()
+                msg = "ack failed"
+                raise RuntimeError(msg)
+
+            def _sync_nack(event_id: str) -> None:
+                nacked.append(event_id)
+
+            channel._backend = cast(
+                "Any", types.SimpleNamespace(supports_sync=True, dequeue=_sync_dequeue, ack=_sync_ack, nack=_sync_nack)
+            )
+            with caplog.at_level("WARNING", logger="sqlspec.events.channel"):
+                channel._run_listener(
+                    "l-sync", "jobs", lambda message: handled.append(message.event_id), stop_event, 0.001, True
+                )
+            snapshot = channel.metrics_snapshot()
+            assert snapshot.get("SqliteConfig.events.ack.error") == pytest.approx(1.0)
+            assert snapshot.get("SqliteConfig.events.handler.error") is None
+        finally:
+            config.close_pool()
+    else:
+        async_config = AiosqliteConfig(connection_config={"database": str(tmp_path / "async_ack_err.db")})
+        try:
+            async_channel = AsyncEventChannel(async_config)
+            async_stop = asyncio.Event()
+            delivered = False
+
+            async def _async_dequeue(_channel: str, _poll_interval: float) -> EventMessage | None:
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return event
+                async_stop.set()
+                return None
+
+            async def _async_ack(_event_id: str) -> None:
+                async_stop.set()
+                msg = "ack failed"
+                raise RuntimeError(msg)
+
+            async def _async_nack(event_id: str) -> None:
+                nacked.append(event_id)
+
+            async_channel._backend = cast(
+                "Any",
+                types.SimpleNamespace(supports_async=True, dequeue=_async_dequeue, ack=_async_ack, nack=_async_nack),
+            )
+            with caplog.at_level("WARNING", logger="sqlspec.events.channel"):
+                await async_channel._run_listener(
+                    "l-async", "jobs", lambda message: handled.append(message.event_id), async_stop, 0.001, True
+                )
+            snapshot = async_channel.metrics_snapshot()
+            assert snapshot.get("AiosqliteConfig.events.ack.error") == pytest.approx(1.0)
+            assert snapshot.get("AiosqliteConfig.events.handler.error") is None
+        finally:
+            await async_config.close_pool()
+
+    assert handled == ["evt-ack-fail"]
+    assert nacked == []
+    statuses = [
+        getattr(record, "extra_fields", {}).get("status")
+        for record in caplog.records
+        if record.getMessage() == "event.listen"
+    ]
+    assert statuses == ["ack_error"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_event_iterators_back_off_by_poll_interval_on_malformed_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    """Iterators sleep for poll_interval after EventChannelError or ValueError instead of busy-looping."""
+    slept: list[float] = []
+    config = SqliteConfig(connection_config={"database": str(tmp_path / f"iter_backoff_{mode}.db")})
+    try:
+        runtime = config.get_observability_runtime()
+        steps = iter([EventChannelError("bad"), ValueError("shape"), _sample_event("ok")])
+
+        if mode == "sync":
+            monkeypatch.setattr(channel_mod, "sleep", lambda delay: slept.append(delay))
+
+            def _sync_dequeue(_channel: str, _poll_interval: float) -> EventMessage | None:
+                item = next(steps)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            sync_it = _SyncEventIterator(
+                backend=cast("Any", types.SimpleNamespace(supports_sync=True, dequeue=_sync_dequeue)),
+                runtime=runtime,
+                backend_name="poll_queue",
+                adapter_name="sqlite",
+                channel="orders",
+                poll_interval=0.005,
+            )
+            assert next(sync_it).event_id == "ok"
+        else:
+
+            async def _async_sleep(delay: float) -> None:
+                slept.append(delay)
+
+            monkeypatch.setattr(channel_mod.asyncio, "sleep", _async_sleep)
+
+            async def _async_dequeue(_channel: str, _poll_interval: float) -> EventMessage | None:
+                item = next(steps)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            async_it = _AsyncEventIterator(
+                backend=cast("Any", types.SimpleNamespace(supports_async=True, dequeue=_async_dequeue)),
+                runtime=runtime,
+                backend_name="poll_queue",
+                adapter_name="aiosqlite",
+                channel="orders",
+                poll_interval=0.005,
+            )
+            assert (await anext(async_it)).event_id == "ok"
+    finally:
+        config.close_pool()
+
+    assert slept == [0.005, 0.005]
+
+
+@pytest.mark.parametrize("has_native", [True, False])
+def test_resolve_event_backend_builds_queue_only_when_native_missing(
+    monkeypatch: pytest.MonkeyPatch, has_native: bool
+) -> None:
+    """_resolve_event_backend skips build_queue_backend when a native backend is available."""
+    cfg = SqliteConfig(connection_config={"database": ":memory:"})
+    build_calls = 0
+    sentinel_queue = object()
+    sentinel_native = types.SimpleNamespace(backend_name="notify") if has_native else None
+
+    def _counting_build(*_args: Any, **_kwargs: Any) -> object:
+        nonlocal build_calls
+        build_calls += 1
+        return sentinel_queue
+
+    monkeypatch.setattr(channel_mod, "build_queue_backend", _counting_build)
+    monkeypatch.setattr(channel_mod, "load_native_backend", lambda *_a, **_kw: sentinel_native)
+    try:
+        resolved, label = _resolve_event_backend(
+            cfg,
+            {"backend": "notify"},
+            "sqlite",
+            EventRuntimeHints(),
+            protocol_type=channel_mod.SyncEventBackendProtocol,
+        )
+    finally:
+        cfg.close_pool()
+
+    if has_native:
+        assert build_calls == 0
+        assert resolved is sentinel_native
+        assert label == "notify"
+    else:
+        assert build_calls == 1
+        assert resolved is sentinel_queue
+        assert label == "poll_queue"

@@ -1000,10 +1000,12 @@ def test_convert_skips_redundant_validation_retries_for_single_plain_dict(monkey
 
 def test_uuid_utils_deserialization_and_lazy_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     """uuid_utils.UUID fields coerce cleanly when loaded and never import uuid_utils when unloaded."""
+    from sqlspec.utils import module_loader
+
     _reset_schema_caches()
     saved_mod = sys.modules.get("uuid_utils")
     monkeypatch.delitem(sys.modules, "uuid_utils", raising=False)
-    monkeypatch.setattr(schema_msgspec, "_UUID_UTILS_TYPE", None)
+    monkeypatch.setattr(schema_msgspec, "_UUID_UTILS_TYPE_CACHE", None)
     assert schema_msgspec._resolve_uuid_utils_type() is None
     assert "uuid_utils" not in sys.modules
     if saved_mod is not None:
@@ -1011,6 +1013,9 @@ def test_uuid_utils_deserialization_and_lazy_resolution(monkeypatch: pytest.Monk
 
     pytest.importorskip("uuid_utils")
     import uuid_utils
+
+    module_loader.reset_dependency_cache("uuid_utils")
+    assert schema_msgspec._resolve_uuid_utils_type() is uuid_utils.UUID
 
     class _FastUuidModel(msgspec.Struct):
         id: uuid_utils.UUID

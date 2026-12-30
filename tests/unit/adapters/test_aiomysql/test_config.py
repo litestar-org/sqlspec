@@ -16,6 +16,7 @@ from sqlspec.adapters.aiomysql.config import (
     build_connection_config,
 )
 from sqlspec.adapters.aiomysql.core import build_statement_config
+from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.core import StatementConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import DatabaseConnectionError, ImproperConfigurationError, OperationalError
@@ -657,3 +658,8 @@ def test_aiomysql_alias_option_file_and_dsn_validation() -> None:
         build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})
     with pytest.raises(ImproperConfigurationError, match="ssl"):
         build_connection_config({"dsn": "mysql://u:p@h/db?ssl=true"})
+
+
+def test_aiomysql_inherits_base_provide_pool() -> None:
+    """AiomysqlConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
+    assert AiomysqlConfig.provide_pool is AsyncDatabaseConfig.provide_pool

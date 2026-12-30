@@ -2,6 +2,7 @@
 """Unit tests for CockroachDB psycopg retry helpers."""
 
 import inspect
+import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -524,3 +525,15 @@ def test_cockroach_psycopg_build_connection_config_none_and_scheme() -> None:
     })
     assert built["conninfo"] == "postgresql://u:p@h1:26257/db"
     assert "options" not in built
+
+
+def test_cockroach_psycopg_managed_options_pattern_is_precompiled() -> None:
+    """Managed options regex is compiled once at module scope and reused by build_connection_config."""
+    from sqlspec.adapters.cockroach_psycopg import core as crdb_core
+
+    assert isinstance(crdb_core._MANAGED_OPTIONS_PATTERN, re.Pattern)
+    built = build_connection_config({
+        "options": "--statement_timeout=10 -c custom_opt=1",
+        "idle_in_transaction_session_timeout": 50,
+    })
+    assert built["options"] == "-c custom_opt=1 -c statement_timeout=10 -c idle_in_transaction_session_timeout=50"

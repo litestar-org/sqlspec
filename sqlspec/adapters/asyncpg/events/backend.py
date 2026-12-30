@@ -124,16 +124,10 @@ class AsyncpgHybridEventsBackend:
             return await self._dequeue_hinted(channel)
 
     async def ack(self, event_id: str) -> None:
-        if await self._queue.ack(event_id):
-            self._runtime.increment_metric("events.ack")
-        else:
-            self._runtime.increment_metric("events.ack.unowned")
+        await self._queue.ack(event_id)
 
     async def nack(self, event_id: str) -> None:
-        if await self._queue.nack(event_id):
-            self._runtime.increment_metric("events.nack")
-        else:
-            self._runtime.increment_metric("events.nack.unowned")
+        await self._queue.nack(event_id)
 
     async def shutdown(self) -> None:
         hub = self._hub

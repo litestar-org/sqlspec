@@ -863,3 +863,54 @@ async def test_reconciler_savepoint_start_discards_stale_recovery_marker(
         runner_sync._execute_reconciler_step(driver_sync, descriptor, direction="up")  # pyright: ignore[reportPrivateUsage]
     assert observed_sync == [False]
     assert id(driver_sync) not in runner_sync._savepoint_recovered_drivers  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_driver_in_transaction_async_skips_sync_probe_when_overridden() -> None:
+    """_driver_in_transaction_async skips _connection_in_transaction when an AsyncDriverAdapterBase subclass overrides async probe."""
+    from sqlspec.core import StatementConfig
+    from sqlspec.driver._async import AsyncDriverAdapterBase
+
+    class _ProbeDriver(AsyncDriverAdapterBase):
+        dialect = "sqlite"
+
+        def __init__(self) -> None:
+            super().__init__(connection=object(), statement_config=StatementConfig())
+
+        @property
+        def data_dictionary(self) -> Any:
+            return None
+
+        async def _connection_in_transaction_async(self) -> bool:
+            return False
+
+        def _connection_in_transaction(self) -> bool:
+            raise AssertionError("sync probe must not be called when async probe is overridden")
+
+        async def begin(self) -> None:
+            pass
+
+        async def commit(self) -> None:
+            pass
+
+        async def rollback(self) -> None:
+            pass
+
+        async def dispatch_execute(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
+            return None
+
+        async def dispatch_execute_many(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
+            return None
+
+        async def dispatch_execute_script(self, cursor: Any, statement: Any) -> Any:
+            _ = cursor, statement
+            return None
+
+        def with_cursor(self, connection: Any) -> Any:
+            return connection
+
+        def handle_database_exceptions(self) -> Any:
+            return None
+
+    assert await _driver_in_transaction_async(_ProbeDriver()) is False

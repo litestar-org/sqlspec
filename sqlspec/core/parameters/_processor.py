@@ -556,7 +556,7 @@ class ParameterProcessor:
             target_style = self._select_execution_style(original_styles, config)
             input_named_parameters = self._named_parameters_for_style(param_info, target_style)
             mapping_plan = (
-                self._converter._build_conversion_plan(param_info, target_style)
+                self._converter._build_conversion_plan(param_info)
                 if self._converter._overrides_public_conversion
                 else None
             )
@@ -1282,9 +1282,7 @@ class ParameterProcessor:
         target_style = self._select_execution_style(original_styles, config)
         same_single_style = len(original_styles) == 1 and target_style in original_styles
         execution_plan = (
-            self._converter._build_conversion_plan(param_info, target_style)
-            if self._converter._overrides_public_conversion
-            else None
+            self._converter._build_conversion_plan(param_info) if self._converter._overrides_public_conversion else None
         )
         preserve_batch = (
             is_many

@@ -334,8 +334,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         self, data: "list[dict[str, Any]]", columns: "list[str]", alias: "str | None"
     ) -> "exp.Expr":
         """Create Oracle JSON_TABLE source with UTF-8 byte type inference and ERROR ON ERROR."""
-        sample_values: dict[str, Any] = {}
-        sample_byte_lengths: dict[str, int] = {}
+        column_values: dict[str, list[Any]] = {column: [] for column in columns}
         has_bool_value = False
         for record in data:
             for column, value in record.items():
@@ -343,17 +342,9 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                     continue
                 if isinstance(value, bool):
                     has_bool_value = True
-                existing = sample_values.get(column)
-                if existing is None:
-                    sample_values[column] = value
-                    if _ORACLE_TYPE_DISPATCHER.get(value) is None:
-                        sample_byte_lengths[column] = self._oracle_utf8_byte_length(value)
-                    continue
-                if _ORACLE_TYPE_DISPATCHER.get(existing) is None and _ORACLE_TYPE_DISPATCHER.get(value) is None:
-                    byte_len = self._oracle_utf8_byte_length(value)
-                    if byte_len > sample_byte_lengths.get(column, 0):
-                        sample_values[column] = value
-                        sample_byte_lengths[column] = byte_len
+                bucket = column_values.get(column)
+                if bucket is not None:
+                    bucket.append(value)
 
         payload_rows = (
             [{col: (int(val) if isinstance(val, bool) else val) for col, val in record.items()} for record in data]
@@ -374,7 +365,7 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
                         exp.JSONColumnDef(
                             this=exp.to_identifier(column),
                             kind=exp.DataType.build(
-                                self._infer_oracle_type(sample_values.get(column)), dialect="oracle"
+                                self._infer_oracle_column_type(column_values[column]), dialect="oracle"
                             ),
                             path=exp.Literal.string(self._format_oracle_json_path(column)),
                         )
@@ -463,6 +454,22 @@ class MergeUsingClauseMixin(_MergeAssignmentMixin):
         if resolved_type is not None:
             return resolved_type
         if value is not None and self._oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES:
+            return "CLOB"
+        return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
+
+    def _infer_oracle_column_type(self, values: Sequence[Any]) -> str:
+        """Infer a single widened Oracle JSON_TABLE column type across all non-null row values."""
+        if not values:
+            return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
+        if any(isinstance(value, (dict, list)) for value in values):
+            return "JSON" if all(isinstance(value, (dict, list)) for value in values) else "CLOB"
+        if all(isinstance(value, bool) for value in values):
+            return "NUMBER(1)"
+        if all(isinstance(value, (int, float, Decimal)) for value in values):
+            return "NUMBER"
+        if all(isinstance(value, datetime) for value in values):
+            return "TIMESTAMP"
+        if any(self._oracle_utf8_byte_length(value) > _ORACLE_VARCHAR2_MAX_BYTES for value in values):
             return "CLOB"
         return f"VARCHAR2({_ORACLE_VARCHAR2_MAX_BYTES})"
 

@@ -345,3 +345,59 @@ def test_base_sync_store_create_table_calls_prepare_schema_sync() -> None:
 
     _PreparingSyncStore(SimpleNamespace(provide_session=_FakeConfig().provide_session))._create_table()
     assert events == ["prepare", "execute", "commit"]
+
+
+@pytest.mark.parametrize(
+    ("owned", "has_commit", "row", "expected_commits", "expected_result"),
+    [
+        pytest.param(True, True, {"data": b"renewed"}, 1, b"renewed", id="owned-transactional"),
+        pytest.param(False, True, {"data": b"renewed"}, 0, b"renewed", id="borrowed-transactional"),
+        pytest.param(True, False, {"data": b"renewed"}, 0, b"renewed", id="owned-no-commit"),
+        pytest.param(True, True, None, 0, None, id="missing-row"),
+    ],
+)
+async def test_async_cursor_store_renew_returning_commit_contract(
+    owned: bool, has_commit: bool, row: dict[str, bytes] | None, expected_commits: int, expected_result: bytes | None
+) -> None:
+    """AsyncCursorSQLSpecStore.get commits owned transactional connections on renew-returning updates."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from sqlspec.extensions.litestar.store import AsyncCursorSQLSpecStore, _StoreConnection
+
+    commits = 0
+
+    class _ConnWithCommit:
+        async def commit(self) -> None:
+            nonlocal commits
+            commits += 1
+
+    class _ConnWithoutCommit:
+        pass
+
+    class _RenewReturningStore(AsyncCursorSQLSpecStore[Any]):
+        _renew_returning_sql_template = "UPDATE {table} SET expires_at = $1 WHERE session_id = $2 RETURNING data"
+
+        def _table_ddl(self) -> str:
+            return "CREATE TABLE litestar_session (session_id TEXT PRIMARY KEY, data BLOB, expires_at TEXT)"
+
+        def _drop_table_sql(self) -> list[str]:
+            return []
+
+        @asynccontextmanager
+        async def _store_connection(self, *, read_only: bool = False) -> AsyncIterator[Any]:
+            _ = read_only
+            yield _StoreConnection(_ConnWithCommit() if has_commit else _ConnWithoutCommit(), owned)
+
+        async def _fetch_one_async(
+            self, conn: Any, sql: Any, params: tuple[Any, ...] = (), *, dict_cursor: bool = False
+        ) -> Any:
+            _ = conn, sql, params, dict_cursor
+            return row
+
+    store = _RenewReturningStore(SimpleNamespace(extension_config={}))
+
+    result = await store.get("session-1", renew_for=60)
+
+    assert result == expected_result
+    assert commits == expected_commits

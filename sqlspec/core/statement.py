@@ -2400,6 +2400,10 @@ class StatementConfig:
             "sqlcommenter_enable_context": self.sqlcommenter_enable_context,
         }
         current_kwargs.update(kwargs)
+        if "parameter_validator" in kwargs and "parameter_converter" not in kwargs:
+            new_validator = kwargs["parameter_validator"]
+            if new_validator is not None and new_validator is not self.parameter_converter.validator:
+                current_kwargs["parameter_converter"] = ParameterConverter(new_validator)
         return type(self)(**current_kwargs)
 
     def _with_dialect(self, dialect: str) -> "StatementConfig":

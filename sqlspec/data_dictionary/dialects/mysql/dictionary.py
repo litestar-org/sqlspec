@@ -1,6 +1,6 @@
 """Shared MySQL-family data dictionary implementations for sync and async drivers."""
 
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from mypy_extensions import mypyc_attr
 
@@ -44,8 +44,6 @@ if TYPE_CHECKING:
 
 __all__ = ("MySQLAsyncDataDictionary", "MySQLSyncDataDictionary")
 
-_MAX_ENGINE_VERSION_CACHE_SIZE: Final = 256
-
 
 @mypyc_attr(allow_interpreted_subclasses=True, native_class=False)
 class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
@@ -59,18 +57,18 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
 
     async def get_version(self, driver: "AsyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = id(driver)
-        if cache_key in self._version_fetch_attempted:
-            return self._version_cache.get(cache_key)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         engine_version = await self._get_engine_version(driver)
         if engine_version is None:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, engine_version.version)
-        self.cache_version(cache_key, engine_version.version)
+        self._cache_driver_version(driver, engine_version.version)
         return engine_version.version
 
     async def get_feature_flag(self, driver: "AsyncDriverAdapterBase", feature: str) -> bool:
@@ -325,21 +323,19 @@ class MySQLAsyncDataDictionary(AsyncDataDictionaryBase):
         return schema_name or None
 
     async def _get_engine_version(self, driver: "AsyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = id(driver)
-        if cache_key in self._engine_version_cache:
-            return self._engine_version_cache[cache_key]
-        if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
-            self._engine_version_cache.pop(next(iter(self._engine_version_cache)))
+        cached, cached_engine = self._get_driver_cached_engine_version(driver)
+        if cached:
+            return cast("MySQLEngineVersion | None", cached_engine)
         try:
             version_value = await driver.select_value_or_none(self.get_query_text("version", "current"))
         except Exception:
-            self._engine_version_cache[cache_key] = None
+            self._cache_driver_engine_version(driver, None)
             return None
         if not version_value:
-            self._engine_version_cache[cache_key] = None
+            self._cache_driver_engine_version(driver, None)
             return None
         engine_version = parse_mysql_engine_version(str(version_value))
-        self._engine_version_cache[cache_key] = engine_version
+        self._cache_driver_engine_version(driver, engine_version)
         return engine_version
 
     async def _get_metadata_dialect(self, driver: "AsyncDriverAdapterBase") -> str:
@@ -382,18 +378,18 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
 
     def get_version(self, driver: "SyncDriverAdapterBase") -> "VersionInfo | None":
         """Get MySQL database version information."""
-        cache_key = id(driver)
-        if cache_key in self._version_fetch_attempted:
-            return self._version_cache.get(cache_key)
+        cached, cached_version = self._get_driver_cached_version(driver)
+        if cached:
+            return cached_version
 
         engine_version = self._get_engine_version(driver)
         if engine_version is None:
             self._log_version_unavailable(type(self).dialect, "missing")
-            self.cache_version(cache_key, None)
+            self._cache_driver_version(driver, None)
             return None
 
         self._log_version_detected(type(self).dialect, engine_version.version)
-        self.cache_version(cache_key, engine_version.version)
+        self._cache_driver_version(driver, engine_version.version)
         return engine_version.version
 
     def get_feature_flag(self, driver: "SyncDriverAdapterBase", feature: str) -> bool:
@@ -648,21 +644,19 @@ class MySQLSyncDataDictionary(SyncDataDictionaryBase):
         return schema_name or None
 
     def _get_engine_version(self, driver: "SyncDriverAdapterBase") -> "MySQLEngineVersion | None":
-        cache_key = id(driver)
-        if cache_key in self._engine_version_cache:
-            return self._engine_version_cache[cache_key]
-        if len(self._engine_version_cache) >= _MAX_ENGINE_VERSION_CACHE_SIZE:
-            self._engine_version_cache.pop(next(iter(self._engine_version_cache)))
+        cached, cached_engine = self._get_driver_cached_engine_version(driver)
+        if cached:
+            return cast("MySQLEngineVersion | None", cached_engine)
         try:
             version_value = driver.select_value_or_none(self.get_query_text("version", "current"))
         except Exception:
-            self._engine_version_cache[cache_key] = None
+            self._cache_driver_engine_version(driver, None)
             return None
         if not version_value:
-            self._engine_version_cache[cache_key] = None
+            self._cache_driver_engine_version(driver, None)
             return None
         engine_version = parse_mysql_engine_version(str(version_value))
-        self._engine_version_cache[cache_key] = engine_version
+        self._cache_driver_engine_version(driver, engine_version)
         return engine_version
 
     def _get_metadata_dialect(self, driver: "SyncDriverAdapterBase") -> str:
