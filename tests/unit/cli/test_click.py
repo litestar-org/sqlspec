@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 import sqlspec
-from sqlspec._click import COMMAND_ORDER, alias_group, group_command
+from sqlspec.cli import COMMAND_ORDER, alias_group, group_command
 from sqlspec.exceptions import MissingDependencyError
 
 _REPO_ROOT = Path(sqlspec.__file__).resolve().parents[1]

@@ -61,14 +61,14 @@ def test_get_database_migration_plugin_raises_when_missing() -> None:
 def test_supports_aliases_true_for_litestar_group() -> None:
     """supports_aliases detects aliases on RichGroup subclasses even when add_command is overridden."""
     pytest.importorskip("rich_click")
-    from sqlspec._click import supports_aliases
+    from sqlspec.cli import supports_aliases
 
     assert supports_aliases(LitestarGroup) is True
 
 
 def test_database_group_command_order_in_help() -> None:
     """Litestar db --help lists migration commands in workflow order."""
-    from sqlspec._click import COMMAND_ORDER
+    from sqlspec.cli import COMMAND_ORDER
 
     config = SqliteConfig(connection_config={"database": ":memory:"}, migration_config={"enabled": True})
     sqlspec = SQLSpec()

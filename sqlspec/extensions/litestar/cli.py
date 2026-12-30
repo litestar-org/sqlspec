@@ -8,12 +8,11 @@ from litestar.exceptions import MissingDependencyException
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
 
 try:
-    from sqlspec._click import COMMAND_ORDER, alias_group, click
+    from sqlspec.cli import COMMAND_ORDER, add_migration_commands, alias_group, click  # type: ignore[attr-defined]
 except MissingDependencyError as exc:
     package_name = "click"
     raise MissingDependencyException(package_name, extra="cli") from exc
 
-from sqlspec.cli import add_migration_commands
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 from sqlspec.utils.concurrency import run_async
 
