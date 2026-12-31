@@ -532,14 +532,6 @@ class MysqlConnectorSyncConfig(
         **kwargs: Any,
     ) -> None:
         connection_config = build_connection_config(connection_config)
-        if any(connection_config.get(key) for key in ("ssl_ca", "ssl_cert", "ssl_key")) and not (
-            connection_config.get("ssl_cert") and connection_config.get("ssl_key")
-        ):
-            msg = (
-                "Async mysql-connector requires both 'ssl_cert' and 'ssl_key' whenever any of "
-                "'ssl_ca', 'ssl_cert', or 'ssl_key' is configured."
-            )
-            raise ImproperConfigurationError(msg)
 
         statement_config = statement_config or default_statement_config
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)

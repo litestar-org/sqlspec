@@ -1235,6 +1235,15 @@ def test_mysqlconnector_option_groups_requires_option_files(connection_config: d
         build_connection_config(connection_config)
 
 
+@pytest.mark.parametrize("tls_config", [{"ssl_ca": "/ca.pem"}, {"ssl_disabled": True, "ssl_ca": "/ca.pem"}])
+def test_mysqlconnector_sync_accepts_ssl_ca_without_client_cert_pair(tls_config: dict[str, Any]) -> None:
+    """Sync mysql-connector allows ssl_ca-only TLS and ssl_disabled=True with ssl_ca."""
+    config = MysqlConnectorSyncConfig(connection_config=tls_config)
+    assert config.connection_config["ssl_ca"] == "/ca.pem"
+    if "ssl_disabled" in tls_config:
+        assert config.connection_config["ssl_disabled"] is True
+
+
 @pytest.mark.parametrize(
     "tls_config",
     [
