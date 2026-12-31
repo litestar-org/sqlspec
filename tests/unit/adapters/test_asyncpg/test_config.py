@@ -937,3 +937,17 @@ def test_asyncpg_derive_pool_extra_overrides_dsn_none_and_multihost_ports() -> N
 def test_asyncpg_extract_dsn_port(dsn: str, expected: int | list[int] | None) -> None:
     """_extract_dsn_port supports single-host, multi-host, IPv6, query, and conninfo ports."""
     assert config_mod._extract_dsn_port(dsn) == expected  # pyright: ignore[reportPrivateUsage]
+
+
+def test_asyncpg_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """An explicit top-level dsn override beats endpoint identity keys inside extra."""
+    primary = AsyncpgConfig(connection_config={"dsn": "postgresql://w@writer/rw"})
+    derived = primary.derive_pool(
+        dsn="postgresql://user@reader/ro",
+        extra={"host": "stale_extra", "dbname": "stale_db", "user": "stale_u", "command_timeout": 15.0},
+    )
+    assert derived.connection_config["dsn"] == "postgresql://user@reader/ro"
+    assert derived.connection_config["command_timeout"] == 15.0
+    assert "host" not in derived.connection_config
+    assert "database" not in derived.connection_config
+    assert "user" not in derived.connection_config

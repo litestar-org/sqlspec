@@ -1150,3 +1150,17 @@ def test_psqlpy_derive_preserves_configure_extra_options_and_load_balance_hosts(
 
     direct = primary.derive_direct_config()
     assert direct._user_configure is configure_cb  # pyright: ignore[reportPrivateUsage]
+
+
+def test_psqlpy_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """An explicit top-level dsn override beats endpoint identity keys inside extra."""
+    primary = PsqlpyConfig(connection_config={"dsn": "postgresql://w@writer/rw"})
+    derived = primary.derive_pool(
+        dsn="postgresql://user@reader/ro",
+        extra={"host": "stale_extra", "db_name": "stale_db", "username": "stale_u", "options": "-c work_mem=64MB"},
+    )
+    assert derived.connection_config["dsn"] == "postgresql://user@reader/ro"
+    assert derived.connection_config["options"] == "-c work_mem=64MB"
+    assert "host" not in derived.connection_config
+    assert "db_name" not in derived.connection_config
+    assert "username" not in derived.connection_config

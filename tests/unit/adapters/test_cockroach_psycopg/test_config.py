@@ -1910,3 +1910,20 @@ def test_cockroach_psycopg_native_storage_handles_kwargs_none(
     """enable_native_storage autocommit validation handles kwargs=None without TypeError."""
     with pytest.raises(ImproperConfigurationError, match="autocommit=True"):
         config_cls(connection_config={"kwargs": None}, driver_features={"enable_native_storage": True})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("config_cls", [CockroachPsycopgSyncConfig, CockroachPsycopgAsyncConfig])
+def test_cockroach_psycopg_derive_pool_explicit_conninfo_ignores_extra_endpoint_keys(
+    config_cls: type[CockroachPsycopgSyncConfig] | type[CockroachPsycopgAsyncConfig],
+) -> None:
+    """An explicit top-level conninfo/dsn override beats endpoint identity keys inside extra."""
+    primary = config_cls(connection_config={"conninfo": "postgresql://w@writer:26257/rw"})
+    derived = primary.derive_pool(
+        dsn="cockroachdb://user@reader:26258/ro",
+        extra={"host": "stale_extra", "dbname": "stale_db", "user": "stale_u", "application_name": "reader-app"},
+    )
+    assert derived.connection_config["conninfo"] == "postgresql://user@reader:26258/ro"
+    assert derived.connection_config["application_name"] == "reader-app"
+    assert "host" not in derived.connection_config
+    assert "dbname" not in derived.connection_config
+    assert "user" not in derived.connection_config

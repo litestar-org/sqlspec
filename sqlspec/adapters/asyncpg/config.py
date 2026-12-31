@@ -678,9 +678,11 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             else:
                 config["server_settings"] = dict(self._explicit_server_settings)
         aliases = ("dsn", "url", "conninfo", "connection_string")
+        explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
         explicit_dsn = next(
             (effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None
         )
+        endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
         if explicit_dsn is not None:
             for key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
@@ -690,6 +692,12 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                 if key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS and key not in aliases
             })
             config["dsn"] = explicit_dsn
+            if explicit_top_dsn is not None and extra_map:
+                cleaned_extra = {k: v for k, v in extra_map.items() if k not in _ASYNCPG_ENDPOINT_IDENTITY_KEYS}
+                if cleaned_extra:
+                    config["extra"] = cleaned_extra
+                else:
+                    config.pop("extra", None)
         elif "host" in effective_overrides and "port" not in effective_overrides:
             host_arity = _host_arity(effective_overrides["host"])
             if isinstance(config.get("dsn"), str):
@@ -705,8 +713,8 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                     _reconcile_inherited_port(config, host_arity)
             else:
                 _reconcile_inherited_port(config, host_arity)
-        _resolve_alias_override(config, overrides, extra_map, "database", ("database", "dbname", "db"))
-        _resolve_alias_override(config, overrides, extra_map, "user", ("user", "username"))
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "database", ("database", "dbname", "db"))
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
         _resolve_alias_override(config, overrides, extra_map, "timeout", ("timeout", "connect_timeout"))
         return config
 

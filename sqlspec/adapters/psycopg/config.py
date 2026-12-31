@@ -1427,13 +1427,21 @@ def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Ma
         if value is not None or key not in effective_overrides:
             effective_overrides[key] = value
     aliases = ("conninfo", "dsn", "url", "connection_string")
+    explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
     explicit_dsn = next((effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None)
+    endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
     if explicit_dsn is not None:
         _strip_endpoint_identity(config)
         for key, value in overrides.items():
             if key in _PSYCOPG_ENDPOINT_IDENTITY_KEYS and key not in aliases:
                 config[key] = value
         config["conninfo"] = explicit_dsn
+        if explicit_top_dsn is not None and extra_map:
+            cleaned_extra = {k: v for k, v in extra_map.items() if k not in _PSYCOPG_ENDPOINT_IDENTITY_KEYS}
+            if cleaned_extra:
+                config["extra"] = cleaned_extra
+            else:
+                config.pop("extra", None)
     elif "kwargs" not in overrides and isinstance(config.get("kwargs"), dict):
         cleaned_kwargs = dict(config["kwargs"])
         for key in effective_overrides:
@@ -1449,8 +1457,8 @@ def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Ma
             config["kwargs"] = cleaned_kwargs
         else:
             config.pop("kwargs", None)
-    _resolve_alias_override(config, overrides, extra_map, "dbname", ("dbname", "database", "db"))
-    _resolve_alias_override(config, overrides, extra_map, "user", ("user", "username"))
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "dbname", ("dbname", "database", "db"))
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
     return config
 
 

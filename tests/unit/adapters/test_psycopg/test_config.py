@@ -1580,3 +1580,20 @@ def test_psycopg_derive_pool_extra_dsn_dsn_none_and_direct_host_clears_port(
 def test_psycopg_inherits_base_provide_pool(config_cls: type[Any], base_cls: type[Any]) -> None:
     """Psycopg configs inherit the locked base provide_pool implementation."""
     assert config_cls.provide_pool is base_cls.provide_pool
+
+
+@pytest.mark.parametrize("config_cls", [PsycopgSyncConfig, PsycopgAsyncConfig])
+def test_psycopg_derive_pool_explicit_conninfo_ignores_extra_endpoint_keys(
+    config_cls: type[PsycopgSyncConfig] | type[PsycopgAsyncConfig],
+) -> None:
+    """An explicit top-level conninfo/dsn override beats endpoint identity keys inside extra."""
+    primary = config_cls(connection_config={"conninfo": "postgresql://w@writer/rw"})
+    derived = primary.derive_pool(
+        dsn="postgresql://user@reader/ro",
+        extra={"host": "stale_extra", "dbname": "stale_db", "user": "stale_u", "application_name": "reader-app"},
+    )
+    assert derived.connection_config["conninfo"] == "postgresql://user@reader/ro"
+    assert derived.connection_config["application_name"] == "reader-app"
+    assert "host" not in derived.connection_config
+    assert "dbname" not in derived.connection_config
+    assert "user" not in derived.connection_config

@@ -523,9 +523,11 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             if value is not None or key not in effective_overrides:
                 effective_overrides[key] = value
         aliases = ("dsn", "conninfo", "url", "connection_string")
+        explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
         explicit_dsn = next(
             (effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None
         )
+        endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
         if explicit_dsn is not None:
             for key in _PSQLPY_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
@@ -535,12 +537,20 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
                 if key in _PSQLPY_ENDPOINT_IDENTITY_KEYS and key not in aliases
             })
             config["dsn"] = explicit_dsn
+            if explicit_top_dsn is not None and extra_map:
+                cleaned_extra = {k: v for k, v in extra_map.items() if k not in _PSQLPY_ENDPOINT_IDENTITY_KEYS}
+                if cleaned_extra:
+                    config["extra"] = cleaned_extra
+                else:
+                    config.pop("extra", None)
         for canonical, aliases_for_field in (
             ("db_name", ("db_name", "database", "dbname", "db")),
             ("username", ("username", "user")),
         ):
             top_val = next((overrides[key] for key in aliases_for_field if overrides.get(key) is not None), None)
-            extra_val = next((extra_map[key] for key in aliases_for_field if extra_map.get(key) is not None), None)
+            extra_val = next(
+                (endpoint_extra_map[key] for key in aliases_for_field if endpoint_extra_map.get(key) is not None), None
+            )
             chosen = top_val if top_val is not None else extra_val
             if chosen is not None:
                 for key in aliases_for_field:
@@ -565,17 +575,18 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             "target_session_attrs",
             "load_balance_hosts",
         }
-        if isinstance(config.get("dsn"), str) and identity_fields.intersection(effective_overrides):
+        dsn_merge_source: Mapping[str, Any] = overrides if explicit_top_dsn is not None else effective_overrides
+        if isinstance(config.get("dsn"), str) and identity_fields.intersection(dsn_merge_source):
             override_for_build: dict[str, Any] = {k: v for k, v in overrides.items() if k != "extra"}
-            if extra_map:
-                override_for_build["extra"] = dict(extra_map)
+            if endpoint_extra_map:
+                override_for_build["extra"] = dict(endpoint_extra_map)
             normalized_overrides = build_connection_config(override_for_build)
             for key in identity_fields:
-                if key in effective_overrides and effective_overrides[key] is None:
+                if key in dsn_merge_source and dsn_merge_source[key] is None:
                     normalized_overrides[key] = None
             for canonical, none_aliases in (("db_name", ("database", "dbname", "db")), ("username", ("user",))):
                 if canonical not in normalized_overrides and any(
-                    alias in effective_overrides and effective_overrides[alias] is None for alias in none_aliases
+                    alias in dsn_merge_source and dsn_merge_source[alias] is None for alias in none_aliases
                 ):
                     normalized_overrides[canonical] = None
             config["dsn"] = self._merge_derived_dsn(config["dsn"], normalized_overrides)

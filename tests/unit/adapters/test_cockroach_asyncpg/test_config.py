@@ -1259,3 +1259,11 @@ def test_cockroach_asyncpg_derive_pool_extra_dsn_none_and_multihost_ports() -> N
     assert "host" not in dsn_child.connection_config
     assert "port" not in dsn_child.connection_config
     assert "user" not in dsn_child.connection_config
+
+    top_dsn_child = primary.derive_pool(
+        dsn="cockroachdb://user@reader/ro", extra={"host": "stale_extra", "dbname": "stale_db", "command_timeout": 12.0}
+    )
+    assert top_dsn_child.connection_config["dsn"] == "postgresql://user@reader/ro"
+    assert top_dsn_child.connection_config["command_timeout"] == 12.0
+    assert "host" not in top_dsn_child.connection_config
+    assert "database" not in top_dsn_child.connection_config
