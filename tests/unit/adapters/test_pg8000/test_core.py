@@ -10,6 +10,7 @@ from uuid import UUID
 import pg8000.dbapi
 import pytest
 
+from sqlspec.adapters.pg8000 import Pg8000Config
 from sqlspec.adapters.pg8000 import core as pg8000_core
 from sqlspec.adapters.pg8000._typing import PG8000_DRIVER_ERRORS, Pg8000InterfaceError
 from sqlspec.adapters.pg8000.core import (
@@ -810,3 +811,30 @@ def test_pg8000_startup_params_three_layer_merge_and_host_clears_unix_sock() -> 
     assert "unix_sock" not in derived
     assert "sock" not in derived
     assert derived["database"] == "new"
+
+
+def test_pg8000_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """An explicit top-level dsn override beats endpoint identity keys inside extra."""
+    primary = Pg8000Config(connection_config={"dsn": "postgresql://w@writer/rw"})
+    derived = primary.derive_pool(
+        dsn="postgresql://user@reader/ro",
+        extra={"host": "stale_extra", "database": "stale_db", "user": "stale_u", "application_name": "reader-app"},
+    )
+    assert derived.connection_config["host"] == "reader"
+    assert derived.connection_config["database"] == "ro"
+    assert derived.connection_config["user"] == "user"
+    assert derived.connection_config["application_name"] == "reader-app"
+
+    merged = pg8000_core.merge_derive_overrides(
+        {"dsn": "postgresql://w@writer/rw"},
+        {"dsn": "postgresql://user@reader/ro", "extra": {"host": "stale_extra", "database": "stale_db"}},
+    )
+    assert merged["dsn"] == "postgresql://user@reader/ro"
+    assert "extra" not in merged
+
+    inherited = pg8000_core.merge_derive_overrides(
+        {"dsn": "postgresql://w@writer/rw", "extra": {"host": "stale_inherited", "application_name": "keep"}},
+        {"dsn": "postgresql://user@reader/ro"},
+    )
+    assert inherited["dsn"] == "postgresql://user@reader/ro"
+    assert inherited["extra"] == {"application_name": "keep"}

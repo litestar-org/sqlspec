@@ -966,6 +966,10 @@ def merge_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[st
         if value is not None or key not in effective_overrides:
             effective_overrides[key] = value
 
+    explicit_top_dsn = any(overrides.get(key) is not None for key in _DSN_KEYS)
+    endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn else extra_map
+    alias_presence_source: Mapping[str, Any] = overrides if explicit_top_dsn else effective_overrides
+
     result = dict(base_config)
     if any(effective_overrides.get(key) is not None for key in _DSN_KEYS):
         for endpoint_key in _ENDPOINT_IDENTITY_KEYS:
@@ -981,16 +985,25 @@ def merge_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[st
                 result.pop(sock_key, None)
 
     result.update(overrides)
+    current_extra = result.get("extra")
+    if explicit_top_dsn and isinstance(current_extra, Mapping):
+        cleaned_extra = {k: v for k, v in current_extra.items() if k not in _ENDPOINT_IDENTITY_KEYS}
+        if cleaned_extra:
+            result["extra"] = cleaned_extra
+        else:
+            result.pop("extra", None)
     for canonical, alternatives in _CONNECTION_ALIASES.items():
         all_aliases = (canonical, *alternatives)
         top_val = next((overrides[key] for key in all_aliases if overrides.get(key) is not None), None)
-        extra_val = next((extra_map[key] for key in all_aliases if extra_map.get(key) is not None), None)
+        extra_val = next(
+            (endpoint_extra_map[key] for key in all_aliases if endpoint_extra_map.get(key) is not None), None
+        )
         chosen = top_val if top_val is not None else extra_val
         if chosen is not None:
             for key in all_aliases:
                 result.pop(key, None)
             result[canonical] = chosen
-        elif canonical not in overrides and any(alias in effective_overrides for alias in alternatives):
+        elif canonical not in overrides and any(alias in alias_presence_source for alias in alternatives):
             result.pop(canonical, None)
     _normalize_connection_aliases(result)
     return result
