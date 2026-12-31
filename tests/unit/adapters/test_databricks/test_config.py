@@ -27,6 +27,7 @@ from sqlspec.adapters.databricks import (
     DatabricksSyncDataDictionary,
     DatabricksSyncMigrationTracker,
 )
+from sqlspec.adapters.databricks.core import normalize_connection_params
 from sqlspec.adapters.databricks.pool import _resolve_ignore_transactions
 from sqlspec.adapters.databricks.tenant import DatabricksTenantLease, _resolve_lease_ignore_transactions
 from sqlspec.core import ParameterStyle
@@ -768,3 +769,74 @@ def test_databricks_non_m2m_auth_strips_client_credentials(auth_type: str) -> No
     normalized = normalize_connection_params({"auth_type": auth_type, "client_id": "cid", "client_secret": "csec"})
     assert "client_id" not in normalized
     assert "client_secret" not in normalized
+
+
+@pytest.mark.parametrize("auth_type", ["databricks-oauth", "azure-oauth"])
+@pytest.mark.parametrize(
+    "token_source",
+    [
+        {"access_token": "stale_pat"},
+        {"extra": {"access_token": "stale_pat"}},
+        {"dsn": "databricks://token:stale_pat@reader.cloud.databricks.com/cat/sch?http_path=/sql/1.0/r"},
+    ],
+    ids=["top-level", "extra", "dsn"],
+)
+def test_databricks_oauth_strips_access_token_from_all_sources(auth_type: str, token_source: dict[str, Any]) -> None:
+    """databricks-oauth and azure-oauth remove access_token from top-level, extra, and DSN inputs."""
+    params = normalize_connection_params({
+        "server_hostname": "reader.cloud.databricks.com",
+        "http_path": "/sql/1.0/r",
+        "auth_type": auth_type,
+        **token_source,
+    })
+    assert params["auth_type"] == auth_type
+    assert "access_token" not in params
+
+
+def test_databricks_derive_pool_strips_shadowed_keys_from_same_call_extra() -> None:
+    """derive_pool strips shadowed endpoint and auth keys from same-call extra and OAuth overrides."""
+    parent = DatabricksConfig(
+        connection_config={
+            "server_hostname": "writer.cloud.databricks.com",
+            "http_path": "/sql/1.0/w",
+            "access_token": "writer_tok",
+        }
+    )
+    dsn_derived = parent.derive_pool(
+        dsn="databricks://token:fresh_tok@reader.cloud.databricks.com/cat/sch?http_path=/sql/1.0/r",
+        extra={
+            "server_hostname": "stale_extra",
+            "http_path": "/sql/1.0/stale",
+            "access_token": "stale_tok",
+            "use_kernel": True,
+        },
+    )
+    assert dsn_derived.connection_config["extra"] == {"use_kernel": True}
+    dsn_params = normalize_connection_params(dsn_derived.connection_config)
+    assert dsn_params["server_hostname"] == "reader.cloud.databricks.com"
+    assert dsn_params["http_path"] == "/sql/1.0/r"
+    assert dsn_params["access_token"] == "fresh_tok"
+    assert dsn_params["use_kernel"] is True
+
+    pat_derived = parent.derive_pool(
+        access_token="fresh_pat", extra={"client_id": "stale_cid", "client_secret": "stale_sec"}
+    )
+    assert "extra" not in pat_derived.connection_config
+    pat_params = normalize_connection_params(pat_derived.connection_config)
+    assert pat_params["access_token"] == "fresh_pat"
+    assert "client_id" not in pat_params
+    assert "client_secret" not in pat_params
+
+    oauth_derived = parent.derive_pool(auth_type="databricks-oauth", extra={"access_token": "stale_pat"})
+    assert "extra" not in oauth_derived.connection_config
+    oauth_params = normalize_connection_params(oauth_derived.connection_config)
+    assert oauth_params["auth_type"] == "databricks-oauth"
+    assert "access_token" not in oauth_params
+
+    oauth_dsn = parent.derive_pool(
+        dsn="databricks://token:stale_pat@reader.cloud.databricks.com/cat/sch?http_path=/sql/1.0/r",
+        auth_type="databricks-oauth",
+    )
+    oauth_dsn_params = normalize_connection_params(oauth_dsn.connection_config)
+    assert oauth_dsn_params["auth_type"] == "databricks-oauth"
+    assert "access_token" not in oauth_dsn_params

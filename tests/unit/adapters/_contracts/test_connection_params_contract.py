@@ -798,3 +798,232 @@ def test_dsn_parse_errors_redact_canary_and_drop_cause(adapter_name: str, sample
     assert _CANARY not in str(getattr(err, "detail", "") or "")
     assert _CANARY not in "".join(traceback.format_exception(err))
     assert err.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("adapter", "pkg", "config_name", "parent_cfg", "derive_kwargs", "check_key", "expected", "absent_keys"),
+    [
+        (
+            "oracledb",
+            "oracledb",
+            "OracleSyncConfig",
+            {"dsn": "writer/rw"},
+            {"dsn": "reader/ro", "extra": {"host": "stale", "service_name": "stale"}},
+            "dsn",
+            "reader/ro",
+            ("host", "service_name"),
+        ),
+        (
+            "oracledb",
+            "oracledb",
+            "OracleAsyncConfig",
+            {"dsn": "writer/rw"},
+            {"dsn": "reader/ro", "extra": {"host": "stale", "service_name": "stale"}},
+            "dsn",
+            "reader/ro",
+            ("host", "service_name"),
+        ),
+        (
+            "aiomysql",
+            "aiomysql",
+            "AiomysqlConfig",
+            {"dsn": "mysql://writer_u@writer/rw"},
+            {
+                "dsn": "mysql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u", "port": 3307},
+            },
+            "db",
+            "ro",
+            (),
+        ),
+        (
+            "asyncmy",
+            "asyncmy",
+            "AsyncmyConfig",
+            {"dsn": "mysql://writer_u@writer/rw"},
+            {
+                "dsn": "mysql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u", "port": 3307},
+            },
+            "database",
+            "ro",
+            (),
+        ),
+        (
+            "pymysql",
+            "pymysql",
+            "PyMysqlConfig",
+            {"dsn": "mysql://writer_u@writer/rw"},
+            {
+                "dsn": "mysql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u", "port": 3307},
+            },
+            "database",
+            "ro",
+            (),
+        ),
+        (
+            "mysqlconnector",
+            "mysql.connector",
+            "MysqlConnectorSyncConfig",
+            {"dsn": "mysql://writer_u@writer/rw"},
+            {
+                "dsn": "mysql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u", "port": 3307},
+            },
+            "database",
+            "ro",
+            (),
+        ),
+        (
+            "mysqlconnector",
+            "mysql.connector",
+            "MysqlConnectorAsyncConfig",
+            {"dsn": "mysql://writer_u@writer/rw"},
+            {
+                "dsn": "mysql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u", "port": 3307},
+            },
+            "database",
+            "ro",
+            (),
+        ),
+        (
+            "pg8000",
+            "pg8000",
+            "Pg8000Config",
+            {"dsn": "postgresql://writer_u@writer/rw"},
+            {
+                "dsn": "postgresql://reader_u@reader/ro",
+                "extra": {"host": "stale", "database": "stale_db", "user": "stale_u"},
+            },
+            "database",
+            "ro",
+            (),
+        ),
+        (
+            "mssql_python",
+            "mssql_python",
+            "MssqlPythonConfig",
+            {"server": "writer", "database": "rw"},
+            {"connection_string": "Server=reader;Database=ro", "extra": {"server": "stale", "database": "stale_db"}},
+            "connection_string",
+            "Server=reader;Database=ro",
+            (),
+        ),
+        (
+            "arrow_odbc",
+            "arrow_odbc",
+            "ArrowOdbcConfig",
+            {"server": "writer", "database": "rw"},
+            {"connection_string": "Server=reader;Database=ro", "extra": {"server": "stale", "database": "stale_db"}},
+            "connection_string",
+            "Server=reader;Database=ro",
+            (),
+        ),
+        (
+            "adbc",
+            "adbc_driver_manager",
+            "AdbcConfig",
+            {"driver": "postgresql", "uri": "postgresql://writer_u@writer/rw"},
+            {"dsn": "postgresql://reader_u@reader/ro", "extra": {"uri": "postgresql://stale@stale/s"}},
+            "uri",
+            "postgresql://reader_u@reader/ro",
+            (),
+        ),
+        (
+            "databricks",
+            "databricks.sql",
+            "DatabricksConfig",
+            {"server_hostname": "w.cloud.databricks.com", "http_path": "/sql/1.0/w", "access_token": "w_tok"},
+            {
+                "dsn": "databricks://token:r_tok@r.cloud.databricks.com/cat/sch?http_path=/sql/1.0/r",
+                "extra": {"server_hostname": "stale", "http_path": "/sql/1.0/stale", "access_token": "stale_tok"},
+            },
+            "server_hostname",
+            "r.cloud.databricks.com",
+            (),
+        ),
+    ],
+)
+def test_derive_pool_explicit_endpoint_ignores_stale_extra(
+    adapter: str,
+    pkg: str,
+    config_name: str,
+    parent_cfg: dict[str, Any],
+    derive_kwargs: dict[str, Any],
+    check_key: str,
+    expected: Any,
+    absent_keys: tuple[str, ...],
+) -> None:
+    """derive_pool keeps explicit top-level DSN/connection_string overrides ahead of stale extra keys."""
+    pytest.importorskip(pkg)
+    config_cls = load_adapter_attr(adapter, "config", config_name)
+    derived = config_cls(connection_config=parent_cfg).derive_pool(**derive_kwargs)
+    if adapter == "oracledb":
+        resolved = derived.connection_config
+    elif adapter == "databricks":
+        normalize_fn = load_adapter_attr(adapter, "core", "normalize_connection_params")
+        resolved = normalize_fn(derived.connection_config)
+    elif adapter in {"mssql_python", "arrow_odbc"}:
+        build_fn = load_adapter_attr(adapter, "core", "build_connection_config")
+        conn_str, _ = build_fn(derived.connection_config)
+        resolved = {"connection_string": conn_str}
+    elif adapter == "adbc":
+        resolved = derived.connection_config
+    else:
+        build_fn = load_adapter_attr(adapter, "config", "build_connection_config")
+        resolved = build_fn(derived.connection_config)
+    assert resolved[check_key] == expected
+    assert all(key not in resolved for key in absent_keys)
+
+
+@pytest.mark.parametrize("auth_type", ["databricks-oauth", "azure-oauth"])
+@pytest.mark.parametrize(
+    "token_source",
+    [
+        {"access_token": "stale_pat"},
+        {"extra": {"access_token": "stale_pat"}},
+        {"dsn": "databricks://token:stale_pat@r.cloud.databricks.com/cat/sch?http_path=/sql/1.0/r"},
+    ],
+    ids=["top-level", "extra", "dsn"],
+)
+def test_contract_databricks_oauth_strips_access_token(auth_type: str, token_source: dict[str, Any]) -> None:
+    """Databricks OAuth modes drop access_token from top-level, extra, and DSN sources."""
+    pytest.importorskip("databricks.sql")
+    normalize_fn = load_adapter_attr("databricks", "core", "normalize_connection_params")
+    resolved = normalize_fn({
+        "server_hostname": "r.cloud.databricks.com",
+        "http_path": "/sql/1.0/r",
+        "auth_type": auth_type,
+        **token_source,
+    })
+    assert resolved["auth_type"] == auth_type
+    assert "access_token" not in resolved
+
+
+@pytest.mark.parametrize("config_name", ["MysqlConnectorSyncConfig", "MysqlConnectorAsyncConfig"])
+@pytest.mark.parametrize(
+    ("canonical_key", "parent_val", "alias_key", "alias_val"),
+    [
+        ("connection_timeout", 5, "connect_timeout", 30),
+        ("database", "old_db", "db", "new_db"),
+        ("user", "old_u", "username", "new_u"),
+        ("password", "old_pw", "passwd", "new_pw"),
+        ("option_files", "/old.cnf", "read_default_file", "/new.cnf"),
+        ("allow_local_infile", False, "local_infile", True),
+    ],
+)
+def test_contract_mysqlconnector_extra_aliases_override_parent(
+    config_name: str, canonical_key: str, parent_val: Any, alias_key: str, alias_val: Any
+) -> None:
+    """MysqlConnector derive_pool extra alias overrides clear the inherited parent canonical key."""
+    pytest.importorskip("mysql.connector")
+    config_cls = load_adapter_attr("mysqlconnector", "config", config_name)
+    build_fn = load_adapter_attr("mysqlconnector", "config", "build_connection_config")
+    derived = config_cls(connection_config={"host": "db.internal", canonical_key: parent_val}).derive_pool(
+        connection_config_overrides={"extra": {alias_key: alias_val}}
+    )
+    resolved = build_fn(derived.connection_config)
+    assert resolved[canonical_key] == alias_val
+    assert alias_key not in resolved

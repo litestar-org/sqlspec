@@ -925,22 +925,24 @@ def merge_derive_overrides(
     """
     result = dict(base_config)
     dsn_keys = ("dsn", "url", "connection_string")
-    if any(overrides.get(key) is not None for key in dsn_keys):
+    endpoint_keys = (
+        "host",
+        "port",
+        "user",
+        "username",
+        "password",
+        "passwd",
+        "db",
+        "database",
+        "unix_socket",
+        "charset",
+    )
+    has_explicit_dsn = any(overrides.get(key) is not None for key in dsn_keys)
+    if has_explicit_dsn:
         for key in dsn_keys:
             if key not in overrides:
                 result.pop(key, None)
-        for endpoint_key in (
-            "host",
-            "port",
-            "user",
-            "username",
-            "password",
-            "passwd",
-            "db",
-            "database",
-            "unix_socket",
-            "charset",
-        ):
+        for endpoint_key in endpoint_keys:
             if endpoint_key not in overrides:
                 result.pop(endpoint_key, None)
     aliases = {
@@ -955,6 +957,14 @@ def merge_derive_overrides(
         if canonical not in overrides and any(alias in overrides for alias in alternatives):
             result.pop(canonical, None)
     result.update(overrides)
+    current_extra = result.get("extra")
+    if has_explicit_dsn and isinstance(current_extra, Mapping):
+        stripped_keys = (*dsn_keys, *endpoint_keys)
+        cleaned_extra = {k: v for k, v in current_extra.items() if k not in stripped_keys}
+        if cleaned_extra:
+            result["extra"] = cleaned_extra
+        else:
+            result.pop("extra", None)
     for canonical, alternatives in aliases.items():
         for alias in alternatives:
             if alias in result:

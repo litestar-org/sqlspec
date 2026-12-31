@@ -800,3 +800,18 @@ def test_asyncmy_dsn_rejects_invalid_new_bool_flags(key: str) -> None:
     """Invalid boolean tokens for new asyncmy DSN flags raise ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError, match=key):
         build_connection_config({"dsn": f"mysql://u:p@h/db?{key}=maybe"})
+
+
+def test_asyncmy_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """derive_pool keeps an explicit top-level dsn ahead of endpoint keys in extra."""
+    parent = AsyncmyConfig(connection_config={"dsn": "mysql://writer_u@writer/rw"})
+    derived = parent.derive_pool(
+        dsn="mysql://reader_u@reader/ro",
+        extra={"host": "stale_extra", "database": "stale_db", "user": "stale_u", "port": 3307, "connect_timeout": 15},
+    )
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved["host"] == "reader"
+    assert resolved["database"] == "ro"
+    assert resolved["user"] == "reader_u"
+    assert resolved["port"] == 3306
+    assert resolved["connect_timeout"] == 15

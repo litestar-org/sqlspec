@@ -877,3 +877,22 @@ def test_arrow_odbc_db2_dbms_name_and_entra_id_rejection() -> None:
         )
     with pytest.raises(ImproperConfigurationError, match="entra_id"):
         build_connection_config({"host": "db2.internal", "database": "SAMPLE", "entra_id": "tok"}, dialect="db2")
+
+
+def test_arrow_odbc_derive_pool_connection_string_ignores_extra_endpoint_keys() -> None:
+    """derive_pool keeps an explicit connection_string ahead of stale endpoint keys in extra."""
+    parent = ArrowOdbcConfig(connection_config={"server": "writer", "database": "rw"})
+    derived = parent.derive_pool(
+        connection_string="Server=reader;Database=ro", extra={"server": "stale", "database": "stale_db"}
+    )
+    conn_str, _ = build_connection_config(derived.connection_config)
+    assert conn_str == "Server=reader;Database=ro"
+
+    aliased = parent.derive_pool(server="reader", extra={"host": "stale_host"})
+    aliased_str, _ = build_connection_config(aliased.connection_config)
+    assert "Server=reader;" in aliased_str
+    assert "stale_host" not in aliased_str
+
+    from_extra = parent.derive_pool(extra={"host": "new_host"})
+    extra_str, _ = build_connection_config(from_extra.connection_config)
+    assert "Server=new_host;" in extra_str

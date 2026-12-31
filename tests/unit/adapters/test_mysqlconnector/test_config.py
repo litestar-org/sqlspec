@@ -1288,3 +1288,53 @@ def test_mysqlconnector_typeddict_webauthn_and_int_timeouts() -> None:
     assert hints["connect_timeout"] == NotRequired[int]
     assert hints["read_timeout"] == NotRequired[int]
     assert hints["write_timeout"] == NotRequired[int]
+
+
+@pytest.mark.parametrize("config_cls", [MysqlConnectorSyncConfig, MysqlConnectorAsyncConfig])
+def test_mysqlconnector_derive_pool_explicit_dsn_ignores_extra_endpoint_keys(config_cls: type[Any]) -> None:
+    """derive_pool keeps an explicit top-level dsn ahead of endpoint keys in extra."""
+    parent = config_cls(connection_config={"dsn": "mysql://writer_u@writer/rw"})
+    derived = parent.derive_pool(
+        dsn="mysql://reader_u@reader/ro",
+        extra={
+            "host": "stale_extra",
+            "database": "stale_db",
+            "user": "stale_u",
+            "port": 3307,
+            "connection_timeout": 15,
+        },
+    )
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved["host"] == "reader"
+    assert resolved["database"] == "ro"
+    assert resolved["user"] == "reader_u"
+    assert resolved["port"] == 3306
+    assert resolved["connection_timeout"] == 15
+
+    alias_extra = parent.derive_pool(dsn="mysql://reader_u@reader/ro", extra={"db": "stale_db", "username": "stale_u"})
+    alias_resolved = build_connection_config(alias_extra.connection_config)
+    assert alias_resolved["database"] == "ro"
+    assert alias_resolved["user"] == "reader_u"
+
+
+@pytest.mark.parametrize("config_cls", [MysqlConnectorSyncConfig, MysqlConnectorAsyncConfig])
+@pytest.mark.parametrize(
+    ("canonical_key", "parent_val", "alias_key", "alias_val"),
+    [
+        ("connection_timeout", 5, "connect_timeout", 30),
+        ("database", "old_db", "db", "new_db"),
+        ("user", "old_u", "username", "new_u"),
+        ("password", "old_pw", "passwd", "new_pw"),
+        ("option_files", "/old.cnf", "read_default_file", "/new.cnf"),
+        ("allow_local_infile", False, "local_infile", True),
+    ],
+)
+def test_mysqlconnector_derive_pool_extra_aliases_override_parent_canonical_key(
+    config_cls: type[Any], canonical_key: str, parent_val: Any, alias_key: str, alias_val: Any
+) -> None:
+    """derive_pool extra alias overrides clear the inherited parent canonical key."""
+    parent = config_cls(connection_config={"host": "db.internal", canonical_key: parent_val})
+    derived = parent.derive_pool(connection_config_overrides={"extra": {alias_key: alias_val}})
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved[canonical_key] == alias_val
+    assert alias_key not in resolved

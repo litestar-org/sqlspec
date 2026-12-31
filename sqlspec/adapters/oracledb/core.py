@@ -868,6 +868,18 @@ _TAGGED_ALTER_CONN_IDS: Final[set[int]] = set()
 _UNSUPPORTED_TX_PRIORITY_CONN_IDS: Final[set[int]] = set()
 _REGISTERED_SESSION_CLEANUP_IDS: Final[set[int]] = set()
 _UNSUPPORTED_TRANSACTION_PRIORITY_CODES: Final[frozenset[str]] = frozenset({"DPI-1050", "DPI-1066", "DPY-3043"})
+_ORACLE_DSN_ENDPOINT_KEYS: Final[frozenset[str]] = frozenset({
+    "dsn",
+    "url",
+    "connection_string",
+    "host",
+    "port",
+    "service_name",
+    "sid",
+    "protocol",
+    "topology",
+})
+_ORACLE_DISCRETE_ENDPOINT_KEYS: Final[frozenset[str]] = frozenset({"host", "port", "service_name", "sid", "protocol"})
 _UNSET_SESSION_FIELD: Final = object()
 _MISSING_TRANSACTION_PRIORITY: Final = object()
 
@@ -4034,7 +4046,13 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         extra_user = pop_alias(resolved_extra, ("user", "username"))
         if extra_user is not None:
             resolved_extra["user"] = extra_user
+        has_top_dsn = "dsn" in config
+        has_top_discrete_endpoint = any(key in config for key in _ORACLE_DISCRETE_ENDPOINT_KEYS)
         for extra_key, extra_value in resolved_extra.items():
+            if has_top_dsn and extra_key in _ORACLE_DSN_ENDPOINT_KEYS:
+                continue
+            if has_top_discrete_endpoint and extra_key in {"dsn", "url", "connection_string", "topology"}:
+                continue
             config.setdefault(extra_key, extra_value)
     if "wallet_zip" in config:
         wallet_dir = extract_oracle_wallet_zip(config.pop("wallet_zip"), wallet_password=config.get("wallet_password"))

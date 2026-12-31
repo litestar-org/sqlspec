@@ -3241,3 +3241,48 @@ def test_oracle_connection_params_docstrings_corrected() -> None:
     assert "AZURE_MANAGED_IDENTITY" in source
     assert "Thin or Thick mode" in source
     assert "Enable Oracle EZTLS simplified TLS configuration in Thin mode." not in source
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+def test_oracle_config_explicit_dsn_and_aliases_beat_extra(config_cls: type[Any]) -> None:
+    """Direct init and derive_pool keep explicit DSN, aliases, and topology ahead of extra keys."""
+    direct = config_cls(
+        connection_config={"dsn": "reader/ro", "extra": {"host": "stale", "service_name": "stale", "user": "eu"}}
+    )
+    assert direct.connection_config["dsn"] == "reader/ro"
+    assert "host" not in direct.connection_config
+    assert "service_name" not in direct.connection_config
+    assert direct.connection_config["user"] == "eu"
+
+    aliased = config_cls(
+        connection_config={
+            "url": "top-host/svc",
+            "username": "top_user",
+            "extra": {"dsn": "extra-host/svc", "user": "extra_user"},
+        }
+    )
+    assert aliased.connection_config["dsn"] == "top-host/svc"
+    assert aliased.connection_config["user"] == "top_user"
+
+    topo = config_cls(
+        connection_config={
+            "topology": OracleTopologyConfig(
+                endpoints=(OracleEndpoint(host="topo-host", port=1521),), service_name="topo_svc"
+            ),
+            "extra": {"dsn": "extra-host/svc", "host": "stale", "service_name": "stale", "username": "extra_user"},
+        }
+    )
+    assert "(SERVICE_NAME=topo_svc)" in topo.connection_config["dsn"]
+    assert "host" not in topo.connection_config
+    assert "service_name" not in topo.connection_config
+    assert topo.connection_config["user"] == "extra_user"
+
+    parent = config_cls(connection_config={"dsn": "writer/rw", "user": "u"})
+    derived = parent.derive_pool(dsn="reader/ro", extra={"host": "stale", "service_name": "stale"})
+    assert derived.connection_config["dsn"] == "reader/ro"
+    assert "host" not in derived.connection_config
+    assert "service_name" not in derived.connection_config
+    assert derived.connection_config["user"] == "u"
+
+    with pytest.raises(ImproperConfigurationError, match="mapping"):
+        config_cls(connection_config={"dsn": "reader/ro", "extra": "not-a-mapping"})
