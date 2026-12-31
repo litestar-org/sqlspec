@@ -31,7 +31,6 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
-from sqlspec.utils._config_aliases import pop_alias
 from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
@@ -91,6 +90,19 @@ _POOL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "pool_recycle_seconds",
     "health_check_interval",
 })
+_SQLANYWHERE_ALIAS_GROUPS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("uid", ("uid", "user", "username")),
+    ("pwd", ("pwd", "password")),
+    ("dbn", ("dbn", "database", "db")),
+    ("eng", ("eng", "server", "engine", "server_name")),
+    ("dbf", ("dbf", "database_file")),
+    ("links", ("links", "commlinks")),
+    ("charset", ("charset", "cs")),
+    ("enc", ("enc", "encryption")),
+)
+_SQLANYWHERE_CANONICAL_LOOKUP: Final[dict[str, str]] = {
+    alias: canonical for canonical, aliases in _SQLANYWHERE_ALIAS_GROUPS for alias in aliases
+}
 _SQLCODE_MAPPING: Final[dict[int, tuple[type[SQLSpecError], str]]] = {
     -193: (UniqueViolationError, "primary key is not unique"),
     -196: (UniqueViolationError, "unique index violation"),
@@ -255,25 +267,45 @@ def apply_driver_features(
 
 def merge_sqlanywhere_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Merge reader overrides without allowing inherited native aliases to shadow them."""
-    config = {**base_config, **overrides}
-    for canonical, aliases in (
-        ("uid", ("user", "username")),
-        ("pwd", ("password",)),
-        ("dbn", ("database", "db")),
-        ("eng", ("server", "engine", "server_name")),
-        ("dbf", ("database_file",)),
-    ):
-        if overrides.get(canonical) is None and any(overrides.get(key) is not None for key in aliases):
-            config.pop(canonical, None)
-    if "links" in overrides or "host" in overrides or "port" in overrides:
-        if "dbf" not in overrides and "database_file" not in overrides:
+    config = dict(base_config)
+    extra_in = overrides.get("extra")
+    extra_map = dict(extra_in) if isinstance(extra_in, Mapping) else {}
+    top_overrides = {k: v for k, v in overrides.items() if k != "extra"}
+    top_lower = {str(k).lower(): v for k, v in top_overrides.items()}
+    extra_lower = {str(k).lower(): v for k, v in extra_map.items()}
+    combined_lower: dict[str, Any] = {**extra_lower}
+    for k_low, v in top_lower.items():
+        if v is not None or k_low not in combined_lower:
+            combined_lower[k_low] = v
+    config.update(top_overrides)
+    if extra_in is not None:
+        config["extra"] = dict(extra_map) if isinstance(extra_in, Mapping) else extra_in
+    for canonical, aliases in _SQLANYWHERE_ALIAS_GROUPS:
+        alias_set = set(aliases)
+        present_top = [alias for alias in aliases if top_lower.get(alias) is not None]
+        present_extra = [alias for alias in aliases if extra_lower.get(alias) is not None]
+        if present_top or present_extra:
+            for existing_key in tuple(config):
+                if str(existing_key).lower() in alias_set:
+                    config.pop(existing_key, None)
+            chosen_key = present_top[0] if present_top else present_extra[0]
+            chosen_val = top_lower[chosen_key] if present_top else extra_lower[chosen_key]
+            config[canonical] = chosen_val
+    has_links_override = any(combined_lower.get(alias) is not None for alias in ("links", "commlinks"))
+    has_host_override = combined_lower.get("host") is not None
+    has_port_override = combined_lower.get("port") is not None
+    if has_links_override and has_host_override:
+        msg = "SQL Anywhere connection_config cannot combine 'host' with 'links'/'commlinks'."
+        raise ImproperConfigurationError(msg)
+    if has_links_override or has_host_override or has_port_override:
+        if "dbf" not in combined_lower and "database_file" not in combined_lower:
             config.pop("dbf", None)
-        if "dsn" not in overrides:
+        if "dsn" not in combined_lower:
             config.pop("dsn", None)
-    if "links" in overrides:
+    if has_links_override:
         config.pop("host", None)
         config.pop("port", None)
-    elif "host" in overrides or "port" in overrides:
+    elif has_host_override or has_port_override:
         base_links = base_config.get("links")
         if base_links is None:
             base_links = next(
@@ -287,13 +319,17 @@ def merge_sqlanywhere_derive_overrides(base_config: Mapping[str, Any], overrides
             base_host, base_port = _split_host_and_port(base_host_raw)
         else:
             base_host, base_port = None, None
-        raw_override_host = overrides.get("host")
+        raw_override_host = top_lower.get("host")
+        if raw_override_host is None:
+            raw_override_host = extra_lower.get("host")
         if isinstance(raw_override_host, str) and raw_override_host:
             host, embedded_port = _split_host_and_port(raw_override_host)
         else:
             host = links_host or base_host or "localhost"
             embedded_port = None
-        raw_override_port = overrides.get("port")
+        raw_override_port = top_lower.get("port")
+        if raw_override_port is None:
+            raw_override_port = extra_lower.get("port")
         if raw_override_port is not None:
             port = _parse_sqlanywhere_port(raw_override_port)
         elif embedded_port is not None:
@@ -306,6 +342,9 @@ def merge_sqlanywhere_derive_overrides(base_config: Mapping[str, Any], overrides
             port = DEFAULT_SQLANYWHERE_PORT
         config.pop("host", None)
         config.pop("port", None)
+        for existing_key in tuple(config):
+            if str(existing_key).lower() == "commlinks":
+                config.pop(existing_key, None)
         config["links"] = f"tcpip(host={host};port={port})"
     return config
 
@@ -567,36 +606,59 @@ def _parse_tcpip_links_host_port(links: str) -> "tuple[str | None, int | None]":
     return extracted_host, extracted_port
 
 
+def _pop_alias_case_insensitive(config: "dict[str, Any]", aliases: "tuple[str, ...]") -> Any:
+    """Pop all case-insensitive matches for ``aliases`` and return the first non-``None`` value in alias order."""
+    alias_set = set(aliases)
+    matched: dict[str, Any] = {}
+    for key in tuple(config):
+        lowered = str(key).lower()
+        if lowered in alias_set:
+            value = config.pop(key)
+            if value is not None and lowered not in matched:
+                matched[lowered] = value
+    for alias in aliases:
+        if alias in matched:
+            return matched[alias]
+    return None
+
+
 def _normalize_raw_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Resolve SQL Anywhere aliases, extra params, and host:port defaults before quoting values."""
     normalized: dict[str, Any] = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
 
     extra = connection_config.get("extra")
-    if type(extra) is dict or isinstance(extra, Mapping):
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        present_canonical = {_SQLANYWHERE_CANONICAL_LOOKUP.get(str(k).lower(), str(k).lower()) for k in normalized}
         for key, value in extra.items():
-            if value is not None:
-                normalized.setdefault(key, value)
+            if value is None:
+                continue
+            key_str = str(key)
+            canonical = _SQLANYWHERE_CANONICAL_LOOKUP.get(key_str.lower(), key_str.lower())
+            if canonical not in present_canonical:
+                normalized[key_str] = value
+                present_canonical.add(canonical)
 
     for pool_key in _POOL_CONFIG_KEYS:
         normalized.pop(pool_key, None)
 
-    for canonical, aliases in (
-        ("uid", ("uid", "user", "username")),
-        ("pwd", ("pwd", "password")),
-        ("dbn", ("dbn", "database", "db")),
-        ("eng", ("eng", "server", "engine", "server_name")),
-        ("dbf", ("dbf", "database_file")),
-    ):
-        resolved = pop_alias(normalized, aliases)
+    for canonical, aliases in _SQLANYWHERE_ALIAS_GROUPS:
+        resolved = _pop_alias_case_insensitive(normalized, aliases)
         if resolved is not None:
             normalized[canonical] = resolved
 
     port_val = normalized.pop("port", None)
     explicit_port = _parse_sqlanywhere_port(port_val) if port_val is not None else None
 
-    has_links = any(str(key).lower() in {"links", "commlinks"} and bool(val) for key, val in normalized.items())
+    has_links = bool(normalized.get("links"))
     host_val = normalized.get("host")
-    if not has_links and isinstance(host_val, str) and host_val.strip():
+    has_host = isinstance(host_val, str) and bool(host_val.strip())
+    if has_links and has_host:
+        msg = "SQL Anywhere connection_config cannot combine 'host' with 'links'/'commlinks'."
+        raise ImproperConfigurationError(msg)
+    if has_host and isinstance(host_val, str):
         host_only, embedded_port = _split_host_and_port(host_val)
         effective_port = (
             explicit_port

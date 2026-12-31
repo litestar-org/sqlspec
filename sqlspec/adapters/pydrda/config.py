@@ -205,6 +205,10 @@ class PydrdaSyncConfig(SyncDatabaseConfig[PydrdaSyncConnection, PydrdaSyncConnec
         """Initialize synchronous pyDRDA configuration."""
         if connection_config is None:
             connection_config = {"host": "localhost", "database": "SAMPLE"}
+        async_only = sorted(key for key in connection_config if key in _ASYNC_POOL_KEYS)
+        if async_only:
+            msg = f"Async-only pydrda pool parameter(s) are not supported on PydrdaSyncConfig: {', '.join(async_only)}"
+            raise ImproperConfigurationError(msg)
         normalized_connection_config = build_connection_config(connection_config)
 
         raw_driver_features = dict(driver_features) if driver_features else {}

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Se
 
 from mypy_extensions import mypyc_attr
 from psycopg.adapt import AdaptersMap
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import set_json_dumps, set_json_loads
 
 import sqlspec.adapters.psycopg._typing as _psycopg_typing
@@ -525,7 +526,9 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        if not self._explicit_prepare_threshold and "prepare_threshold" not in overrides:
+        extra_override = overrides.get("extra")
+        has_extra_prepare = isinstance(extra_override, Mapping) and "prepare_threshold" in extra_override
+        if not self._explicit_prepare_threshold and "prepare_threshold" not in overrides and not has_extra_prepare:
             config.pop("prepare_threshold", None)
         return _normalize_derived_connection_config(config, overrides)
 
@@ -633,8 +636,7 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
 
         conninfo = all_config.pop("conninfo", None)
-        kwargs = all_config.pop("kwargs", {})
-        all_config.update(kwargs)
+        all_config = _merge_psycopg_connect_kwargs(all_config)
 
         if self.driver_features.get("enable_alloydb", False):
             if conninfo is not None:
@@ -738,12 +740,12 @@ class PsycopgSyncConfig(SyncDatabaseConfig[PsycopgSyncConnection, ConnectionPool
             The connection class, the conninfo string, and the connect kwargs.
         """
         all_config = {k: v for k, v in self.connection_config.items() if k not in _POOL_ONLY_CONFIG_KEYS}
-        auth_token_provider = self.connection_config.get("auth_token_provider")
-        if callable(auth_token_provider):
-            all_config["password"] = str(auth_token_provider())
         connection_class = all_config.pop("connection_class", None) or PsycopgConnection
         conninfo = all_config.pop("conninfo", None)
-        all_config.update(all_config.pop("kwargs", {}))
+        all_config = _merge_psycopg_connect_kwargs(all_config)
+        auth_token_provider = self.connection_config.get("auth_token_provider")
+        if callable(auth_token_provider) and not self.driver_features.get("enable_alloydb", False):
+            all_config["password"] = _resolve_sync_auth_token(auth_token_provider)
         if self.driver_features.get("enable_alloydb", False):
             if conninfo is not None:
                 all_config["conninfo"] = conninfo
@@ -940,10 +942,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         connection_class, conninfo, connection_kwargs = self._connection_kwargs()
         auth_token_provider = self.connection_config.get("auth_token_provider")
         if callable(auth_token_provider):
-            token_result = auth_token_provider()
-            if inspect.isawaitable(token_result):
-                token_result = await token_result
-            connection_kwargs["password"] = str(token_result)
+            connection_kwargs["password"] = await _resolve_async_auth_token(auth_token_provider)
         connection = await connection_class.connect(conninfo, **connection_kwargs)
         user_configure = self.connection_config.get("configure")
         try:
@@ -986,7 +985,9 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        if not self._explicit_prepare_threshold and "prepare_threshold" not in overrides:
+        extra_override = overrides.get("extra")
+        has_extra_prepare = isinstance(extra_override, Mapping) and "prepare_threshold" in extra_override
+        if not self._explicit_prepare_threshold and "prepare_threshold" not in overrides and not has_extra_prepare:
             config.pop("prepare_threshold", None)
         return _normalize_derived_connection_config(config, overrides)
 
@@ -1026,7 +1027,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
                 base_async_cls, cast("Callable[[], str | Awaitable[str]]", auth_token_provider)
             )
         open_pool = all_config.pop("open", True)
-        pool_parameters["open"] = False if open_pool is True else open_pool
+        pool_parameters["open"] = False
 
         if self.driver_features.get("reset_session_on_release", False):
             pool_parameters["reset"] = _build_async_session_reset(pool_parameters.get("reset"))
@@ -1045,8 +1046,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
 
         conninfo = all_config.pop("conninfo", None)
-        kwargs = all_config.pop("kwargs", {})
-        all_config.update(kwargs)
+        all_config = _merge_psycopg_connect_kwargs(all_config)
 
         pooling_disabled = not bool(self.driver_features.get("enable_pooling", True))
         _log_free_threaded_runtime_once()
@@ -1057,7 +1057,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         try:
             pool = pool_cls(conninfo or "", kwargs=all_config, **pool_parameters)
 
-            if open_pool is True:
+            if open_pool is not False:
                 await pool.open()
         except _psycopg_typing.psycopg_module.Error as exc:
             raise create_mapped_exception(exc) from exc
@@ -1150,7 +1150,7 @@ class PsycopgAsyncConfig(AsyncDatabaseConfig[PsycopgAsyncConnection, AsyncConnec
         all_config = {k: v for k, v in self.connection_config.items() if k not in _POOL_ONLY_CONFIG_KEYS}
         connection_class = all_config.pop("connection_class", None) or PsycopgAsyncConnection
         conninfo = all_config.pop("conninfo", None)
-        all_config.update(all_config.pop("kwargs", {}))
+        all_config = _merge_psycopg_connect_kwargs(all_config)
         return cast("type[Any]", connection_class), str(conninfo or ""), all_config
 
 
@@ -1254,6 +1254,39 @@ def _make_alloydb_connection_class(
     return _AlloyDBPsycopgConnection
 
 
+def _merge_psycopg_connect_kwargs(all_config: "dict[str, Any]") -> "dict[str, Any]":
+    """Merge ``kwargs`` beneath explicit top-level connection parameters."""
+    raw_kwargs = all_config.pop("kwargs", None)
+    merged: dict[str, Any] = dict(raw_kwargs) if isinstance(raw_kwargs, Mapping) else {}
+    merged.update(all_config)
+    return merged
+
+
+def _resolve_sync_auth_token(provider: "Callable[[], Any]") -> str:
+    """Resolve a synchronous auth token provider and reject awaitable or non-string returns."""
+    token: Any = provider()
+    if inspect.isawaitable(token):
+        if inspect.iscoroutine(token):
+            token.close()
+        msg = "auth_token_provider must return a string token synchronously in PsycopgSyncConfig"
+        raise ImproperConfigurationError(msg)
+    if not isinstance(token, str):
+        msg = "auth_token_provider must return a string token"
+        raise ImproperConfigurationError(msg)
+    return token
+
+
+async def _resolve_async_auth_token(provider: "Callable[[], Any]") -> str:
+    """Resolve a sync or async auth token provider and reject non-string returns."""
+    token: Any = provider()
+    if inspect.isawaitable(token):
+        token = await token
+    if not isinstance(token, str):
+        msg = "auth_token_provider must return a string token"
+        raise ImproperConfigurationError(msg)
+    return token
+
+
 def _make_token_provider_sync_connection_class(
     base_cls: "type[PsycopgConnection[Any]]", provider: "Callable[[], str]"
 ) -> "type[PsycopgConnection[Any]]":
@@ -1262,7 +1295,7 @@ def _make_token_provider_sync_connection_class(
     class _TokenProviderPsycopgConnection(base_cls):  # type: ignore[valid-type,misc]
         @classmethod
         def connect(cls, conninfo: str = "", **kwargs: Any) -> Self:
-            kwargs["password"] = str(provider())
+            kwargs["password"] = _resolve_sync_auth_token(provider)
             return cast("Self", super().connect(conninfo, **kwargs))
 
     return _TokenProviderPsycopgConnection
@@ -1276,10 +1309,7 @@ def _make_token_provider_async_connection_class(
     class _TokenProviderPsycopgAsyncConnection(base_cls):  # type: ignore[valid-type,misc]
         @classmethod
         async def connect(cls, conninfo: str = "", **kwargs: Any) -> Self:
-            token_result = provider()
-            if inspect.isawaitable(token_result):
-                token_result = await token_result
-            kwargs["password"] = str(token_result)
+            kwargs["password"] = await _resolve_async_auth_token(provider)
             return cast("Self", await super().connect(conninfo, **kwargs))
 
     return _TokenProviderPsycopgAsyncConnection
@@ -1295,6 +1325,8 @@ def _derive_direct_config(config: "PsycopgConfigT") -> "PsycopgConfigT":
         normalized_direct = build_connection_config(direct_dsn)
         if "conninfo" in normalized_direct:
             _strip_endpoint_identity(conn_cfg)
+        elif "host" in normalized_direct and "port" not in normalized_direct:
+            _clear_pooler_host_port(conn_cfg)
         conn_cfg.update(normalized_direct)
     else:
         _strip_endpoint_identity(conn_cfg)
@@ -1322,6 +1354,33 @@ def _derive_direct_config(config: "PsycopgConfigT") -> "PsycopgConfigT":
     return derived
 
 
+def _clear_pooler_host_port(config: "dict[str, Any]") -> None:
+    """Drop inherited pooler host and port values when a direct mapping overrides only host."""
+    for key in ("host", "hostaddr", "port"):
+        config.pop(key, None)
+    nested_kwargs = config.get("kwargs")
+    if isinstance(nested_kwargs, dict):
+        cleaned = dict(nested_kwargs)
+        for key in ("host", "hostaddr", "port"):
+            cleaned.pop(key, None)
+        if cleaned:
+            config["kwargs"] = cleaned
+        else:
+            config.pop("kwargs", None)
+    raw_conninfo = config.get("conninfo")
+    if isinstance(raw_conninfo, str) and raw_conninfo:
+        with suppress(_psycopg_typing.psycopg_module.ProgrammingError):
+            parsed = conninfo_to_dict(raw_conninfo)
+            if any(key in parsed for key in ("host", "hostaddr", "port")):
+                for key in ("host", "hostaddr", "port"):
+                    parsed.pop(key, None)
+                rebuilt = make_conninfo(**cast("dict[str, Any]", parsed))
+                if rebuilt:
+                    config["conninfo"] = rebuilt
+                else:
+                    config.pop("conninfo", None)
+
+
 def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
     """Remove inherited endpoint identity fields from config and nested kwargs."""
     for key in _PSYCOPG_ENDPOINT_IDENTITY_KEYS:
@@ -1337,28 +1396,69 @@ def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
             config.pop("kwargs", None)
 
 
+def _resolve_alias_override(
+    config: "dict[str, Any]",
+    overrides: Mapping[str, Any],
+    extra_map: Mapping[str, Any],
+    target: str,
+    aliases: "tuple[str, ...]",
+) -> None:
+    top_val = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    extra_val = next((extra_map[key] for key in aliases if extra_map.get(key) is not None), None)
+    chosen = top_val if top_val is not None else extra_val
+    if chosen is not None:
+        for key in aliases:
+            config.pop(key, None)
+        config[target] = chosen
+    else:
+        for key in aliases:
+            if key != target:
+                config.pop(key, None)
+
+
 def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize derived connection overrides and prevent stale endpoint leakage."""
+    extra_override = overrides.get("extra")
+    extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+    effective_overrides: dict[str, Any] = dict(extra_map)
+    for key, value in overrides.items():
+        if key == "extra":
+            continue
+        if value is not None or key not in effective_overrides:
+            effective_overrides[key] = value
     aliases = ("conninfo", "dsn", "url", "connection_string")
-    explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
-    if any(key in overrides for key in aliases):
+    explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    explicit_dsn = next((effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None)
+    endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
+    if explicit_dsn is not None:
         _strip_endpoint_identity(config)
         for key, value in overrides.items():
             if key in _PSYCOPG_ENDPOINT_IDENTITY_KEYS and key not in aliases:
                 config[key] = value
-        if explicit_dsn is not None:
-            config["conninfo"] = explicit_dsn
-    if "dbname" not in overrides and ("database" in overrides or "db" in overrides):
-        db_override = overrides.get("database")
-        if db_override is None:
-            db_override = overrides.get("db")
-        if db_override is not None:
-            config["dbname"] = db_override
-    config.pop("database", None)
-    config.pop("db", None)
-    if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
-        config["user"] = overrides["username"]
-    config.pop("username", None)
+        config["conninfo"] = explicit_dsn
+        if explicit_top_dsn is not None and extra_map:
+            cleaned_extra = {k: v for k, v in extra_map.items() if k not in _PSYCOPG_ENDPOINT_IDENTITY_KEYS}
+            if cleaned_extra:
+                config["extra"] = cleaned_extra
+            else:
+                config.pop("extra", None)
+    elif "kwargs" not in overrides and isinstance(config.get("kwargs"), dict):
+        cleaned_kwargs = dict(config["kwargs"])
+        for key in effective_overrides:
+            if key != "kwargs":
+                cleaned_kwargs.pop(key, None)
+        if "dbname" in effective_overrides or "database" in effective_overrides or "db" in effective_overrides:
+            for key in ("dbname", "database", "db"):
+                cleaned_kwargs.pop(key, None)
+        if "user" in effective_overrides or "username" in effective_overrides:
+            cleaned_kwargs.pop("user", None)
+            cleaned_kwargs.pop("username", None)
+        if cleaned_kwargs:
+            config["kwargs"] = cleaned_kwargs
+        else:
+            config.pop("kwargs", None)
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "dbname", ("dbname", "database", "db"))
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
     return config
 
 

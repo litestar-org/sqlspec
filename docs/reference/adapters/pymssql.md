@@ -39,20 +39,20 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
 <!-- GENERATED:START config-table:sqlspec.adapters.pymssql.config.PymssqlConnectionParams,sqlspec.adapters.pymssql.config.PymssqlPoolParams -->
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `server` | `str` | - | SQL Server hostname, `host:port`, or `host\instance` target. |
-| `host` | `str` | - | Alias for `server` accepted by `pymssql.connect`. |
+| `server` | `str` | - | SQL Server hostname, `host:port`, or `host\instance` target. SQLSpec gives `server` precedence over `host` (unlike `pymssql.connect`, where non-empty `host` overrides `server`). |
+| `host` | `str` | - | Alias for `server`. SQLSpec gives canonical `server` precedence when both are supplied. |
 | `user` | `str` | - | SQL Server or Windows domain login (`DOMAIN\user`). |
 | `password` | `str` | - | Password for `user`. |
 | `db` | `str` | - | Alias for the target database. |
 | `username` | `str` | - | Alias for the authentication user. |
 | `database` | `str` | - | Initial SQL Server database selected on connect. |
 | `port` | `int or str` | `1433` | SQL Server TCP port (defaults to `1433` when `server` omits a port, instance, or IPv6 literal). |
-| `timeout` | `PymssqlTimeout` | - | Query response timeout in seconds (`0` means wait indefinitely). |
-| `login_timeout` | `PymssqlTimeout` | `60` | Connection and authentication timeout in seconds (defaults to `60`). |
+| `timeout` | `PymssqlTimeout` | - | Per-connection query timeout as a non-negative integer in seconds (`0` means wait indefinitely). |
+| `login_timeout` | `PymssqlTimeout` | `60` | Connection and authentication timeout as a non-negative integer in seconds (defaults to `60`). Process-wide in FreeTDS via `dbsetlogintime()`. |
 | `charset` | `str` | `'UTF-8'` | Character encoding communicated over FreeTDS (defaults to `'UTF-8'`). |
 | `as_dict` | `bool` | - | Return rows from raw `pymssql` cursors as dictionaries instead of tuples. |
 | `appname` | `str` | - | Application name visible in `sys.dm_exec_sessions`. |
-| `conn_properties` | `str` | - | Semicolon-separated `SET` session statements run immediately upon connect. |
+| `conn_properties` | `str or Iterable[str]` | - | Session initialization SQL statement string or iterable of SQL statements run immediately upon connect. |
 | `autocommit` | `bool` | - | Enable autocommit mode on new `pymssql` connections. |
 | `tds_version` | `str` | - | Explicit FreeTDS protocol version (such as `'7.4'`). |
 | `encryption` | `Literal['default', 'off', 'request', 'require']` | - | FreeTDS TLS transport encryption requirement (`default`, `off`, `request`, or `require`). |
@@ -80,7 +80,7 @@ Synchronous Microsoft SQL Server adapter built on `pymssql` (FreeTDS). Inherited
 | `on_connection_create` | `Callable[[PymssqlConnection], None]` | - | Synchronous hook invoked with each raw `pymssql.Connection` upon creation. |
 | `enable_events` | `bool` | - | Enable durable table-backed SQLSpec event queue support. |
 | `events_backend` | `Literal['poll_queue']` | - | Event channel backend (`poll_queue` is the sole SQL Server backend). |
-| `enable_pooling` | `bool` | `True` | Enable driver-level connection pooling (defaults to `True`). |
+| `enable_pooling` | `bool` | `True` | Enable SQLSpec's thread-local connection pool (defaults to `True`); `pymssql` has no driver-level pool. |
 | `enable_uuid_conversion` | `bool` | - | Enable automatic UUID string-to-object conversions. |
 <!-- GENERATED:END config-table:sqlspec.adapters.pymssql.config.PymssqlDriverFeatures -->
 

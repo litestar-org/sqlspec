@@ -595,7 +595,7 @@ def test_build_connection_config_excludes_max_idle_task_connections() -> None:
 def test_build_connection_config_precedence_nested_config_extra_top_level() -> None:
     """DuckDB build_connection_config applies config < extra < top-level and routes extra connect keys."""
     built = build_connection_config({
-        "config": {"threads": 1, "access_mode": "READ_WRITE"},
+        "config": {"threads": 1, "access_mode": "READ_ONLY"},
         "extra": {"threads": 2, "read_only": True, "database": "extra.duckdb"},
         "threads": 4,
     })
@@ -603,7 +603,7 @@ def test_build_connection_config_precedence_nested_config_extra_top_level() -> N
     assert built == {
         "database": "extra.duckdb",
         "read_only": True,
-        "config": {"threads": 4, "access_mode": "READ_WRITE"},
+        "config": {"threads": 4, "access_mode": "READ_ONLY"},
     }
 
 
@@ -635,3 +635,63 @@ def test_duckdb_config_forwards_max_idle_task_connections(limit: int) -> None:
         asyncio.run(_run())
     finally:
         config.close_pool()
+
+
+@pytest.mark.parametrize("alias", ["database", "db", "path", "file"])
+def test_duckdb_derive_pool_resolves_alias_before_replica_validation(tmp_path: Path, alias: str) -> None:
+    """derive_pool resolves database aliases before checking read-only replica conflicts."""
+    writer = str(tmp_path / "writer.duckdb")
+    snapshot = str(tmp_path / "snapshot.duckdb")
+    primary = DuckDBConfig(connection_config={"database": writer})
+
+    derived = primary.derive_pool(read_only=True, connection_config_overrides={alias: snapshot})
+    assert derived.connection_config["database"] == snapshot
+    assert alias == "database" or alias not in derived.connection_config
+
+    with pytest.raises(ImproperConfigurationError, match="separate snapshot"):
+        primary.derive_pool(read_only=True, connection_config_overrides={alias: writer})
+
+
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"read_only": True},
+        {"database": ":memory:", "read_only": True},
+        {"database": ":memory:named", "read_only": True},
+        {"database": ":memory:", "access_mode": "READ_ONLY"},
+        {"database": ":memory:named", "config": {"access_mode": "read_only"}},
+    ],
+)
+def test_duckdb_rejects_read_only_memory_database(connection_config: dict[str, Any]) -> None:
+    """In-memory DuckDB databases reject read_only=True and access_mode='READ_ONLY'."""
+    with pytest.raises(ImproperConfigurationError, match="in-memory"):
+        DuckDBConfig(connection_config=connection_config)
+
+
+@pytest.mark.parametrize("nested_read_only", [True, False])
+def test_duckdb_rejects_nested_read_only_in_config(nested_read_only: bool) -> None:
+    """Nested config['read_only'] raises ImproperConfigurationError directing callers to top-level read_only."""
+    with pytest.raises(ImproperConfigurationError, match="top-level"):
+        DuckDBConfig(connection_config={"database": "app.duckdb", "config": {"read_only": nested_read_only}})
+
+
+@pytest.mark.parametrize(
+    "connection_config",
+    [
+        {"database": "app.duckdb", "read_only": True, "config": {"access_mode": "READ_WRITE"}},
+        {"database": "app.duckdb", "read_only": False, "config": {"access_mode": "READ_ONLY"}},
+        {"database": "app.duckdb", "read_only": True, "access_mode": "read_write"},
+        {"database": "app.duckdb", "read_only": False, "access_mode": "read_only"},
+    ],
+)
+def test_duckdb_rejects_conflicting_read_only_and_access_mode(connection_config: dict[str, Any]) -> None:
+    """Conflicting read_only and access_mode values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="Conflicting DuckDB configuration"):
+        DuckDBConfig(connection_config=connection_config)
+
+
+def test_duckdb_connection_params_declares_access_mode_and_deprecations() -> None:
+    """DuckDBConnectionParams declares access_mode while keeping deprecated DuckDB 2.0.1 keys."""
+    assert "access_mode" in DuckDBConnectionParams.__annotations__
+    assert "extension_directory" in DuckDBConnectionParams.__annotations__
+    assert "enable_object_cache" in DuckDBConnectionParams.__annotations__

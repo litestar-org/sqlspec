@@ -168,6 +168,8 @@ class AiomysqlConnectionParams(TypedDict):
     """Server RSA public key PEM for SHA-256 password exchange."""
     loop: NotRequired[Any]
     """Explicit ``asyncio`` event loop passed to ``aiomysql``."""
+    extra: NotRequired[Mapping[str, Any]]
+    """Additional keyword arguments forwarded to ``aiomysql.connect``. Explicit options take precedence."""
 
 
 class AiomysqlPoolParams(AiomysqlConnectionParams):
@@ -219,7 +221,12 @@ def build_connection_config(
         dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
-    if not (config.get("read_default_file") or config.get("read_default_group")):
+    if "port" in config and config["port"] is None:
+        config.pop("port")
+    if config.get("read_default_group") and not config.get("read_default_file"):
+        msg = "aiomysql parameter 'read_default_group' requires 'read_default_file'."
+        raise ImproperConfigurationError(msg)
+    if not config.get("read_default_file"):
         config.setdefault("host", "localhost")
         config.setdefault("port", 3306)
         config.setdefault("charset", "utf8mb4")
@@ -609,6 +616,9 @@ def _normalize_connection_kwargs(connection_config: "Mapping[str, Any]") -> "dic
     password = pop_alias(config, ("password", "passwd"))
     if password is not None:
         config["password"] = password
+
+    if "port" in config and config["port"] is None:
+        config.pop("port")
 
     return config
 

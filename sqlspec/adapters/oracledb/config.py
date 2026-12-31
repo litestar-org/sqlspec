@@ -41,6 +41,7 @@ from sqlspec.adapters.oracledb.core import (
     OracleSessionContextConfig,
     OracleTopologyConfig,
     apply_driver_features,
+    apply_oracle_externalauth_pool_defaults,
     apply_oracle_transaction_priority,
     apply_wallet_ssl_context,
     build_connection_config,
@@ -167,7 +168,7 @@ class OracleConnectionParams(TypedDict):
     dsn: NotRequired[str]
     """Easy Connect string, TNS alias, or full connect descriptor."""
     pool_alias: NotRequired[str]
-    """Named Thick-mode pool alias registered in the driver cache."""
+    """Named connection pool alias registered in the driver cache in Thin or Thick mode."""
     user: NotRequired[str]
     """Database username for authentication."""
     proxy_user: NotRequired[str]
@@ -211,7 +212,7 @@ class OracleConnectionParams(TypedDict):
     wallet_location: NotRequired[str]
     """Directory path containing ``ewallet.pem`` or ``ewallet.p12`` for mTLS."""
     token_auth: NotRequired[str]
-    """Token authentication plugin name (such as ``'OCI_TOKEN'`` or ``'AZURE_TOKEN'``)."""
+    """Token authentication method (``'OCI_API_KEY'``, ``'OCI_INSTANCE_PRINCIPAL'``, ``'OCI_RESOURCE_PRINCIPAL'``, ``'OCI_TOKEN'``, ``'OCI_DELEGATION_TOKEN'``, ``'OAUTH'``, ``'AZURE_SERVICE_PRINCIPAL'``, or ``'AZURE_MANAGED_IDENTITY'``)."""
     token_location: NotRequired[str]
     """Directory path containing token files for file-based token authentication."""
     oci_config_file: NotRequired[str]
@@ -305,7 +306,7 @@ class OracleConnectionParams(TypedDict):
     round_trip_callback: NotRequired[Callable[..., Any]]
     """Driver-level callback invoked around database network round-trips."""
     use_eztls: NotRequired[bool]
-    """Enable Oracle EZTLS simplified TLS configuration in Thin mode."""
+    """Enable Oracle EZTLS simplified TLS configuration."""
     handle: NotRequired[int]
     """Raw OCI service context pointer wrapped in Thick mode."""
     extra: NotRequired[dict[str, Any]]
@@ -725,7 +726,10 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
         is_thick = _is_thick_mode_requested(self.connection_config)
         validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=not is_thick)
         config = _build_standalone_connection_params(self.connection_config, is_thick=is_thick)
-        conn = oracledb.connect(**config)
+        try:
+            conn = oracledb.connect(**config)
+        except oracledb.Error as exc:
+            raise create_mapped_exception(exc) from exc
         try:
             self._init_connection(conn, "")
         except BaseException:
@@ -909,8 +913,11 @@ class OracleSyncConfig(SyncDatabaseConfig[OracleSyncConnection, "OracleSyncConne
         apply_wallet_ssl_context(config)
 
         config.pop("threaded", None)
+        config.pop("conn_class", None)
+        config.pop("pool", None)
         validate_oracle_session_callback(self._pool_session_callback, is_thin_mode=not is_thick)
         config.pop("transaction_priority", None)
+        apply_oracle_externalauth_pool_defaults(config, is_thick=is_thick)
         config["session_callback"] = self._init_connection
         self._owns_pool_session_callback = True
 
@@ -1259,7 +1266,10 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
         self._require_leased_tenant_connection()
         _validate_async_oracle_mode(self.connection_config)
         config = _build_standalone_connection_params(self.connection_config)
-        conn = await oracledb.connect_async(**config)
+        try:
+            conn = await oracledb.connect_async(**config)
+        except oracledb.Error as exc:
+            raise create_mapped_exception(exc) from exc
         try:
             await self._init_connection(conn, "")
         except BaseException:
@@ -1437,7 +1447,10 @@ class OracleAsyncConfig(AsyncDatabaseConfig[OracleAsyncConnection, "OracleAsyncC
         apply_wallet_ssl_context(config)
 
         config.pop("threaded", None)
+        config.pop("conn_class", None)
+        config.pop("pool", None)
         config.pop("transaction_priority", None)
+        apply_oracle_externalauth_pool_defaults(config, is_thick=False)
         config["session_callback"] = self._init_connection
         self._owns_pool_session_callback = True
 
@@ -1514,15 +1527,26 @@ def _process_oracle_wallet_and_config(
 ) -> "tuple[dict[str, Any], Path | None, OracleTopologyConfig | Any]":
     """Extract wallet zip, retain any created directory, and normalize connection configuration."""
     normalized_conn = dict(normalize_connection_config(connection_config or {}))
+    raw_extra = normalized_conn.get("extra")
+    extra_copy = dict(raw_extra) if isinstance(raw_extra, Mapping) else None
     raw_topology = normalized_conn.get("topology")
     source_topology = OracleTopologyConfig(**raw_topology) if isinstance(raw_topology, Mapping) else raw_topology
     pending_wallet_dir: Path | None = None
+    raw_wallet_source: Any = None
     if normalized_conn.get("wallet_zip") is not None:
         raw_wallet_source = normalized_conn.pop("wallet_zip")
+        if extra_copy is not None and "wallet_zip" in extra_copy:
+            extra_copy.pop("wallet_zip", None)
+            normalized_conn["extra"] = extra_copy
+    elif extra_copy is not None and extra_copy.get("wallet_zip") is not None:
+        raw_wallet_source = extra_copy.pop("wallet_zip")
+        normalized_conn["extra"] = extra_copy
+    if raw_wallet_source is not None:
         source_is_existing_dir = isinstance(raw_wallet_source, (str, Path)) and Path(raw_wallet_source).is_dir()
-        wallet_dir = extract_oracle_wallet_zip(
-            raw_wallet_source, wallet_password=normalized_conn.get("wallet_password")
-        )
+        wallet_password = normalized_conn.get("wallet_password")
+        if wallet_password is None and extra_copy is not None:
+            wallet_password = extra_copy.get("wallet_password")
+        wallet_dir = extract_oracle_wallet_zip(raw_wallet_source, wallet_password=wallet_password)
         if not source_is_existing_dir or wallet_dir.resolve() != Path(raw_wallet_source).resolve():
             pending_wallet_dir = wallet_dir
             retain_extracted_wallet_dir(pending_wallet_dir)
@@ -1574,10 +1598,17 @@ def _build_standalone_connection_params(
 def _initialize_oracle_client(connection_config: "Mapping[str, Any]") -> None:
     """Initialize requested Thick mode before creating a pool or connection."""
     lib_dir = connection_config.get("lib_dir")
-    if (
-        not (connection_config.get("thick_mode") or lib_dir is not None or connection_config.get("soda_metadata_cache"))
-        or not oracledb.is_thin_mode()
-    ):
+    if not oracledb.is_thin_mode():
+        if (
+            connection_config.get("config_dir") is not None
+            and connection_config.get("thick_mode_dsn_passthrough") is not False
+        ):
+            logger.warning(
+                "Oracle Thick mode is already initialized; ignoring config_dir while "
+                "thick_mode_dsn_passthrough is enabled."
+            )
+        return
+    if not (connection_config.get("thick_mode") or lib_dir is not None or connection_config.get("soda_metadata_cache")):
         return
     client_config = {}
     if lib_dir is not None:
@@ -1592,14 +1623,77 @@ def _initialize_oracle_client(connection_config: "Mapping[str, Any]") -> None:
 
 
 def _validate_async_oracle_mode(connection_config: "Mapping[str, Any]") -> None:
-    """Reject Thick mode settings unsupported by async connections."""
+    """Reject Thick mode settings or an active Thick mode runtime unsupported by async connections."""
     if (
         connection_config.get("thick_mode")
         or connection_config.get("lib_dir") is not None
         or connection_config.get("soda_metadata_cache")
+        or not oracledb.is_thin_mode()
     ):
         msg = "OracleAsyncConfig only supports Thin mode; Thick mode options (thick_mode, lib_dir, soda_metadata_cache) require OracleSyncConfig."
         raise ImproperConfigurationError(msg)
+
+
+def _apply_oracle_endpoint_overrides(
+    source_config: Any, new_conn_cfg: dict[str, Any], connection_overrides: dict[str, Any]
+) -> None:
+    """Clear or rewrite inherited DSN/topology fields when endpoint options are overridden."""
+    endpoint_keys = {
+        "topology",
+        "service_name",
+        "instance_name",
+        "host",
+        "port",
+        "sid",
+        "tns_alias",
+        "url",
+        "connection_string",
+    }
+    if (
+        source_config._source_topology is not None
+        and not endpoint_keys.intersection(connection_overrides)
+        and "dsn" not in connection_overrides
+    ):
+        new_conn_cfg["topology"] = source_config._source_topology
+    if not endpoint_keys.intersection(connection_overrides):
+        return
+    source_dsn = source_config.connection_config.get("dsn")
+    topology = source_config._source_topology
+    if "topology" in connection_overrides:
+        for key in ("dsn", "host", "port", "service_name", "sid", "tns_alias", "url", "connection_string"):
+            if key not in connection_overrides:
+                new_conn_cfg.pop(key, None)
+        return
+    if set(connection_overrides).intersection(endpoint_keys) == {"service_name"} and isinstance(source_dsn, str):
+        service_name = str(connection_overrides["service_name"])
+        if isinstance(topology, OracleTopologyConfig):
+            new_conn_cfg.pop("dsn", None)
+            new_conn_cfg.pop("service_name", None)
+            new_conn_cfg["topology"] = topology.with_service_name(service_name)
+        else:
+            new_conn_cfg["dsn"] = rewrite_oracle_dsn_service_name(source_dsn, service_name)
+            new_conn_cfg.pop("service_name", None)
+        return
+    if "dsn" in connection_overrides:
+        return
+    new_conn_cfg.pop("dsn", None)
+    if (
+        not isinstance(source_dsn, str)
+        or ("/" not in source_dsn and not source_dsn.startswith("("))
+        or set(connection_overrides).intersection({"tns_alias", "url", "connection_string"})
+    ):
+        return
+    params = oracledb.ConnectParams()
+    params.parse_connect_string(source_dsn)
+    for key in _DERIVED_DSN_ATTRS:
+        value = getattr(params, key, None)
+        if isinstance(value, (list, tuple)):
+            if not value or any(item is None for item in value) or len(set(value)) != 1:
+                continue
+            value = value[0]
+        if value is None or (key == "https_proxy_port" and value == 0):
+            continue
+        new_conn_cfg.setdefault(key, value)
 
 
 def _derive_oracle_pool_kwargs(
@@ -1638,54 +1732,18 @@ def _derive_oracle_pool_kwargs(
         else:
             new_conn_cfg[key] = val
             connection_overrides[key] = val
+    if "username" in connection_overrides and "user" not in connection_overrides:
+        new_conn_cfg.pop("user", None)
+    if (
+        "url" in connection_overrides or "connection_string" in connection_overrides
+    ) and "dsn" not in connection_overrides:
+        new_conn_cfg.pop("dsn", None)
     extra_override = connection_overrides.get("extra")
     if isinstance(extra_override, Mapping):
         for extra_key in extra_override:
             if extra_key not in connection_overrides:
                 new_conn_cfg.pop(extra_key, None)
-    endpoint_keys = {"topology", "service_name", "host", "port", "sid", "tns_alias", "url", "connection_string"}
-    if (
-        source_config._source_topology is not None
-        and not endpoint_keys.intersection(connection_overrides)
-        and "dsn" not in connection_overrides
-    ):
-        new_conn_cfg["topology"] = source_config._source_topology
-    if endpoint_keys.intersection(connection_overrides):
-        source_dsn = source_config.connection_config.get("dsn")
-        topology = source_config._source_topology
-        if "topology" in connection_overrides:
-            for key in ("dsn", "host", "port", "service_name", "sid", "tns_alias", "url", "connection_string"):
-                if key not in connection_overrides:
-                    new_conn_cfg.pop(key, None)
-        elif set(connection_overrides).intersection(endpoint_keys) == {"service_name"} and isinstance(source_dsn, str):
-            service_name = str(connection_overrides["service_name"])
-            if isinstance(topology, OracleTopologyConfig):
-                new_conn_cfg.pop("dsn", None)
-                new_conn_cfg.pop("service_name", None)
-                new_conn_cfg["topology"] = topology.with_service_name(service_name)
-            else:
-                new_conn_cfg["dsn"] = rewrite_oracle_dsn_service_name(source_dsn, service_name)
-                new_conn_cfg.pop("service_name", None)
-        elif "dsn" not in connection_overrides:
-            new_conn_cfg.pop("dsn", None)
-            if (
-                isinstance(source_dsn, str)
-                and ("/" in source_dsn or source_dsn.startswith("("))
-                and not set(connection_overrides).intersection({"tns_alias", "url", "connection_string"})
-            ):
-                params = oracledb.ConnectParams()
-                params.parse_connect_string(source_dsn)
-                for key in _DERIVED_DSN_ATTRS:
-                    value = getattr(params, key, None)
-                    if isinstance(value, (list, tuple)):
-                        if not value or any(item is None for item in value) or len(set(value)) != 1:
-                            continue
-                        value = value[0]
-                    if value is None:
-                        continue
-                    if key == "https_proxy_port" and value == 0:
-                        continue
-                    new_conn_cfg.setdefault(key, value)
+    _apply_oracle_endpoint_overrides(source_config, new_conn_cfg, connection_overrides)
     if (
         "tenant_strategy" in new_driver_features
         and "tenant_strategy" not in (driver_features_overrides or {})

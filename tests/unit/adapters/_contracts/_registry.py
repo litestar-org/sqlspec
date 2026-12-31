@@ -70,6 +70,7 @@ class ConnectionParamContract:
     connection_params_typeddicts: tuple[str, ...]
     pool_params_typeddicts: tuple[str, ...] = ()
     variant_connection_typeddicts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    variant_pool_typeddicts: tuple[tuple[str, tuple[str, ...]], ...] = ()
     sqlspec_translated_keys: frozenset[str] = field(default_factory=frozenset)
     opaque_driver_keys: tuple[tuple[str, str], ...] = ()
     alias_groups: tuple[tuple[str, ...], ...] = ()
@@ -78,6 +79,7 @@ class ConnectionParamContract:
     rejects_modeled_keys_in_extra: bool = False
     dsn_error_samples: tuple[str, ...] = ()
     pool_only_keys: frozenset[str] = field(default_factory=frozenset)
+    variant_pool_only_keys: tuple[tuple[str, frozenset[str]], ...] = ()
 
     def connection_typeddicts_for_mode(self, mode: str) -> tuple[str, ...]:
         """Return connection TypedDict names applicable to ``mode``."""
@@ -85,6 +87,20 @@ class ConnectionParamContract:
             if variant_mode == mode:
                 return names
         return self.connection_params_typeddicts
+
+    def pool_typeddicts_for_mode(self, mode: str) -> tuple[str, ...]:
+        """Return pool TypedDict names applicable to ``mode``."""
+        for variant_mode, names in self.variant_pool_typeddicts:
+            if variant_mode == mode:
+                return names
+        return self.pool_params_typeddicts
+
+    def pool_only_keys_for_mode(self, mode: str) -> frozenset[str]:
+        """Return pool-only keys applicable to ``mode``."""
+        for variant_mode, keys in self.variant_pool_only_keys:
+            if variant_mode == mode:
+                return keys
+        return self.pool_only_keys
 
 
 @dataclass(frozen=True)
@@ -1054,6 +1070,7 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "cursor_class",
             "database",
             "dsn",
+            "extra",
             "passwd",
             "url",
             "username",
@@ -1103,7 +1120,16 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
     ),
     "arrow_odbc": ConnectionParamContract(
         connection_params_typeddicts=("ArrowOdbcConnectionParams",),
-        sqlspec_translated_keys=frozenset({"dsn", "extra", "host", "login_timeout", "pwd", "uid"}),
+        sqlspec_translated_keys=frozenset({
+            "application_intent",
+            "dsn",
+            "extra",
+            "host",
+            "login_timeout",
+            "port",
+            "pwd",
+            "uid",
+        }),
         opaque_driver_keys=(
             ("database", "ODBC connection-string keyword emitted by arrow_odbc"),
             ("driver", "ODBC connection-string keyword emitted by arrow_odbc"),
@@ -1133,6 +1159,7 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             ("database", "db"),
             ("dsn", "url", "connection_string"),
         ),
+        none_significant_keys=frozenset({"autocommit"}),
         dsn_error_samples=(
             f"mysql://u:{_CANARY}\u2100@h/db",
             f"mysql://u:x@h:{_CANARY}/db",
@@ -1145,7 +1172,16 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
         pool_params_typeddicts=("AsyncpgPoolConfig",),
         sqlspec_translated_keys=frozenset({"auth_token_provider", "connect_timeout", "extra"}),
         alias_groups=(("timeout", "connect_timeout"), ("dsn", "url", "connection_string")),
-        pool_only_keys=frozenset({"min_size", "max_size", "max_queries", "max_inactive_connection_lifetime"}),
+        pool_only_keys=frozenset({
+            "min_size",
+            "max_size",
+            "init_size",
+            "max_queries",
+            "max_inactive_connection_lifetime",
+            "init",
+            "reset",
+            "setup",
+        }),
     ),
     "bigquery": ConnectionParamContract(
         connection_params_typeddicts=("BigQueryConnectionParams",),
@@ -1182,7 +1218,16 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "statement_timeout",
         }),
         alias_groups=(("timeout", "connect_timeout"), ("dsn", "url", "connection_string")),
-        pool_only_keys=frozenset({"min_size", "max_size", "max_queries", "max_inactive_connection_lifetime"}),
+        pool_only_keys=frozenset({
+            "min_size",
+            "max_size",
+            "init_size",
+            "max_queries",
+            "max_inactive_connection_lifetime",
+            "init",
+            "reset",
+            "setup",
+        }),
     ),
     "cockroach_psycopg": ConnectionParamContract(
         connection_params_typeddicts=("CockroachPsycopgConnectionConfig",),
@@ -1233,7 +1278,8 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
     ),
     "db2": ConnectionParamContract(
         connection_params_typeddicts=("Db2ConnectionParams",),
-        pool_params_typeddicts=("Db2PoolParams", "Db2AsyncPoolParams"),
+        pool_params_typeddicts=("Db2PoolParams",),
+        variant_pool_typeddicts=(("sync", ("Db2PoolParams",)), ("async", ("Db2AsyncPoolParams",))),
         sqlspec_translated_keys=frozenset({
             "acquire_timeout",
             "autocommit",
@@ -1265,6 +1311,10 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             f"db2://u:{_CANARY}@[h/SAMPLE",
         ),
         pool_only_keys=frozenset({"pool_recycle_seconds", "health_check_interval", "max_size", "acquire_timeout"}),
+        variant_pool_only_keys=(
+            ("sync", frozenset({"pool_recycle_seconds", "health_check_interval"})),
+            ("async", frozenset({"pool_recycle_seconds", "health_check_interval", "max_size", "acquire_timeout"})),
+        ),
     ),
     "duckdb": ConnectionParamContract(
         connection_params_typeddicts=("DuckDBConnectionParams",),
@@ -1348,10 +1398,14 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "dsn",
             "extra",
             "local_infile",
+            "option_files",
+            "option_groups",
             "passwd",
             "pool_name",
             "pool_reset_session",
             "pool_size",
+            "read_default_file",
+            "read_default_group",
             "url",
             "username",
         }),
@@ -1360,6 +1414,8 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             ("password", "passwd"),
             ("database", "db"),
             ("dsn", "url", "connection_string"),
+            ("option_files", "read_default_file"),
+            ("connection_timeout", "connect_timeout"),
         ),
         dsn_error_samples=(
             f"mysql://u:{_CANARY}\u2100@h/db",
@@ -1380,10 +1436,12 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "topology",
             "wallet_zip",
         }),
+        alias_groups=(("dsn", "url", "connection_string"), ("user", "username")),
         pool_only_keys=frozenset({
             "min",
             "max",
             "increment",
+            "homogeneous",
             "ping_interval",
             "ping_timeout",
             "wait_timeout",
@@ -1439,7 +1497,8 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
     ),
     "pydrda": ConnectionParamContract(
         connection_params_typeddicts=("PydrdaConnectionParams",),
-        pool_params_typeddicts=("PydrdaPoolParams", "PydrdaAsyncPoolParams"),
+        pool_params_typeddicts=("PydrdaPoolParams",),
+        variant_pool_typeddicts=(("sync", ("PydrdaPoolParams",)), ("async", ("PydrdaAsyncPoolParams",))),
         sqlspec_translated_keys=frozenset({
             "acquire_timeout",
             "autocommit",
@@ -1456,6 +1515,10 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             f"db2://u:{_CANARY}@[h/SAMPLE",
         ),
         pool_only_keys=frozenset({"max_size", "acquire_timeout", "pool_recycle_seconds", "health_check_interval"}),
+        variant_pool_only_keys=(
+            ("sync", frozenset({"pool_recycle_seconds", "health_check_interval"})),
+            ("async", frozenset({"max_size", "acquire_timeout", "pool_recycle_seconds", "health_check_interval"})),
+        ),
     ),
     "pymssql": ConnectionParamContract(
         connection_params_typeddicts=("PymssqlConnectionParams",),
@@ -1506,6 +1569,7 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             "username",
         }),
         alias_groups=(("user", "username"),),
+        none_significant_keys=frozenset({"application"}),
         dsn_error_samples=(f"snowflake://u:{_CANARY}\u2100@acct/db",),
         pool_only_keys=frozenset({
             "pool_min_size",
@@ -1575,7 +1639,14 @@ _CONNECTION_PARAM_CONTRACTS: dict[str, ConnectionParamContract] = {
             ("pwd", "SAP SQL Anywhere dbcapi password keyword"),
             ("uid", "SAP SQL Anywhere dbcapi user ID keyword"),
         ),
-        alias_groups=(("uid", "user", "username"), ("pwd", "password"), ("dbn", "database", "db")),
+        alias_groups=(
+            ("uid", "user", "username"),
+            ("pwd", "password"),
+            ("dbn", "database", "db"),
+            ("links", "commlinks"),
+            ("charset", "cs"),
+            ("enc", "encryption"),
+        ),
         dsn_error_samples=(f"sqlanywhere://u:{_CANARY}@[h/db", f"sqlanywhere://u:x@h:{_CANARY}/db"),
         pool_only_keys=frozenset({
             "pool_min_size",

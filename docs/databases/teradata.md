@@ -72,7 +72,7 @@ Derived readers keep native aliases, hooks, query bands, and pool bounds. Each s
 | `username` | `str` | - | Friendly authentication user alias. |
 | `password` | `str` | - | Authentication password. |
 | `database` | `str` | - | Default database. |
-| `dbs_port` | `str` | - | Native server port. |
+| `dbs_port` | `int or str` | - | Native server port. |
 | `port` | `int or str` | - | Friendly server port alias. |
 | `autocommit` | `bool` | - | Initial transaction autocommit state. |
 | `logmech` | `TeradataLogMech` | - | Authentication mechanism. |
@@ -88,7 +88,7 @@ Derived readers keep native aliases, hooks, query bands, and pool bounds. Each s
 | `column_name` | `bool or str` | - | Return column names in cursor descriptions. |
 | `teradata_values` | `bool or str` | - | Preserve native Teradata value formatting. |
 | `connect_timeout` | `int or float or str` | - | Connection establishment timeout in milliseconds. |
-| `request_timeout` | `int or float or str` | - | Statement request timeout. |
+| `request_timeout` | `int or float or str` | - | Statement request timeout in seconds (`"0"` disables the timeout). |
 | `sConnectParams` | `str` | - | Raw teradatasql JSON connection payload passed to `teradatasql.connect(sConnectParams=...)`. |
 | `cop` | `bool or str` | - | Enable COP discovery. |
 | `coplast` | `bool or str` | - | Retry last COP entry. |

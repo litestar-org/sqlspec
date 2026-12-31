@@ -192,6 +192,10 @@ class Db2SyncConfig(SyncDatabaseConfig[Db2SyncConnection, Db2SyncConnectionPool,
         """Initialize Db2 configuration."""
         if connection_config is None:
             connection_config = {"database": "SAMPLE"}
+        async_only = sorted(key for key in connection_config if key in _ASYNC_POOL_KEYS)
+        if async_only:
+            msg = f"Async-only Db2 pool parameter(s) are not supported on Db2SyncConfig: {', '.join(async_only)}"
+            raise ImproperConfigurationError(msg)
         normalized_connection_config = build_connection_config(connection_config)
 
         raw_driver_features = dict(driver_features) if driver_features else {}
@@ -575,10 +579,11 @@ def _build_db2_replica_overrides(
         for key in tuple(result):
             if key in Db2ConnectionParams.__annotations__:
                 options[key] = result.pop(key)
-    if "dsn" in options and "read_only" not in options:
+    if "dsn" in options and options.get("read_only") is None:
         options["read_only"] = build_connection_config({
             "database": base_config["database"],
             "dsn": options["dsn"],
         }).get("read_only", True)
-    options.setdefault("read_only", True)
+    if options.get("read_only") is None:
+        options["read_only"] = True
     return {**result, "connection_config_overrides": options}

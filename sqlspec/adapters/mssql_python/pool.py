@@ -3,6 +3,7 @@
 import contextlib
 import warnings
 import weakref
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from mypy_extensions import mypyc_attr
@@ -96,21 +97,46 @@ class MssqlPythonConnectionPool(SyncBoundedConnectionPool):
                 msg = "Tenant mode requires pool_enabled=False on every configuration"
                 raise ImproperConfigurationError(msg)
             active_pools_exist = bool(_ACTIVE_ENABLED_POOLS or _ACTIVE_DISABLED_POOLS)
-            params_changed = _POOLING_PARAMS is None or new_params != _POOLING_PARAMS
-            if active_pools_exist and _POOLING_PARAMS is not None and new_params != _POOLING_PARAMS:
-                warnings.warn(
-                    f"mssql-python pooling config already set to {_POOLING_PARAMS}; "
-                    f"overwriting with {new_params}. Only one pool config per process is supported.",
-                    stacklevel=2,
+            manager_enabled = MssqlPythonPoolingManager.is_enabled()
+            if enabled and manager_enabled:
+                active_cfg = getattr(MssqlPythonPoolingManager, "_config", None)
+                active_params = (
+                    (int(active_cfg["max_size"]), int(active_cfg["idle_timeout"]), True)
+                    if isinstance(active_cfg, Mapping)
+                    else new_params
                 )
-            if params_changed:
+                if new_params != active_params:
+                    warnings.warn(
+                        f"mssql-python pooling is already enabled with {active_params}; "
+                        f"requested {new_params} was ignored because PoolingManager.enable() is a no-op while enabled. "
+                        "Existing settings remain active.",
+                        stacklevel=2,
+                    )
+                _POOLING_PARAMS = active_params
+                _ACTIVE_DISABLED_POOLS.clear()
+            elif _POOLING_PARAMS is None or new_params != _POOLING_PARAMS:
+                if active_pools_exist and _POOLING_PARAMS is not None and new_params != _POOLING_PARAMS:
+                    action = (
+                        f"disabling process-wide pooling (was {_POOLING_PARAMS})"
+                        if not enabled
+                        else f"reconfiguring from {_POOLING_PARAMS} to {new_params}"
+                    )
+                    warnings.warn(
+                        f"mssql-python pooling config change: {action}. Only one pool config per process is supported.",
+                        stacklevel=2,
+                    )
                 if enabled:
                     MSSQL_PYTHON_MODULE.pooling(max_size=max_size, idle_timeout=idle_timeout, enabled=True)
                     _ACTIVE_DISABLED_POOLS.clear()
+                    active_cfg = getattr(MssqlPythonPoolingManager, "_config", None)
+                    if MssqlPythonPoolingManager.is_enabled() and isinstance(active_cfg, Mapping):
+                        _POOLING_PARAMS = (int(active_cfg["max_size"]), int(active_cfg["idle_timeout"]), True)
+                    else:
+                        _POOLING_PARAMS = new_params
                 else:
                     MSSQL_PYTHON_MODULE.pooling(enabled=False)
                     _ACTIVE_ENABLED_POOLS.clear()
-                _POOLING_PARAMS = new_params
+                    _POOLING_PARAMS = new_params
             if enabled:
                 _ACTIVE_ENABLED_POOLS.add(self)
             else:

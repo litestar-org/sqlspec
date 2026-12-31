@@ -34,7 +34,6 @@ from sqlspec.exceptions import (
     with_cause,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -208,16 +207,32 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
         observability_config: "ObservabilityConfig | None" = None,
         **kwargs: Any,
     ) -> None:
-        raw_config = dict(normalize_connection_config(connection_config))
-        pool_min_size = raw_config.pop("pool_min_size", None)
+        raw_config = dict(connection_config) if connection_config else {}
+        extra_in = raw_config.get("extra")
+        if extra_in is not None and not isinstance(extra_in, Mapping):
+            msg = "The 'extra' field in connection_config must be a mapping."
+            raise ImproperConfigurationError(msg)
+        extra_copy = dict(extra_in) if isinstance(extra_in, Mapping) else None
+        if extra_copy is not None:
+            raw_config["extra"] = extra_copy
+
+        def _pop_pool_option(key: str) -> Any:
+            value = raw_config.pop(key, None)
+            if extra_copy is not None:
+                extra_value = extra_copy.pop(key, None)
+                if value is None:
+                    value = extra_value
+            return value
+
+        pool_min_size = _pop_pool_option("pool_min_size")
         self._pool_min_size = 1 if pool_min_size is None else int(pool_min_size)
-        pool_max_size = raw_config.pop("pool_max_size", None)
+        pool_max_size = _pop_pool_option("pool_max_size")
         self._pool_max_size = 10 if pool_max_size is None else int(pool_max_size)
-        pool_timeout = raw_config.pop("pool_timeout", None)
+        pool_timeout = _pop_pool_option("pool_timeout")
         self._pool_timeout = 30.0 if pool_timeout is None else float(pool_timeout)
-        pool_recycle_seconds = raw_config.pop("pool_recycle_seconds", None)
+        pool_recycle_seconds = _pop_pool_option("pool_recycle_seconds")
         self._pool_recycle_seconds = 86400 if pool_recycle_seconds is None else int(pool_recycle_seconds)
-        health_check_interval = raw_config.pop("health_check_interval", None)
+        health_check_interval = _pop_pool_option("health_check_interval")
         self._health_check_interval = 30.0 if health_check_interval is None else float(health_check_interval)
         unformatted_config = _normalize_raw_connection_config(raw_config)
         self._raw_connection_config = dict(unformatted_config)
@@ -275,12 +290,21 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        normalized_overrides = normalize_connection_config(overrides)
-        merged = merge_sqlanywhere_derive_overrides(self._raw_connection_config, normalized_overrides)
+        extra = overrides.get("extra")
+        if extra is not None and not isinstance(extra, Mapping):
+            msg = "The 'extra' field in connection_config must be a mapping."
+            raise ImproperConfigurationError(msg)
+        merged = merge_sqlanywhere_derive_overrides(self._raw_connection_config, overrides)
         config.update(merged)
-        for key in ("uid", "pwd", "dbn", "eng", "dbf", "dsn", "host", "port", "links"):
-            if key not in merged:
+        for key in tuple(config):
+            lowered = str(key).lower()
+            if (
+                lowered in {"uid", "pwd", "dbn", "eng", "dbf", "dsn", "host", "port", "links", "charset", "enc"}
+                and key not in merged
+            ) or lowered in {"commlinks", "cs", "encryption"}:
                 config.pop(key, None)
+        extra_overrides = overrides.get("extra")
+        extra_override_keys = set(extra_overrides) if isinstance(extra_overrides, Mapping) else set()
         for key, value in (
             ("pool_min_size", self._pool_min_size),
             ("pool_max_size", self._pool_max_size),
@@ -288,7 +312,8 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
             ("pool_recycle_seconds", self._pool_recycle_seconds),
             ("health_check_interval", self._health_check_interval),
         ):
-            config.setdefault(key, value)
+            if key not in overrides and key not in extra_override_keys:
+                config.setdefault(key, value)
         return config
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
@@ -318,6 +343,9 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
                 connection["dbn"] = unquote(parsed.path.strip("/"))
             if parsed.query:
                 _apply_sqlanywhere_replica_query(connection, parsed.query)
+                if any(str(key).lower() in {"links", "commlinks"} for key in connection):
+                    connection.pop("host", None)
+                    connection.pop("port", None)
             return {"connection_config_overrides": connection}
         values = dict(spec_input)
         config_keys = {
@@ -336,7 +364,7 @@ class SqlanywhereConfig(SyncDatabaseConfig[SqlanywhereConnection, SqlanywhereCon
         connection = dict(values.pop("connection_config_overrides", {}))
         connection.update(values)
         extra = connection.get("extra")
-        has_extra_nodetype = isinstance(extra, Mapping) and "nodetype" in extra
+        has_extra_nodetype = isinstance(extra, Mapping) and any(str(k).lower() == "nodetype" for k in extra)
         if "nodetype" not in connection and not has_extra_nodetype:
             connection["nodetype"] = "READONLY"
         forwarded["connection_config_overrides"] = connection

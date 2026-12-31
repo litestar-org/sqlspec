@@ -418,7 +418,7 @@ def test_get_database_routes_client_instance_and_database_settings(monkeypatch: 
             "ca_certificate": "ca",
             "client_certificate": "cert",
             "client_key": "key",
-            "instance_type": "cloud",
+            "instance_type": "omni",
             "username": "svc",
             "password": "pw",
             "emulator_host": "localhost:9010",
@@ -457,7 +457,7 @@ def test_get_database_routes_client_instance_and_database_settings(monkeypatch: 
         "ca_certificate": "ca",
         "client_certificate": "cert",
         "client_key": "key",
-        "instance_type": "cloud",
+        "instance_type": "omni",
         "username": "svc",
         "password": "pw",
     }
@@ -1556,3 +1556,128 @@ async def test_async_connection_context_awaits_async_on_connection_create_hook()
     async with config.provide_connection(transaction=False) as conn:
         assert conn is wrapped
     assert seen == [raw_snapshot]
+
+
+@pytest.mark.parametrize("config_type", [SpannerSyncConfig, SpannerAsyncConfig], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("overrides", "expected_key", "expected_value"),
+    [
+        pytest.param({"project_id": "new-proj"}, "project", "new-proj", id="project-id"),
+        pytest.param({"instance": "new-inst"}, "instance_id", "new-inst", id="instance"),
+        pytest.param({"database": "new-db"}, "database_id", "new-db", id="database"),
+        pytest.param({"db": "short-db"}, "database_id", "short-db", id="db"),
+    ],
+)
+def test_spanner_derive_pool_maps_alias_overrides_to_canonical_keys(
+    config_type: type[SpannerSyncConfig | SpannerAsyncConfig],
+    overrides: dict[str, Any],
+    expected_key: str,
+    expected_value: str,
+) -> None:
+    """derive_pool clears inherited canonical keys and normalizes alias overrides."""
+    base = config_type(connection_config={"project": "old-proj", "instance_id": "old-inst", "database_id": "old-db"})
+    derived = base.derive_pool(connection_config_overrides=overrides)
+    assert derived.connection_config[expected_key] == expected_value
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_spanner_emulator_host_wires_anonymous_credentials_and_api_endpoint(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When SPANNER_EMULATOR_HOST is unset, emulator_host wires AnonymousCredentials and api_endpoint."""
+    from google.auth.credentials import AnonymousCredentials
+
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.delenv("SPANNER_EMULATOR_HOST", raising=False)
+    monkeypatch.setattr(spanner_config, "AsyncClient" if asynchronous else "Client", _FakeClient)
+    config_cls = SpannerAsyncConfig if asynchronous else SpannerSyncConfig
+    config = config_cls(
+        connection_config={"project": "p", "instance_id": "i", "database_id": "d", "emulator_host": "localhost:9010"}
+    )
+    config._get_client()  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(captured["credentials"], AnonymousCredentials)
+    assert captured["client_options"] == {"api_endpoint": "localhost:9010"}
+
+
+@pytest.mark.parametrize(
+    ("conn_cfg", "expected_msg"),
+    [
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "max_sessions": 5, "size": 10},
+            "max_sessions",
+            id="max-sessions-with-size",
+        ),
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "pool_type": BurstyPool, "max_sessions": 5},
+            "BurstyPool",
+            id="max-sessions-with-bursty-pool",
+        ),
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "instance_type": "invalid"},
+            "instance_type",
+            id="invalid-instance-type",
+        ),
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "instance_type": "omni"},
+            "experimental_host",
+            id="omni-missing-endpoint",
+        ),
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "username": "svc", "password": "pw"},
+            "instance_type='omni'",
+            id="creds-without-omni",
+        ),
+        pytest.param(
+            {
+                "project": "p",
+                "instance_id": "i",
+                "database_id": "d",
+                "instance_type": "omni",
+                "experimental_host": "localhost:9010",
+                "username": "svc",
+            },
+            "both username and password",
+            id="omni-unpaired-username",
+        ),
+        pytest.param(
+            {"project": "p", "instance_id": "i", "database_id": "d", "node_count": 2, "processing_units": 1000},
+            "node_count and processing_units",
+            id="mismatched-node-count-and-pu",
+        ),
+    ],
+)
+def test_spanner_rejects_invalid_max_sessions_and_omni_rules(conn_cfg: dict[str, Any], expected_msg: str) -> None:
+    """_prepare_settings rejects invalid max_sessions, Omni, credential, and sizing combinations."""
+    with pytest.raises(ImproperConfigurationError, match=expected_msg):
+        SpannerSyncConfig(connection_config=conn_cfg)
+
+
+def test_spanner_accepts_experimental_host_with_creds_and_matching_pu() -> None:
+    """experimental_host implies omni, accepts paired creds, and accepts matching node_count/processing_units."""
+    cfg = SpannerSyncConfig(
+        connection_config={
+            "project": "p",
+            "instance_id": "i",
+            "database_id": "d",
+            "experimental_host": "localhost:9010",
+            "username": "svc",
+            "password": "pw",
+            "node_count": 2,
+            "processing_units": 2000,
+        }
+    )
+    assert cfg.connection_config["processing_units"] == 2000
+
+
+def test_spanner_docstrings_note_ping_interval_and_experimental_host_deprecation() -> None:
+    """Spanner TypedDict docstrings document SQLSpec ping_interval default and experimental_host deprecation."""
+    from pathlib import Path
+
+    source = Path(spanner_config.__file__).read_text(encoding="utf-8")
+    assert "SQLSpec defaults to ``1800``; upstream defaults to ``3000``" in source
+    assert "Deprecated in ``google-cloud-spanner`` 3.72.3" in source

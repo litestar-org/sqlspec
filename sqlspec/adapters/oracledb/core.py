@@ -115,6 +115,7 @@ __all__ = (
     "OracleVersionCache",
     "apply_driver_features",
     "apply_end_user_security_checkout",
+    "apply_oracle_externalauth_pool_defaults",
     "apply_oracle_session_trace_attributes",
     "apply_oracle_transaction_priority",
     "apply_session_tracing",
@@ -518,6 +519,7 @@ _ORACLE_SERVICE_NAME_SEARCH_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(S
 _ORACLE_SERVICE_NAME_SUB_PATTERN: Final["re.Pattern[str]"] = re.compile(r"(\(SERVICE_NAME\s*=)[^)]*(\))", re.IGNORECASE)
 _ORACLE_DSN_SCHEME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"(?:tcps?://|//)", re.IGNORECASE)
 _ORACLE_DSN_PROTOCOL_TCP_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(PROTOCOL\s*=\s*TCP\)", re.IGNORECASE)
+_ORACLE_DSN_PROTOCOL_TCPS_PATTERN: Final["re.Pattern[str]"] = re.compile(r"\(PROTOCOL\s*=\s*TCPS\)", re.IGNORECASE)
 _ORACLE_POOL_NAME_PATTERN: Final["re.Pattern[str]"] = re.compile(r"[A-Za-z0-9_$#.-]+")
 _ORACLE_SESSION_CALLBACK_PATTERN: Final["re.Pattern[str]"] = re.compile(
     r"[A-Za-z][A-Za-z0-9_$#]*(?:\.[A-Za-z][A-Za-z0-9_$#]*){0,2}"
@@ -3621,7 +3623,12 @@ def validate_oracle_drcp_and_mode_constraints(
             or dsn.lower().startswith("tcp://")
             or bool(_ORACLE_DSN_PROTOCOL_TCP_PATTERN.search(dsn))
         )
-        if thick or plain_tcp:
+        has_tcps = (
+            str(values.get("protocol", "")).lower() == "tcps"
+            or dsn.lower().startswith("tcps://")
+            or bool(_ORACLE_DSN_PROTOCOL_TCPS_PATTERN.search(dsn))
+        )
+        if thick or plain_tcp or not has_tcps:
             msg = "Oracle Deep Data Security requires Thin mode over TCPS"
             raise ImproperConfigurationError(msg)
     if values.get("pool_name") is not None:
@@ -3918,6 +3925,88 @@ def normalize_oracle_config_dsn(dsn: str) -> str:
     return f"{normalized}://{payload}"
 
 
+def _is_oracle_token_value_configured(value: Any) -> bool:
+    """Return True when a token-authentication option carries a non-empty value."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if type(value) is dict or isinstance(value, Mapping):
+        return bool(value)
+    if type(value) is list or type(value) is tuple:
+        return any(_is_oracle_token_value_configured(item) for item in value)
+    return True
+
+
+def _has_oracle_token_auth(config: "Mapping[str, Any]", params: Any) -> bool:
+    """Return True when token authentication is configured in ``config`` or ``params``."""
+    for key in ("access_token", "token_auth", "token_location", "extra_auth_params"):
+        if key in config:
+            value = config[key]
+        elif params is not None:
+            value = getattr(params, key, None)
+        else:
+            value = None
+        if _is_oracle_token_value_configured(value):
+            return True
+    return False
+
+
+def apply_oracle_externalauth_pool_defaults(config: "dict[str, Any]", *, is_thick: bool) -> None:
+    """Validate and default ``homogeneous`` for Oracle external and token authentication pools.
+
+    Non-token ``externalauth=True`` pools default ``homogeneous=False`` via ``setdefault``
+    without mutating a caller-supplied ``oracledb.PoolParams`` instance. In Thick mode,
+    ODPI ``src/dpiPool.c`` requires ``homogeneous=False`` for non-token external auth and
+    requires both ``homogeneous=True`` and ``externalauth=True`` for token authentication.
+
+    Args:
+        config: Mutable pool keyword dictionary passed to ``create_pool`` or ``create_pool_async``.
+        is_thick: Whether the pool runs in Oracle Thick mode.
+
+    Raises:
+        ImproperConfigurationError: If coupled Thick-mode external/token auth options conflict.
+    """
+    params = config.get("params")
+    has_token_auth = _has_oracle_token_auth(config, params)
+    raw_externalauth = config.get("externalauth")
+    if raw_externalauth is None and params is not None:
+        raw_externalauth = getattr(params, "externalauth", None)
+    externalauth = bool(raw_externalauth) if raw_externalauth is not None else False
+    if has_token_auth:
+        if is_thick:
+            explicit_homogeneous = config.get("homogeneous")
+            params_homogeneous = getattr(params, "homogeneous", True) if params is not None else True
+            if explicit_homogeneous is False or ("homogeneous" not in config and params_homogeneous is False):
+                msg = "Oracle Thick-mode token authentication requires homogeneous=True."
+                raise ImproperConfigurationError(msg)
+            if config.get("externalauth") is False:
+                msg = "Oracle Thick-mode token authentication requires externalauth=True."
+                raise ImproperConfigurationError(msg)
+        return
+    if externalauth:
+        if is_thick and config.get("homogeneous") is True:
+            msg = "Oracle Thick-mode external authentication without token auth requires homogeneous=False."
+            raise ImproperConfigurationError(msg)
+        config.setdefault("homogeneous", False)
+
+
+def _apply_oracle_topology(config: "dict[str, Any]") -> None:
+    """Pop ``topology`` from ``config`` and compile its DSN and retry defaults."""
+    topology_val = config.pop("topology")
+    resolved_topology = (
+        OracleTopologyConfig(**topology_val)
+        if (type(topology_val) is dict or isinstance(topology_val, Mapping))
+        else topology_val
+    )
+    if "dsn" not in config:
+        config["dsn"] = build_tns_description(resolved_topology)
+    if resolved_topology.retry_count is not None and "retry_count" not in config:
+        config["retry_count"] = resolved_topology.retry_count
+    if resolved_topology.retry_delay is not None and "retry_delay" not in config:
+        config["retry_delay"] = resolved_topology.retry_delay
+
+
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build a normalized connection configuration dictionary.
 
@@ -3929,34 +4018,31 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     """
     config = {k: v for k, v in connection_config.items() if v is not None}
     extra_val = config.pop("extra", None)
+    top_dsn = pop_alias(config, ("dsn", "url", "connection_string"))
+    if top_dsn is not None:
+        config["dsn"] = top_dsn
+    top_user = pop_alias(config, ("user", "username"))
+    if top_user is not None:
+        config["user"] = top_user
+    if "topology" in config:
+        _apply_oracle_topology(config)
     if type(extra_val) is dict or isinstance(extra_val, Mapping):
-        for extra_key, extra_value in extra_val.items():
-            if extra_value is not None:
-                config.setdefault(extra_key, extra_value)
+        resolved_extra = {k: v for k, v in extra_val.items() if v is not None}
+        extra_dsn = pop_alias(resolved_extra, ("dsn", "url", "connection_string"))
+        if extra_dsn is not None:
+            resolved_extra["dsn"] = extra_dsn
+        extra_user = pop_alias(resolved_extra, ("user", "username"))
+        if extra_user is not None:
+            resolved_extra["user"] = extra_user
+        for extra_key, extra_value in resolved_extra.items():
+            config.setdefault(extra_key, extra_value)
     if "wallet_zip" in config:
         wallet_dir = extract_oracle_wallet_zip(config.pop("wallet_zip"), wallet_password=config.get("wallet_password"))
         config.setdefault("config_dir", str(wallet_dir))
         config.setdefault("wallet_location", str(wallet_dir))
     tns_alias = config.pop("tns_alias", None)
     if "topology" in config:
-        topology_val = config.pop("topology")
-        resolved_topology = (
-            OracleTopologyConfig(**topology_val)
-            if (type(topology_val) is dict or isinstance(topology_val, Mapping))
-            else topology_val
-        )
-        if "dsn" not in config:
-            config["dsn"] = build_tns_description(resolved_topology)
-        if resolved_topology.retry_count is not None and "retry_count" not in config:
-            config["retry_count"] = resolved_topology.retry_count
-        if resolved_topology.retry_delay is not None and "retry_delay" not in config:
-            config["retry_delay"] = resolved_topology.retry_delay
-    dsn = pop_alias(config, ("dsn", "url", "connection_string"))
-    if dsn is not None:
-        config["dsn"] = dsn
-    user = pop_alias(config, ("user", "username"))
-    if user is not None:
-        config["user"] = user
+        _apply_oracle_topology(config)
     if isinstance(config.get("dsn"), str):
         config["dsn"] = normalize_oracle_config_dsn(config["dsn"])
     shard = config.pop("sharding_key", None)

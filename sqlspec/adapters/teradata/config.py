@@ -62,7 +62,7 @@ class TeradataConnectionParams(TypedDict, total=False):
     """Authentication password."""
     database: str
     """Default database."""
-    dbs_port: str
+    dbs_port: int | str
     """Native server port."""
     port: int | str
     """Friendly server port alias."""
@@ -95,7 +95,7 @@ class TeradataConnectionParams(TypedDict, total=False):
     connect_timeout: NotRequired[int | float | str]
     """Connection establishment timeout in milliseconds."""
     request_timeout: NotRequired[int | float | str]
-    """Statement request timeout."""
+    """Statement request timeout in seconds (``"0"`` disables the timeout)."""
     sConnectParams: NotRequired[str]
     """Raw teradatasql JSON connection payload passed to ``teradatasql.connect(sConnectParams=...)``."""
     cop: NotRequired[bool | str]

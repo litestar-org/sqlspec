@@ -1,6 +1,7 @@
 """MysqlConnector database configuration."""
 
 import contextlib
+import math
 from collections.abc import Callable, Mapping
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast
@@ -148,7 +149,7 @@ class _MysqlConnectorBaseConnectionParams(TypedDict):
     """SQL statement executed immediately after establishing a connection."""
     auth_plugin: NotRequired[str]
     """Default client authentication plugin name (such as ``caching_sha2_password``)."""
-    webauthn_callback: NotRequired[Callable[[], None] | str]
+    webauthn_callback: NotRequired[Callable[[str], None] | str]
     """Callback invoked during FIDO/WebAuthn challenge-response authentication."""
     openid_token_file: NotRequired[str]
     """Path to a file containing an OpenID Connect identity token."""
@@ -168,14 +169,14 @@ class _MysqlConnectorBaseConnectionParams(TypedDict):
     """Automatically fetch MySQL warnings after each statement."""
     raise_on_warnings: NotRequired[bool]
     """Raise a Python exception whenever the server reports a SQL warning."""
-    connection_timeout: NotRequired[int | float]
-    """Connection establishment timeout in seconds."""
-    connect_timeout: NotRequired[int | float]
-    """Alias for ``connection_timeout`` in seconds."""
-    read_timeout: NotRequired[int | float]
-    """Socket read timeout in seconds for server responses."""
-    write_timeout: NotRequired[int | float]
-    """Socket write timeout in seconds for outgoing packets."""
+    connection_timeout: NotRequired[int]
+    """Non-negative connection establishment timeout in integer seconds."""
+    connect_timeout: NotRequired[int]
+    """Alias for ``connection_timeout`` in non-negative integer seconds."""
+    read_timeout: NotRequired[int]
+    """Non-negative socket read timeout in integer seconds for server responses."""
+    write_timeout: NotRequired[int]
+    """Non-negative socket write timeout in integer seconds for outgoing packets."""
     client_flags: NotRequired[MysqlConnectorClientFlags]
     """MySQL ``ClientFlag`` bitmask or sequence of capability flags."""
     buffered: NotRequired[bool]
@@ -356,6 +357,9 @@ _MYSQLCONNECTOR_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
 })
 
 
+_MYSQLCONNECTOR_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("connection_timeout", "read_timeout", "write_timeout")
+
+
 def build_connection_config(
     connection_config: "MysqlConnectorPoolParams | MysqlConnectorAsyncConnectionParams | Mapping[str, Any] | None",
 ) -> dict[str, Any]:
@@ -380,14 +384,24 @@ def build_connection_config(
     option_groups = pop_alias(config, ("option_groups", "read_default_group"))
     if option_groups is not None:
         config["option_groups"] = option_groups
+    _validate_int_timeouts(config, allow_integral_float=False)
     if dsn is not None and isinstance(dsn, str):
         dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
-    has_option_file = bool(config.get("option_files") or config.get("option_groups"))
+    if config.get("dns_srv"):
+        if config.get("port") is not None:
+            msg = "mysql-connector cannot combine 'port' with 'dns_srv=True'."
+            raise ImproperConfigurationError(msg)
+        config.pop("port", None)
+    has_option_file = bool(config.get("option_files"))
+    if config.get("option_groups") and not has_option_file:
+        msg = "mysql-connector parameter 'option_groups' requires 'option_files' (or 'read_default_file')."
+        raise ImproperConfigurationError(msg)
     if not has_option_file:
         config.setdefault("host", "localhost")
-        config.setdefault("port", 3306)
+        if not config.get("dns_srv"):
+            config.setdefault("port", 3306)
         config.setdefault("charset", "utf8mb4")
     has_local_infile_arg = "local_infile" in config or "allow_local_infile" in config
     raw_local_infile = config.pop("local_infile", None)
@@ -644,6 +658,12 @@ class MysqlConnectorSyncConfig(
 
     def _create_pool(self) -> "MysqlConnectorConnectionPool":
         config = dict(self.connection_config)
+        if config.get("failover") is not None:
+            msg = (
+                "mysql-connector MySQLConnectionPool does not support 'failover'; "
+                "configure multiple endpoints using 'replicas=' instead."
+            )
+            raise ImproperConfigurationError(msg)
         pool_name = config.pop("pool_name", None)
         pool_size = config.pop("pool_size", None)
         pool_reset = config.pop("pool_reset_session", True)
@@ -709,6 +729,14 @@ class MysqlConnectorAsyncConfig(
         **kwargs: Any,
     ) -> None:
         connection_config = build_connection_config(connection_config)
+        if any(connection_config.get(key) for key in ("ssl_ca", "ssl_cert", "ssl_key")) and not (
+            connection_config.get("ssl_cert") and connection_config.get("ssl_key")
+        ):
+            msg = (
+                "Async mysql-connector requires both 'ssl_cert' and 'ssl_key' whenever any of "
+                "'ssl_ca', 'ssl_cert', or 'ssl_key' is configured."
+            )
+            raise ImproperConfigurationError(msg)
 
         statement_config = statement_config or default_statement_config
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)
@@ -888,6 +916,53 @@ def _replica_spec_overrides(spec_input: "str | bool | Mapping[str, Any]") -> dic
     return forwarded
 
 
+def _validate_int_timeouts(config: dict[str, Any], *, allow_integral_float: bool) -> None:
+    """Validate that mysql-connector timeout parameters are non-negative integers.
+
+    Args:
+        config: Mutable connection configuration mapping.
+        allow_integral_float: When ``True``, coerce integer-valued floats and digit
+            strings produced by generic DSN parsing (such as ``"5"`` parsed as ``5.0``)
+            to ``int`` while rejecting fractional values.
+
+    Raises:
+        ImproperConfigurationError: If any timeout is a boolean, negative, fractional,
+            non-finite, or otherwise not convertible to a non-negative ``int``.
+    """
+    for key in _MYSQLCONNECTOR_TIMEOUT_KEYS:
+        value = config.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+            raise ImproperConfigurationError(msg)
+        if isinstance(value, int):
+            if value < 0:
+                msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+                raise ImproperConfigurationError(msg)
+            continue
+        if allow_integral_float and isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            coerced = int(value)
+            if coerced < 0:
+                msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+                raise ImproperConfigurationError(msg)
+            config[key] = coerced
+            continue
+        if allow_integral_float and isinstance(value, str):
+            try:
+                coerced = int(value.strip())
+            except ValueError:
+                msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+                raise ImproperConfigurationError(msg) from None
+            if coerced < 0:
+                msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+                raise ImproperConfigurationError(msg)
+            config[key] = coerced
+            continue
+        msg = f"mysql-connector parameter '{key}' must be a non-negative integer."
+        raise ImproperConfigurationError(msg)
+
+
 def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
     """Map supported MySQL DSN query keys and reject unsupported ones for mysql-connector."""
     normalized = dict(dsn_params)
@@ -917,6 +992,27 @@ def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
     option_groups = pop_alias(normalized, ("option_groups", "read_default_group"))
     if option_groups is not None:
         normalized["option_groups"] = option_groups
+    _validate_int_timeouts(normalized, allow_integral_float=True)
+    raw_client_flags = normalized.get("client_flags")
+    if isinstance(raw_client_flags, str):
+        flag_parts = [part.strip() for part in raw_client_flags.split(",") if part.strip()]
+        if not flag_parts:
+            msg = "mysql-connector DSN parameter 'client_flags' must be an integer or comma-separated integers."
+            raise ImproperConfigurationError(msg)
+        try:
+            parsed_flags = [int(part) for part in flag_parts]
+        except ValueError:
+            msg = "mysql-connector DSN parameter 'client_flags' must be an integer or comma-separated integers."
+            raise ImproperConfigurationError(msg) from None
+        normalized["client_flags"] = parsed_flags[0] if len(parsed_flags) == 1 else parsed_flags
+    for list_key in ("tls_versions", "tls_ciphersuites"):
+        raw_list = normalized.get(list_key)
+        if isinstance(raw_list, str):
+            items = [item.strip() for item in raw_list.split(",") if item.strip()]
+            if not items:
+                msg = f"mysql-connector DSN parameter '{list_key}' must be a non-empty comma-separated list."
+                raise ImproperConfigurationError(msg)
+            normalized[list_key] = items
     if "local_infile" in normalized or "allow_local_infile" in normalized:
         raw_local_infile = normalized.pop("local_infile", None)
         normalized["allow_local_infile"] = bool(normalized.get("allow_local_infile") or raw_local_infile)

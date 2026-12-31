@@ -110,6 +110,7 @@ __all__ = (
     "read_duckdb_profile_json",
     "resolve_duckdb_memory_limit",
     "resolve_rowcount",
+    "validate_duckdb_access_mode",
     "validate_duckdb_replica_config",
     "validate_duckdb_temp_directory",
 )
@@ -426,6 +427,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         })
 
     flattened = normalize_connection_config(connection_config)
+    validate_duckdb_access_mode(connection_config)
 
     database = pop_alias(flattened, ("database", "db", "path", "file"))
     if database is not None:
@@ -777,6 +779,54 @@ _EXCEPTION_MAPPING: Final[dict[type[BaseException], tuple[type[SQLSpecError], st
     DuckDBNotImplementedException: (SQLSpecError, "not implemented"),
 }
 _EXCEPTION_MAPPING_CACHE: Final[dict[type[BaseException], tuple[type[SQLSpecError], str]]] = {}
+
+
+def validate_duckdb_access_mode(connection_config: Mapping[str, Any]) -> None:
+    """Reject unsupported or conflicting DuckDB ``read_only`` and ``access_mode`` combinations.
+
+    Raises:
+        ImproperConfigurationError: If ``read_only`` is placed inside nested ``config``,
+            conflicts with ``access_mode``, or read-only mode is requested for an in-memory
+            database.
+    """
+    nested_config = connection_config.get("config")
+    nested_mapping = nested_config if isinstance(nested_config, Mapping) else {}
+    if nested_mapping.get("read_only") is not None:
+        msg = "DuckDB 'read_only' must be specified as a top-level connection parameter, not inside 'config'."
+        raise ImproperConfigurationError(msg)
+    flattened = normalize_connection_config(connection_config)
+    flattened_nested = flattened.get("config")
+    if (
+        isinstance(flattened_nested, Mapping)
+        and flattened_nested is not nested_config
+        and flattened_nested.get("read_only") is not None
+    ):
+        msg = "DuckDB 'read_only' must be specified as a top-level connection parameter, not inside 'config'."
+        raise ImproperConfigurationError(msg)
+    database = pop_alias(flattened, ("database", "db", "path", "file"))
+    db_str = "" if database is None else str(database)
+    is_memory = db_str == "" or db_str.startswith(":memory:")
+    read_only = flattened.get("read_only")
+    top_access_mode = flattened.get("access_mode")
+    effective_access_mode = (
+        top_access_mode
+        if top_access_mode is not None
+        else (
+            flattened_nested.get("access_mode")
+            if isinstance(flattened_nested, Mapping)
+            else nested_mapping.get("access_mode")
+        )
+    )
+    mode_upper = effective_access_mode.strip().upper() if isinstance(effective_access_mode, str) else None
+    if read_only is True and mode_upper == "READ_WRITE":
+        msg = "Conflicting DuckDB configuration: 'read_only=True' cannot be combined with access_mode='READ_WRITE'."
+        raise ImproperConfigurationError(msg)
+    if read_only is False and mode_upper == "READ_ONLY":
+        msg = "Conflicting DuckDB configuration: 'read_only=False' cannot be combined with access_mode='READ_ONLY'."
+        raise ImproperConfigurationError(msg)
+    if is_memory and (read_only is True or mode_upper == "READ_ONLY"):
+        msg = "DuckDB in-memory databases cannot be opened with 'read_only=True' or access_mode='READ_ONLY'."
+        raise ImproperConfigurationError(msg)
 
 
 def validate_duckdb_replica_config(primary_config: Mapping[str, Any], replica_config: Mapping[str, Any]) -> None:

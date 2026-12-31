@@ -91,7 +91,7 @@ Pass `BigQueryConnectionParams` keys inside `connection_config={...}` on `BigQue
 | `project_id` | `str` | - | Alias normalized to `project` when `project` is unset. |
 | `location` | `str` | - | Default geographic region or multi-region (such as `'US'` or `'EU'`) for jobs and datasets. |
 | `credentials` | `Credentials` | - | Explicit `google.auth.credentials.Credentials` instance overriding ADC. |
-| `client_options` | `ClientOptions` | - | GAPIC `ClientOptions` configuring custom endpoints, quota project, or scopes. |
+| `client_options` | `ClientOptions or Mapping[str, Any]` | - | GAPIC `ClientOptions` or mapping configuring custom endpoints, quota project, or scopes. |
 | `client_info` | `ClientInfo` | - | Custom `ClientInfo` user-agent metadata attached to BigQuery API requests. |
 | `default_query_job_config` | `QueryJobConfig` | - | Base `QueryJobConfig` cloned and overlaid with top-level query governance fields. |
 | `default_load_job_config` | `LoadJobConfig` | - | Base `LoadJobConfig` passed to the BigQuery `Client` for load jobs. |

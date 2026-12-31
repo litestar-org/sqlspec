@@ -105,8 +105,8 @@ Pass `SybaseConnectionParams` and `SybasePoolParams` keys inside `connection_con
 | `database` | `str` | - | Initial database name to connect to. |
 | `db` | `str` | - | Alias for `database`. |
 | `port` | `int or str` | - | TCP port number; required for section aliases, otherwise defaults to 5000 when omitted from `server`. |
-| `timeout` | `SybaseTimeout` | - | Query execution timeout in seconds. |
-| `login_timeout` | `SybaseTimeout` | - | Login and connection timeout in seconds. |
+| `timeout` | `SybaseTimeout` | - | Per-connection query execution timeout as a non-negative integer in seconds (`0` means wait indefinitely). |
+| `login_timeout` | `SybaseTimeout` | - | Login and connection timeout as a non-negative integer in seconds. Process-wide in FreeTDS via `dbsetlogintime()`. |
 | `charset` | `str` | - | Client character set encoding. |
 | `as_dict` | `bool` | - | Return query result rows as dictionaries. |
 | `appname` | `str` | - | Application name sent to the server for connection identification. |

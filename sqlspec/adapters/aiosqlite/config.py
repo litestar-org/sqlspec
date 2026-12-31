@@ -478,6 +478,8 @@ class AiosqliteConfig(AsyncDatabaseConfig["AiosqliteConnection", AiosqliteConnec
             for alias in ("database", "db", "path", "file"):
                 result.pop(alias, None)
             result["database"] = override_db
+            if "uri" not in normalized_overrides and not str(override_db).startswith("file:"):
+                result.pop("uri", None)
         return result
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:

@@ -543,3 +543,34 @@ def test_encoded_file_path_stays_inside_directory(tmp_path: Path, monkeypatch: p
         assert tables == []
     finally:
         config.close_pool()
+
+
+@pytest.mark.parametrize("alias", ["database", "db", "path", "file"])
+def test_sqlite_derive_pool_drops_inherited_uri_for_plain_path(tmp_path: Path, alias: str) -> None:
+    """Deriving a plain path from an in-memory or URI config drops inherited uri=True."""
+    plain_path = str(tmp_path / "derived.sqlite")
+    override: dict[str, str] = {alias: plain_path}
+    mem_parent = SqliteConfig(connection_config={"database": ":memory:"})
+    assert mem_parent.connection_config["uri"] is True
+    derived_from_mem = mem_parent.derive_pool(connection_config_overrides=override)
+    assert derived_from_mem.connection_config["database"] == plain_path
+    assert "uri" not in derived_from_mem.connection_config
+
+    uri_parent = SqliteConfig(connection_config={"database": f"file:{tmp_path / 'src.sqlite'}", "uri": True})
+    derived_from_uri = uri_parent.derive_pool(connection_config_overrides=override)
+    assert derived_from_uri.connection_config["database"] == plain_path
+    assert "uri" not in derived_from_uri.connection_config
+
+
+def test_sqlite_derive_pool_preserves_uri_for_file_target_or_explicit_flag(tmp_path: Path) -> None:
+    """Deriving a file: URI or passing uri=True explicitly keeps uri=True."""
+    mem_parent = SqliteConfig(connection_config={"database": ":memory:"})
+    uri_target = f"file:{tmp_path / 'uri_derived.sqlite'}?mode=rwc"
+    derived_file_uri = mem_parent.derive_pool(path=uri_target)
+    assert derived_file_uri.connection_config["database"] == uri_target
+    assert derived_file_uri.connection_config["uri"] is True
+
+    plain_path = str(tmp_path / "explicit_uri.sqlite")
+    derived_explicit = mem_parent.derive_pool(path=plain_path, uri=True)
+    assert derived_explicit.connection_config["database"] == plain_path
+    assert derived_explicit.connection_config["uri"] is True

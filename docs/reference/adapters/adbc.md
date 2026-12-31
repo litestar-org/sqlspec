@@ -55,7 +55,7 @@ Apache Arrow Database Connectivity (ADBC) adapter supporting zero-copy Arrow ing
 | `profile` | `str` | - | Named credential or configuration profile forwarded to cloud ADBC drivers. |
 | `auth_type` | `str` | - | Authentication mechanism (for example `'external'` OAuth/SSO on `adbc-driver-gizmosql` or Snowflake auth modes). |
 | `adbc_driver_manager_entrypoint` | `str` | - | Explicit `adbc_driver_manager` C initialization entrypoint symbol. |
-| `autocommit` | `bool` | - | Enable autocommit mode on newly opened DB-API ADBC connections. |
+| `autocommit` | `bool` | - | Enable autocommit mode on newly opened DB-API ADBC connections (GizmoSQL defaults to `False`). |
 | `batch_size` | `int` | - | Target Arrow `RecordBatch` row count during streaming reads and ingests. |
 | `query_timeout` | `float` | - | Per-statement execution timeout in seconds forwarded to supporting ADBC backends. |
 | `connection_timeout` | `float` | - | Connection establishment timeout in seconds. |

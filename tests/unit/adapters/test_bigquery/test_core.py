@@ -236,7 +236,11 @@ def test_copy_job_config_does_not_overwrite_with_none() -> None:
 
 def test_copy_job_fields_exclude_caller_owned_and_none_sensitive_fields() -> None:
     assert "query_parameters" not in _COPY_JOB_FIELDS
-    assert "table_definitions" not in _COPY_JOB_FIELDS
+    assert "table_definitions" in _COPY_JOB_FIELDS
+    source = QueryJobConfig()
+    target = QueryJobConfig()
+    copy_job_config(source, target)
+    assert target.table_definitions is None
 
 
 def test_copy_job_fields_use_real_reservation_attribute() -> None:

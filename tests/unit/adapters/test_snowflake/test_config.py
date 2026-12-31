@@ -87,7 +87,7 @@ def test_password_token_provider_and_profile_default(monkeypatch: pytest.MonkeyP
 def test_private_key_path_and_der() -> None:
     assert normalize_connection_params({"private_key": Path("/keys/key.p8"), "private_key_passphrase": "secret"}) == {
         "private_key_file": "/keys/key.p8",
-        "private_key_file_pwd": "secret",
+        "private_key_password": "secret",
         "authenticator": "SNOWFLAKE_JWT",
         "paramstyle": "qmark",
     }
@@ -345,10 +345,47 @@ def test_derived_auth_and_passphrase_aliases_do_not_mutate_parent_or_eagerly_res
         connection_config_overrides={"session_parameters": {"QUERY_TAG": "explicit"}},
     )
     normalized = normalize_connection_params(changed.connection_config)
-    assert normalized["private_key_file_pwd"] == "new"
+    assert normalized["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in normalized
     assert normalized["session_parameters"]["QUERY_TAG"] == "explicit"
     assert primary.connection_config["private_key_file_pwd"] == "old"
     assert primary.connection_config["session_parameters"]["QUERY_TAG"] == "parent"
+
+
+@pytest.mark.parametrize(
+    ("base_cfg", "override_cfg", "stale_key"),
+    [
+        ({"private_key_password": "old"}, {"private_key_file_pwd": "new"}, "private_key_password"),
+        ({"extra": {"private_key_password": "old"}}, {"private_key_file_pwd": "new"}, "private_key_password"),
+        ({"private_key_file_pwd": "old"}, {"private_key_password": "new"}, "private_key_file_pwd"),
+        ({"extra": {"private_key_file_pwd": "old"}}, {"private_key_password": "new"}, "private_key_file_pwd"),
+    ],
+)
+def test_derived_mixed_private_key_password_aliases_replace_stale_value(
+    base_cfg: dict[str, Any], override_cfg: dict[str, Any], stale_key: str
+) -> None:
+    """Mixed private_key_file_pwd and private_key_password overrides drop the stale alias and emit canonical key."""
+    primary = SnowflakeConfig(
+        connection_config={"account": "acct", "user": "writer", "private_key_file": "writer.pem", **base_cfg}
+    )
+    derived = primary.derive_pool(connection_config_overrides=override_cfg)
+    assert stale_key not in derived.connection_config
+    assert stale_key not in derived.connection_config.get("extra", {})
+    normalized = normalize_connection_params(derived.connection_config)
+    assert normalized["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in normalized
+
+
+def test_normalize_mixed_private_key_password_top_level_beats_extra() -> None:
+    """Top-level private_key_file_pwd overrides extra private_key_password without emitting deprecated key."""
+    normalized = normalize_connection_params({
+        "account": "acct",
+        "private_key_file": "writer.pem",
+        "private_key_file_pwd": "new",
+        "extra": {"private_key_password": "old"},
+    })
+    assert normalized["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in normalized
 
 
 def test_derive_pool_honors_explicit_paramstyle_override() -> None:

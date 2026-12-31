@@ -1947,13 +1947,13 @@ def test_sqlanywhere_derive_pool_override_extra_beats_inherited_pool_settings(us
 
 
 def test_sqlanywhere_build_connection_config_stringifies_non_str_and_respects_links() -> None:
-    """Non-string values are converted to str and explicit links suppress default port appending."""
+    """Non-string values are converted to str and explicit links do not gain a default port."""
     cfg = build_connection_config({
-        "host": "sa.internal",
         "links": "tcpip(host=sa.internal;port=2638)",
         "extra": {"Compress": True, "Idle": 60},
     })
-    assert cfg["host"] == "sa.internal"
+    assert cfg["links"] == "tcpip(host=sa.internal;port=2638)"
+    assert "host" not in cfg
     assert cfg["Compress"] == "yes"
     assert cfg["Idle"] == "60"
 
@@ -2005,3 +2005,73 @@ def test_sqlanywhere_derive_clears_stale_dbf_and_dsn_and_validates_replica_query
     assert replica.connection_config["enc"] == "TLS"
     with pytest.raises(ImproperConfigurationError):
         SqlanywhereConfig(connection_config={"host": "writer"}, replicas=["sqlanywhere://reader:2639/app?bad=1"])
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_key", "expected_value"),
+    [
+        ({"database": "top_db", "extra": {"dbn": "fallback_db"}}, "dbn", "top_db"),
+        ({"user": "top_u", "extra": {"uid": "fallback_u"}}, "uid", "top_u"),
+        ({"password": "top_p", "extra": {"pwd": "fallback_p"}}, "pwd", "top_p"),
+        ({"server": "top_eng", "extra": {"eng": "fallback_eng"}}, "eng", "top_eng"),
+        ({"database_file": "/top.db", "extra": {"dbf": "/fallback.db"}}, "dbf", "/top.db"),
+        ({"links": "tcpip(host=top)", "extra": {"CommLinks": "tcpip(host=fb)"}}, "links", "tcpip(host=top)"),
+        ({"charset": "UTF-8", "extra": {"CS": "cp1252"}}, "charset", "UTF-8"),
+        ({"encryption": "TLS", "extra": {"ENC": "NONE"}}, "enc", "TLS"),
+    ],
+)
+def test_sqlanywhere_config_extra_alias_precedence_and_canonicalization(
+    raw_config: dict[str, Any], expected_key: str, expected_value: str
+) -> None:
+    """Top-level aliases beat extra canonical/case-variant keys and canonicalize cleanly."""
+    original = dict(raw_config)
+    original_extra = dict(raw_config["extra"])
+    config = SqlanywhereConfig(connection_config=raw_config)
+    assert config.connection_config[expected_key] == expected_value
+    assert raw_config == original
+    assert raw_config["extra"] == original_extra
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        {"host": "sa.internal", "links": "tcpip(host=other)"},
+        {"host": "sa.internal", "commlinks": "tcpip(host=other)"},
+        {"host": "sa.internal", "extra": {"CommLinks": "tcpip(host=other)"}},
+    ],
+)
+def test_sqlanywhere_rejects_combining_host_with_links_or_commlinks(bad_config: dict[str, Any]) -> None:
+    """Combining host with links or commlinks raises ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="cannot combine 'host'"):
+        SqlanywhereConfig(connection_config=bad_config)
+
+
+def test_sqlanywhere_replica_url_with_commlinks_drops_host_and_port() -> None:
+    """Replica URLs carrying commlinks drop authority host/port and canonicalize to links."""
+    primary = SqlanywhereConfig(
+        connection_config={"host": "writer", "port": 2638},
+        replicas=["sqlanywhere://u:p@rep1:2638/app?commlinks=tcpip(host=rep1;port=2639)&cs=UTF-8&encryption=TLS"],
+    )
+    replica = primary.replica_groups["default"].configs[0]
+    assert replica.connection_config["links"] == "tcpip(host=rep1;port=2639)"
+    assert "host" not in replica.connection_config
+    assert "port" not in replica.connection_config
+    assert "commlinks" not in replica.connection_config
+    assert replica.connection_config["charset"] == "UTF-8"
+    assert replica.connection_config["enc"] == "TLS"
+
+
+def test_sqlanywhere_derive_pool_canonicalizes_commlinks_cs_encryption_and_rejects_host_links() -> None:
+    """derive_pool canonicalizes commlinks/cs/encryption and rejects combined host+commlinks."""
+    primary = SqlanywhereConfig(
+        connection_config={"links": "tcpip(host=w;port=2638)", "charset": "cp1252", "enc": "NONE"}
+    )
+    derived = primary.derive_pool(commlinks="tcpip(host=r;port=2639)", CS="UTF-8", Encryption="TLS")
+    assert derived.connection_config["links"] == "tcpip(host=r;port=2639)"
+    assert derived.connection_config["charset"] == "UTF-8"
+    assert derived.connection_config["enc"] == "TLS"
+    assert "commlinks" not in derived.connection_config
+    assert "CS" not in derived.connection_config
+    assert "Encryption" not in derived.connection_config
+    with pytest.raises(ImproperConfigurationError, match="cannot combine 'host'"):
+        primary.derive_pool(host="r", commlinks="tcpip(host=r)")

@@ -283,7 +283,8 @@ def test_create_mapped_exception_signature_matches_adapter_contract() -> None:
 def test_build_connection_config_parses_drda_dsn_and_overrides(scheme: str) -> None:
     """DRDA URL DSNs decode credentials/query options and explicit dict keys win."""
     dsn = (
-        f"{scheme}://test-user:p%3Bx@db.local:50001/TESTDB?use_ssl=true&autocommit=false&timeout=5.5&current_schema=APP"
+        f"{scheme}://test-user:p%3Bx@db.local:50001/TESTDB"
+        "?use_ssl=true&ssl_client_cert_path=/etc/ssl/ca.pem&autocommit=false&timeout=5.5&current_schema=APP"
     )
     config = build_connection_config({"dsn": dsn, "max_size": 10, "acquire_timeout": 5.0, "user": None})
 
@@ -294,6 +295,7 @@ def test_build_connection_config_parses_drda_dsn_and_overrides(scheme: str) -> N
         "user": "test-user",
         "password": "p;x",
         "use_ssl": True,
+        "ssl_client_cert_path": "/etc/ssl/ca.pem",
         "autocommit": False,
         "timeout": 5.5,
         "current_schema": "APP",

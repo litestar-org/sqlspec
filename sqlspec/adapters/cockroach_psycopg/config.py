@@ -119,8 +119,12 @@ class CockroachPsycopgConnectionConfig(TypedDict):
     """CockroachDB libpq connection URI or keyword/value conninfo string."""
     host: NotRequired[str]
     """CockroachDB node or load-balancer hostname."""
-    port: NotRequired[int]
-    """CockroachDB SQL TCP port (defaults to ``26257``)."""
+    port: NotRequired[int | str]
+    """CockroachDB SQL TCP port or comma-separated multi-host ports (defaults to ``26257``)."""
+    target_session_attrs: NotRequired[Literal["any", "read-write", "read-only", "primary", "standby", "prefer-standby"]]
+    """Required server role for multi-host libpq connections."""
+    load_balance_hosts: NotRequired[Literal["disable", "random"]]
+    """Host connection ordering policy across multi-host targets."""
     user: NotRequired[str]
     """CockroachDB SQL username."""
     password: NotRequired[str]
@@ -606,9 +610,10 @@ class CockroachPsycopgSyncConfig(
         _apply_free_threaded_pool_defaults(pool_parameters, self.connection_config, self.driver_features)
 
         conninfo = all_config.pop("conninfo", None)
-        kwargs = all_config.pop("kwargs", {})
-        all_config.update(kwargs)
+        all_config = _merge_cockroach_connect_kwargs(all_config)
+        all_config.pop("connection_class", None)
         _apply_cluster_option(all_config)
+        _fold_cockroach_session_options(all_config)
         try:
             return ConnectionPool(
                 conninfo or "", kwargs=all_config, connection_class=psycopg_crdb.CrdbConnection, **pool_parameters
@@ -999,7 +1004,7 @@ class CockroachPsycopgAsyncConfig(
             "close_returns": all_config.pop("close_returns", False),
         }
         open_pool = all_config.pop("open", True)
-        pool_parameters["open"] = False if open_pool is True else open_pool
+        pool_parameters["open"] = False
 
         if self.driver_features.get("reset_session_on_release", False):
             pool_parameters["reset"] = _build_async_session_reset(pool_parameters.get("reset"))
@@ -1008,15 +1013,16 @@ class CockroachPsycopgAsyncConfig(
         pool_parameters = {k: v for k, v in pool_parameters.items() if v is not None}
 
         conninfo = all_config.pop("conninfo", None)
-        kwargs = all_config.pop("kwargs", {})
-        all_config.update(kwargs)
+        all_config = _merge_cockroach_connect_kwargs(all_config)
+        all_config.pop("connection_class", None)
         _apply_cluster_option(all_config)
+        _fold_cockroach_session_options(all_config)
         try:
             pool = AsyncConnectionPool(
                 conninfo or "", kwargs=all_config, connection_class=psycopg_crdb.AsyncCrdbConnection, **pool_parameters
             )
 
-            if open_pool is True:
+            if open_pool is not False:
                 await pool.open()
         except cockroach_psycopg_module.Error as exc:
             raise create_mapped_exception(exc) from exc
@@ -1101,6 +1107,7 @@ _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "check",
     "close_returns",
     "configure",
+    "connection_class",
     "max_idle",
     "max_lifetime",
     "max_size",
@@ -1114,6 +1121,17 @@ _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "reset",
     "timeout",
 })
+_MANAGED_OPTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\S)(?:-c\s*|--)(default_transaction_use_follower_reads|results_buffer_size|statement_timeout|idle_in_transaction_session_timeout)=([^\s]+)"
+)
+
+
+def _merge_cockroach_connect_kwargs(all_config: "dict[str, Any]") -> "dict[str, Any]":
+    """Merge ``kwargs`` beneath explicit top-level connection parameters."""
+    raw_kwargs = all_config.pop("kwargs", None)
+    merged: dict[str, Any] = dict(raw_kwargs) if isinstance(raw_kwargs, Mapping) else {}
+    merged.update(all_config)
+    return merged
 
 
 def _standalone_connection_kwargs(connection_config: "dict[str, Any]") -> "tuple[str, dict[str, Any]]":
@@ -1127,8 +1145,11 @@ def _standalone_connection_kwargs(connection_config: "dict[str, Any]") -> "tuple
     """
     all_config = {k: v for k, v in connection_config.items() if k not in _POOL_ONLY_CONFIG_KEYS}
     conninfo = all_config.pop("conninfo", "")
-    all_config.update(all_config.pop("kwargs", {}))
+    all_config = _merge_cockroach_connect_kwargs(all_config)
+    for key in _POOL_ONLY_CONFIG_KEYS:
+        all_config.pop(key, None)
     _apply_cluster_option(all_config)
+    _fold_cockroach_session_options(all_config)
     return str(conninfo or ""), all_config
 
 
@@ -1142,20 +1163,79 @@ def _apply_cluster_option(connection_kwargs: "dict[str, Any]") -> None:
     expressed through ``options=--cluster=<name>``.
 
     Raises:
-        ImproperConfigurationError: If the name carries anything but the
-            characters a cluster name may contain. The value is interpolated
-            into an options string, where whitespace would start a new option.
+        ImproperConfigurationError: If ``cluster`` is not a string or carries
+            characters outside the permitted cluster-name pattern.
     """
     cluster = connection_kwargs.pop("cluster", None)
+    if cluster is None:
+        return
+    if not isinstance(cluster, str):
+        msg = "cluster must be a string"
+        raise ImproperConfigurationError(msg)
     if not cluster:
         return
-    name = str(cluster)
-    if _CLUSTER_NAME_PATTERN.fullmatch(name) is None:
-        msg = f"CockroachDB cluster name {name!r} may contain only letters, digits, hyphens, underscores, and periods."
+    if _CLUSTER_NAME_PATTERN.fullmatch(cluster) is None:
+        msg = (
+            f"CockroachDB cluster name {cluster!r} may contain only letters, digits, hyphens, underscores, and periods."
+        )
         raise ImproperConfigurationError(msg)
-    routing = f"--cluster={name}"
+    routing = f"--cluster={cluster}"
     existing = connection_kwargs.get("options")
-    connection_kwargs["options"] = f"{existing} {routing}" if existing else routing
+    filtered_tokens: list[str] = []
+    skip_next = False
+    for option_arg in existing.split() if isinstance(existing, str) else ():
+        if skip_next:
+            skip_next = False
+            continue
+        if option_arg == "--cluster":
+            skip_next = True
+            continue
+        if option_arg.startswith("--cluster="):
+            continue
+        filtered_tokens.append(option_arg)
+    filtered_tokens.append(routing)
+    connection_kwargs["options"] = " ".join(filtered_tokens)
+
+
+def _fold_cockroach_session_options(connection_kwargs: "dict[str, Any]") -> None:
+    """Fold CockroachDB-specific kwargs into libpq ``options`` without overriding existing options."""
+    managed_keys = (
+        "default_transaction_use_follower_reads",
+        "results_buffer_size",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    )
+    if not any(key in connection_kwargs for key in managed_keys):
+        return
+    managed: dict[str, str] = {}
+    existing = str(connection_kwargs.get("options") or "")
+    for match in _MANAGED_OPTIONS_PATTERN.finditer(existing):
+        managed[match.group(1)] = match.group(2)
+    remaining = _MANAGED_OPTIONS_PATTERN.sub("", existing).strip()
+    if "default_transaction_use_follower_reads" in connection_kwargs:
+        value = connection_kwargs.pop("default_transaction_use_follower_reads")
+        if value is not None:
+            if not isinstance(value, bool):
+                msg = "default_transaction_use_follower_reads must be a boolean"
+                raise ImproperConfigurationError(msg)
+            managed.setdefault("default_transaction_use_follower_reads", "on" if value else "off")
+    for key in ("results_buffer_size", "statement_timeout", "idle_in_transaction_session_timeout"):
+        if key not in connection_kwargs:
+            continue
+        value = connection_kwargs.pop(key)
+        if value is None:
+            continue
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            msg = f"{key} must be a non-negative integer"
+            raise ImproperConfigurationError(msg)
+        managed.setdefault(key, str(value))
+    if existing or managed:
+        option_parts: list[str] = []
+        if remaining:
+            option_parts.append(remaining)
+        for key, value in managed.items():
+            option_parts.append(f"-c {key}={value}")
+        connection_kwargs["options"] = " ".join(option_parts)
 
 
 def _validate_driver_features(driver_features: "CockroachPsycopgDriverFeatures | dict[str, Any] | None") -> None:
@@ -1169,7 +1249,7 @@ def _validate_native_storage_autocommit(connection_config: "dict[str, Any]", dri
         return
     autocommit = connection_config.get("autocommit")
     if autocommit is None:
-        autocommit = connection_config.get("kwargs", {}).get("autocommit")
+        autocommit = (connection_config.get("kwargs") or {}).get("autocommit")
     if autocommit is not True:
         msg = "enable_native_storage requires connection_config autocommit=True."
         raise ImproperConfigurationError(msg)
@@ -1268,28 +1348,69 @@ def _strip_endpoint_identity(config: "dict[str, Any]") -> None:
             config.pop("kwargs", None)
 
 
+def _resolve_alias_override(
+    config: "dict[str, Any]",
+    overrides: Mapping[str, Any],
+    extra_map: Mapping[str, Any],
+    target: str,
+    aliases: "tuple[str, ...]",
+) -> None:
+    top_val = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    extra_val = next((extra_map[key] for key in aliases if extra_map.get(key) is not None), None)
+    chosen = top_val if top_val is not None else extra_val
+    if chosen is not None:
+        for key in aliases:
+            config.pop(key, None)
+        config[target] = chosen
+    else:
+        for key in aliases:
+            if key != target:
+                config.pop(key, None)
+
+
 def _normalize_derived_connection_config(config: "dict[str, Any]", overrides: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize derived CockroachDB connection overrides without stale endpoint leakage."""
+    extra_override = overrides.get("extra")
+    extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+    effective_overrides: dict[str, Any] = dict(extra_map)
+    for key, value in overrides.items():
+        if key == "extra":
+            continue
+        if value is not None or key not in effective_overrides:
+            effective_overrides[key] = value
     aliases = ("conninfo", "dsn", "url", "connection_string")
-    explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
-    if any(key in overrides for key in aliases):
+    explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    explicit_dsn = next((effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None)
+    endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
+    if explicit_dsn is not None:
         _strip_endpoint_identity(config)
         for key, value in overrides.items():
             if key in _COCKROACH_PSYCOPG_ENDPOINT_IDENTITY_KEYS and key not in aliases:
                 config[key] = value
-        if explicit_dsn is not None:
-            config["conninfo"] = explicit_dsn
-    if "dbname" not in overrides and ("database" in overrides or "db" in overrides):
-        db_override = overrides.get("database")
-        if db_override is None:
-            db_override = overrides.get("db")
-        if db_override is not None:
-            config["dbname"] = db_override
-    config.pop("database", None)
-    config.pop("db", None)
-    if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
-        config["user"] = overrides["username"]
-    config.pop("username", None)
+        config["conninfo"] = explicit_dsn
+        if explicit_top_dsn is not None and extra_map:
+            cleaned_extra = {k: v for k, v in extra_map.items() if k not in _COCKROACH_PSYCOPG_ENDPOINT_IDENTITY_KEYS}
+            if cleaned_extra:
+                config["extra"] = cleaned_extra
+            else:
+                config.pop("extra", None)
+    elif "kwargs" not in overrides and isinstance(config.get("kwargs"), dict):
+        cleaned_kwargs = dict(config["kwargs"])
+        for key in effective_overrides:
+            if key != "kwargs":
+                cleaned_kwargs.pop(key, None)
+        if "dbname" in effective_overrides or "database" in effective_overrides or "db" in effective_overrides:
+            for key in ("dbname", "database", "db"):
+                cleaned_kwargs.pop(key, None)
+        if "user" in effective_overrides or "username" in effective_overrides:
+            cleaned_kwargs.pop("user", None)
+            cleaned_kwargs.pop("username", None)
+        if cleaned_kwargs:
+            config["kwargs"] = cleaned_kwargs
+        else:
+            config.pop("kwargs", None)
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "dbname", ("dbname", "database", "db"))
+    _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
     return config
 
 

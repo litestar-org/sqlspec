@@ -770,3 +770,43 @@ def test_pg8000_dispatch_select_stream_serializes_inline_jsonb_cast(
     stream = driver.dispatch_select_stream(stmt, 10)
     assert stream is not None
     assert cast("Any", stream._source)._parameters == expected  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("dsn_key", ["dsn", "url", "connection_string"])
+def test_pg8000_extra_dsn_parsed_and_never_leaked(dsn_key: str) -> None:
+    """DSN keys inside extra are parsed when top-level DSN is unset and never leak into the normalized config."""
+    cfg = pg8000_core.build_connection_config({"extra": {dsn_key: "postgresql://alice:pw@db.internal:5433/app"}})
+    assert dsn_key not in cfg
+    assert cfg["user"] == "alice"
+    assert cfg["host"] == "db.internal"
+    assert cfg["port"] == 5433
+    assert cfg["database"] == "app"
+
+
+@pytest.mark.parametrize("param", ["connect_timeout=0", "timeout=0", "connect_timeout=0.0"])
+def test_pg8000_dsn_zero_timeout_maps_to_none(param: str) -> None:
+    """DSN zero timeout maps to None (no timeout) instead of 0.0 (non-blocking socket)."""
+    parsed = pg8000_core.parse_pg8000_dsn(f"postgresql://u@localhost/app?{param}")
+    assert parsed["timeout"] is None
+
+
+def test_pg8000_startup_params_three_layer_merge_and_host_clears_unix_sock() -> None:
+    """startup_params deep-merges DSN < extra < top-level and explicit host clears unix_sock and sock."""
+    cfg = pg8000_core.build_connection_config({
+        "dsn": "postgresql:///app?host=/var/run/postgresql&a=dsn&b=dsn",
+        "extra": {"startup_params": {"b": "extra", "c": "extra"}},
+        "startup_params": {"c": "top", "d": "top"},
+        "host": "db.internal",
+    })
+    assert cfg["startup_params"] == {"a": "dsn", "b": "extra", "c": "top", "d": "top"}
+    assert cfg["host"] == "db.internal"
+    assert "unix_sock" not in cfg
+    assert "sock" not in cfg
+
+    derived = pg8000_core.merge_derive_overrides(
+        {"unix_sock": "/tmp/.s.PGSQL.5432", "sock": object(), "database": "old"},
+        {"host": "reader.internal", "extra": {"dbname": "new"}},
+    )
+    assert "unix_sock" not in derived
+    assert "sock" not in derived
+    assert derived["database"] == "new"
