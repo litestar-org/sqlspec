@@ -1007,6 +1007,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
 
     refreshed_auth_header = False
     refreshed_oracle_token = False
+    refreshed_quack_token = False
     auth_token_provider = config.pop("auth_token_provider", None)
     if callable(auth_token_provider):
         if driver_kind == "bigquery":
@@ -1017,6 +1018,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             _apply_snowflake_auth_token_provider(config, fresh_token)
         elif driver_kind == "quack" and "username" not in config and "user" not in config:
             config["token"] = fresh_token
+            refreshed_quack_token = True
         elif driver_kind == "oracle" and "username" not in config and "user" not in config:
             config["token"] = fresh_token
             refreshed_oracle_token = True
@@ -1038,6 +1040,7 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         resolved_connect_path,
         force_authorization_header=refreshed_auth_header,
         force_oracle_token=refreshed_oracle_token,
+        force_quack_token=refreshed_quack_token,
     )
 
     config.pop("driver_name", None)
@@ -3529,6 +3532,7 @@ def _lift_driver_specific_db_kwargs(
     *,
     force_authorization_header: bool = False,
     force_oracle_token: bool = False,
+    force_quack_token: bool = False,
 ) -> None:
     if driver_kind == "postgresql" and resolved_connect_path == "adbc_driver_postgresql.dbapi.connect":
         _lift_postgres_db_kwargs(config)
@@ -3553,11 +3557,16 @@ def _lift_driver_specific_db_kwargs(
         return
     if driver_kind == "quack":
         db_kwargs_dict, explicit_db_kwargs = _split_extra_and_explicit_db_kwargs(config, backend="Quack")
+        forced_quack_token: Any = None
         if "token" in config:
             token = config.pop("token")
             if token is not None:
                 db_kwargs_dict[_QUACK_AUTH_KEY] = token
+                if force_quack_token:
+                    forced_quack_token = token
         db_kwargs_dict.update(explicit_db_kwargs)
+        if forced_quack_token is not None:
+            db_kwargs_dict[_QUACK_AUTH_KEY] = forced_quack_token
         if db_kwargs_dict:
             config["db_kwargs"] = db_kwargs_dict
         return

@@ -2461,9 +2461,16 @@ def test_adbc_snowflake_session_parameters_beat_extra() -> None:
 
 
 def test_adbc_auth_token_provider_backend_fixes() -> None:
-    """auth_token_provider rejects BigQuery, maps Oracle token, and overwrites stale FlightSQL header."""
+    """auth_token_provider rejects BigQuery, maps Oracle token, and overwrites stale Quack/FlightSQL tokens."""
     with pytest.raises(ImproperConfigurationError, match="BigQuery"):
         build_connection_config({"driver": "bigquery", "auth_token_provider": lambda: "tok"})
+
+    quack_cfg = build_connection_config({
+        "driver": "quack",
+        "db_kwargs": {"adbc.quack.token": "stale"},
+        "auth_token_provider": lambda: "fresh_quack_tok",
+    })
+    assert quack_cfg["db_kwargs"]["adbc.quack.token"] == "fresh_quack_tok"
 
     oracle_cfg = build_connection_config({
         "driver": "oracle",
