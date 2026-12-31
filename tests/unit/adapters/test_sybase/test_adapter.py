@@ -2686,6 +2686,15 @@ def test_sybase_config_extra_alias_precedence(
         ({"extra": {"host": "reader:5002", "db": "ro_db", "username": "ro_u"}}, "reader", 5002, None),
         ({"extra": {"freetds_server": "ASE_RO", "port": 5200}}, "ASE_RO", 5200, True),
         ({"host": "top_reader", "extra": {"server": "fb_reader"}}, "top_reader", 5000, None),
+        ({"server": "replica", "extra": {"freetds_server": "primary_alias"}}, "replica", 5000, None),
+        ({"host": "replica", "extra": {"server_alias": "primary_alias"}}, "replica", 5000, None),
+        (
+            {"url": "sybase://parsed_reader:5001/app", "extra": {"freetds_server": "primary_alias"}},
+            "parsed_reader",
+            5001,
+            None,
+        ),
+        ({"freetds_server": "top_alias", "server": "ignored"}, "top_alias", 5000, True),
     ],
 )
 def test_sybase_derive_pool_inspects_extra_alias_overrides(

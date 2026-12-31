@@ -39,12 +39,16 @@ def _reset_mssql_pool_state() -> Iterator[None]:
     _mssql_pool._ACTIVE_ENABLED_POOLS.clear()
     _mssql_pool._ACTIVE_DISABLED_POOLS.clear()
     _mssql_pool._POOLING_PARAMS = None
+    _mssql_pool.MssqlPythonPoolingManager._reset_for_testing()
+    _mssql_pool.MssqlPythonPoolingManager._config = {"max_size": 100, "idle_timeout": 600}
     try:
         yield
     finally:
         _mssql_pool._ACTIVE_ENABLED_POOLS.clear()
         _mssql_pool._ACTIVE_DISABLED_POOLS.clear()
         _mssql_pool._POOLING_PARAMS = None
+        _mssql_pool.MssqlPythonPoolingManager._reset_for_testing()
+        _mssql_pool.MssqlPythonPoolingManager._config = {"max_size": 100, "idle_timeout": 600}
 
 
 def test_config_applies_driver_feature_json_serializer_to_statement_config() -> None:

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, cast, get_type_hints
 from unittest.mock import MagicMock
 
@@ -2547,3 +2547,13 @@ def test_adbc_connection_params_autocommit_docstring_mentions_gizmosql() -> None
     """AdbcConnectionParams documents GizmoSQL autocommit=False default."""
     source = Path(import_module("sqlspec.adapters.adbc.config").__file__ or "").read_text(encoding="utf-8")
     assert "GizmoSQL defaults to ``False``" in source
+
+
+def test_adbc_snowflake_accepts_mapping_proxy_db_kwargs() -> None:
+    """Snowflake preserves non-dict Mapping db_kwargs such as MappingProxyType."""
+    resolved = build_connection_config({
+        "driver": "snowflake",
+        "account": "acct",
+        "db_kwargs": MappingProxyType({"adbc.snowflake.sql.warehouse": "WH_RO", "ignored": None}),
+    })
+    assert resolved["db_kwargs"] == {"adbc.snowflake.sql.account": "acct", "adbc.snowflake.sql.warehouse": "WH_RO"}

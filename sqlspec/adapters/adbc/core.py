@@ -2821,7 +2821,9 @@ def _split_extra_and_explicit_db_kwargs(
     """Return validated ``(base_from_extra, explicit_db_kwargs)`` dictionaries without mutating inputs."""
     db_kwargs = config.pop("db_kwargs", None)
     explicit_db_kwargs: dict[str, Any] = (
-        {k: v for k, v in db_kwargs.items() if v is not None} if isinstance(db_kwargs, dict) else {}
+        {k: v for k, v in db_kwargs.items() if v is not None}
+        if type(db_kwargs) is dict or isinstance(db_kwargs, Mapping)
+        else {}
     )
     extra = config.pop("extra", None)
     base: dict[str, Any] = {}

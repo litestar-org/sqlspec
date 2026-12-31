@@ -703,14 +703,16 @@ def merge_sybase_derive_overrides(base_config: Mapping[str, Any], overrides: Map
                 config[canonical] = extra_canonical
             elif extra_alias is not None:
                 config[canonical] = extra_alias
+    top_server = explicit.get("server")
+    if top_server is None:
+        top_server = explicit.get("host")
     top_freetds = _validate_server_alias(explicit.get("freetds_server"))
     top_server_alias = _validate_server_alias(explicit.get("server_alias"))
     extra_freetds = _validate_server_alias(extra_map.get("freetds_server"))
     extra_server_alias = _validate_server_alias(extra_map.get("server_alias"))
-    alias_name = next(
-        (candidate for candidate in (top_freetds, top_server_alias, extra_freetds, extra_server_alias) if candidate),
-        None,
-    )
+    alias_name = next((candidate for candidate in (top_freetds, top_server_alias) if candidate), None)
+    if alias_name is None and top_server is None:
+        alias_name = next((candidate for candidate in (extra_freetds, extra_server_alias) if candidate), None)
     top_has_alias_flag = "is_server_alias" in explicit or "_sybase_server_alias" in explicit
     extra_has_alias_flag = "is_server_alias" in extra_map or "_sybase_server_alias" in extra_map
     has_alias_flag = top_has_alias_flag or extra_has_alias_flag
