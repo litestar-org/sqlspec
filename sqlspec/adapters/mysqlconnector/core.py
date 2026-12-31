@@ -1185,6 +1185,8 @@ def merge_derive_overrides(
         "password": ("passwd",),
         "allow_local_infile": ("local_infile",),
         "connection_timeout": ("connect_timeout",),
+        "option_files": ("read_default_file",),
+        "option_groups": ("read_default_group",),
     }
     for canonical, alternatives in aliases.items():
         if canonical not in overrides and any(alias in overrides for alias in alternatives):

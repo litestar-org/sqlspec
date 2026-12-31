@@ -78,8 +78,8 @@ class BigQueryConnectionParams(TypedDict):
     """Default geographic region or multi-region (such as ``'US'`` or ``'EU'``) for jobs and datasets."""
     credentials: NotRequired["Credentials"]
     """Explicit ``google.auth.credentials.Credentials`` instance overriding ADC."""
-    client_options: NotRequired["ClientOptions"]
-    """GAPIC ``ClientOptions`` configuring custom endpoints, quota project, or scopes."""
+    client_options: NotRequired["ClientOptions | Mapping[str, Any]"]
+    """GAPIC ``ClientOptions`` or mapping configuring custom endpoints, quota project, or scopes."""
     client_info: NotRequired["ClientInfo"]
     """Custom ``ClientInfo`` user-agent metadata attached to BigQuery API requests."""
 
@@ -385,7 +385,7 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
 
                 self._qualify_default_dataset(connection)
             except Exception as e:
-                project = self.connection_config.get("project", "Unknown")
+                project = redact_connection_secrets(str(self.connection_config.get("project", "Unknown")))
                 msg = (
                     f"Could not configure BigQuery connection for project '{project}'. "
                     f"Error: {redact_connection_secrets(str(e))}"
@@ -502,14 +502,21 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
                 msg = "Invalid BigQuery replica specification"
                 raise with_cause(ImproperConfigurationError(msg), None) from None
             if parsed.scheme == "bigquery":
-                overrides: dict[str, Any] = {"project": parsed.netloc, "dataset_id": unquote(parsed.path.lstrip("/"))}
+                if parsed.username is not None or parsed.password is not None:
+                    msg = "BigQuery replica URL must not include userinfo credentials"
+                    raise ImproperConfigurationError(msg)
+                overrides: dict[str, Any] = {"project": parsed.netloc}
+                dataset = unquote(parsed.path.lstrip("/"))
+                if dataset:
+                    overrides["dataset_id"] = dataset
                 for query_key, query_value in parse_qsl(parsed.query):
                     coerced_value = _coerce_replica_query_param(query_key, query_value)
                     if query_key in _REPLICA_AUTHORITY_KEYS:
                         compare_key = "project" if query_key in {"project", "project_id"} else "dataset_id"
-                        if overrides[compare_key] != coerced_value:
+                        if compare_key in overrides and overrides[compare_key] != coerced_value:
                             msg = f"BigQuery replica URL query parameter {query_key!r} conflicts with URL authority"
                             raise ImproperConfigurationError(msg)
+                        overrides[compare_key] = coerced_value
                         continue
                     overrides[query_key] = coerced_value
                 return {"connection_config_overrides": overrides}
@@ -645,7 +652,7 @@ class BigQueryConfig(NoPoolSyncConfig[BigQueryConnection, BigQueryDriver]):
 
         labels = self.connection_config.get("labels")
         if labels is not None:
-            job_config.labels = labels
+            job_config.labels = dict(labels)
 
         priority = self.connection_config.get("priority")
         if priority is not None:

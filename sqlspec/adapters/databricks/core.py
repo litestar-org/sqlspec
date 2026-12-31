@@ -257,8 +257,8 @@ def format_databricks_identifier(identifier: str) -> str:
 def resolve_paramstyle(connection_config: Mapping[str, Any] | None) -> Literal["qmark", "named"]:
     """Resolve Databricks execution paramstyle from explicit config, DSN query, or extra mapping.
 
-    Checks ``connection_config["paramstyle"]``, then the ``paramstyle`` query parameter
-    on ``connection_config["dsn"]``, then ``connection_config["extra"]["paramstyle"]``,
+    Checks ``connection_config["paramstyle"]``, then ``connection_config["extra"]["paramstyle"]``,
+    then the ``paramstyle`` query parameter on ``connection_config["dsn"]``,
     defaulting to ``"qmark"``.
 
     Args:
@@ -274,13 +274,13 @@ def resolve_paramstyle(connection_config: Mapping[str, Any] | None) -> Literal["
         return "qmark"
     raw: Any = connection_config.get("paramstyle")
     if raw is None:
-        dsn = connection_config.get("dsn")
-        if isinstance(dsn, str) and dsn.strip():
-            raw = _extract_dsn_query_param(dsn, "paramstyle")
-    if raw is None:
         extra = connection_config.get("extra")
         if type(extra) is dict or isinstance(extra, Mapping):
             raw = extra.get("paramstyle")
+    if raw is None:
+        dsn = connection_config.get("dsn")
+        if isinstance(dsn, str) and dsn.strip():
+            raw = _extract_dsn_query_param(dsn, "paramstyle")
     if raw is None:
         return "qmark"
     if not isinstance(raw, str):
@@ -391,11 +391,6 @@ def normalize_connection_params(
         key: value for key, value in connection_config.items() if value is not None and key not in POOL_CONFIG_KEYS
     }
     dsn = params.pop("dsn", None)
-    if dsn is not None:
-        dsn_params = parse_databricks_dsn(dsn)
-        for key, value in dsn_params.items():
-            if key not in POOL_CONFIG_KEYS and key != "dsn":
-                params.setdefault(key, value)
     extra = params.pop("extra", None)
     if extra is not None:
         if type(extra) is not dict and not isinstance(extra, Mapping):
@@ -403,6 +398,11 @@ def normalize_connection_params(
             raise ImproperConfigurationError(msg)
         for key, value in extra.items():
             if value is not None and key not in POOL_CONFIG_KEYS and key != "dsn":
+                params.setdefault(key, value)
+    if dsn is not None:
+        dsn_params = parse_databricks_dsn(dsn)
+        for key, value in dsn_params.items():
+            if key not in POOL_CONFIG_KEYS and key != "dsn":
                 params.setdefault(key, value)
     resolve_paramstyle(connection_config)
     params.pop("paramstyle", None)
@@ -1343,9 +1343,22 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
         raise ImproperConfigurationError(msg)
     if auth_type == "pat":
         params.pop("auth_type", None)
+        params.pop("client_id", None)
+        params.pop("client_secret", None)
         return
-    if auth_type in {"databricks-oauth", "azure-oauth", "azure-sp-m2m"}:
+    if auth_type in {"databricks-oauth", "azure-oauth"}:
         params["auth_type"] = auth_type
+        params.pop("client_id", None)
+        params.pop("client_secret", None)
+        return
+    if auth_type == "azure-sp-m2m":
+        params["auth_type"] = auth_type
+        client_id = params.pop("client_id", None)
+        client_secret = params.pop("client_secret", None)
+        if client_id is not None:
+            params.setdefault("azure_client_id", client_id)
+        if client_secret is not None:
+            params.setdefault("azure_client_secret", client_secret)
         return
     params.pop("auth_type", None)
     client_id = params.pop("client_id", None)

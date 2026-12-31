@@ -63,7 +63,8 @@ See the [Snowflake setup guide](../../databases/snowflake.md) and [Snowflake cat
 | `private_key` | `Any` | - | PKCS#8 DER bytes, PEM text, key path, or a private key object. |
 | `private_key_file` | `str or Path` | - | Path to an optionally encrypted private key file. |
 | `private_key_passphrase` | `str or bytes` | - | Passphrase decrypting an in-memory PEM key or private key file. |
-| `private_key_file_pwd` | `str or bytes` | - | Connector passphrase for an encrypted private key file. |
+| `private_key_password` | `str or bytes` | - | Canonical passphrase for an encrypted private key file (preferred over `private_key_file_pwd`). |
+| `private_key_file_pwd` | `str or bytes` | - | Deprecated connector alias for `private_key_password` for an encrypted private key file. |
 | `workload_identity_provider` | `str` | - | Cloud identity provider used for workload identity authentication. |
 | `workload_identity_entra_resource` | `str` | - | Microsoft Entra resource requested during Azure token exchange. |
 | `workload_identity_impersonation_path` | `str or Sequence[str]` | - | Ordered identity impersonation chain. |
@@ -71,10 +72,10 @@ See the [Snowflake setup guide](../../databases/snowflake.md) and [Snowflake cat
 | `connections_file_path` | `str or Path` | - | Custom path to the connector TOML connections file. |
 | `paramstyle` | `Literal['qmark', 'numeric', 'pyformat', 'format']` | `qmark` | Connector parameter binding mode; defaults to `qmark`. |
 | `autocommit` | `bool` | - | Whether Snowflake commits statements automatically. |
-| `timezone` | `str` | - | Initial session time zone, unless supplied in `session_parameters`. |
+| `timezone` | `str` | - | Initial session time zone (lower precedence than `session_parameters['TIMEZONE']`). |
 | `query_tag` | `str` | - | Initial `QUERY_TAG`, unless supplied in `session_parameters`. |
 | `session_parameters` | `Mapping[str, Any]` | - | Session settings applied together when connecting. |
-| `login_timeout` | `int or float` | - | Maximum login duration in seconds. |
+| `login_timeout` | `int or float` | - | Maximum login duration in seconds (integer values recommended for connector compatibility). |
 | `connect_timeout` | `int` | - | Maximum TCP/TLS connection timeout in seconds. |
 | `request_timeout` | `int` | - | Maximum HTTP request timeout in seconds. |
 | `query_timeout` | `int` | - | Maximum query execution timeout in seconds. |

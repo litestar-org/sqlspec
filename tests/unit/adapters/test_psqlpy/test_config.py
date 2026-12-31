@@ -385,13 +385,42 @@ async def test_psqlpy_auth_token_provider_evaluated_on_create_pool_not_init() ->
         return "dynamic_token"
 
     config = PsqlpyConfig(
-        connection_config={"dsn": "postgresql://localhost:5432/test", "auth_token_provider": token_provider}
+        connection_config={
+            "host": "localhost",
+            "port": 5432,
+            "db_name": "test",
+            "username": "postgres",
+            "auth_token_provider": token_provider,
+        }
     )
     assert call_count == 0
 
     pool = await config.create_pool()
     assert call_count == 1
     pool.close()
+
+
+def test_psqlpy_rejects_auth_token_provider_with_dsn() -> None:
+    """Combining auth_token_provider with dsn fails because psqlpy ignores password when dsn is set."""
+    with pytest.raises(ImproperConfigurationError, match="cannot be combined with 'dsn'"):
+        PsqlpyConfig(
+            connection_config={"dsn": "postgresql://localhost:5432/test", "auth_token_provider": lambda: "tok"}
+        )
+
+
+@pytest.mark.parametrize("bad_token", [None, 123])
+async def test_psqlpy_rejects_non_string_auth_token(bad_token: Any) -> None:
+    """auth_token_provider returning None or non-string raises ImproperConfigurationError."""
+    config = PsqlpyConfig(
+        connection_config={
+            "host": "localhost",
+            "port": 5432,
+            "db_name": "test",
+            "auth_token_provider": lambda: bad_token,
+        }
+    )
+    with pytest.raises(ImproperConfigurationError, match="string token"):
+        await config.create_pool()
 
 
 async def test_psqlpy_sync_on_connection_create_callback() -> None:
@@ -788,7 +817,7 @@ async def test_tenant_preparation_failure_releases_once(monkeypatch: pytest.Monk
     strategy.checkin.assert_awaited_once()
 
 
-@pytest.mark.parametrize("session", ("any", "read-write", "read-only", "primary", "standby", "prefer-standby"))
+@pytest.mark.parametrize("session", ("any", "read-write", "read-only", "primary", "standby"))
 def test_replica_derivation_normalizes_native_session_enums(session: str) -> None:
     from psqlpy import LoadBalanceHosts, TargetSessionAttrs
 
@@ -1088,3 +1117,50 @@ def test_psqlpy_merge_derived_dsn_scheme_case_none_overrides_and_socket_port() -
 def test_psqlpy_inherits_base_provide_pool() -> None:
     """PsqlpyConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
     assert PsqlpyConfig.provide_pool is AsyncDatabaseConfig.provide_pool
+
+
+def test_psqlpy_rejects_prefer_standby_target_session_attrs() -> None:
+    """psqlpy TargetSessionAttrs lacks prefer-standby, so it must raise instead of hardening to ReadOnly."""
+    with pytest.raises(ImproperConfigurationError, match="target_session_attrs"):
+        PsqlpyConfig(connection_config={"target_session_attrs": "prefer-standby"})  # type: ignore[typeddict-item]
+
+
+def test_psqlpy_derive_preserves_configure_extra_options_and_load_balance_hosts() -> None:
+    """derive_pool and derive_direct_config keep _user_configure, extra options, and load_balance_hosts."""
+    from psqlpy import LoadBalanceHosts
+
+    def configure_cb(_conn: Any) -> None:
+        return None
+
+    primary = PsqlpyConfig(
+        connection_config={
+            "dsn": "postgresql://writer/app",
+            "options": "-c statement_timeout=1000",
+            "configure": configure_cb,
+        },
+        driver_features={"pooler_mode": "transaction", "direct_dsn": "postgresql://direct/app"},
+    )
+    derived = primary.derive_pool(
+        connection_config_overrides={"extra": {"options": "-c work_mem=64MB"}, "load_balance_hosts": "random"}
+    )
+    assert derived._user_configure is configure_cb  # pyright: ignore[reportPrivateUsage]
+    assert derived.connection_config["options"] == "-c work_mem=64MB"
+    assert derived.connection_config["load_balance_hosts"] == LoadBalanceHosts.Random
+    assert "load_balance_hosts='random'" in derived.connection_config["dsn"]
+
+    direct = primary.derive_direct_config()
+    assert direct._user_configure is configure_cb  # pyright: ignore[reportPrivateUsage]
+
+
+def test_psqlpy_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """An explicit top-level dsn override beats endpoint identity keys inside extra."""
+    primary = PsqlpyConfig(connection_config={"dsn": "postgresql://w@writer/rw"})
+    derived = primary.derive_pool(
+        dsn="postgresql://user@reader/ro",
+        extra={"host": "stale_extra", "db_name": "stale_db", "username": "stale_u", "options": "-c work_mem=64MB"},
+    )
+    assert derived.connection_config["dsn"] == "postgresql://user@reader/ro"
+    assert derived.connection_config["options"] == "-c work_mem=64MB"
+    assert "host" not in derived.connection_config
+    assert "db_name" not in derived.connection_config
+    assert "username" not in derived.connection_config

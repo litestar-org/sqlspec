@@ -1,10 +1,10 @@
 """CockroachDB AsyncPG configuration."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, TypedDict, cast, overload
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from sqlspec.adapters.cockroach_asyncpg._typing import (
     CockroachAsyncpgConnection,
@@ -76,6 +76,7 @@ _POOL_ONLY_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "setup",
 })
 _SESSION_RESET_SQL: Final[str] = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL"
+_MAX_TCP_PORT: Final[int] = 65535
 _COCKROACH_ENDPOINT_IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "dsn",
     "conninfo",
@@ -105,10 +106,10 @@ class CockroachAsyncpgConnectionConfig(TypedDict):
 
     dsn: NotRequired[str]
     """CockroachDB PostgreSQL-compatible connection URI."""
-    host: NotRequired[str]
-    """CockroachDB node or load-balancer hostname."""
-    port: NotRequired[int]
-    """CockroachDB SQL TCP port (defaults to ``26257``)."""
+    host: NotRequired[str | Sequence[str]]
+    """CockroachDB node hostname, socket directory, or sequence of failover hosts."""
+    port: NotRequired[int | Sequence[int]]
+    """CockroachDB SQL TCP port or sequence of ports matching the hosts (defaults to ``26257``)."""
     user: NotRequired[str]
     """CockroachDB SQL username."""
     password: NotRequired[str]
@@ -162,6 +163,8 @@ class CockroachAsyncpgConnectionConfig(TypedDict):
 class CockroachAsyncpgPoolConfig(CockroachAsyncpgConnectionConfig):
     """AsyncPG pool parameters for CockroachDB."""
 
+    init_size: NotRequired[int | None]
+    """Initial number of connections opened during pool startup (defaults to ``min_size`` when ``None``)."""
     min_size: NotRequired[int]
     """Minimum number of open connections maintained in the pool."""
     max_size: NotRequired[int]
@@ -526,9 +529,21 @@ class CockroachAsyncpgConfig(
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
+        extra_override = overrides.get("extra")
+        extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+        effective_overrides: dict[str, Any] = dict(extra_map)
+        for key, value in overrides.items():
+            if key == "extra":
+                continue
+            if value is not None or key not in effective_overrides:
+                effective_overrides[key] = value
         aliases = ("dsn", "url", "conninfo", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
-        if any(key in overrides for key in aliases):
+        explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+        explicit_dsn = next(
+            (effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None
+        )
+        endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
+        if explicit_dsn is not None:
             for key in _COCKROACH_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
             config.update({
@@ -536,23 +551,31 @@ class CockroachAsyncpgConfig(
                 for key, value in overrides.items()
                 if key in _COCKROACH_ENDPOINT_IDENTITY_KEYS and key not in aliases
             })
-            if explicit_dsn is not None:
-                config["dsn"] = explicit_dsn
-        elif "host" in overrides and "port" not in overrides and isinstance(config.get("dsn"), str):
-            dsn_port = _extract_dsn_port(config["dsn"])
-            if dsn_port is not None:
-                config["port"] = dsn_port
-        if "database" not in overrides and ("dbname" in overrides or "db" in overrides):
-            db_override = overrides.get("dbname")
-            if db_override is None:
-                db_override = overrides.get("db")
-            if db_override is not None:
-                config["database"] = db_override
-        config.pop("dbname", None)
-        config.pop("db", None)
-        if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
-            config["user"] = overrides["username"]
-        config.pop("username", None)
+            config["dsn"] = explicit_dsn
+            if explicit_top_dsn is not None and extra_map:
+                cleaned_extra = {k: v for k, v in extra_map.items() if k not in _COCKROACH_ENDPOINT_IDENTITY_KEYS}
+                if cleaned_extra:
+                    config["extra"] = cleaned_extra
+                else:
+                    config.pop("extra", None)
+        elif "host" in effective_overrides and "port" not in effective_overrides:
+            host_arity = _host_arity(effective_overrides["host"])
+            if isinstance(config.get("dsn"), str):
+                dsn_port = _extract_dsn_port(config["dsn"])
+                if isinstance(dsn_port, int):
+                    config["port"] = dsn_port
+                elif isinstance(dsn_port, list):
+                    if host_arity is not None and (len(dsn_port) == 1 or len(dsn_port) == host_arity):
+                        config["port"] = dsn_port
+                    else:
+                        config.pop("port", None)
+                else:
+                    _reconcile_inherited_port(config, host_arity)
+            else:
+                _reconcile_inherited_port(config, host_arity)
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "database", ("database", "dbname", "db"))
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
+        _resolve_alias_override(config, overrides, extra_map, "timeout", ("timeout", "connect_timeout"))
         return config
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
@@ -651,16 +674,97 @@ class CockroachAsyncpgConfig(
         self.connection_instance = None
 
 
-def _extract_dsn_port(dsn: str) -> int | None:
-    """Extract an explicit TCP port from a CockroachDB PostgreSQL URL or conninfo DSN."""
+def _resolve_alias_override(
+    config: dict[str, Any],
+    overrides: Mapping[str, Any],
+    extra_map: Mapping[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+) -> None:
+    top_val = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    extra_val = next((extra_map[key] for key in aliases if extra_map.get(key) is not None), None)
+    chosen = top_val if top_val is not None else extra_val
+    if chosen is not None:
+        for key in aliases:
+            config.pop(key, None)
+        config[target] = chosen
+    else:
+        for key in aliases:
+            if key != target:
+                config.pop(key, None)
+
+
+def _host_arity(host: Any) -> int | None:
+    if isinstance(host, str):
+        return 1
+    if isinstance(host, Sequence) and not isinstance(host, (bytes, bytearray)):
+        return len(host)
+    return None
+
+
+def _reconcile_inherited_port(config: dict[str, Any], host_arity: int | None) -> None:
+    existing_port = config.get("port")
+    if (
+        isinstance(existing_port, Sequence)
+        and not isinstance(existing_port, (str, bytes, bytearray))
+        and len(existing_port) > 1
+        and (host_arity is None or host_arity != len(existing_port))
+    ):
+        config.pop("port", None)
+
+
+def _parse_port_list(raw: str) -> int | list[int] | None:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    values = [int(part) for part in parts]
+    if any(value < 0 or value > _MAX_TCP_PORT for value in values):
+        return None
+    return values[0] if len(values) == 1 else values
+
+
+def _extract_netloc_ports(netloc: str) -> int | list[int] | None:
+    hostspec = netloc.rsplit("@", 1)[-1]
+    if not hostspec:
+        return None
+    ports: list[int] = []
+    for entry in hostspec.split(","):
+        if entry.startswith("["):
+            match = re.fullmatch(r"\[[^\]]+\](?::([0-9]+))?", entry)
+            if match is None or match.group(1) is None:
+                return None
+            port_str = match.group(1)
+        elif entry.startswith("/") or ":" not in entry:
+            return None
+        else:
+            _, _, port_str = entry.partition(":")
+            if not port_str.isdigit():
+                return None
+        port_val = int(port_str)
+        if port_val < 0 or port_val > _MAX_TCP_PORT:
+            return None
+        ports.append(port_val)
+    return ports[0] if len(ports) == 1 else ports
+
+
+def _extract_dsn_port(dsn: str) -> int | list[int] | None:
+    """Extract explicit TCP port(s) from a CockroachDB PostgreSQL URL or conninfo DSN."""
     cleaned = dsn.strip()
     if "://" in cleaned:
         try:
-            return urlsplit(cleaned).port
+            parsed = urlsplit(cleaned)
         except ValueError:
             return None
-    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9]+)'?(?:\s|$)", cleaned)
-    return int(match.group(1)) if match else None
+        ports = _extract_netloc_ports(parsed.netloc)
+        if ports is not None:
+            return ports
+        if parsed.query:
+            query_ports = parse_qs(parsed.query).get("port")
+            if query_ports:
+                return _parse_port_list(query_ports[-1])
+        return None
+    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9,]+)'?(?:\s|$)", cleaned)
+    return _parse_port_list(match.group(1)) if match else None
 
 
 def _validate_follower_read_features(driver_features: "dict[str, Any]") -> None:

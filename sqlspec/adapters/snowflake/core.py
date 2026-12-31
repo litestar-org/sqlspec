@@ -75,7 +75,12 @@ __all__ = (
 DEFAULT_STAGE_PARQUET_THRESHOLD_ROWS: Final[int] = 1000
 IMPLICIT_UPPER_COLUMN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\A(?!\d)[A-Z0-9_]+\Z")
 VALID_WORKLOAD_IDENTITY_PROVIDERS: Final[frozenset[str]] = frozenset({"AWS", "GCP", "AZURE", "OIDC"})
-TOKEN_AUTHENTICATORS: Final[frozenset[str]] = frozenset({"PROGRAMMATIC_ACCESS_TOKEN", "oauth", "WORKLOAD_IDENTITY"})
+TOKEN_AUTHENTICATORS: Final[frozenset[str]] = frozenset({
+    "PROGRAMMATIC_ACCESS_TOKEN",
+    "PAT_WITH_EXTERNAL_SESSION",
+    "oauth",
+    "WORKLOAD_IDENTITY",
+})
 POOL_CONFIG_KEYS: Final[frozenset[str]] = frozenset({
     "pool_min_size",
     "pool_max_size",
@@ -91,9 +96,12 @@ _AUTH_ALIASES: Final[dict[str, str]] = {
     "snowflake_jwt": "SNOWFLAKE_JWT",
     "pat": "PROGRAMMATIC_ACCESS_TOKEN",
     "programmatic_access_token": "PROGRAMMATIC_ACCESS_TOKEN",
+    "pat_with_external_session": "PAT_WITH_EXTERNAL_SESSION",
     "workload_identity": "WORKLOAD_IDENTITY",
     "wif": "WORKLOAD_IDENTITY",
     "oauth": "oauth",
+    "oauth_authorization_code": "OAUTH_AUTHORIZATION_CODE",
+    "oauth_client_credentials": "OAUTH_CLIENT_CREDENTIALS",
     "externalbrowser": "externalbrowser",
     "mfa": "username_password_mfa",
     "username_password_mfa": "username_password_mfa",
@@ -214,11 +222,16 @@ def apply_driver_features(
 def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize authentication and session options for a fresh physical connection."""
     params = {
-        key: value for key, value in connection_config.items() if value is not None and key not in POOL_CONFIG_KEYS
+        key: value
+        for key, value in connection_config.items()
+        if (value is not None or key == "application") and key not in POOL_CONFIG_KEYS
     }
     user = pop_alias(params, ("user", "username"))
     if user is not None:
         params["user"] = user
+    key_password = pop_alias(params, ("private_key_password", "private_key_file_pwd"))
+    if key_password is not None:
+        params["private_key_password"] = key_password
     extra = params.pop("extra", {})
     if type(extra) is not dict and not isinstance(extra, Mapping):
         msg = "Snowflake extra must be a mapping"
@@ -227,8 +240,11 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
     extra_user = pop_alias(extra_dict, ("user", "username"))
     if extra_user is not None:
         params.setdefault("user", extra_user)
+    extra_key_password = pop_alias(extra_dict, ("private_key_password", "private_key_file_pwd"))
+    if extra_key_password is not None:
+        params.setdefault("private_key_password", extra_key_password)
     for key, value in extra_dict.items():
-        if value is not None and key not in POOL_CONFIG_KEYS:
+        if (value is not None or key == "application") and key not in POOL_CONFIG_KEYS:
             params.setdefault(key, value)
     _normalize_authentication(params)
     _normalize_private_key(params)
@@ -247,6 +263,9 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
         )
     token_provider = params.pop("auth_token_provider", None)
     if token_provider is not None:
+        if params.get("authenticator") in TOKEN_AUTHENTICATORS and params.get("token_file_path") is not None:
+            msg = "Snowflake auth_token_provider cannot be combined with token_file_path in token mode"
+            raise ImproperConfigurationError(msg)
         if not callable(token_provider):
             msg = "Snowflake auth_token_provider must be callable"
             raise ImproperConfigurationError(msg)
@@ -297,6 +316,7 @@ def merge_snowflake_derive_overrides(base_config: Mapping[str, Any], overrides: 
                 "private_key",
                 "private_key_file",
                 "private_key_passphrase",
+                "private_key_password",
                 "private_key_file_pwd",
                 "auth_token_provider",
             ):
@@ -306,7 +326,17 @@ def merge_snowflake_derive_overrides(base_config: Mapping[str, Any], overrides: 
     elif "authenticator" in overrides and "auth_type" not in overrides:
         result.pop("auth_type", None)
         shadowed.add("auth_type")
-    if "private_key_passphrase" in overrides and "private_key_file_pwd" not in overrides:
+    if "private_key_passphrase" in overrides:
+        if "private_key_password" not in overrides:
+            result.pop("private_key_password", None)
+            shadowed.add("private_key_password")
+        if "private_key_file_pwd" not in overrides:
+            result.pop("private_key_file_pwd", None)
+            shadowed.add("private_key_file_pwd")
+    elif "private_key_file_pwd" in overrides and "private_key_password" not in overrides:
+        result.pop("private_key_password", None)
+        shadowed.add("private_key_password")
+    elif "private_key_password" in overrides and "private_key_file_pwd" not in overrides:
         result.pop("private_key_file_pwd", None)
         shadowed.add("private_key_file_pwd")
     extra = result.get("extra")
@@ -619,6 +649,12 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
     elif authenticator is not None:
         params["authenticator"] = _normalize_authenticator(str(authenticator))
 
+    if params.get("authenticator") == "snowflake" and (
+        params.get("private_key") is not None or params.get("private_key_file") is not None
+    ):
+        msg = "Snowflake password authentication cannot be combined with private_key or private_key_file"
+        raise ImproperConfigurationError(msg)
+
 
 def _normalize_private_key(params: dict[str, Any]) -> None:
     """Normalize key objects, file paths, and encrypted key passphrases."""
@@ -653,7 +689,7 @@ def _normalize_private_key(params: dict[str, Any]) -> None:
             if isinstance(password, bytes):
                 with contextlib.suppress(UnicodeDecodeError):
                     file_password = password.decode("utf-8")
-            params.setdefault("private_key_file_pwd", file_password)
+            params.setdefault("private_key_password", file_password)
     if "private_key" in params or "private_key_file" in params:
         params.setdefault("authenticator", "SNOWFLAKE_JWT")
 

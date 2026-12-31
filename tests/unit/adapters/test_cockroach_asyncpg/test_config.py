@@ -1205,3 +1205,65 @@ async def test_cockroach_asyncpg_none_filtering_timeout_scheme_and_derived_port(
 def test_cockroach_asyncpg_inherits_base_provide_pool() -> None:
     """CockroachAsyncpgConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
     assert CockroachAsyncpgConfig.provide_pool is AsyncDatabaseConfig.provide_pool
+
+
+def test_cockroach_asyncpg_cluster_precedence_and_non_string_rejection() -> None:
+    """Cluster updates replace prior --cluster= flags, top-level keys beat server_settings, and non-strings fail."""
+    primary = CockroachAsyncpgConfig(
+        connection_config={
+            "host": "h1",
+            "cluster": "old-cluster",
+            "application_name": "app-top",
+            "default_transaction_use_follower_reads": True,
+            "server_settings": {
+                "application_name": "app-nested",
+                "default_transaction_use_follower_reads": "off",
+                "options": "-c lock_timeout=100 --cluster=stale",
+            },
+        }
+    )
+    assert primary.connection_config["server_settings"]["application_name"] == "app-top"
+    assert primary.connection_config["server_settings"]["default_transaction_use_follower_reads"] == "on"
+    assert primary.connection_config["server_settings"]["options"] == "-c lock_timeout=100 --cluster=old-cluster"
+
+    derived = primary.derive_pool(cluster="new-cluster")
+    assert derived.connection_config["server_settings"]["options"] == "-c lock_timeout=100 --cluster=new-cluster"
+    assert "init_size" in CockroachAsyncpgPoolConfig.__annotations__
+
+
+@pytest.mark.parametrize("bad_cluster", [True, False, 123])
+def test_cockroach_asyncpg_rejects_non_string_cluster(bad_cluster: Any) -> None:
+    """Non-string cluster values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="cluster must be a string"):
+        build_connection_config({"cluster": bad_cluster})
+
+
+def test_cockroach_asyncpg_derive_pool_extra_dsn_none_and_multihost_ports() -> None:
+    """derive_pool handles extra DSN/timeout overrides, dsn=None, and multi-host port reconciliation."""
+    primary = CockroachAsyncpgConfig(
+        connection_config={"host": ["h1", "h2"], "port": [26257, 26258], "user": "u", "database": "d", "timeout": 9.0}
+    )
+    single_child = primary.derive_pool(host="h3")
+    assert single_child.connection_config["host"] == "h3"
+    assert "port" not in single_child.connection_config
+
+    timeout_child = primary.derive_pool(extra={"connect_timeout": 3.0})
+    assert timeout_child.connection_config["timeout"] == 3.0
+
+    none_dsn_child = primary.derive_pool(dsn=None)
+    assert none_dsn_child.connection_config["user"] == "u"
+    assert none_dsn_child.connection_config["database"] == "d"
+
+    dsn_child = primary.derive_pool(extra={"dsn": "cockroachdb://reader/ro"})
+    assert dsn_child.connection_config["dsn"] == "postgresql://reader/ro"
+    assert "host" not in dsn_child.connection_config
+    assert "port" not in dsn_child.connection_config
+    assert "user" not in dsn_child.connection_config
+
+    top_dsn_child = primary.derive_pool(
+        dsn="cockroachdb://user@reader/ro", extra={"host": "stale_extra", "dbname": "stale_db", "command_timeout": 12.0}
+    )
+    assert top_dsn_child.connection_config["dsn"] == "postgresql://user@reader/ro"
+    assert top_dsn_child.connection_config["command_timeout"] == 12.0
+    assert "host" not in top_dsn_child.connection_config
+    assert "database" not in top_dsn_child.connection_config

@@ -1,13 +1,14 @@
 """AsyncPG database configuration with direct field-based configuration."""
 
 import asyncio
+import inspect
 import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Self, TypedDict, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from mypy_extensions import mypyc_attr
 
@@ -98,6 +99,7 @@ _SESSION_RESET_SQL: Final[str] = (
 )
 _CLOUD_SQL_INSTANCE_PARTS: Final[int] = 3
 _ALLOYDB_URI_PARTS: Final[int] = 8
+_MAX_TCP_PORT: Final[int] = 65535
 _AUTH_TOKEN_DEFAULT_INACTIVE_LIFETIME: Final[float] = 1800.0
 _CONNECTOR_EXCLUDED_CONNECT_KWARGS: Final[frozenset[str]] = frozenset({
     "database",
@@ -198,6 +200,8 @@ class AsyncpgConnectionConfig(TypedDict):
 class AsyncpgPoolConfig(AsyncpgConnectionConfig):
     """TypedDict for AsyncPG pool parameters, inheriting connection parameters."""
 
+    init_size: NotRequired[int | None]
+    """Initial number of connections opened during pool startup (defaults to ``min_size`` when ``None``)."""
     min_size: NotRequired[int]
     """Minimum number of connections maintained in the pool."""
     max_size: NotRequired[int]
@@ -286,13 +290,22 @@ class AsyncpgDriverFeatures(TypedDict):
 
 
 class _AsyncpgCloudSqlConnector:
-    __slots__ = ("_config", "_database", "_password", "_user")
+    __slots__ = ("_auth_token_provider", "_config", "_database", "_password", "_user")
 
-    def __init__(self, config: "AsyncpgConfig", user: str | None, password: str | None, database: str | None) -> None:
+    def __init__(
+        self,
+        config: "AsyncpgConfig",
+        user: str | None,
+        password: str | None,
+        database: str | None,
+        *,
+        auth_token_provider: "Callable[[], Any] | None" = None,
+    ) -> None:
         self._config = config
         self._user = user
         self._password = password
         self._database = database
+        self._auth_token_provider = auth_token_provider
 
     async def __call__(self, *args: Any, **kwargs: Any) -> "AsyncpgConnection":
         _ = args
@@ -300,15 +313,19 @@ class _AsyncpgCloudSqlConnector:
         if connector is None:
             msg = "Cloud SQL connector is not initialized"
             raise ImproperConfigurationError(msg)
+        enable_iam_auth = bool(self._config.driver_features.get("cloud_sql_enable_iam_auth", False))
         conn_kwargs: dict[str, Any] = _filter_connector_connect_kwargs(kwargs)
         conn_kwargs["instance_connection_string"] = self._config.driver_features["cloud_sql_instance"]
         conn_kwargs["driver"] = "asyncpg"
-        conn_kwargs["enable_iam_auth"] = self._config.driver_features.get("cloud_sql_enable_iam_auth", False)
+        conn_kwargs["enable_iam_auth"] = enable_iam_auth
         conn_kwargs["ip_type"] = self._config.driver_features.get("cloud_sql_ip_type", "PRIVATE")
         if self._user:
             conn_kwargs["user"] = self._user
-        if self._password:
-            conn_kwargs["password"] = self._password
+        if not enable_iam_auth:
+            if self._auth_token_provider is not None:
+                conn_kwargs["password"] = await _resolve_connector_auth_token(self._auth_token_provider)
+            elif self._password:
+                conn_kwargs["password"] = self._password
         if self._database:
             conn_kwargs["db"] = self._database
         max_retries, base_backoff, max_backoff = self._config._connector_retry_settings()
@@ -323,13 +340,22 @@ class _AsyncpgCloudSqlConnector:
 
 
 class _AsyncpgAlloydbConnector:
-    __slots__ = ("_config", "_database", "_password", "_user")
+    __slots__ = ("_auth_token_provider", "_config", "_database", "_password", "_user")
 
-    def __init__(self, config: "AsyncpgConfig", user: str | None, password: str | None, database: str | None) -> None:
+    def __init__(
+        self,
+        config: "AsyncpgConfig",
+        user: str | None,
+        password: str | None,
+        database: str | None,
+        *,
+        auth_token_provider: "Callable[[], Any] | None" = None,
+    ) -> None:
         self._config = config
         self._user = user
         self._password = password
         self._database = database
+        self._auth_token_provider = auth_token_provider
 
     async def __call__(self, *args: Any, **kwargs: Any) -> "AsyncpgConnection":
         _ = args
@@ -337,15 +363,19 @@ class _AsyncpgAlloydbConnector:
         if connector is None:
             msg = "AlloyDB connector is not initialized"
             raise ImproperConfigurationError(msg)
+        enable_iam_auth = bool(self._config.driver_features.get("enable_alloydb_iam_auth", False))
         conn_kwargs: dict[str, Any] = _filter_connector_connect_kwargs(kwargs)
         conn_kwargs["instance_uri"] = self._config.driver_features["alloydb_instance_uri"]
         conn_kwargs["driver"] = "asyncpg"
-        conn_kwargs["enable_iam_auth"] = self._config.driver_features.get("enable_alloydb_iam_auth", False)
+        conn_kwargs["enable_iam_auth"] = enable_iam_auth
         conn_kwargs["ip_type"] = self._config.driver_features.get("alloydb_ip_type", "PRIVATE")
         if self._user:
             conn_kwargs["user"] = self._user
-        if self._password:
-            conn_kwargs["password"] = self._password
+        if not enable_iam_auth:
+            if self._auth_token_provider is not None:
+                conn_kwargs["password"] = await _resolve_connector_auth_token(self._auth_token_provider)
+            elif self._password:
+                conn_kwargs["password"] = self._password
         if self._database:
             conn_kwargs["db"] = self._database
         max_retries, base_backoff, max_backoff = self._config._connector_retry_settings()
@@ -507,19 +537,26 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
         config = {
             key: value for key, value in build_connection_config(self.connection_config).items() if value is not None
         }
+        use_cloud_sql = bool(self.driver_features.get("enable_cloud_sql", False))
+        use_alloydb = bool(self.driver_features.get("enable_alloydb", False))
         auth_token_provider = config.pop("auth_token_provider", None)
+        connector_auth_provider: Callable[[], Any] | None = None
         if callable(auth_token_provider):
-            config["password"] = auth_token_provider
+            if use_cloud_sql or use_alloydb:
+                connector_auth_provider = auth_token_provider
+                config.pop("password", None)
+            else:
+                config["password"] = auth_token_provider
         for key in _POOL_ONLY_CONFIG_KEYS:
             config.pop(key, None)
 
         if self.driver_features.get("pooler_mode") in {"transaction", "statement"}:
             config["statement_cache_size"] = 0
 
-        if self.driver_features.get("enable_cloud_sql", False):
-            self._setup_cloud_sql_connector(config)
-        elif self.driver_features.get("enable_alloydb", False):
-            self._setup_alloydb_connector(config)
+        if use_cloud_sql:
+            self._setup_cloud_sql_connector(config, auth_token_provider=connector_auth_provider)
+        elif use_alloydb:
+            self._setup_alloydb_connector(config, auth_token_provider=connector_auth_provider)
 
         connect = config.pop("connect", None)
         if connect is None:
@@ -592,7 +629,7 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                 conn_cfg.pop(key, None)
             conn_cfg["dsn"] = direct_dsn
         elif isinstance(direct_dsn, Mapping):
-            normalized_direct = build_connection_config(direct_dsn)
+            normalized_direct = build_connection_config(normalize_connection_config(direct_dsn))
             if "dsn" in normalized_direct:
                 for key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS:
                     conn_cfg.pop(key, None)
@@ -625,16 +662,28 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        if not self._explicit_statement_cache_size and "statement_cache_size" not in overrides:
+        extra_override = overrides.get("extra")
+        extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+        effective_overrides: dict[str, Any] = dict(extra_map)
+        for key, value in overrides.items():
+            if key == "extra":
+                continue
+            if value is not None or key not in effective_overrides:
+                effective_overrides[key] = value
+        if not self._explicit_statement_cache_size and "statement_cache_size" not in effective_overrides:
             config.pop("statement_cache_size", None)
-        if "server_settings" not in overrides:
+        if "server_settings" not in effective_overrides:
             if self._explicit_server_settings is None:
                 config.pop("server_settings", None)
             else:
                 config["server_settings"] = dict(self._explicit_server_settings)
         aliases = ("dsn", "url", "conninfo", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
-        if any(key in overrides for key in aliases):
+        explicit_top_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+        explicit_dsn = next(
+            (effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None
+        )
+        endpoint_extra_map: Mapping[str, Any] = {} if explicit_top_dsn is not None else extra_map
+        if explicit_dsn is not None:
             for key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
             config.update({
@@ -642,23 +691,31 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                 for key, value in overrides.items()
                 if key in _ASYNCPG_ENDPOINT_IDENTITY_KEYS and key not in aliases
             })
-            if explicit_dsn is not None:
-                config["dsn"] = explicit_dsn
-        elif "host" in overrides and "port" not in overrides and isinstance(config.get("dsn"), str):
-            dsn_port = _extract_dsn_port(config["dsn"])
-            if dsn_port is not None:
-                config["port"] = dsn_port
-        if "database" not in overrides and ("dbname" in overrides or "db" in overrides):
-            db_override = overrides.get("dbname")
-            if db_override is None:
-                db_override = overrides.get("db")
-            if db_override is not None:
-                config["database"] = db_override
-        config.pop("dbname", None)
-        config.pop("db", None)
-        if "user" not in overrides and "username" in overrides and overrides["username"] is not None:
-            config["user"] = overrides["username"]
-        config.pop("username", None)
+            config["dsn"] = explicit_dsn
+            if explicit_top_dsn is not None and extra_map:
+                cleaned_extra = {k: v for k, v in extra_map.items() if k not in _ASYNCPG_ENDPOINT_IDENTITY_KEYS}
+                if cleaned_extra:
+                    config["extra"] = cleaned_extra
+                else:
+                    config.pop("extra", None)
+        elif "host" in effective_overrides and "port" not in effective_overrides:
+            host_arity = _host_arity(effective_overrides["host"])
+            if isinstance(config.get("dsn"), str):
+                dsn_port = _extract_dsn_port(config["dsn"])
+                if isinstance(dsn_port, int):
+                    config["port"] = dsn_port
+                elif isinstance(dsn_port, list):
+                    if host_arity is not None and (len(dsn_port) == 1 or len(dsn_port) == host_arity):
+                        config["port"] = dsn_port
+                    else:
+                        config.pop("port", None)
+                else:
+                    _reconcile_inherited_port(config, host_arity)
+            else:
+                _reconcile_inherited_port(config, host_arity)
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "database", ("database", "dbname", "db"))
+        _resolve_alias_override(config, overrides, endpoint_extra_map, "user", ("user", "username"))
+        _resolve_alias_override(config, overrides, extra_map, "timeout", ("timeout", "connect_timeout"))
         return config
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
@@ -756,11 +813,14 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
                     msg = f"Invalid AlloyDB instance URI format: {instance_uri}. Expected format: 'projects/PROJECT/locations/REGION/clusters/CLUSTER/instances/INSTANCE'"
                     raise ImproperConfigurationError(msg)
 
-    def _setup_cloud_sql_connector(self, config: "dict[str, Any]") -> None:
+    def _setup_cloud_sql_connector(
+        self, config: "dict[str, Any]", *, auth_token_provider: "Callable[[], Any] | None" = None
+    ) -> None:
         """Setup Cloud SQL connector and configure pool for connection factory pattern.
 
         Args:
             config: Pool configuration dictionary to modify in-place.
+            auth_token_provider: Optional sync or async token provider invoked per new connection.
         """
         if self._cloud_sql_connector is None:
             self._cloud_sql_connector = _asyncpg_typing.AsyncpgCloudSqlConnector()
@@ -772,13 +832,18 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
         for key in ("dsn", "host", "port", "user", "password", "database"):
             config.pop(key, None)
 
-        config["connect"] = _AsyncpgCloudSqlConnector(self, user, password, database)
+        config["connect"] = _AsyncpgCloudSqlConnector(
+            self, user, password, database, auth_token_provider=auth_token_provider
+        )
 
-    def _setup_alloydb_connector(self, config: "dict[str, Any]") -> None:
+    def _setup_alloydb_connector(
+        self, config: "dict[str, Any]", *, auth_token_provider: "Callable[[], Any] | None" = None
+    ) -> None:
         """Setup AlloyDB connector and configure pool for connection factory pattern.
 
         Args:
             config: Pool configuration dictionary to modify in-place.
+            auth_token_provider: Optional sync or async token provider invoked per new connection.
         """
         if self._alloydb_connector is None:
             self._alloydb_connector = _asyncpg_typing.AsyncpgAlloydbAsyncConnector()
@@ -790,7 +855,9 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
         for key in ("dsn", "host", "port", "user", "password", "database"):
             config.pop(key, None)
 
-        config["connect"] = _AsyncpgAlloydbConnector(self, user, password, database)
+        config["connect"] = _AsyncpgAlloydbConnector(
+            self, user, password, database, auth_token_provider=auth_token_provider
+        )
 
     def _build_chained_init(
         self, user_init: "Callable[[AsyncpgConnection], Awaitable[None]]"
@@ -806,18 +873,25 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
         config = {
             key: value for key, value in build_connection_config(self.connection_config).items() if value is not None
         }
+        use_cloud_sql = bool(self.driver_features.get("enable_cloud_sql", False))
+        use_alloydb = bool(self.driver_features.get("enable_alloydb", False))
         auth_token_provider = config.pop("auth_token_provider", None)
+        connector_auth_provider: Callable[[], Any] | None = None
         if callable(auth_token_provider):
-            config["password"] = auth_token_provider
+            if use_cloud_sql or use_alloydb:
+                connector_auth_provider = auth_token_provider
+                config.pop("password", None)
+            else:
+                config["password"] = auth_token_provider
             config.setdefault("max_inactive_connection_lifetime", _AUTH_TOKEN_DEFAULT_INACTIVE_LIFETIME)
 
         if self.driver_features.get("pooler_mode") in {"transaction", "statement"}:
             config["statement_cache_size"] = 0
 
-        if self.driver_features.get("enable_cloud_sql", False):
-            self._setup_cloud_sql_connector(config)
-        elif self.driver_features.get("enable_alloydb", False):
-            self._setup_alloydb_connector(config)
+        if use_cloud_sql:
+            self._setup_cloud_sql_connector(config, auth_token_provider=connector_auth_provider)
+        elif use_alloydb:
+            self._setup_alloydb_connector(config, auth_token_provider=connector_auth_provider)
 
         if self.driver_features.get("reset_session_on_release", False):
             config["reset"] = self._build_session_reset(config.pop("reset", None))
@@ -936,16 +1010,108 @@ class AsyncpgConfig(AsyncDatabaseConfig[AsyncpgConnection, "Pool[Record]", Async
             self._alloydb_connector = None
 
 
-def _extract_dsn_port(dsn: str) -> int | None:
-    """Extract an explicit TCP port from a PostgreSQL URL or conninfo DSN."""
+def _resolve_alias_override(
+    config: dict[str, Any],
+    overrides: Mapping[str, Any],
+    extra_map: Mapping[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+) -> None:
+    top_val = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
+    extra_val = next((extra_map[key] for key in aliases if extra_map.get(key) is not None), None)
+    chosen = top_val if top_val is not None else extra_val
+    if chosen is not None:
+        for key in aliases:
+            config.pop(key, None)
+        config[target] = chosen
+    else:
+        for key in aliases:
+            if key != target:
+                config.pop(key, None)
+
+
+def _host_arity(host: Any) -> int | None:
+    if isinstance(host, str):
+        return 1
+    if isinstance(host, Sequence) and not isinstance(host, (bytes, bytearray)):
+        return len(host)
+    return None
+
+
+def _reconcile_inherited_port(config: dict[str, Any], host_arity: int | None) -> None:
+    existing_port = config.get("port")
+    if (
+        isinstance(existing_port, Sequence)
+        and not isinstance(existing_port, (str, bytes, bytearray))
+        and len(existing_port) > 1
+        and (host_arity is None or host_arity != len(existing_port))
+    ):
+        config.pop("port", None)
+
+
+def _parse_port_list(raw: str) -> int | list[int] | None:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    values = [int(part) for part in parts]
+    if any(value < 0 or value > _MAX_TCP_PORT for value in values):
+        return None
+    return values[0] if len(values) == 1 else values
+
+
+def _extract_netloc_ports(netloc: str) -> int | list[int] | None:
+    hostspec = netloc.rsplit("@", 1)[-1]
+    if not hostspec:
+        return None
+    ports: list[int] = []
+    for entry in hostspec.split(","):
+        if entry.startswith("["):
+            match = re.fullmatch(r"\[[^\]]+\](?::([0-9]+))?", entry)
+            if match is None or match.group(1) is None:
+                return None
+            port_str = match.group(1)
+        elif entry.startswith("/") or ":" not in entry:
+            return None
+        else:
+            _, _, port_str = entry.partition(":")
+            if not port_str.isdigit():
+                return None
+        port_val = int(port_str)
+        if port_val < 0 or port_val > _MAX_TCP_PORT:
+            return None
+        ports.append(port_val)
+    return ports[0] if len(ports) == 1 else ports
+
+
+def _extract_dsn_port(dsn: str) -> int | list[int] | None:
+    """Extract explicit TCP port(s) from a PostgreSQL URL or conninfo DSN."""
     cleaned = dsn.strip()
     if "://" in cleaned:
         try:
-            return urlsplit(cleaned).port
+            parsed = urlsplit(cleaned)
         except ValueError:
             return None
-    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9]+)'?(?:\s|$)", cleaned)
-    return int(match.group(1)) if match else None
+        ports = _extract_netloc_ports(parsed.netloc)
+        if ports is not None:
+            return ports
+        if parsed.query:
+            query_ports = parse_qs(parsed.query).get("port")
+            if query_ports:
+                return _parse_port_list(query_ports[-1])
+        return None
+    match = re.search(r"(?:^|\s)port\s*=\s*'?([0-9,]+)'?(?:\s|$)", cleaned)
+    return _parse_port_list(match.group(1)) if match else None
+
+
+async def _resolve_connector_auth_token(provider: "Callable[[], Any]") -> str:
+    """Invoke a sync or async auth token provider and enforce a string token."""
+    token: Any = provider()
+    if inspect.isawaitable(token):
+        token = await token
+    if not isinstance(token, str):
+        msg = "auth_token_provider must return a string token"
+        raise ImproperConfigurationError(msg)
+    return token
 
 
 def _filter_connector_connect_kwargs(kwargs: "Mapping[str, Any]") -> "dict[str, Any]":

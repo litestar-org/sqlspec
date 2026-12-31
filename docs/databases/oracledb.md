@@ -140,7 +140,7 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | Key | Type | Default | Description |
     | --- | --- | --- | --- |
     | `dsn` | `str` | - | Easy Connect string, TNS alias, or full connect descriptor. |
-    | `pool_alias` | `str` | - | Named Thick-mode pool alias registered in the driver cache. |
+    | `pool_alias` | `str` | - | Named connection pool alias registered in the driver cache in Thin or Thick mode. |
     | `user` | `str` | - | Database username for authentication. |
     | `proxy_user` | `str` | - | Proxy target username appended inside `[proxy_user]` credentials. |
     | `password` | `str` | - | Database password for the authenticating user. |
@@ -162,7 +162,7 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | `externalauth` | `bool` | - | Authenticate via OS credentials or an Oracle external password store wallet. |
     | `mode` | `AuthMode` | - | Administrative privilege mode such as `AUTH_MODE_SYSDBA` or `AUTH_MODE_SYSOPER`. |
     | `wallet_location` | `str` | - | Directory path containing `ewallet.pem` or `ewallet.p12` for mTLS. |
-    | `token_auth` | `str` | - | Token authentication plugin name (such as `'OCI_TOKEN'` or `'AZURE_TOKEN'`). |
+    | `token_auth` | `str` | - | Token authentication method (`'OCI_API_KEY'`, `'OCI_INSTANCE_PRINCIPAL'`, `'OCI_RESOURCE_PRINCIPAL'`, `'OCI_TOKEN'`, `'OCI_DELEGATION_TOKEN'`, `'OAUTH'`, `'AZURE_SERVICE_PRINCIPAL'`, or `'AZURE_MANAGED_IDENTITY'`). |
     | `token_location` | `str` | - | Directory path containing token files for file-based token authentication. |
     | `oci_config_file` | `str` | - | Filesystem path to an OCI SDK configuration file used for IAM token auth. |
     | `oci_profile` | `str` | - | Profile section name read from `oci_config_file`. |
@@ -209,7 +209,7 @@ Pass `OracleConnectionParams` and `OraclePoolParams` keys (including `thick_mode
     | `on_connect_callback` | `Callable[..., Any]` | - | Driver-level callback invoked by `python-oracledb` immediately on physical connect. |
     | `operation_callback` | `Callable[..., Any]` | - | Driver-level callback invoked before and after database operations. |
     | `round_trip_callback` | `Callable[..., Any]` | - | Driver-level callback invoked around database network round-trips. |
-    | `use_eztls` | `bool` | - | Enable Oracle EZTLS simplified TLS configuration in Thin mode. |
+    | `use_eztls` | `bool` | - | Enable Oracle EZTLS simplified TLS configuration. |
     | `handle` | `int` | - | Raw OCI service context pointer wrapped in Thick mode. |
     | `extra` | `dict[str, Any]` | - | Additional keyword arguments merged into `oracledb.connect` or `create_pool`. Explicit options take precedence. |
     | `topology` | `OracleTopologyConfig or dict[str, Any]` | - | Multi-endpoint RAC/Data Guard topology descriptor compiled into a TNS `DESCRIPTION`. |
@@ -315,7 +315,7 @@ With spans enabled, SQLSpec checks the socket's `supports_opentelemetry_tracing`
 | `VARCHAR2` / `NVARCHAR2` | `str` | Bound strings exceeding `oracle_varchar2_byte_limit` (`4000` bytes by default, or `32767` with `MAX_STRING_SIZE=EXTENDED`) promote automatically to `CLOB` parameters to avoid `ORA-01461`. |
 | `CLOB` / `NCLOB` / `BLOB` | `str` / `bytes` | Automatically streamed and materialized without leaking `oracledb.LOB` descriptors outside the session. |
 | `JSON` (OSON) | `dict` / `list` | Native binary OSON (`DB_TYPE_JSON`) on Oracle 21c+ and 26ai; transparent `CLOB`/`BLOB` fallback on 19c. |
-| `RAW(16)` | `uuid.UUID` / `bytes` | Bi-directional `uuid.UUID` <-> `RAW(16)` coercion when `enable_uuid_binary=True` (default). |
+| `RAW(16)` | `uuid.UUID` / `bytes` | Bi-directional `uuid.UUID` <-> `RAW(16)` coercion when `enable_uuid_binary=True` (defaults to `False`). |
 | `VECTOR` (Oracle 26ai) | `numpy.ndarray` / `array.array` / `list[float]` | Zero-copy `float32`, `float64`, `int8`, and `binary` vector conversion controlled by `enable_numpy_vectors` and `vector_return_format`. |
 
 - **Session Context on Checkout (`session_context_hook`)**: Pass an `OracleSessionContextConfig` (or an equivalent dict) as `session_context_hook`. Each field accepts a static value or a zero-argument callable resolved per checkout. `module`, `action`, `client_identifier`, and `ecid` are set as connection attributes that `python-oracledb` piggybacks onto the next round trip, while `edition`, `time_zone`, `nls_parameters`, and non-`CLIENTCONTEXT` contexts run in a checkout PL/SQL block. The context is cleared on release when `reset_on_release=True` (default).

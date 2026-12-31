@@ -1809,3 +1809,121 @@ def test_cockroach_psycopg_sync_free_threaded_pool_tuning(
 def test_cockroach_psycopg_inherits_base_provide_pool(config_cls: type[Any], base_cls: type[Any]) -> None:
     """CockroachDB psycopg configs inherit the locked base provide_pool implementation."""
     assert config_cls.provide_pool is base_cls.provide_pool
+
+
+@pytest.mark.parametrize("config_cls", [CockroachPsycopgSyncConfig, CockroachPsycopgAsyncConfig])
+async def test_cockroach_psycopg_kwargs_sanitization_precedence_and_open_none(
+    monkeypatch: pytest.MonkeyPatch, config_cls: type[CockroachPsycopgSyncConfig] | type[CockroachPsycopgAsyncConfig]
+) -> None:
+    """kwargs=None works, connection_class/session keys are handled, top-level wins, and open=None opens async pool."""
+    conn_cfg: dict[str, Any] = {
+        "host": "top-host",
+        "kwargs": {
+            "host": "kwargs-host",
+            "connection_class": object,
+            "statement_timeout": 1500,
+            "results_buffer_size": 4096,
+            "idle_in_transaction_session_timeout": 2500,
+            "default_transaction_use_follower_reads": True,
+        },
+        "open": None,
+    }
+    if config_cls is CockroachPsycopgSyncConfig:
+        _SyncPoolSpy.calls.clear()
+        monkeypatch.setattr("sqlspec.adapters.cockroach_psycopg.config.ConnectionPool", _SyncPoolSpy)
+        config_cls(connection_config={"conninfo": "postgresql://localhost:26257/db", "kwargs": None})._create_pool()  # type: ignore[arg-type]
+        config_cls(connection_config=conn_cfg)._create_pool()
+        _, pool_kwargs = _SyncPoolSpy.calls[-1]
+    else:
+        open_calls = 0
+        captured: list[dict[str, Any]] = []
+
+        class _AsyncPoolSpy:
+            def __init__(self, conninfo: str, **kwargs: Any) -> None:
+                _ = conninfo
+                captured.append(kwargs)
+
+            async def open(self) -> None:
+                nonlocal open_calls
+                open_calls += 1
+
+        monkeypatch.setattr("sqlspec.adapters.cockroach_psycopg.config.AsyncConnectionPool", _AsyncPoolSpy)
+        async_none_cfg = CockroachPsycopgAsyncConfig(
+            connection_config={"conninfo": "postgresql://localhost:26257/db", "kwargs": None}  # type: ignore[arg-type]
+        )
+        await async_none_cfg._create_pool()
+        await CockroachPsycopgAsyncConfig(connection_config=conn_cfg)._create_pool()
+        pool_kwargs = captured[-1]
+        assert pool_kwargs["open"] is False
+        assert open_calls == 2
+
+    nested = pool_kwargs["kwargs"]
+    assert nested["host"] == "top-host"
+    assert "connection_class" not in nested
+    assert "statement_timeout" not in nested
+    assert "results_buffer_size" not in nested
+    assert "idle_in_transaction_session_timeout" not in nested
+    assert "default_transaction_use_follower_reads" not in nested
+    assert "-c statement_timeout=1500" in nested["options"]
+    assert "-c results_buffer_size=4096" in nested["options"]
+    assert "-c idle_in_transaction_session_timeout=2500" in nested["options"]
+    assert "-c default_transaction_use_follower_reads=on" in nested["options"]
+
+
+@pytest.mark.parametrize("bad_cluster", [True, False, 123])
+def test_cockroach_psycopg_rejects_non_string_cluster(bad_cluster: Any) -> None:
+    """Non-string cluster values raise ImproperConfigurationError in CockroachDB psycopg."""
+    from sqlspec.adapters.cockroach_psycopg.config import _standalone_connection_kwargs
+
+    with pytest.raises(ImproperConfigurationError, match="cluster must be a string"):
+        _standalone_connection_kwargs({"cluster": bad_cluster})
+
+
+@pytest.mark.parametrize("config_cls", [CockroachPsycopgSyncConfig, CockroachPsycopgAsyncConfig])
+def test_cockroach_psycopg_derive_pool_dsn_none_extra_dsn_and_typeddict_fields(
+    config_cls: type[CockroachPsycopgSyncConfig] | type[CockroachPsycopgAsyncConfig],
+) -> None:
+    """derive_pool preserves endpoints on dsn=None, honors extra['dsn'], and TypedDict exposes libpq options."""
+    from sqlspec.adapters.cockroach_psycopg.config import CockroachPsycopgConnectionConfig
+
+    assert {"target_session_attrs", "load_balance_hosts", "port"} <= set(
+        CockroachPsycopgConnectionConfig.__annotations__
+    )
+    primary = config_cls(connection_config={"host": "h1", "port": 26257, "user": "u1", "dbname": "d1"})
+    none_dsn = primary.derive_pool(dsn=None)
+    assert none_dsn.connection_config["host"] == "h1"
+    assert none_dsn.connection_config["user"] == "u1"
+    assert none_dsn.connection_config["dbname"] == "d1"
+
+    extra_dsn = primary.derive_pool(extra={"dsn": "cockroachdb://reader:26258/ro"})
+    assert extra_dsn.connection_config["conninfo"] == "postgresql://reader:26258/ro"
+    assert "host" not in extra_dsn.connection_config
+    assert "port" not in extra_dsn.connection_config
+    assert "user" not in extra_dsn.connection_config
+    assert "dbname" not in extra_dsn.connection_config
+
+
+@pytest.mark.parametrize("config_cls", [CockroachPsycopgSyncConfig, CockroachPsycopgAsyncConfig])
+def test_cockroach_psycopg_native_storage_handles_kwargs_none(
+    config_cls: type[CockroachPsycopgSyncConfig] | type[CockroachPsycopgAsyncConfig],
+) -> None:
+    """enable_native_storage autocommit validation handles kwargs=None without TypeError."""
+    with pytest.raises(ImproperConfigurationError, match="autocommit=True"):
+        config_cls(connection_config={"kwargs": None}, driver_features={"enable_native_storage": True})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("config_cls", [CockroachPsycopgSyncConfig, CockroachPsycopgAsyncConfig])
+def test_cockroach_psycopg_derive_pool_explicit_conninfo_ignores_extra_endpoint_keys(
+    config_cls: type[CockroachPsycopgSyncConfig] | type[CockroachPsycopgAsyncConfig],
+) -> None:
+    """An explicit top-level conninfo/dsn override beats endpoint identity keys inside extra."""
+    primary = config_cls(connection_config={"conninfo": "postgresql://w@writer:26257/rw"})
+    derived = primary.derive_pool(
+        dsn="cockroachdb://user@reader:26258/ro",
+        extra={"host": "stale_extra", "dbname": "stale_db", "user": "stale_u", "application_name": "reader-app"},
+    )
+    assert derived.connection_config["conninfo"] == "postgresql://user@reader:26258/ro"
+    assert derived.connection_config["application_name"] == "reader-app"
+    assert "host" not in derived.connection_config
+    assert "dbname" not in derived.connection_config
+    assert "user" not in derived.connection_config

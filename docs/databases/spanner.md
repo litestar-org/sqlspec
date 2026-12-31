@@ -97,7 +97,7 @@ Pass `SpannerConnectionParams` and `SpannerPoolParams` keys inside `connection_c
 | `directed_read_options` | `DirectedReadOptions` | - | Client-wide replica routing rules for read-only snapshot requests. |
 | `observability_options` | `Any` | - | Google Cloud Spanner client-side OpenTelemetry tracing configuration. |
 | `default_transaction_options` | `DefaultTransactionOptions` | - | Default isolation level or read-lock mode applied to read-write transactions. |
-| `experimental_host` | `str` | - | Direct single-endpoint Spanner or emulator host address. |
+| `experimental_host` | `str` | - | Deprecated in `google-cloud-spanner` 3.72.3; prefer `client_options={'api_endpoint': ...}` with `instance_type='omni'`. |
 | `disable_builtin_metrics` | `bool` | - | Disable built-in Cloud Monitoring client-side metric export. |
 | `client_context` | `dict[str, str]` | - | Key-value client context attributes attached to Spanner RPC metadata. |
 | `use_plain_text` | `bool` | - | Connect over unencrypted plaintext gRPC when targeting local emulators. |
@@ -134,7 +134,7 @@ Pass `SpannerConnectionParams` and `SpannerPoolParams` keys inside `connection_c
 | `default_timeout` | `int or float` | - | Seconds to wait when borrowing a session from the pool before timing out. |
 | `session_labels` | `dict[str, str]` | - | Key-value labels attached to sessions created by the pool. |
 | `labels` | `dict[str, str]` | - | Alias for `session_labels` forwarded to pool session creation. |
-| `ping_interval` | `int` | - | Background keepalive ping interval in seconds for `PingingPool`. |
+| `ping_interval` | `int` | - | Background keepalive ping interval in seconds for `PingingPool` (SQLSpec defaults to `1800`; upstream defaults to `3000`). |
 | `max_age_minutes` | `int` | - | Maximum session age in minutes before pool rotation. |
 <!-- GENERATED:END config-table:sqlspec.adapters.spanner.config.SpannerConnectionParams,sqlspec.adapters.spanner.config.SpannerPoolParams -->
 

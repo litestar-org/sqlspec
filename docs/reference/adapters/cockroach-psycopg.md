@@ -50,7 +50,9 @@ Synchronous and asynchronous CockroachDB adapters built on `psycopg` v3 with `SQ
 | --- | --- | --- | --- |
 | `conninfo` | `str` | - | CockroachDB libpq connection URI or keyword/value conninfo string. |
 | `host` | `str` | - | CockroachDB node or load-balancer hostname. |
-| `port` | `int` | `26257` | CockroachDB SQL TCP port (defaults to `26257`). |
+| `port` | `int or str` | `26257` | CockroachDB SQL TCP port or comma-separated multi-host ports (defaults to `26257`). |
+| `target_session_attrs` | `Literal['any', 'read-write', 'read-only', 'primary', 'standby', 'prefer-standby']` | - | Required server role for multi-host libpq connections. |
+| `load_balance_hosts` | `Literal['disable', 'random']` | - | Host connection ordering policy across multi-host targets. |
 | `user` | `str` | - | CockroachDB SQL username. |
 | `password` | `str` | - | Password or JWT token for `user`. |
 | `dbname` | `str` | - | Target CockroachDB database name. |

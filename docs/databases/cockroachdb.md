@@ -7,8 +7,8 @@ SQLSpec provides two dedicated CockroachDB adapters—`sqlspec.adapters.cockroac
 | Adapter Config | Driver Extra | Execution | Pool Architecture | Best For |
 | --- | --- | --- | --- | --- |
 | `CockroachAsyncpgConfig` | `sqlspec[cockroachdb]` or `sqlspec[asyncpg]` | Async (`asyncio`) | `asyncpg.Pool` (`CockroachAsyncpgPool`) | Pure-`asyncio` distributed OLTP services prioritizing binary-protocol performance. |
-| `CockroachPsycopgAsyncConfig` | `sqlspec[cockroachdb]` or `sqlspec[psycopg]` | Async (`asyncio`) | `psycopg_pool.AsyncConnectionPool` (or `AsyncNullConnectionPool`) | Async services requiring libpq TLS/GSSAPI certificate options or serverless `enable_pooling=False`. |
-| `CockroachPsycopgSyncConfig` | `sqlspec[cockroachdb]` or `sqlspec[psycopg]` | Sync | `psycopg_pool.ConnectionPool` (or `NullConnectionPool`) | Synchronous services, CLI tools, and background workers targeting CockroachDB clusters. |
+| `CockroachPsycopgAsyncConfig` | `sqlspec[cockroachdb]` or `sqlspec[psycopg]` | Async (`asyncio`) | `psycopg_pool.AsyncConnectionPool` | Async services requiring libpq TLS/GSSAPI certificate options. |
+| `CockroachPsycopgSyncConfig` | `sqlspec[cockroachdb]` or `sqlspec[psycopg]` | Sync | `psycopg_pool.ConnectionPool` | Synchronous services, CLI tools, and background workers targeting CockroachDB clusters. |
 
 ## Installation & Quickstart
 
@@ -91,7 +91,7 @@ Each CockroachDB adapter documents its connection, pool, and `driver_features` T
 | Adapter | Connection & Pool Parameters | Driver Features | Notes |
 | --- | --- | --- | --- |
 | `cockroach_asyncpg` | [`CockroachAsyncpgConnectionConfig`, `CockroachAsyncpgPoolConfig`](/reference/adapters/cockroach-asyncpg/#configuration-parameters) | `CockroachAsyncpgDriverFeatures` | Async `asyncpg` binary protocol with automatic `40001` retry and follower reads. |
-| `cockroach_psycopg` | [`CockroachPsycopgConnectionConfig`, `CockroachPsycopgPoolConfig`](/reference/adapters/cockroach-psycopg/#configuration-parameters) | `CockroachPsycopgDriverFeatures` | Sync and async `psycopg` v3 with libpq TLS/GSSAPI options and serverless null pooling. |
+| `cockroach_psycopg` | [`CockroachPsycopgConnectionConfig`, `CockroachPsycopgPoolConfig`](/reference/adapters/cockroach-psycopg/#configuration-parameters) | `CockroachPsycopgDriverFeatures` | Sync and async `psycopg` v3 with libpq TLS/GSSAPI options. |
 
 ## Type Mappings & Dialect Notes
 

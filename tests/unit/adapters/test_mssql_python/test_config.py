@@ -39,12 +39,16 @@ def _reset_mssql_pool_state() -> Iterator[None]:
     _mssql_pool._ACTIVE_ENABLED_POOLS.clear()
     _mssql_pool._ACTIVE_DISABLED_POOLS.clear()
     _mssql_pool._POOLING_PARAMS = None
+    _mssql_pool.MssqlPythonPoolingManager._reset_for_testing()
+    _mssql_pool.MssqlPythonPoolingManager._config = {"max_size": 100, "idle_timeout": 600}
     try:
         yield
     finally:
         _mssql_pool._ACTIVE_ENABLED_POOLS.clear()
         _mssql_pool._ACTIVE_DISABLED_POOLS.clear()
         _mssql_pool._POOLING_PARAMS = None
+        _mssql_pool.MssqlPythonPoolingManager._reset_for_testing()
+        _mssql_pool.MssqlPythonPoolingManager._config = {"max_size": 100, "idle_timeout": 600}
 
 
 def test_config_applies_driver_feature_json_serializer_to_statement_config() -> None:
@@ -315,26 +319,53 @@ def test_pool_min_size_not_in_connection_string(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_second_pool_warns_on_different_params(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second pool with different process-wide pooling params emits one warning."""
+    """A second pool against real PoolingManager warns that existing settings stay active."""
+    import importlib
+
+    pooling_mod = importlib.import_module("mssql_python.pooling")
+    pooling_manager = pooling_mod.PoolingManager
+
+    enable_calls: list[tuple[int, int]] = []
+    disable_calls: list[bool] = []
     monkeypatch.setattr(_mssql_pool, "_POOLING_PARAMS", None)
-    monkeypatch.setattr("sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.pooling", lambda **_: None)
+    monkeypatch.setattr(
+        pooling_mod.ddbc_bindings,
+        "enable_pooling",
+        lambda max_size, idle_timeout: enable_calls.append((max_size, idle_timeout)),
+    )
+    monkeypatch.setattr(pooling_mod.ddbc_bindings, "disable_pooling", lambda: disable_calls.append(True))
     monkeypatch.setattr(
         "sqlspec.adapters.mssql_python.pool.MSSQL_PYTHON_MODULE.connect", lambda *_args, **_kwargs: DummyConnection()
     )
+    pooling_manager._reset_for_testing()
+    pool_a: MssqlPythonConnectionPool | None = None
+    pool_b: MssqlPythonConnectionPool | None = None
+    try:
+        pool_a = MssqlPythonConnectionPool(connection_string="Server=srv1;", max_size=10, idle_timeout=60, enabled=True)
 
-    pool_a = MssqlPythonConnectionPool(connection_string="Server=srv1;", max_size=10, idle_timeout=60, enabled=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pool_b = MssqlPythonConnectionPool(
+                connection_string="Server=srv2;", max_size=20, idle_timeout=60, enabled=True
+            )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        pool_b = MssqlPythonConnectionPool(connection_string="Server=srv2;", max_size=20, idle_timeout=60, enabled=True)
-
-    assert len(caught) == 1
-    message = str(caught[0].message)
-    assert "overwriting" in message
-    assert "(10, 60, True)" in message
-    assert "(20, 60, True)" in message
-    pool_a.close()
-    pool_b.close()
+        assert len(caught) == 1
+        message = str(caught[0].message)
+        assert "already enabled" in message
+        assert "Existing settings remain active" in message
+        assert "(10, 60, True)" in message
+        assert "(20, 60, True)" in message
+        assert _mssql_pool._POOLING_PARAMS == (10, 60, True)
+        assert enable_calls == [(10, 60)]
+    finally:
+        if pool_a is not None:
+            pool_a.close()
+        if pool_b is not None:
+            pool_b.close()
+        pooling_manager._reset_for_testing()
+        pooling_manager._config["max_size"] = 100
+        pooling_manager._config["idle_timeout"] = 600
+    assert disable_calls == [True]
 
 
 def test_second_pool_same_params_no_warn(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1234,3 +1265,70 @@ def test_config_create_pool_rejects_invalid_command_timeout(bad_timeout: Any) ->
     config = MssqlPythonConfig(connection_config={"server": "localhost", "command_timeout": bad_timeout})
     with pytest.raises(ImproperConfigurationError, match="command_timeout"):
         config.create_pool()
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_conn_str", "expected_kwargs"),
+    [
+        ({"host": "top.local", "extra": {"Server": "fallback.local"}}, "Server=top.local;", {}),
+        (
+            {"server": "top.local", "db": "top_db", "user": "top_u", "extra": {"Database": "old_db", "UID": "old_u"}},
+            "Server=top.local;Database=top_db;UID=top_u;",
+            {},
+        ),
+        (
+            {"server": "top.local", "encrypt": "strict", "extra": {"Encrypt": "no"}},
+            "Server=top.local;Encrypt=strict;",
+            {},
+        ),
+        ({"server": "top.local", "encrypt": "strict", "Encrypt": "no"}, "Server=top.local;Encrypt=strict;", {}),
+        ({"server": "top.local", "login_timeout": 10, "extra": {"timeout": 5}}, "Server=top.local;", {"timeout": 10}),
+        (
+            {"server": "top.local", "Driver": "ODBC Driver 18 for SQL Server", "extra": {"DRIVER": "Bad"}},
+            "Server=top.local;",
+            {},
+        ),
+    ],
+)
+def test_config_extra_canonical_precedence_and_driver_strip(
+    raw_config: dict[str, Any], expected_conn_str: str, expected_kwargs: dict[str, Any]
+) -> None:
+    """MssqlPythonConfig keeps top-level aliases over extra, deduplicates case variants, and strips Driver."""
+    original_extra = dict(raw_config["extra"]) if isinstance(raw_config.get("extra"), dict) else None
+    original = dict(raw_config)
+    config = MssqlPythonConfig(connection_config=raw_config)
+    conn_str, kwargs = build_connection_config(config.connection_config)
+    assert conn_str == expected_conn_str
+    assert kwargs == expected_kwargs
+    assert conn_str.lower().count("encrypt=") <= 1
+    assert "driver=" not in conn_str.lower()
+    assert raw_config == original
+    if original_extra is not None:
+        assert raw_config["extra"] == original_extra
+
+
+def test_config_rejects_non_mapping_extra_and_initial_catalog_ignored() -> None:
+    """Non-mapping extra fails at init and resolve_configured_database ignores Initial Catalog."""
+    from sqlspec.adapters.mssql_python.core import resolve_configured_database
+
+    with pytest.raises(ImproperConfigurationError, match="must be a mapping"):
+        MssqlPythonConfig(connection_config={"server": "srv", "extra": ["bad"]})
+
+    assert resolve_configured_database({"connection_string": "Server=srv;Initial Catalog=legacy;"}) is None
+    assert resolve_configured_database({"connection_string": "Server=srv;Database=modern;"}) == "modern"
+
+
+@pytest.mark.parametrize(
+    "parent_config",
+    [
+        {"server": "srv", "timeout": 10},
+        {"server": "srv", "connection_timeout": 10},
+        {"server": "srv", "extra": {"timeout": 10}},
+    ],
+)
+def test_derive_pool_login_timeout_overrides_parent_timeout_aliases(parent_config: dict[str, Any]) -> None:
+    """derive_pool(login_timeout=30) replaces inherited timeout aliases in config and extra."""
+    parent = MssqlPythonConfig(connection_config=parent_config)
+    derived = parent.derive_pool(login_timeout=30)
+    _, kwargs = build_connection_config(derived.connection_config)
+    assert kwargs == {"timeout": 30}

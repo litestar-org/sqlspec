@@ -118,6 +118,7 @@ _SQL_SERVER_ONLY_OPTIONS: Final[frozenset[str]] = frozenset({
     "trust_server_certificate",
     "trustservercertificate",
     "encrypt",
+    "entra_id",
 })
 _DIALECT_PATTERNS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("mssql", ("sql server", "sqlserver", "microsoft sql", "msodbcsql", "freetds", "tdsodbc")),
@@ -360,6 +361,9 @@ def build_connection_config(params: "Mapping[str, Any]", *, dialect: "str | None
 
     connection_string = config.pop("connection_string", None)
     resolved_dialect = _resolve_connection_dialect(config, connection_string, dialect)
+    if resolved_dialect == "db2" and "entra_id" in connect_kwargs:
+        msg = "'entra_id' is a SQL Server option and is not supported for Db2."
+        raise ImproperConfigurationError(msg)
     if connection_string is not None:
         raw_conn_str = str(connection_string)
         if "\x00" in raw_conn_str or "\r" in raw_conn_str or "\n" in raw_conn_str:
@@ -385,27 +389,7 @@ def build_connection_config(params: "Mapping[str, Any]", *, dialect: "str | None
         )
 
     _apply_standalone_host_port(config, resolved_dialect)
-
-    parts: list[str] = []
-    standalone_consumed: set[str] = set()
-    for key, option_name in _CONNECTION_STRING_KEYS:
-        value = config.get(key)
-        if value is None:
-            continue
-        parts.append(f"{option_name}={_format_connection_value(option_name, value)}")
-        standalone_consumed.add(key)
-
-    for remaining_key, remaining_value in config.items():
-        if remaining_key in standalone_consumed or remaining_value is None:
-            continue
-        canonical_remaining = _CANONICAL_KEY_LOOKUP.get(remaining_key.lower(), remaining_key)
-        parts.append(f"{canonical_remaining}={_format_connection_value(canonical_remaining, remaining_value)}")
-
-    if not parts:
-        msg = "arrow-odbc connection_config requires 'connection_string' or ODBC connection fields."
-        raise ImproperConfigurationError(msg)
-
-    return ";".join(parts) + ";", connect_kwargs
+    return _render_standalone_connection_string(config), connect_kwargs
 
 
 def build_profile() -> "DriverParameterProfile":
@@ -582,6 +566,37 @@ def _resolve_connection_dialect(config: "dict[str, Any]", connection_string: Any
     return "mssql"
 
 
+def _render_standalone_connection_string(config: "dict[str, Any]") -> str:
+    """Format discrete non-Db2 ODBC connection parameters with canonical lowercase deduplication."""
+    emitted: dict[str, tuple[str, str]] = {}
+    standalone_consumed: set[str] = set()
+    for key, option_name in _CONNECTION_STRING_KEYS:
+        value = config.get(key)
+        if value is None:
+            continue
+        canonical_lower = option_name.lower()
+        if canonical_lower not in emitted:
+            emitted[canonical_lower] = (option_name, _format_connection_value(option_name, value))
+        standalone_consumed.add(key)
+
+    for remaining_key, remaining_value in config.items():
+        if remaining_key in standalone_consumed or remaining_value is None:
+            continue
+        canonical_remaining = _CANONICAL_KEY_LOOKUP.get(remaining_key.lower(), remaining_key)
+        canonical_lower = canonical_remaining.lower()
+        if canonical_lower not in emitted:
+            emitted[canonical_lower] = (
+                canonical_remaining,
+                _format_connection_value(canonical_remaining, remaining_value),
+            )
+
+    if not emitted:
+        msg = "arrow-odbc connection_config requires 'connection_string' or ODBC connection fields."
+        raise ImproperConfigurationError(msg)
+
+    return ";".join(f"{name}={val}" for name, val in emitted.values()) + ";"
+
+
 def _apply_standalone_host_port(config: "dict[str, Any]", resolved_dialect: str) -> None:
     server = config.pop("server", None)
     host = config.pop("host", None)
@@ -621,19 +636,25 @@ def _merge_connection_string(
     if server is None:
         server = host
     port = config.pop("port", None)
+    written_discrete: set[str] = set()
     if resolved_dialect == "mssql":
         if server is not None:
             options["server"] = ("Server", _format_connection_value("Server", _append_port(str(server), port)))
+            written_discrete.add("server")
         elif port is not None and "server" in options:
             disp, val = options["server"]
             options["server"] = (disp, _format_connection_value(disp, _append_port(_unbrace_odbc_value(val), port)))
+            written_discrete.add("server")
         elif port is not None:
             options["port"] = ("Port", _format_connection_value("Port", port))
+            written_discrete.add("port")
     else:
         if server is not None:
             options["server"] = ("Server", _format_connection_value("Server", server))
+            written_discrete.add("server")
         if port is not None:
             options["port"] = ("Port", _format_connection_value("Port", port))
+            written_discrete.add("port")
 
     consumed: set[str] = {"port"}
     for key, option_name in _CONNECTION_STRING_KEYS:
@@ -642,14 +663,20 @@ def _merge_connection_string(
         value = config.get(key)
         if value is not None:
             canonical_name = _CANONICAL_KEY_LOOKUP.get(option_name.lower(), option_name)
-            options[canonical_name.lower()] = (canonical_name, _format_connection_value(canonical_name, value))
+            canonical_lower = canonical_name.lower()
+            if canonical_lower not in written_discrete:
+                options[canonical_lower] = (canonical_name, _format_connection_value(canonical_name, value))
+                written_discrete.add(canonical_lower)
         consumed.add(key)
 
     for remaining_key, remaining_value in config.items():
         if remaining_key in consumed or remaining_value is None:
             continue
         canonical_key = _CANONICAL_KEY_LOOKUP.get(remaining_key.lower(), remaining_key)
-        options[canonical_key.lower()] = (canonical_key, _format_connection_value(canonical_key, remaining_value))
+        canonical_lower = canonical_key.lower()
+        if canonical_lower not in written_discrete:
+            options[canonical_lower] = (canonical_key, _format_connection_value(canonical_key, remaining_value))
+            written_discrete.add(canonical_lower)
 
     merged_parts = [f"{name}={val}" for name, val in options.values()]
     return ";".join(merged_parts) + ";"
@@ -712,11 +739,15 @@ def _build_db2_connection_string(
             if (strip_uid and lower_name == "uid") or (strip_pwd and lower_name == "pwd"):
                 continue
             options[lower_name] = (name, raw_value)
+    written_discrete: set[str] = set()
     for key, value in config.items():
         if value is None:
             continue
         name = _DB2_CANONICAL_KEY_LOOKUP.get(key.lower(), key)
-        options[name.lower()] = (name, _format_connection_value(name, value, is_db2=True))
+        lower_name = name.lower()
+        if lower_name not in written_discrete:
+            options[lower_name] = (name, _format_connection_value(name, value, is_db2=True))
+            written_discrete.add(lower_name)
     if "hostname" in options and "protocol" not in options:
         options["protocol"] = ("Protocol", "TCPIP")
     if not options:

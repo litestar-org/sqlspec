@@ -1,7 +1,7 @@
 """pymssql database configuration."""
 
 import contextlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
 
 from sqlspec.adapters.pymssql._typing import (
@@ -32,7 +32,6 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
     from sqlspec.adapters.pymssql.migrations import PymssqlSyncMigrationTracker
@@ -41,16 +40,16 @@ if TYPE_CHECKING:
 
 __all__ = ("PymssqlConfig", "PymssqlConnectionParams", "PymssqlDriverFeatures", "PymssqlPoolParams", "PymssqlTimeout")
 
-PymssqlTimeout = int | float
+PymssqlTimeout = int
 
 
 class PymssqlConnectionParams(TypedDict):
     """pymssql connection parameters."""
 
     server: NotRequired[str]
-    """SQL Server hostname, ``host:port``, or ``host\\instance`` target."""
+    """SQL Server hostname, ``host:port``, or ``host\\instance`` target. SQLSpec gives ``server`` precedence over ``host`` (unlike ``pymssql.connect``, where non-empty ``host`` overrides ``server``)."""
     host: NotRequired[str]
-    """Alias for ``server`` accepted by ``pymssql.connect``."""
+    """Alias for ``server``. SQLSpec gives canonical ``server`` precedence when both are supplied."""
     user: NotRequired[str]
     """SQL Server or Windows domain login (``DOMAIN\\user``)."""
     password: NotRequired[str]
@@ -64,17 +63,17 @@ class PymssqlConnectionParams(TypedDict):
     port: NotRequired[int | str]
     """SQL Server TCP port (defaults to ``1433`` when ``server`` omits a port, instance, or IPv6 literal)."""
     timeout: NotRequired[PymssqlTimeout]
-    """Query response timeout in seconds (``0`` means wait indefinitely)."""
+    """Per-connection query timeout as a non-negative integer in seconds (``0`` means wait indefinitely)."""
     login_timeout: NotRequired[PymssqlTimeout]
-    """Connection and authentication timeout in seconds (defaults to ``60``)."""
+    """Connection and authentication timeout as a non-negative integer in seconds (defaults to ``60``). Process-wide in FreeTDS via ``dbsetlogintime()``."""
     charset: NotRequired[str]
     """Character encoding communicated over FreeTDS (defaults to ``'UTF-8'``)."""
     as_dict: NotRequired[bool]
     """Return rows from raw ``pymssql`` cursors as dictionaries instead of tuples."""
     appname: NotRequired[str]
     """Application name visible in ``sys.dm_exec_sessions``."""
-    conn_properties: NotRequired[str]
-    """Semicolon-separated ``SET`` session statements run immediately upon connect."""
+    conn_properties: NotRequired["str | Iterable[str]"]
+    """Session initialization SQL statement string or iterable of SQL statements run immediately upon connect."""
     autocommit: NotRequired[bool]
     """Enable autocommit mode on new ``pymssql`` connections."""
     tds_version: NotRequired[str]
@@ -116,7 +115,7 @@ class PymssqlDriverFeatures(TypedDict):
     events_backend: NotRequired[Literal["poll_queue"]]
     """Event channel backend (``poll_queue`` is the sole SQL Server backend)."""
     enable_pooling: NotRequired[bool]
-    """Enable driver-level connection pooling (defaults to ``True``)."""
+    """Enable SQLSpec's thread-local connection pool (defaults to ``True``); ``pymssql`` has no driver-level pool."""
     enable_uuid_conversion: NotRequired[bool]
     """Enable automatic UUID string-to-object conversions."""
 
@@ -242,7 +241,7 @@ class PymssqlConfig(SyncDatabaseConfig[PymssqlConnection, PymssqlConnectionPool,
         observability_config: "ObservabilityConfig | None" = None,
         **kwargs: Any,
     ) -> None:
-        connection_config = build_connection_config(normalize_connection_config(connection_config))
+        connection_config = build_connection_config(connection_config or {})
 
         statement_config = statement_config or default_statement_config
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)
@@ -306,9 +305,25 @@ class PymssqlConfig(SyncDatabaseConfig[PymssqlConnection, PymssqlConnectionPool,
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
+        extra_overrides = overrides.get("extra")
+        extra_map: Mapping[str, Any] | None = extra_overrides if isinstance(extra_overrides, Mapping) else None
         for canonical, alias in (("server", "host"), ("database", "db"), ("user", "username")):
-            if alias in overrides and canonical not in overrides:
+            override_has_alias = alias in overrides or (extra_map is not None and alias in extra_map)
+            override_has_canonical = canonical in overrides or (extra_map is not None and canonical in extra_map)
+            if (override_has_alias and canonical not in overrides) or (
+                override_has_canonical and canonical not in overrides and extra_map is not None
+            ):
                 config.pop(canonical, None)
+        chosen_server = overrides.get("server")
+        if chosen_server is None:
+            chosen_server = overrides.get("host")
+        if chosen_server is None and extra_map is not None:
+            chosen_server = extra_map.get("server")
+            if chosen_server is None:
+                chosen_server = extra_map.get("host")
+        has_port_override = "port" in overrides or (extra_map is not None and "port" in extra_map)
+        if isinstance(chosen_server, str) and not has_port_override and _server_has_endpoint_qualifier(chosen_server):
+            config.pop("port", None)
         return config
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
@@ -340,6 +355,12 @@ class PymssqlConfig(SyncDatabaseConfig[PymssqlConnection, PymssqlConnectionPool,
         if self.connection_instance:
             self.connection_instance.close()
             self.connection_instance = None
+
+
+def _server_has_endpoint_qualifier(server: str) -> bool:
+    """Return True when ``server`` already includes a port, instance, or IPv6 literal."""
+    cleaned = server.strip()
+    return "\\" in cleaned or "," in cleaned or ":" in cleaned or cleaned.startswith("[")
 
 
 def _raise_mapped_connection_error(exc: Exception) -> None:

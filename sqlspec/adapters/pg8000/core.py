@@ -893,6 +893,19 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
             if dsn_value is None and candidate is not None:
                 dsn_value = candidate
 
+    extra_normalized: dict[str, Any] = {}
+    if extra_value is not None:
+        extra_normalized = dict(extra_value)
+        extra_dsn_value: Any = None
+        for dsn_key in _DSN_KEYS:
+            if dsn_key in extra_normalized:
+                candidate = extra_normalized.pop(dsn_key)
+                if extra_dsn_value is None and candidate is not None:
+                    extra_dsn_value = candidate
+        if dsn_value is None and extra_dsn_value is not None:
+            dsn_value = extra_dsn_value
+        _normalize_connection_aliases(extra_normalized)
+
     parsed_dsn: dict[str, Any] = {}
     if dsn_value is not None:
         if not isinstance(dsn_value, str):
@@ -902,28 +915,23 @@ def build_connection_config(connection_config: Mapping[str, Any] | None) -> dict
 
     _normalize_connection_aliases(normalized)
 
-    extra_normalized: dict[str, Any] = {}
-    if extra_value is not None:
-        extra_normalized = dict(extra_value)
-        _normalize_connection_aliases(extra_normalized)
-
+    merged_startup = _merge_startup_params(
+        parsed_dsn.get("startup_params"), extra_normalized.get("startup_params"), normalized.get("startup_params")
+    )
     result: dict[str, Any] = dict(parsed_dsn)
-    result.update({
-        key: value
-        for key, value in extra_normalized.items()
-        if key not in normalized or (normalized[key] is None and key != "ssl_context")
-    })
-    for key, value in normalized.items():
-        if (
-            key == "startup_params"
-            and (type(value) is dict or isinstance(value, Mapping))
-            and isinstance(result.get("startup_params"), Mapping)
-        ):
-            merged_startup = dict(result["startup_params"])
-            merged_startup.update(value)
-            result["startup_params"] = merged_startup
-        elif value is not None or key not in result:
+    for key, value in extra_normalized.items():
+        if key == "startup_params" and (type(value) is dict or isinstance(value, Mapping)):
+            continue
+        if key not in normalized or (normalized[key] is None and key != "ssl_context"):
             result[key] = value
+    for key, value in normalized.items():
+        if key == "startup_params" and (type(value) is dict or isinstance(value, Mapping)):
+            continue
+        if value is not None or key not in result:
+            result[key] = value
+    if merged_startup is not None:
+        result["startup_params"] = merged_startup
+    _clear_conflicting_socket_params(result, extra_normalized, normalized)
 
     if result.get("tcp_keepalive") is None:
         result["tcp_keepalive"] = True
@@ -949,21 +957,41 @@ def merge_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[st
     Returns:
         Independent merged connection dictionary with normalized aliases.
     """
+    extra_override = overrides.get("extra")
+    extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+    effective_overrides: dict[str, Any] = dict(extra_map)
+    for key, value in overrides.items():
+        if key == "extra":
+            continue
+        if value is not None or key not in effective_overrides:
+            effective_overrides[key] = value
+
     result = dict(base_config)
-    if any(overrides.get(key) is not None for key in _DSN_KEYS):
+    if any(effective_overrides.get(key) is not None for key in _DSN_KEYS):
         for endpoint_key in _ENDPOINT_IDENTITY_KEYS:
             if endpoint_key not in overrides:
                 result.pop(endpoint_key, None)
-    elif overrides.get("unix_sock") is not None or overrides.get("sock") is not None:
+    elif effective_overrides.get("unix_sock") is not None or effective_overrides.get("sock") is not None:
         for tcp_key in ("host", "port"):
-            if tcp_key not in overrides:
+            if tcp_key not in effective_overrides:
                 result.pop(tcp_key, None)
-
-    for canonical, alternatives in _CONNECTION_ALIASES.items():
-        if canonical not in overrides and any(alias in overrides for alias in alternatives):
-            result.pop(canonical, None)
+    elif effective_overrides.get("host") is not None or effective_overrides.get("port") is not None:
+        for sock_key in ("unix_sock", "sock"):
+            if sock_key not in effective_overrides:
+                result.pop(sock_key, None)
 
     result.update(overrides)
+    for canonical, alternatives in _CONNECTION_ALIASES.items():
+        all_aliases = (canonical, *alternatives)
+        top_val = next((overrides[key] for key in all_aliases if overrides.get(key) is not None), None)
+        extra_val = next((extra_map[key] for key in all_aliases if extra_map.get(key) is not None), None)
+        chosen = top_val if top_val is not None else extra_val
+        if chosen is not None:
+            for key in all_aliases:
+                result.pop(key, None)
+            result[canonical] = chosen
+        elif canonical not in overrides and any(alias in effective_overrides for alias in alternatives):
+            result.pop(canonical, None)
     _normalize_connection_aliases(result)
     return result
 
@@ -1316,7 +1344,7 @@ def _build_pg8000_ssl_context(ssl_params: dict[str, str]) -> Any:
     return ctx
 
 
-def _parse_dsn_timeout(param_name: str, raw_value: str) -> float:
+def _parse_dsn_timeout(param_name: str, raw_value: str) -> float | None:
     try:
         timeout = float(raw_value)
     except ValueError:
@@ -1325,7 +1353,37 @@ def _parse_dsn_timeout(param_name: str, raw_value: str) -> float:
     if not math.isfinite(timeout) or timeout < 0.0:
         msg = f"Invalid {param_name} value in pg8000 DSN. Expected a finite non-negative number."
         raise ImproperConfigurationError(msg)
-    return timeout
+    return None if timeout == 0.0 else timeout
+
+
+def _merge_startup_params(*layers: Any) -> "dict[str, Any] | None":
+    merged: dict[str, Any] = {}
+    has_mapping = False
+    for layer in layers:
+        if type(layer) is dict or isinstance(layer, Mapping):
+            merged.update(layer)
+            has_mapping = True
+    return merged if has_mapping else None
+
+
+def _clear_conflicting_socket_params(
+    result: dict[str, Any], extra_normalized: Mapping[str, Any], normalized: Mapping[str, Any]
+) -> None:
+    has_explicit_tcp = (
+        extra_normalized.get("host") is not None
+        or normalized.get("host") is not None
+        or extra_normalized.get("port") is not None
+        or normalized.get("port") is not None
+    )
+    has_explicit_sock = (
+        extra_normalized.get("unix_sock") is not None
+        or normalized.get("unix_sock") is not None
+        or extra_normalized.get("sock") is not None
+        or normalized.get("sock") is not None
+    )
+    if has_explicit_tcp and not has_explicit_sock:
+        result.pop("unix_sock", None)
+        result.pop("sock", None)
 
 
 def _normalize_connection_aliases(config: dict[str, Any]) -> None:

@@ -774,3 +774,106 @@ def test_arrow_odbc_braced_server_port_merge_and_custom_braced_value() -> None:
     assert "Server={my;host,1433};" in conn_str
     assert "Custom={a;b};" in conn_str
     assert "{{" not in conn_str
+
+
+def test_arrow_odbc_connection_params_declare_port_and_application_intent() -> None:
+    """ArrowOdbcConnectionParams declares port and application_intent fields."""
+    from sqlspec.adapters.arrow_odbc.config import ArrowOdbcConnectionParams
+
+    assert "port" in ArrowOdbcConnectionParams.__annotations__
+    assert "application_intent" in ArrowOdbcConnectionParams.__annotations__
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_conn_str"),
+    [
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "host": "top.local", "extra": {"Server": "fb.local"}},
+            "Driver=ODBC Driver 18 for SQL Server;Server=top.local;",
+        ),
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "encrypt": "strict", "extra": {"Encrypt": "no"}},
+            "Driver=ODBC Driver 18 for SQL Server;Encrypt=strict;",
+        ),
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "encrypt": "strict", "Encrypt": "no"},
+            "Driver=ODBC Driver 18 for SQL Server;Encrypt=strict;",
+        ),
+        (
+            {"driver": "ODBC Driver 18 for SQL Server", "server": "top.local", "extra": {"Driver": "PostgreSQL"}},
+            "Driver=ODBC Driver 18 for SQL Server;Server=top.local;",
+        ),
+    ],
+)
+def test_arrow_odbc_config_extra_precedence_and_dedup(raw_config: dict[str, Any], expected_conn_str: str) -> None:
+    """ArrowOdbcConfig keeps top-level aliases over extra case variants and never duplicates ODBC keys."""
+    original = dict(raw_config)
+    original_extra = dict(raw_config["extra"]) if isinstance(raw_config.get("extra"), dict) else None
+    config = ArrowOdbcConfig(connection_config=raw_config)
+    conn_str, _ = build_connection_config(config.connection_config)
+    assert conn_str == expected_conn_str
+    assert conn_str.lower().count("encrypt=") <= 1
+    assert raw_config == original
+    if original_extra is not None:
+        assert raw_config["extra"] == original_extra
+
+
+def test_arrow_odbc_derive_pool_routes_connection_string_and_feature_keys_correctly() -> None:
+    """derive_pool keeps connection_string in connection_config and routes unset feature keys to driver_features."""
+    primary = ArrowOdbcConfig(
+        connection_config={
+            "driver": "ODBC Driver 18 for SQL Server",
+            "server": "writer",
+            "database": "app",
+            "encrypt": "strict",
+            "trust_server_certificate": True,
+            "trusted_connection": False,
+            "application_intent": "ReadWrite",
+            "extra": {"WSID": "box1"},
+        }
+    )
+    replaced = primary.derive_pool(connection_string="Driver={PostgreSQL Unicode};Server=reader;")
+    assert replaced.connection_config == {"connection_string": "Driver={PostgreSQL Unicode};Server=reader;"}
+    assert replaced.driver_features["connection_string"] == "Driver={PostgreSQL Unicode};Server=reader;"
+    assert replaced.statement_config.dialect == "postgres"
+
+    featured = primary.derive_pool(payload_text_encoding=TextEncoding.UTF16, enable_pooling=True)
+    assert featured.driver_features["payload_text_encoding"] is TextEncoding.UTF16
+    assert featured.driver_features["enable_pooling"] is True
+    assert "payload_text_encoding" not in featured.connection_config
+    assert "enable_pooling" not in featured.connection_config
+    assert "payload_text_encoding" not in featured.driver_features["connection_string"]
+    assert "enable_pooling" not in featured.driver_features["connection_string"]
+
+
+@pytest.mark.parametrize(
+    ("parent_cfg", "overrides", "dropped_key"),
+    [
+        ({"driver": "PostgreSQL Unicode", "login_timeout_sec": 10}, {"login_timeout": 25}, "login_timeout_sec"),
+        ({"driver": "PostgreSQL Unicode", "user": "old_u"}, {"uid": "new_u"}, "user"),
+        ({"driver": "PostgreSQL Unicode", "password": "old_p"}, {"pwd": "new_p"}, "password"),
+        ({"driver": "PostgreSQL Unicode", "server": "old_s"}, {"host": "new_s"}, "server"),
+        ({"driver": "PostgreSQL Unicode", "database": "old_d"}, {"db": "new_d"}, "database"),
+    ],
+)
+def test_arrow_odbc_derive_pool_clears_peer_aliases(
+    parent_cfg: dict[str, Any], overrides: dict[str, Any], dropped_key: str
+) -> None:
+    """derive_pool clears inherited peer aliases across ODBC connection and connect kwarg groups."""
+    derived = ArrowOdbcConfig(connection_config=parent_cfg).derive_pool(**overrides)
+    assert dropped_key not in derived.connection_config
+
+
+def test_arrow_odbc_db2_dbms_name_and_entra_id_rejection() -> None:
+    """__init__ forwards dbms_name dialect hint to build_connection_config and rejects entra_id on Db2."""
+    config = ArrowOdbcConfig(
+        connection_config={"host": "db2.internal", "database": "SAMPLE"}, driver_features={"dbms_name": "Db2"}
+    )
+    assert config.driver_features["connection_string"] == "Hostname=db2.internal;Protocol=TCPIP;Database=SAMPLE;"
+    with pytest.raises(ImproperConfigurationError, match="entra_id"):
+        ArrowOdbcConfig(
+            connection_config={"host": "db2.internal", "database": "SAMPLE", "entra_id": "tok"},
+            driver_features={"dbms_name": "Db2"},
+        )
+    with pytest.raises(ImproperConfigurationError, match="entra_id"):
+        build_connection_config({"host": "db2.internal", "database": "SAMPLE", "entra_id": "tok"}, dialect="db2")

@@ -41,8 +41,8 @@ Asynchronous CockroachDB adapter built on `asyncpg` with `SQLSTATE 40001` serial
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `dsn` | `str` | - | CockroachDB PostgreSQL-compatible connection URI. |
-| `host` | `str` | - | CockroachDB node or load-balancer hostname. |
-| `port` | `int` | `26257` | CockroachDB SQL TCP port (defaults to `26257`). |
+| `host` | `str or Sequence[str]` | - | CockroachDB node hostname, socket directory, or sequence of failover hosts. |
+| `port` | `int or Sequence[int]` | `26257` | CockroachDB SQL TCP port or sequence of ports matching the hosts (defaults to `26257`). |
 | `user` | `str` | - | CockroachDB SQL username. |
 | `password` | `str` | - | Password or JWT token for `user`. |
 | `service` | `str` | - | Service profile name in `pg_service.conf`. |
@@ -67,6 +67,7 @@ Asynchronous CockroachDB adapter built on `asyncpg` with `SQLSTATE 40001` serial
 | `idle_in_transaction_session_timeout` | `int` | - | Idle-in-transaction timeout in milliseconds before aborting open transactions. |
 | `krbsrvname` | `str` | - | Kerberos service principal name for GSSAPI authentication. |
 | `gsslib` | `CockroachAsyncpgGSSLib` | - | GSSAPI library implementation (`gssapi` or `sspi`). |
+| `init_size` | `int or None` | `min_size` | Initial number of connections opened during pool startup (defaults to `min_size` when `None`). |
 | `min_size` | `int` | - | Minimum number of open connections maintained in the pool. |
 | `max_size` | `int` | - | Maximum number of concurrent connections allowed in the pool. |
 | `max_queries` | `int` | - | Number of queries after which a pooled connection is recycled. |

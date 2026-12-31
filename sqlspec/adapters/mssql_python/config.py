@@ -33,7 +33,7 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config, parse_odbc_connection_string
+from sqlspec.utils.config_tools import parse_odbc_connection_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -136,7 +136,7 @@ class MssqlPythonConnectionParams(TypedDict):
     command_timeout: NotRequired[int]
     """Default SQL statement execution timeout in seconds assigned to ``connection.timeout``."""
     app: NotRequired[str]
-    """Application name forwarded as ODBC ``APP`` (prefixed with ``MSSQL-Python|`` by the driver)."""
+    """Application name forwarded as ODBC ``APP`` (prefixed with ``MSSQL-Python`` and a pipe by the driver)."""
     application_name: NotRequired[str]
     """Alias normalized to ODBC ``APP``."""
     vector_type_support: NotRequired[Literal["off", "v1", "v2"]]
@@ -163,11 +163,11 @@ class MssqlPythonPoolParams(MssqlPythonConnectionParams):
     """mssql-python driver-level pooling parameters."""
 
     pool_size: NotRequired[int]
-    """Maximum number of connections retained in ``MssqlPythonConnectionPool``."""
+    """Maximum number of connections retained in the process-wide ``mssql-python`` driver pool (``mssql_python.pooling(...)``)."""
     pool_idle_timeout: NotRequired[int]
-    """Idle duration in seconds before pooled SQL Server connections are closed."""
+    """Idle duration in seconds before pooled SQL Server connections are closed in the process-wide ``mssql-python`` pool."""
     pool_enabled: NotRequired[bool]
-    """Enable ``mssql-python`` driver-level connection pooling."""
+    """Enable process-wide ``mssql-python`` driver-level connection pooling (``mssql_python.pooling(...)``)."""
 
 
 class MssqlPythonDriverFeatures(TypedDict):
@@ -177,7 +177,7 @@ class MssqlPythonDriverFeatures(TypedDict):
     """Opt-in tenant strategy, or the ``"session_context"`` shorthand, applied to every session and connection lease."""
 
     enable_pooling: NotRequired[bool]
-    """Enable SQLSpec connection pooling around ``mssql-python`` connections (defaults to ``True``)."""
+    """Enable process-wide ``mssql-python`` driver pooling via ``mssql_python.pooling(...)`` (defaults to ``True``). Changes are ignored while pooling is already enabled."""
     json_serializer: "NotRequired[Callable[[Any], str]]"
     """Custom JSON serializer applied to bound JSON parameters (defaults to ``to_json``)."""
     json_deserializer: "NotRequired[Callable[[str], Any]]"
@@ -473,7 +473,14 @@ def _normalize_mssql_python_init(
     connection_config: "MssqlPythonPoolParams | dict[str, Any] | None",
     driver_features: "MssqlPythonDriverFeatures | dict[str, Any] | None",
 ) -> "tuple[dict[str, Any], dict[str, Any], Callable[[MssqlPythonConnection], None] | None]":
-    normalized = normalize_connection_config(connection_config)
+    """Copy caller connection configuration and validate ``extra`` without flattening aliases."""
+    normalized = dict(connection_config) if connection_config else {}
+    extra = normalized.get("extra")
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        normalized["extra"] = dict(extra)
     _, features_dict = apply_driver_features(default_statement_config, driver_features)
     hook = cast("Callable[[MssqlPythonConnection], None] | None", features_dict.pop("on_connection_create", None))
     return normalized, features_dict, hook

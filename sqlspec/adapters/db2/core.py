@@ -621,13 +621,15 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
         ImproperConfigurationError: When an unsupported key is present, ``database`` is missing,
             or a keyword or value cannot be rendered into a CLI connection string.
     """
-    config = {key: value for key, value in connection_config.items() if value is not None}
-    for key in _ASYNC_POOL_KEYS:
-        config.pop(key, None)
-    unsupported = sorted(key for key in config if key not in _SUPPORTED_CONNECTION_KEYS)
+    unsupported = sorted(
+        key for key in connection_config if key not in _SUPPORTED_CONNECTION_KEYS and key not in _ASYNC_POOL_KEYS
+    )
     if unsupported:
         msg = f"Unsupported Db2 connection parameter(s): {', '.join(unsupported)}"
         raise ImproperConfigurationError(msg)
+    config = {key: value for key, value in connection_config.items() if value is not None}
+    for key in _ASYNC_POOL_KEYS:
+        config.pop(key, None)
 
     explicit_extra = config.pop("extra", None) or {}
     if type(explicit_extra) is not dict and not isinstance(explicit_extra, Mapping):

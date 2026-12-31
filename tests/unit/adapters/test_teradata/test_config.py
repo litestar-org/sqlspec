@@ -10,7 +10,7 @@ import pytest
 
 from sqlspec.adapters.teradata import TeradataConfig, TeradataDriver, TeradataSessionContext
 from sqlspec.driver._common import _CLOSED_CONNECTION
-from sqlspec.exceptions import TransactionError
+from sqlspec.exceptions import ImproperConfigurationError, TransactionError
 from sqlspec.utils.module_loader import reset_dependency_cache
 
 
@@ -277,3 +277,70 @@ def test_derive_pool_override_extra_beats_inherited_pool_settings(use_overrides_
     else:
         derived = primary.derive_pool(extra={"pool_max_size": 3})
     assert derived._pool_max_size == 3
+
+
+def test_teradata_top_level_username_beats_extra_user() -> None:
+    """Top-level username alias resolves before merging extra['user']."""
+    from sqlspec.adapters.teradata.core import build_connection_config
+
+    extra = {"user": "extra_user"}
+    built = build_connection_config({"host": "td.local", "username": "top_user", "extra": extra})
+    assert built["user"] == "top_user"
+    assert "username" not in built
+    assert extra == {"user": "extra_user"}
+
+
+def test_teradata_derive_pool_sconnectparams_preserves_explicit_extra() -> None:
+    """derive_pool(sConnectParams=..., extra=...) keeps explicit extra while dropping inherited host options."""
+    primary = TeradataConfig(connection_config={"host": "writer", "user": "alice", "database": "prod"})
+    derived = primary.derive_pool(sConnectParams='{"host":"reader"}', extra={"charset": "ASCII"})
+    assert derived.connection_config["sConnectParams"] == '{"host":"reader"}'
+    assert derived.connection_config["charset"] == "ASCII"
+    assert "host" not in derived.connection_config
+    assert "user" not in derived.connection_config
+
+
+@pytest.mark.parametrize(
+    ("sconnect_params", "expected"),
+    [
+        pytest.param('{"host":"td.local","autocommit":"false"}', False, id="string-false"),
+        pytest.param('{"host":"td.local","autocommit":false}', False, id="bool-false"),
+        pytest.param('{"host":"td.local","Autocommit":"true"}', True, id="mixed-case-true"),
+        pytest.param('{"host":"td.local"}', True, id="default-true"),
+    ],
+)
+def test_teradata_pool_parses_sconnectparams_autocommit(sconnect_params: str, expected: bool) -> None:
+    """TeradataConnectionPool respects autocommit declared inside sConnectParams JSON."""
+    from sqlspec.adapters.teradata.pool import TeradataConnectionPool
+
+    pool = TeradataConnectionPool({"sConnectParams": sconnect_params})
+    assert pool._autocommit_baseline is expected  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("bad_payload", ["", "   ", "{not-json", '["array"]'])
+def test_teradata_pool_rejects_empty_or_invalid_sconnectparams(bad_payload: str) -> None:
+    """Empty, whitespace, or malformed sConnectParams payloads raise ImproperConfigurationError."""
+    from sqlspec.adapters.teradata.pool import TeradataConnectionPool
+
+    with pytest.raises(ImproperConfigurationError, match="sConnectParams"):
+        TeradataConnectionPool({"sConnectParams": bad_payload})
+
+
+@pytest.mark.parametrize("bad_https_port", [0, 70000, "abc", True])
+def test_teradata_build_connection_config_validates_https_port(bad_https_port: Any) -> None:
+    """https_port is validated via _parse_teradata_port when provided."""
+    from sqlspec.adapters.teradata.core import build_connection_config
+
+    with pytest.raises(ImproperConfigurationError, match="port"):
+        build_connection_config({"host": "td.local", "https_port": bad_https_port})
+
+
+def test_teradata_connection_params_dbs_port_and_request_timeout_docs() -> None:
+    """TeradataConnectionParams widens dbs_port to int | str and documents request_timeout units."""
+    from pathlib import Path
+
+    from sqlspec.adapters.teradata import config as teradata_config
+
+    assert int in getattr(teradata_config.TeradataConnectionParams.__annotations__["dbs_port"], "__args__", ())
+    source = Path(teradata_config.__file__).read_text(encoding="utf-8")
+    assert 'timeout in seconds (``"0"`` disables the timeout)' in source

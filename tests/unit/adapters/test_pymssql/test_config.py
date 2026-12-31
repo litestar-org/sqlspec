@@ -448,3 +448,70 @@ def test_pymssql_enable_pooling_false_uses_and_closes_standalone_connection(
         assert opened[0].closed is True
     finally:
         config.close_pool()
+
+
+def test_pymssql_timeout_type_and_conn_properties_annotations() -> None:
+    """PymssqlTimeout narrows to int and conn_properties accepts str or Iterable[str]."""
+    from sqlspec.adapters.pymssql.config import PymssqlTimeout
+
+    assert PymssqlTimeout is int
+    hints = get_type_hints(PymssqlConnectionParams, include_extras=True)
+    assert "Iterable" in str(hints["conn_properties"])
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_server", "expected_database", "expected_user"),
+    [
+        ({"host": "top.local", "extra": {"server": "fallback.local"}}, "top.local", None, None),
+        ({"db": "top_db", "extra": {"database": "fallback_db"}}, "localhost", "top_db", None),
+        ({"username": "top_u", "extra": {"user": "fallback_u"}}, "localhost", None, "top_u"),
+        ({"server": "canon.local", "host": "alias.local"}, "canon.local", None, None),
+        ({"host": None, "extra": {"server": "fallback.local"}}, "fallback.local", None, None),
+    ],
+)
+def test_pymssql_config_extra_alias_precedence_and_server_contract(
+    raw_config: dict[str, Any], expected_server: str, expected_database: str | None, expected_user: str | None
+) -> None:
+    """Top-level aliases beat extra canonical keys and canonical server beats host without mutating caller dicts."""
+    original = dict(raw_config)
+    original_extra = dict(raw_config["extra"]) if isinstance(raw_config.get("extra"), dict) else None
+    config = PymssqlConfig(connection_config=raw_config)
+    assert config.connection_config["server"] == expected_server
+    assert config.connection_config.get("database") == expected_database
+    assert config.connection_config.get("user") == expected_user
+    assert raw_config == original
+    if original_extra is not None:
+        assert raw_config["extra"] == original_extra
+
+
+@pytest.mark.parametrize("timeout_key", ["timeout", "login_timeout"])
+@pytest.mark.parametrize("bad_value", [0.5, 10.0, True, False, -1, "5"])
+def test_pymssql_rejects_invalid_timeout_values(timeout_key: str, bad_value: Any) -> None:
+    """Non-integer floats, booleans, strings, and negative values are rejected for FreeTDS timeouts."""
+    with pytest.raises(ImproperConfigurationError, match=timeout_key):
+        PymssqlConfig(connection_config={"server": "localhost", timeout_key: bad_value})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_server", "expected_port"),
+    [
+        ({"server": r"reader\INST"}, r"reader\INST", None),
+        ({"host": "reader,1434"}, "reader", 1434),
+        ({"host": "reader:1435"}, "reader", 1435),
+        ({"host": "[::1]"}, "[::1]", None),
+        ({"extra": {"host": "reader:1436", "db": "ro_db", "username": "ro_u"}}, "reader", 1436),
+    ],
+)
+def test_pymssql_derive_pool_resets_port_and_extra_aliases(
+    overrides: dict[str, Any], expected_server: str, expected_port: int | None
+) -> None:
+    """derive_pool pops inherited port for qualified endpoints and handles alias keys inside extra."""
+    primary = PymssqlConfig(
+        connection_config={"server": "writer", "port": 1433, "database": "app", "user": "rw", "timeout": 0}
+    )
+    derived = primary.derive_pool(**overrides)
+    assert derived.connection_config["server"] == expected_server
+    assert derived.connection_config.get("port") == expected_port
+    if "extra" in overrides:
+        assert derived.connection_config["database"] == "ro_db"
+        assert derived.connection_config["user"] == "ro_u"

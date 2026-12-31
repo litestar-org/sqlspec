@@ -83,7 +83,7 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 | `connection_timeout` | `int` | - | Alias for `timeout` (login and connection-attempt timeout in seconds). |
 | `login_timeout` | `int` | - | Alias for `timeout` (login and connection-attempt timeout in seconds). |
 | `command_timeout` | `int` | - | Default SQL statement execution timeout in seconds assigned to `connection.timeout`. |
-| `app` | `str` | - | Application name forwarded as ODBC `APP` (prefixed with `MSSQL-Python or ` by the driver). |
+| `app` | `str` | - | Application name forwarded as ODBC `APP` (prefixed with `MSSQL-Python` and a pipe by the driver). |
 | `application_name` | `str` | - | Alias normalized to ODBC `APP`. |
 | `vector_type_support` | `Literal['off', 'v1', 'v2']` | - | SQL Server native vector protocol support level (`off`, `v1`, or `v2`). |
 | `vectortypesupport` | `Literal['off', 'v1', 'v2']` | - | ODBC keyword alias for `vector_type_support`. |
@@ -94,9 +94,9 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 | `native_uuid` | `bool` | - | Return `UNIQUEIDENTIFIER` columns as `uuid.UUID` objects instead of strings. |
 | `token_provider` | `TokenProvider` | - | Callable or Entra ID credential provider supplying OAuth access tokens. |
 | `extra` | `dict[str, Any]` | - | Additional connection attributes forwarded to `mssql_python.connect`. Explicit options take precedence. |
-| `pool_size` | `int` | - | Maximum number of connections retained in `MssqlPythonConnectionPool`. |
-| `pool_idle_timeout` | `int` | - | Idle duration in seconds before pooled SQL Server connections are closed. |
-| `pool_enabled` | `bool` | - | Enable `mssql-python` driver-level connection pooling. |
+| `pool_size` | `int` | - | Maximum number of connections retained in the process-wide `mssql-python` driver pool (`mssql_python.pooling(...)`). |
+| `pool_idle_timeout` | `int` | - | Idle duration in seconds before pooled SQL Server connections are closed in the process-wide `mssql-python` pool. |
+| `pool_enabled` | `bool` | - | Enable process-wide `mssql-python` driver-level connection pooling (`mssql_python.pooling(...)`). |
 <!-- GENERATED:END config-table:sqlspec.adapters.mssql_python.config.MssqlPythonConnectionParams,sqlspec.adapters.mssql_python.config.MssqlPythonPoolParams -->
 
 ::: sqlspec.adapters.mssql_python.MssqlPythonDriverFeatures
@@ -110,7 +110,7 @@ Microsoft SQL Server and Azure SQL adapter built on Microsoft's official `mssql-
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `tenant_strategy` | `SyncTenantStrategy or TenantStrategyShorthand or None` | - | Opt-in tenant strategy, or the `"session_context"` shorthand, applied to every session and connection lease. |
-| `enable_pooling` | `bool` | `True` | Enable SQLSpec connection pooling around `mssql-python` connections (defaults to `True`). |
+| `enable_pooling` | `bool` | `True` | Enable process-wide `mssql-python` driver pooling via `mssql_python.pooling(...)` (defaults to `True`). Changes are ignored while pooling is already enabled. |
 | `json_serializer` | `Callable[[Any], str]` | `to_json` | Custom JSON serializer applied to bound JSON parameters (defaults to `to_json`). |
 | `json_deserializer` | `Callable[[str], Any]` | `from_json` | Custom JSON deserializer applied to JSON result columns (defaults to `from_json`). |
 | `on_connection_create` | `Callable[[MssqlPythonConnection], None]` | - | Synchronous hook invoked with each raw `mssql-python` connection upon creation. |

@@ -80,11 +80,13 @@ Pass `ArrowOdbcConnectionParams` keys inside `connection_config={...}` on `Arrow
 | `driver` | `str` | - | Installed ODBC driver name or library path (`Driver={...}`). |
 | `server` | `str` | - | Target database server address or `host,port` endpoint. |
 | `host` | `str` | - | Hostname alias used when `server` is not specified. |
+| `port` | `int` | - | Target server TCP port (combined as `Server=host,port` for SQL Server or emitted as `Port=...` otherwise). |
 | `database` | `str` | - | Target catalog or database name (`Database=...`). |
-| `uid` | `str` | - | ODBC authentication user identifier (`UID=...`). |
-| `pwd` | `str` | - | ODBC authentication password (`PWD=...`). |
-| `user` | `str` | - | Alias normalized to `uid` when building the ODBC connection string. |
-| `password` | `str` | - | Alias normalized to `pwd` when building the ODBC connection string. |
+| `application_intent` | `str` | - | SQL Server availability group routing intent (`ReadWrite` or `ReadOnly`). |
+| `uid` | `str` | - | ODBC authentication user identifier forwarded as `arrow_odbc.connect(user=...)` and stripped from the ODBC connection string. |
+| `pwd` | `str` | - | ODBC authentication password forwarded as `arrow_odbc.connect(password=...)` and stripped from the ODBC connection string. |
+| `user` | `str` | - | Alias forwarded as `arrow_odbc.connect(user=...)` and stripped from the ODBC connection string. |
+| `password` | `str` | - | Alias forwarded as `arrow_odbc.connect(password=...)` and stripped from the ODBC connection string. |
 | `trusted_connection` | `bool or str` | - | Use integrated OS or Kerberos authentication (`Trusted_Connection`). |
 | `trust_server_certificate` | `bool or str` | - | Trust self-signed server TLS certificates without CA chain validation. |
 | `encrypt` | `bool or str` | - | Require or configure TLS encryption on the ODBC connection. |
@@ -109,7 +111,7 @@ Pass `ArrowOdbcDriverFeatures` keys inside `driver_features={...}` on `ArrowOdbc
 | `max_binary_size` | `int` | - | Maximum byte length allocated for unbounded `VARBINARY(MAX)` / `BLOB` columns. |
 | `fetch_concurrently` | `bool` | - | Prefetch the next ODBC batch on a background Rust thread while Arrow batches are consumed. |
 | `query_timeout_sec` | `int` | - | Per-statement ODBC query execution timeout in seconds. |
-| `payload_text_encoding` | `TextEncoding` | - | Wire text encoding override (`'auto'`, `'utf8'`, or `'utf16'`) passed to `arrow-odbc`. |
+| `payload_text_encoding` | `TextEncoding` | - | Wire text encoding enum (`TextEncoding.AUTO`, `TextEncoding.UTF8`, or `TextEncoding.UTF16`) passed to `arrow-odbc`. |
 | `enable_pooling` | `bool` | `False` | Enable process-global ODBC driver-manager connection pooling prior to first connect (defaults to `False`). |
 | `connection_string` | `str` | - | Resolved connection string inspected for SQL dialect auto-detection. |
 | `dbms_name` | `str` | - | Database engine hint (such as `'PostgreSQL'`, `'Microsoft SQL Server'`, `'Db2'`, or `'SQLite'`) selecting the SQLGlot dialect. |

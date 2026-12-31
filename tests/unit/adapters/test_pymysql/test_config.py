@@ -1,5 +1,6 @@
 """PyMySQL adapter configuration tests."""
 
+import math
 import ssl
 import threading
 from collections.abc import Mapping
@@ -126,30 +127,146 @@ def test_local_infile_explicit_bulk_disable(flag: str) -> None:
 
 
 def test_create_pool_preserves_ssl_context_and_flat_tls_options() -> None:
-    """SSLContext and flat TLS kwargs should pass through to the driver config."""
+    """SSLContext works without flat TLS keys and rejects mixing with flat ssl_* options."""
     context = ssl.create_default_context()
-    config = PyMysqlConfig(
-        connection_config={
-            "ssl": context,
-            "ssl_ca": "/certs/ca.pem",
-            "ssl_cert": "/certs/client.pem",
-            "ssl_key": "/certs/client-key.pem",
-            "ssl_key_password": "secret",
-            "ssl_verify_cert": True,
-            "ssl_verify_identity": True,
-            "ssl_disabled": False,
-        }
-    )
-    pool = config._create_pool()
+    clean_config = PyMysqlConfig(connection_config={"ssl": context, "ssl_disabled": False})
+    clean_pool = clean_config._create_pool()
+    assert clean_pool._connection_parameters["ssl"] is context
+    assert clean_pool._connection_parameters["ssl_disabled"] is False
 
-    assert pool._connection_parameters["ssl"] is context
-    assert pool._connection_parameters["ssl_ca"] == "/certs/ca.pem"
-    assert pool._connection_parameters["ssl_cert"] == "/certs/client.pem"
-    assert pool._connection_parameters["ssl_key"] == "/certs/client-key.pem"
-    assert pool._connection_parameters["ssl_key_password"] == "secret"
-    assert pool._connection_parameters["ssl_verify_cert"] is True
-    assert pool._connection_parameters["ssl_verify_identity"] is True
-    assert pool._connection_parameters["ssl_disabled"] is False
+    with pytest.raises(ImproperConfigurationError, match="cannot combine"):
+        PyMysqlConfig(
+            connection_config={
+                "ssl": context,
+                "ssl_ca": "/certs/ca.pem",
+                "ssl_cert": "/certs/client.pem",
+                "ssl_key": "/certs/client-key.pem",
+                "ssl_key_password": "secret",
+                "ssl_verify_cert": True,
+                "ssl_verify_identity": True,
+                "ssl_disabled": False,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_mode", "expected_hostname", "expected_cafile"),
+    [
+        ({"ssl_ca": "/certs/ca.pem"}, ssl.CERT_REQUIRED, True, "/certs/ca.pem"),
+        ({"ssl_ca": "/certs/ca.pem", "ssl": {"cipher": "HIGH"}}, ssl.CERT_REQUIRED, True, "/certs/ca.pem"),
+        ({"ssl_ca": "/certs/ca.pem", "ssl_verify_cert": True}, ssl.CERT_REQUIRED, False, "/certs/ca.pem"),
+        (
+            {"ssl_ca": "/certs/ca.pem", "ssl_verify_cert": True, "ssl_verify_identity": True},
+            ssl.CERT_REQUIRED,
+            True,
+            "/certs/ca.pem",
+        ),
+        ({"ssl_cert": "/certs/client.pem", "ssl_key": "/certs/client.key"}, ssl.CERT_REQUIRED, True, None),
+    ],
+)
+def test_pymysql_flat_tls_normalizes_to_verifying_ssl_context(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, Any],
+    expected_mode: ssl.VerifyMode,
+    expected_hostname: bool,
+    expected_cafile: str | None,
+) -> None:
+    """Flat TLS options normalize into a verifying SSLContext and strip flat keys."""
+    captured: list[tuple[str | None, str | None]] = []
+    real_create_default_context = ssl.create_default_context
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.check_hostname = True
+            self.verify_mode = ssl.CERT_REQUIRED
+            self.options = 0
+            self.loaded_cert: tuple[str, str | None, str | None] | None = None
+            self.cipher: str | None = None
+
+        def load_cert_chain(self, certfile: str, keyfile: str | None = None, password: str | None = None) -> None:
+            self.loaded_cert = (certfile, keyfile, password)
+
+        def set_ciphers(self, cipher: str) -> None:
+            self.cipher = cipher
+
+    def _fake_create_default_context(*, cafile: str | None = None, capath: str | None = None) -> _FakeContext:
+        captured.append((cafile, capath))
+        return _FakeContext()
+
+    monkeypatch.setattr(ssl, "create_default_context", _fake_create_default_context)
+    cfg = build_connection_config(overrides)
+    monkeypatch.setattr(ssl, "create_default_context", real_create_default_context)
+
+    ctx = cfg["ssl"]
+    assert isinstance(ctx, _FakeContext)
+    assert captured == [(expected_cafile, None)]
+    assert ctx.verify_mode == expected_mode
+    assert ctx.check_hostname is expected_hostname
+    assert "ssl_ca" not in cfg
+    assert "ssl_cert" not in cfg
+    assert "ssl_key" not in cfg
+    assert "ssl_verify_cert" not in cfg
+    assert "ssl_verify_identity" not in cfg
+
+
+def test_pymysql_option_file_ssl_with_verify_cert_false_sets_cert_none(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read_default_file ssl-* settings combined with ssl_verify_cert=False produce CERT_NONE."""
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("", encoding="utf-8")
+    my_cnf = tmp_path / "my.cnf"
+    my_cnf.write_text(f"[client]\nssl-ca={ca_file}\n", encoding="utf-8")
+    real_create_default_context = ssl.create_default_context
+    captured: list[str | None] = []
+
+    def _fake_create_default_context(*, cafile: str | None = None, capath: str | None = None) -> ssl.SSLContext:
+        captured.append(cafile)
+        return real_create_default_context()
+
+    monkeypatch.setattr(ssl, "create_default_context", _fake_create_default_context)
+    cfg = build_connection_config({"read_default_file": str(my_cnf), "ssl_verify_cert": False})
+
+    ctx = cfg["ssl"]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert captured == [str(ca_file)]
+    assert ctx.check_hostname is False
+    assert ctx.verify_mode == ssl.CERT_NONE
+    assert "ssl_verify_cert" not in cfg
+
+
+@pytest.mark.parametrize("bad_ssl", [True, "true", 1, 0, ""])
+def test_pymysql_rejects_scalar_ssl_values(bad_ssl: Any) -> None:
+    """Non-mapping, non-SSLContext, non-False ssl values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="PyMySQL parameter 'ssl'"):
+        build_connection_config({"ssl": bad_ssl})
+
+
+@pytest.mark.parametrize("allowed_ssl", [False, None])
+def test_pymysql_allows_false_or_none_ssl(allowed_ssl: bool | None) -> None:
+    """Explicit ssl=False and ssl=None remain accepted."""
+    cfg = build_connection_config({"ssl": allowed_ssl})
+    assert cfg["ssl"] is allowed_ssl
+
+
+def test_pymysql_strips_connect_timeout_none() -> None:
+    """Explicit connect_timeout=None is dropped so PyMySQL does not fail comparing int and None."""
+    cfg = build_connection_config({"connect_timeout": None})
+    assert "connect_timeout" not in cfg
+
+
+@pytest.mark.parametrize("timeout_key", ["connect_timeout", "read_timeout", "write_timeout"])
+@pytest.mark.parametrize("bad_value", [0, -1, -0.5, True, False, math.nan, math.inf])
+def test_pymysql_rejects_invalid_timeouts(timeout_key: str, bad_value: Any) -> None:
+    """Non-positive, boolean, and non-finite timeout values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match=timeout_key):
+        build_connection_config({timeout_key: bad_value})
+
+
+def test_pymysql_rejects_connect_timeout_above_driver_limit() -> None:
+    """connect_timeout above PyMySQL's 31536000 second bound raises ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="31536000"):
+        build_connection_config({"connect_timeout": 31536001})
 
 
 def test_charset_defaults_to_utf8mb4() -> None:

@@ -663,3 +663,26 @@ def test_aiomysql_alias_option_file_and_dsn_validation() -> None:
 def test_aiomysql_inherits_base_provide_pool() -> None:
     """AiomysqlConfig inherits the locked AsyncDatabaseConfig.provide_pool implementation."""
     assert AiomysqlConfig.provide_pool is AsyncDatabaseConfig.provide_pool
+
+
+def test_aiomysql_port_none_defaults_and_is_not_forwarded() -> None:
+    """Explicit port=None defaults to 3306 normally and is stripped when read_default_file is set."""
+    default_cfg = build_connection_config({"port": None})
+    assert default_cfg["port"] == 3306
+
+    opt_cfg = build_connection_config({"read_default_file": "/etc/my.cnf", "port": None})
+    assert "port" not in opt_cfg
+
+    config = AiomysqlConfig(connection_config={"read_default_file": "/etc/my.cnf", "port": None})
+    assert "port" not in config._connection_kwargs()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_aiomysql_read_default_group_requires_read_default_file() -> None:
+    """read_default_group without read_default_file raises ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="read_default_file"):
+        build_connection_config({"read_default_group": "app"})
+
+
+def test_aiomysql_connection_params_declares_extra() -> None:
+    """AiomysqlConnectionParams declares the extra fallback mapping field."""
+    assert "extra" in AiomysqlConnectionParams.__annotations__

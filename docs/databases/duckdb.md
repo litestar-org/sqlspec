@@ -79,6 +79,7 @@ Pass `DuckDBConnectionParams` and `DuckDBPoolParams` keys inside `connection_con
 | --- | --- | --- | --- |
 | `database` | `str` | - | Database file path, `':memory:'` / `':memory:<name>'` memory identifier, or MotherDuck URI. |
 | `read_only` | `bool` | - | Open the database file in read-only mode without taking a write lock. |
+| `access_mode` | `str` | - | DuckDB database access mode (`'AUTOMATIC'`, `'READ_ONLY'`, or `'READ_WRITE'`). |
 | `config` | `dict[str, Any]` | - | Raw DuckDB engine configuration dictionary merged with modeled settings. |
 | `memory_limit` | `str` | - | Maximum buffer-manager memory ceiling (for example `'4GB'`). |
 | `memory_ceiling_fraction` | `float` | `0.8` | Fraction of container or host memory used as an upper ceiling when `memory_limit` is unset or exceeds available memory (defaults to `0.8`). |
@@ -90,13 +91,13 @@ Pass `DuckDBConnectionParams` and `DuckDBPoolParams` keys inside `connection_con
 | `autoinstall_known_extensions` | `bool` | - | Automatically download and install known DuckDB extensions on first reference. |
 | `allow_community_extensions` | `bool` | - | Permit installing extensions from the DuckDB Community Extensions repository. |
 | `allow_unsigned_extensions` | `bool` | - | Permit loading unsigned local or third-party DuckDB extension binaries. |
-| `extension_directory` | `str` | - | Custom filesystem directory where DuckDB stores downloaded extensions. |
+| `extension_directory` | `str` | - | Custom filesystem directory where DuckDB stores downloaded extensions. Deprecated in DuckDB 2.0.1; use `extension_directories`. |
 | `custom_extension_repository` | `str` | - | Custom HTTP or local repository URL searched when installing extensions. |
 | `autoinstall_extension_repository` | `str` | - | Repository URL used specifically for automatic on-demand extension installs. |
 | `allow_persistent_secrets` | `bool` | - | Allow reading and writing persistent secrets on disk. |
 | `enable_external_access` | `bool` | - | Allow SQL statements to access local files, HTTP URLs, and object stores. |
 | `secret_directory` | `str` | - | Filesystem directory storing persistent DuckDB secret files. |
-| `enable_object_cache` | `bool` | - | Cache parsed Parquet metadata and object-store footers in memory. |
+| `enable_object_cache` | `bool` | - | Cache parsed Parquet metadata and object-store footers in memory. Deprecated in DuckDB 2.0.1. |
 | `parquet_metadata_cache` | `bool` | - | Enable caching of Parquet file footers across repeated scans. |
 | `enable_external_file_cache` | `bool` | - | Cache remote HTTP and object-store byte ranges in DuckDB's buffer pool. |
 | `checkpoint_threshold` | `str` | - | WAL size threshold triggering an automatic database checkpoint (for example `'16MB'`). |

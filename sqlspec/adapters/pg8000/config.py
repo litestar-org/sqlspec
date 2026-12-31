@@ -131,9 +131,9 @@ class Pg8000ConnectionParams(TypedDict):
     unix_sock: NotRequired[str]
     """Filesystem path to a local PostgreSQL Unix domain socket."""
     ssl_context: NotRequired[ssl.SSLContext | bool | None]
-    """Optional ``ssl.SSLContext`` or boolean flag (``False`` disables TLS negotiation)."""
+    """Optional ``ssl.SSLContext`` or boolean flag (``False`` disables TLS negotiation; ``True`` builds a context with ``CERT_NONE`` and ``check_hostname=False``)."""
     timeout: NotRequired[float | None]
-    """Socket timeout in seconds for network operations."""
+    """Socket timeout in seconds for network operations. DSN URLs also accept ``connect_timeout`` (mapping ``0`` to ``None``), while connection dicts reject ``connect_timeout``."""
     tcp_keepalive: NotRequired[bool]
     """Enable OS-level TCP keepalive probes on the socket (defaults to ``True``)."""
     application_name: NotRequired[str]
@@ -151,7 +151,7 @@ class Pg8000ConnectionParams(TypedDict):
     auth_token_provider: NotRequired["Callable[[], str]"]
     """Synchronous callable returning a fresh password or IAM token for each new connection."""
     connection_creator: NotRequired["Callable[[], Pg8000Connection]"]
-    """Custom callable returning an opened ``pg8000.dbapi.Connection`` instance."""
+    """Custom callable returning an opened ``pg8000.dbapi.Connection`` instance. Skips ``auth_token_provider``."""
     extra: NotRequired["dict[str, Any]"]
     """Additional keyword arguments forwarded to ``pg8000.dbapi.connect``. Explicit options take precedence."""
 

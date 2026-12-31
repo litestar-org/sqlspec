@@ -126,8 +126,10 @@ class SnowflakeConnectionParams(TypedDict):
     """Path to an optionally encrypted private key file."""
     private_key_passphrase: NotRequired[str | bytes]
     """Passphrase decrypting an in-memory PEM key or private key file."""
+    private_key_password: NotRequired[str | bytes]
+    """Canonical passphrase for an encrypted private key file (preferred over ``private_key_file_pwd``)."""
     private_key_file_pwd: NotRequired[str | bytes]
-    """Connector passphrase for an encrypted private key file."""
+    """Deprecated connector alias for ``private_key_password`` for an encrypted private key file."""
     workload_identity_provider: NotRequired[str]
     """Cloud identity provider used for workload identity authentication."""
     workload_identity_entra_resource: NotRequired[str]
@@ -143,13 +145,13 @@ class SnowflakeConnectionParams(TypedDict):
     autocommit: NotRequired[bool]
     """Whether Snowflake commits statements automatically."""
     timezone: NotRequired[str]
-    """Initial session time zone, unless supplied in ``session_parameters``."""
+    """Initial session time zone (lower precedence than ``session_parameters['TIMEZONE']``)."""
     query_tag: NotRequired[str]
     """Initial ``QUERY_TAG``, unless supplied in ``session_parameters``."""
     session_parameters: NotRequired[Mapping[str, Any]]
     """Session settings applied together when connecting."""
     login_timeout: NotRequired[int | float]
-    """Maximum login duration in seconds."""
+    """Maximum login duration in seconds (integer values recommended for connector compatibility)."""
     connect_timeout: NotRequired[int]
     """Maximum TCP/TLS connection timeout in seconds."""
     request_timeout: NotRequired[int]
@@ -382,7 +384,7 @@ class SnowflakeConfig(SyncDatabaseConfig[SnowflakeConnection, SnowflakeConnectio
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(spec_input, str):
             return super()._build_replica_spec_overrides(spec_input)
-        if spec_input.startswith("snowflake://"):
+        if spec_input.lower().startswith("snowflake://"):
             try:
                 parsed = urlsplit(spec_input)
             except ValueError:

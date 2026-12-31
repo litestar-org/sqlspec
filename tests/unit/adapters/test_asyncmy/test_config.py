@@ -753,3 +753,50 @@ async def test_asyncmy_provide_pool_delegates_to_locked_base(monkeypatch: pytest
     assert created == 1
     assert results[0] is pool
     assert results[1] is pool
+
+
+def test_asyncmy_preserves_autocommit_none_across_normalization_and_pool_split() -> None:
+    """Explicit autocommit=None means server default and survives extra merge and pool splitting."""
+    cfg = build_connection_config({"autocommit": None, "extra": {"autocommit": True}})
+    assert "autocommit" in cfg
+    assert cfg["autocommit"] is None
+
+    pool_kwargs, connection_kwargs = _split_pool_config(cfg)
+    assert "autocommit" not in pool_kwargs
+    assert "autocommit" in connection_kwargs
+    assert connection_kwargs["autocommit"] is None
+
+    merged = _pool_config(cfg)
+    assert "autocommit" in merged
+    assert merged["autocommit"] is None
+
+
+def test_asyncmy_connection_params_include_asyncmy_030_kwargs_and_nullable_autocommit() -> None:
+    """AsyncmyConnectionParams covers asyncmy 0.3.0 connection kwargs and allows autocommit=None."""
+    from sqlspec.adapters.asyncmy.config import AsyncmyConnectionParams
+
+    expected = {"allow_public_key_retrieval", "enable_cleartext_plugin", "password_creator", "query_callback", "sock"}
+    assert expected <= set(AsyncmyConnectionParams.__annotations__)
+    assert "None" in str(AsyncmyConnectionParams.__annotations__["autocommit"])
+
+
+@pytest.mark.parametrize(
+    ("key", "raw", "expected"),
+    [
+        ("allow_public_key_retrieval", "true", True),
+        ("allow_public_key_retrieval", "false", False),
+        ("enable_cleartext_plugin", "true", True),
+        ("enable_cleartext_plugin", "false", False),
+    ],
+)
+def test_asyncmy_dsn_parses_new_bool_flags(key: str, raw: str, expected: bool) -> None:
+    """New asyncmy 0.3.0 boolean flags parse from DSN query strings as actual booleans."""
+    cfg = build_connection_config({"dsn": f"mysql://u:p@h/db?{key}={raw}"})
+    assert cfg[key] is expected
+
+
+@pytest.mark.parametrize("key", ["allow_public_key_retrieval", "enable_cleartext_plugin"])
+def test_asyncmy_dsn_rejects_invalid_new_bool_flags(key: str) -> None:
+    """Invalid boolean tokens for new asyncmy DSN flags raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match=key):
+        build_connection_config({"dsn": f"mysql://u:p@h/db?{key}=maybe"})

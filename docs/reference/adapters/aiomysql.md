@@ -69,6 +69,7 @@ Asynchronous MySQL and MariaDB adapter built on `aiomysql`. Inherited execution 
 | `program_name` | `str` | - | Application name reported in MySQL connection attributes. |
 | `server_public_key` | `str or bytes` | - | Server RSA public key PEM for SHA-256 password exchange. |
 | `loop` | `Any` | - | Explicit `asyncio` event loop passed to `aiomysql`. |
+| `extra` | `Mapping[str, Any]` | - | Additional keyword arguments forwarded to `aiomysql.connect`. Explicit options take precedence. |
 | `minsize` | `int` | - | Minimum number of open connections maintained in `aiomysql.Pool`. |
 | `maxsize` | `int` | - | Maximum number of concurrent connections allowed in `aiomysql.Pool`. |
 | `pool_recycle` | `int` | - | Maximum connection age in seconds before recycling pooled connections. |

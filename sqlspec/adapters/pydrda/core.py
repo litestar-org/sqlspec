@@ -303,20 +303,24 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> dict[str,
         ImproperConfigurationError: When unknown keys, invalid DSNs, missing required fields, or
             invalid field types/ranges are supplied.
     """
-    raw = {key: value for key, value in connection_config.items() if value is not None}
-    for pool_key in _ASYNC_POOL_KEYS:
-        raw.pop(pool_key, None)
-
-    unknown_keys = sorted(key for key in raw if key not in _SUPPORTED_CONNECTION_KEYS)
+    unknown_keys = sorted(
+        key for key in connection_config if key not in _SUPPORTED_CONNECTION_KEYS and key not in _ASYNC_POOL_KEYS
+    )
     if unknown_keys:
         joined = ", ".join(unknown_keys)
         msg = f"Unsupported pydrda connection configuration key(s): {joined}"
         raise ImproperConfigurationError(msg)
 
+    raw = {key: value for key, value in connection_config.items() if value is not None}
+    for pool_key in _ASYNC_POOL_KEYS:
+        raw.pop(pool_key, None)
+
     merged: dict[str, Any] = {}
+    dsn_params: dict[str, Any] = {}
     if "dsn" in raw:
         dsn_value = raw.pop("dsn")
-        merged.update(_parse_drda_dsn(dsn_value))
+        dsn_params = _parse_drda_dsn(dsn_value)
+        merged.update(dsn_params)
     merged.update(raw)
 
     host = merged.get("host")
@@ -369,6 +373,24 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> dict[str,
                 msg = f"pydrda {string_key!r} must be a string"
                 raise ImproperConfigurationError(msg)
             _reject_control_chars(string_value, string_key)
+
+    if "ssl_client_cert_path" in merged and not merged["ssl_client_cert_path"].strip():
+        msg = "pydrda 'ssl_client_cert_path' must not be empty"
+        raise ImproperConfigurationError(msg)
+
+    if use_ssl and "ssl_client_cert_path" not in merged:
+        msg = (
+            "pydrda 'use_ssl=True' requires 'ssl_client_cert_path' because drda does not load "
+            "default system CA certificates"
+        )
+        raise ImproperConfigurationError(msg)
+
+    if not use_ssl and "ssl_client_cert_path" in merged:
+        if "ssl_client_cert_path" in dsn_params and "ssl_client_cert_path" not in raw and raw.get("use_ssl") is False:
+            merged.pop("ssl_client_cert_path", None)
+        else:
+            msg = "pydrda 'ssl_client_cert_path' cannot be set when 'use_ssl' is False"
+            raise ImproperConfigurationError(msg)
 
     if "current_schema" in merged:
         current_schema = merged["current_schema"]
@@ -1100,8 +1122,13 @@ def _parse_drda_dsn(dsn: Any) -> dict[str, Any]:
         result["database"] = database
 
     if parsed.query:
+        seen_query_keys: set[str] = set()
         for raw_key, raw_value in parse_qsl(parsed.query, keep_blank_values=True):
             key = raw_key.lower()
+            if key in seen_query_keys:
+                msg = f"Duplicate query parameter in pydrda DSN: {raw_key!r}"
+                raise ImproperConfigurationError(msg)
+            seen_query_keys.add(key)
             if key not in _SUPPORTED_DSN_QUERY_KEYS:
                 msg = f"Unsupported pydrda DSN query parameter: {raw_key!r}"
                 raise ImproperConfigurationError(msg)

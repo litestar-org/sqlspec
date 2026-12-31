@@ -758,21 +758,53 @@ def extract_error_number(exc: BaseException | None) -> int | None:
     return int(last_match[0] or last_match[1])
 
 
+_PYMSSQL_ALIAS_MAP: Final[dict[str, str]] = {
+    "server": "server",
+    "host": "server",
+    "database": "database",
+    "db": "database",
+    "user": "user",
+    "username": "user",
+}
+_PYMSSQL_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("timeout", "login_timeout")
+
+
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build a normalized connection configuration dictionary.
+
+    Explicit top-level parameters take precedence over ``extra`` entries across
+    canonical aliases (``server``/``host``, ``database``/``db``,
+    ``user``/``username``). Within the same precedence level, SQLSpec gives
+    canonical ``server`` precedence over ``host`` (unlike ``pymssql.connect``,
+    where non-empty ``host`` overrides ``server``). ``timeout`` and
+    ``login_timeout`` must be non-negative integers because ``pymssql``
+    truncates values via ``int()``.
 
     Args:
         connection_config: Raw connection configuration mapping.
 
     Returns:
         Normalized connection parameters.
+
+    Raises:
+        ImproperConfigurationError: If ``extra`` is not a mapping, a timeout is
+            invalid, or read-only mode lacks a target database.
     """
     config = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
     extra = connection_config.get("extra")
-    if type(extra) is dict or isinstance(extra, Mapping):
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        present_canonical = {_PYMSSQL_ALIAS_MAP.get(str(k), str(k)) for k in config}
         for extra_key, extra_value in extra.items():
-            if extra_value is not None:
-                config.setdefault(str(extra_key), extra_value)
+            if extra_value is None:
+                continue
+            key_str = str(extra_key)
+            canonical = _PYMSSQL_ALIAS_MAP.get(key_str, key_str)
+            if canonical not in present_canonical:
+                config[key_str] = extra_value
+                present_canonical.add(canonical)
     server = pop_alias(config, ("server", "host"))
     database = pop_alias(config, ("database", "db"))
     user = pop_alias(config, ("user", "username"))
@@ -781,11 +813,22 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
         config["database"] = database
     if user is not None:
         config["user"] = user
+    for timeout_key in _PYMSSQL_TIMEOUT_KEYS:
+        if timeout_key in config:
+            _validate_timeout_int(timeout_key, config[timeout_key])
     _normalize_server_and_port(config, default_port=1433)
     if config.get("read_only") and not str(config.get("database") or "").strip():
         msg = "SQL Server read-only intent requires a target database"
         raise ImproperConfigurationError(msg)
     return config
+
+
+def _validate_timeout_int(key: str, value: Any) -> int:
+    """Reject booleans, floats, and negative values for integer FreeTDS timeouts."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"pymssql {key!r} must be a non-negative integer (seconds)."
+        raise ImproperConfigurationError(msg)
+    return value
 
 
 def _parse_tcp_port(port: Any) -> int:

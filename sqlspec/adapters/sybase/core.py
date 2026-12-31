@@ -582,6 +582,21 @@ def extract_error_number(exc: BaseException | None) -> int | None:
     return int(last_match[0] or last_match[1])
 
 
+_SYBASE_ALIAS_MAP: Final[dict[str, str]] = {
+    "server": "server",
+    "host": "server",
+    "freetds_server": "server",
+    "server_alias": "server",
+    "database": "database",
+    "db": "database",
+    "user": "user",
+    "username": "user",
+    "tds_version": "tds_version",
+    "_sybase_tds_version": "tds_version",
+}
+_SYBASE_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("timeout", "login_timeout")
+
+
 def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str, Any]":
     """Build a normalized Sybase ASE connection configuration dictionary.
 
@@ -589,6 +604,11 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     literal is encoded in ``server``. FreeTDS section aliases retain an
     explicit port and a private marker for pool validation. Session properties,
     autocommit and charset receive ASE defaults unless supplied by the caller.
+    Explicit top-level parameters take precedence over ``extra`` entries across
+    canonical aliases (``server``/``host``/``freetds_server``/``server_alias``,
+    ``database``/``db``, ``user``/``username``, ``tds_version``). ``timeout``
+    and ``login_timeout`` must be non-negative integers because ``pymssql``
+    truncates values via ``int()``.
     The pool validates protocol configuration without modifying ``TDSVER``.
 
     Args:
@@ -596,13 +616,26 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
 
     Returns:
         Normalized connection parameters.
+
+    Raises:
+        ImproperConfigurationError: If ``extra`` is not a mapping, a timeout is
+            invalid, or ``tds_version`` is not ``'5.0'``.
     """
     config = {k: v for k, v in connection_config.items() if k != "extra" and v is not None}
     extra = connection_config.get("extra")
-    if type(extra) is dict or isinstance(extra, Mapping):
+    if extra is not None and not isinstance(extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
+    if isinstance(extra, Mapping):
+        present_canonical = {_SYBASE_ALIAS_MAP.get(str(k), str(k)) for k in config}
         for extra_key, extra_value in extra.items():
-            if extra_value is not None:
-                config.setdefault(str(extra_key), extra_value)
+            if extra_value is None:
+                continue
+            key_str = str(extra_key)
+            canonical = _SYBASE_ALIAS_MAP.get(key_str, key_str)
+            if canonical not in present_canonical:
+                config[key_str] = extra_value
+                present_canonical.add(canonical)
     freetds_server = _validate_server_alias(config.pop("freetds_server", None))
     server_alias = _validate_server_alias(config.pop("server_alias", None))
     alias_flag = config.pop("is_server_alias", False)
@@ -627,6 +660,9 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
     user = pop_alias(config, ("user", "username"))
     if user is not None:
         config["user"] = user
+    for timeout_key in _SYBASE_TIMEOUT_KEYS:
+        if timeout_key in config:
+            _validate_timeout_int(timeout_key, config[timeout_key])
     tds_raw = pop_alias(config, ("tds_version", "_sybase_tds_version"))
     tds_version = DEFAULT_SYBASE_TDS_VERSION if tds_raw is None else str(tds_raw).strip()
     if tds_version != DEFAULT_SYBASE_TDS_VERSION:
@@ -637,31 +673,60 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
 
 
 def merge_sybase_derive_overrides(base_config: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve explicit endpoint aliases in a fresh derivation mapping."""
+    """Resolve explicit endpoint aliases in a fresh derivation mapping.
+
+    Top-level ``overrides`` keys take precedence over ``overrides['extra']``
+    entries when resolving ``server``/``host``, ``freetds_server``/``server_alias``,
+    ``user``/``username``, ``database``/``db``, and endpoint qualifier resets.
+    """
     config = dict(base_config)
     config.update(overrides)
     explicit = dict(overrides)
+    extra_in = explicit.pop("extra", None)
+    extra_map = dict(extra_in) if isinstance(extra_in, Mapping) else {}
     if "url" in explicit:
         explicit.update(parse_sybase_replica_endpoint(str(explicit.pop("url"))))
         config.update(explicit)
         config.pop("url", None)
     for canonical, alias in (("user", "username"), ("database", "db")):
-        if alias in explicit:
+        top_canonical = explicit.get(canonical)
+        top_alias = explicit.get(alias)
+        extra_canonical = extra_map.get(canonical)
+        extra_alias = extra_map.get(alias)
+        if canonical in explicit or alias in explicit or canonical in extra_map or alias in extra_map:
             config.pop(alias, None)
-            if explicit.get(canonical) is None and explicit.get(alias) is not None:
-                config[canonical] = explicit[alias]
-    freetds_server = _validate_server_alias(explicit.get("freetds_server"))
-    server_alias = _validate_server_alias(explicit.get("server_alias"))
-    alias_name = freetds_server if freetds_server is not None else server_alias
-    has_alias_flag = "is_server_alias" in explicit or "_sybase_server_alias" in explicit
-    explicit_alias_flag = bool(explicit.get("is_server_alias") or explicit.get("_sybase_server_alias"))
+            if top_canonical is not None:
+                config[canonical] = top_canonical
+            elif top_alias is not None:
+                config[canonical] = top_alias
+            elif extra_canonical is not None:
+                config[canonical] = extra_canonical
+            elif extra_alias is not None:
+                config[canonical] = extra_alias
+    top_server = explicit.get("server")
+    if top_server is None:
+        top_server = explicit.get("host")
+    top_freetds = _validate_server_alias(explicit.get("freetds_server"))
+    top_server_alias = _validate_server_alias(explicit.get("server_alias"))
+    extra_freetds = _validate_server_alias(extra_map.get("freetds_server"))
+    extra_server_alias = _validate_server_alias(extra_map.get("server_alias"))
+    alias_name = next((candidate for candidate in (top_freetds, top_server_alias) if candidate), None)
+    if alias_name is None and top_server is None:
+        alias_name = next((candidate for candidate in (extra_freetds, extra_server_alias) if candidate), None)
+    top_has_alias_flag = "is_server_alias" in explicit or "_sybase_server_alias" in explicit
+    extra_has_alias_flag = "is_server_alias" in extra_map or "_sybase_server_alias" in extra_map
+    has_alias_flag = top_has_alias_flag or extra_has_alias_flag
+    flag_source = explicit if top_has_alias_flag else extra_map
+    explicit_alias_flag = bool(flag_source.get("is_server_alias") or flag_source.get("_sybase_server_alias"))
     for key in ("freetds_server", "server_alias", "is_server_alias"):
         config.pop(key, None)
+    has_server_override = "server" in explicit or "host" in explicit or "server" in extra_map or "host" in extra_map
+    has_port_override = "port" in explicit or "port" in extra_map
     if alias_name is not None:
         config["server"] = alias_name
         config["_sybase_server_alias"] = True
         config.pop("host", None)
-    elif "server" in explicit or "host" in explicit:
+    elif has_server_override:
         if explicit_alias_flag:
             config["_sybase_server_alias"] = True
         else:
@@ -669,11 +734,15 @@ def merge_sybase_derive_overrides(base_config: Mapping[str, Any], overrides: Map
         chosen_server = explicit.get("server")
         if chosen_server is None:
             chosen_server = explicit.get("host")
+        if chosen_server is None:
+            chosen_server = extra_map.get("server")
+        if chosen_server is None:
+            chosen_server = extra_map.get("host")
         if chosen_server is not None:
             config["server"] = chosen_server
             if (
                 isinstance(chosen_server, str)
-                and "port" not in explicit
+                and not has_port_override
                 and _server_has_endpoint_qualifier(chosen_server)
             ):
                 config.pop("port", None)
@@ -777,7 +846,15 @@ def _parse_tcp_port(port: Any) -> int:
     return parsed
 
 
-def _parse_query_number(key: str, raw_value: str) -> int | float:
+def _validate_timeout_int(key: str, value: Any) -> int:
+    """Reject booleans, floats, and negative values for integer FreeTDS timeouts."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"sybase {key!r} must be a non-negative integer (seconds)."
+        raise ImproperConfigurationError(msg)
+    return value
+
+
+def _parse_query_number(key: str, raw_value: str) -> int:
     """Parse a numeric URL query parameter for Sybase replica endpoints."""
     if key == "port":
         return _parse_tcp_port(raw_value)
@@ -792,11 +869,11 @@ def _parse_query_number(key: str, raw_value: str) -> int | float:
             raise ImproperConfigurationError(msg)
         return parsed_int
     try:
-        parsed_float = float(raw_value)
+        parsed_int = int(raw_value.strip())
     except ValueError:
-        msg = f"Invalid numeric query parameter {key!r} in sybase replica endpoint"
+        msg = f"Invalid integer query parameter {key!r} in sybase replica endpoint; expected a non-negative integer"
         raise with_cause(ImproperConfigurationError(msg), None) from None
-    return int(parsed_float) if parsed_float.is_integer() else parsed_float
+    return _validate_timeout_int(key, parsed_int)
 
 
 def _normalize_server_and_port(config: "dict[str, Any]", *, default_port: int) -> None:

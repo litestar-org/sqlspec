@@ -91,6 +91,7 @@ _SAMPLE_DSNS: dict[str, str] = {
     "cockroach_asyncpg": "postgresql://du:dp@dh:1234/dd",
     "cockroach_psycopg": "postgresql://du:dp@dh:1234/dd",
     "mysqlconnector": "mysql://du:dp@dh:1234/dd",
+    "oracledb": "oracle://du:dp@dh:1521/dd",
     "pg8000": "postgresql://du:dp@dh:1234/dd",
     "psycopg": "postgresql://du:dp@dh:1234/dd",
     "pymysql": "mysql://du:dp@dh:1234/dd",
@@ -147,10 +148,14 @@ def _extract_typeddict_keys(config_path: Path, typeddict_names: tuple[str, ...])
 
 def _modeled_keys_for_target(spec: AdapterSpec, mode: str | None) -> set[str]:
     contract = _contract(spec)
-    td_names = (contract.connection_typeddicts_for_mode(mode) if mode else contract.connection_params_typeddicts) + (
-        contract.pool_params_typeddicts if mode != "async" else ()
-    )
-    return _extract_typeddict_keys(_adapter_root(spec.name) / "config.py", td_names)
+    conn_tds = contract.connection_typeddicts_for_mode(mode) if mode else contract.connection_params_typeddicts
+    if mode == "async" and not contract.variant_pool_typeddicts:
+        pool_tds: tuple[str, ...] = ()
+    elif mode:
+        pool_tds = contract.pool_typeddicts_for_mode(mode)
+    else:
+        pool_tds = contract.pool_params_typeddicts
+    return _extract_typeddict_keys(_adapter_root(spec.name) / "config.py", conn_tds + pool_tds)
 
 
 def _non_typeddict_string_literals(adapter_name: str) -> set[str]:
@@ -302,6 +307,8 @@ def test_connection_param_contract_registers_all_public_typeddicts(spec: Adapter
     registered = set(contract.connection_params_typeddicts) | set(contract.pool_params_typeddicts)
     for _, names in contract.variant_connection_typeddicts:
         registered.update(names)
+    for _, names in contract.variant_pool_typeddicts:
+        registered.update(names)
     assert registered == discovered
 
 
@@ -419,7 +426,7 @@ def _none_unset_params() -> tuple[Any, ...]:
         spec = ADAPTER_SPEC_BY_NAME[variant.adapter]
         contract = _contract(spec)
         base_keys = set(_BASE_CONFIGS.get(variant.adapter, {}))
-        mode = variant.mode if variant.adapter == "mysqlconnector" else None
+        mode = variant.mode if variant.adapter == "mysqlconnector" or contract.variant_pool_typeddicts else None
         keys = sorted(_modeled_keys_for_target(spec, mode) - base_keys - contract.none_significant_keys - {"extra"})
         for key in keys:
             issue = _KNOWN_GAPS.get((variant.id, "none_unset", key))
@@ -452,7 +459,11 @@ def test_alias_group_all_set_canonical_wins_and_aliases_popped(
     """When all aliases in a group are supplied, canonical wins and non-driver aliases are popped."""
     canonical = group[0]
     aliases = group[1:]
-    base = {k: v for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items() if k not in group}
+    base = {
+        k: v
+        for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items()
+        if k not in group and not (variant.adapter == "sqlanywhere" and canonical == "links" and k == "host")
+    }
     values = {name: _sample_alias_value(variant.adapter, name, idx) for idx, name in enumerate(group)}
     if variant.adapter == "mssql_python" and canonical == "server":
         with pytest.raises(ValueError, match="Conflicting mssql-python connection aliases"):
@@ -478,7 +489,7 @@ def test_dsn_alias_single_alias_normalized(variant: AdapterVariantSpec, group: t
     effective = _effective_connection(variant, {**base, alias: dsn})
     if canonical == "conninfo":
         assert effective.get("conninfo") == dsn, f"{variant.id} dropped {alias!r}: {effective}"
-    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg"}:
+    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg", "oracledb"}:
         assert effective.get("dsn") == dsn, f"{variant.id} dropped {alias!r}: {effective}"
     else:
         assert effective.get("host") == "dh", f"{variant.id} failed to parse host from {alias!r}: {effective}"
@@ -496,7 +507,7 @@ def test_dsn_alias_canonical_none_uses_alias(variant: AdapterVariantSpec, group:
     effective = _effective_connection(variant, {**base, canonical: None, alias: dsn})
     if canonical == "conninfo":
         assert effective.get("conninfo") == dsn, f"{variant.id} dropped {alias!r} with {canonical}=None: {effective}"
-    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg"}:
+    elif canonical == "dsn" and variant.adapter in {"asyncpg", "cockroach_asyncpg", "oracledb"}:
         assert effective.get("dsn") == dsn, f"{variant.id} dropped {alias!r} with {canonical}=None: {effective}"
     else:
         assert effective.get("host") == "dh", f"{variant.id} failed host parse for {canonical}=None, {alias}"
@@ -518,7 +529,11 @@ def test_alias_group_canonical_none_uses_first_alias(variant: AdapterVariantSpec
     """When canonical is None and aliases are set, the first non-None alias wins without forwarding None."""
     canonical = group[0]
     first_alias = group[1]
-    base = {k: v for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items() if k not in group}
+    base = {
+        k: v
+        for k, v in _BASE_CONFIGS.get(variant.adapter, {}).items()
+        if k not in group and not (variant.adapter == "sqlanywhere" and canonical == "links" and k == "host")
+    }
     values: dict[str, Any] = {canonical: None}
     for idx, alias in enumerate(group[1:], start=1):
         values[alias] = _sample_alias_value(variant.adapter, alias, idx)
@@ -695,7 +710,8 @@ def test_create_connection_strips_pool_only_keys(
             obj = getattr(obj, part)
         monkeypatch.setattr(obj, parts[-1], recorder)
 
-    pool_values = {key: 2 for key in contract.pool_only_keys if key not in {"configure", "conn_recycling_method"}}
+    pool_only_keys = contract.pool_only_keys_for_mode(mode)
+    pool_values = {key: 2 for key in pool_only_keys if key not in {"configure", "conn_recycling_method"}}
     extra_base = {"server_alias": "w", "port": 5000} if adapter == "sybase" else _BASE_CONFIGS.get(adapter, {})
     cfg = config_cls(connection_config={**extra_base, **pool_values})
     with pytest.raises(_RecorderStop):
@@ -707,14 +723,12 @@ def test_create_connection_strips_pool_only_keys(
     assert len(captured) == 1, f"{variant.id} did not invoke connect recorder"
     monkeypatch.undo()
     args, kwargs = captured[0]
-    leaked = sorted(set(kwargs) & contract.pool_only_keys)
+    leaked = sorted(set(kwargs) & pool_only_keys)
     assert leaked == [], f"{variant.id} leaked pool-only key(s) into standalone connect: {leaked}"
     for arg in args:
         if isinstance(arg, str):
             arg_leaks = sorted(
-                key
-                for key in contract.pool_only_keys
-                if re.search(rf"(?:^|[;\s]){re.escape(key)}\s*=", arg, re.IGNORECASE)
+                key for key in pool_only_keys if re.search(rf"(?:^|[;\s]){re.escape(key)}\s*=", arg, re.IGNORECASE)
             )
             assert arg_leaks == [], f"{variant.id} leaked pool-only key(s) in connect string {arg!r}: {arg_leaks}"
     schema_mode = mode if adapter == "mysqlconnector" else None
