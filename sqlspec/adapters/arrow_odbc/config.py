@@ -29,7 +29,7 @@ from sqlspec.core.config_runtime import seed_runtime_driver_features
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
 from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config, parse_odbc_connection_string
+from sqlspec.utils.config_tools import parse_odbc_connection_string
 from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.type_guards import supports_close
 
@@ -62,16 +62,20 @@ class ArrowOdbcConnectionParams(TypedDict):
     """Target database server address or ``host,port`` endpoint."""
     host: NotRequired[str]
     """Hostname alias used when ``server`` is not specified."""
+    port: NotRequired[int]
+    """Target server TCP port (combined as ``Server=host,port`` for SQL Server or emitted as ``Port=...`` otherwise)."""
     database: NotRequired[str]
     """Target catalog or database name (``Database=...``)."""
+    application_intent: NotRequired[str]
+    """SQL Server availability group routing intent (``ReadWrite`` or ``ReadOnly``)."""
     uid: NotRequired[str]
-    """ODBC authentication user identifier (``UID=...``)."""
+    """ODBC authentication user identifier forwarded as ``arrow_odbc.connect(user=...)`` and stripped from the ODBC connection string."""
     pwd: NotRequired[str]
-    """ODBC authentication password (``PWD=...``)."""
+    """ODBC authentication password forwarded as ``arrow_odbc.connect(password=...)`` and stripped from the ODBC connection string."""
     user: NotRequired[str]
-    """Alias normalized to ``uid`` when building the ODBC connection string."""
+    """Alias forwarded as ``arrow_odbc.connect(user=...)`` and stripped from the ODBC connection string."""
     password: NotRequired[str]
-    """Alias normalized to ``pwd`` when building the ODBC connection string."""
+    """Alias forwarded as ``arrow_odbc.connect(password=...)`` and stripped from the ODBC connection string."""
     trusted_connection: NotRequired[bool | str]
     """Use integrated OS or Kerberos authentication (``Trusted_Connection``)."""
     trust_server_certificate: NotRequired[bool | str]
@@ -108,7 +112,7 @@ class ArrowOdbcDriverFeatures(TypedDict):
     query_timeout_sec: NotRequired[int]
     """Per-statement ODBC query execution timeout in seconds."""
     payload_text_encoding: NotRequired["TextEncoding"]
-    """Wire text encoding override (``'auto'``, ``'utf8'``, or ``'utf16'``) passed to ``arrow-odbc``."""
+    """Wire text encoding enum (``TextEncoding.AUTO``, ``TextEncoding.UTF8``, or ``TextEncoding.UTF16``) passed to ``arrow-odbc``."""
     enable_pooling: NotRequired[bool]
     """Enable process-global ODBC driver-manager connection pooling prior to first connect (defaults to ``False``)."""
     connection_string: NotRequired[str]
@@ -129,6 +133,44 @@ class ArrowOdbcDriverFeatures(TypedDict):
     """Event queue backend name (``'poll_queue'``)."""
     on_connection_create: "NotRequired[Callable[[ArrowOdbcConnection], None]]"
     """Callback invoked with the raw ``arrow_odbc.Connection`` immediately after connect."""
+
+
+_ARROW_ODBC_FEATURE_KEYS: Final[frozenset[str]] = frozenset(ArrowOdbcDriverFeatures.__annotations__) - {
+    "connection_string"
+}
+_DERIVED_ALIAS_GROUPS: Final[tuple[frozenset[str], ...]] = (
+    frozenset({"login_timeout", "login_timeout_sec"}),
+    frozenset({"user", "uid", "username"}),
+    frozenset({"password", "pwd"}),
+    frozenset({"server", "host", "hostname", "address", "addr"}),
+    frozenset({"database", "db"}),
+)
+_DERIVED_CONNECTION_STRING_RESET_KEYS: Final[frozenset[str]] = frozenset({
+    "dsn",
+    "driver",
+    "server",
+    "host",
+    "hostname",
+    "address",
+    "addr",
+    "port",
+    "protocol",
+    "database",
+    "db",
+    "uid",
+    "user",
+    "username",
+    "pwd",
+    "password",
+    "trusted_connection",
+    "trust_server_certificate",
+    "trustservercertificate",
+    "encrypt",
+    "application_intent",
+    "applicationintent",
+    "app",
+    "wsid",
+})
 
 
 class ArrowOdbcConnectionContext(SyncPoolConnectionContext):
@@ -216,7 +258,13 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
         **kwargs: Any,
     ) -> None:
         """Initialize arrow-odbc configuration."""
-        normalized = normalize_connection_config(connection_config)
+        normalized = dict(connection_config) if connection_config else {}
+        extra = normalized.get("extra")
+        if extra is not None and not isinstance(extra, Mapping):
+            msg = "The 'extra' field in connection_config must be a mapping."
+            raise ImproperConfigurationError(msg)
+        if isinstance(extra, Mapping):
+            normalized["extra"] = dict(extra)
         self._explicit_driver_features = dict(driver_features or {})
         self._explicit_statement_config = statement_config
         statement_config, features = _prepare_arrow_odbc_features(normalized, statement_config, driver_features)
@@ -238,14 +286,29 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Derive a reader while recomputing generated endpoint and dialect settings."""
-        derived = super().derive_pool(**overrides)
+        super_overrides = dict(overrides)
+        conn_overrides = dict(super_overrides.get("connection_config_overrides") or {})
+        feat_overrides = dict(super_overrides.get("driver_features_overrides") or {})
         explicit_features = dict(self._explicit_driver_features)
-        explicit_features.update(overrides.get("driver_features_overrides") or {})
-        explicit_features.update({
-            key: value
-            for key, value in overrides.items()
-            if key in self.driver_features or key == "on_connection_create"
-        })
+        explicit_features.update(feat_overrides)
+        has_conn_overrides = "connection_config_overrides" in super_overrides
+        has_feat_overrides = "driver_features_overrides" in super_overrides
+        for key in tuple(super_overrides):
+            if key in {"connection_config_overrides", "driver_features_overrides"}:
+                continue
+            if key == "connection_string":
+                conn_overrides[key] = super_overrides.pop(key)
+                has_conn_overrides = True
+            elif key in _ARROW_ODBC_FEATURE_KEYS:
+                val = super_overrides.pop(key)
+                feat_overrides[key] = val
+                explicit_features[key] = val
+                has_feat_overrides = True
+        if has_conn_overrides:
+            super_overrides["connection_config_overrides"] = conn_overrides
+        if has_feat_overrides:
+            super_overrides["driver_features_overrides"] = feat_overrides
+        derived = super().derive_pool(**super_overrides)
         explicit_statement = overrides.get("statement_config") or self._explicit_statement_config
         derived._explicit_driver_features = explicit_features
         derived._explicit_statement_config = explicit_statement
@@ -331,10 +394,32 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: "Mapping[str, Any]"
     ) -> dict[str, Any]:
-        if "connection_string" in overrides:
-            for key in ("driver", "server", "host", "port", "database", "dsn", "uid", "pwd", "user", "password"):
-                if key not in overrides:
+        overrides_lower = {str(key).lower() for key in overrides}
+        extra_overrides = overrides.get("extra")
+        overrides_all_lower = set(overrides_lower)
+        if isinstance(extra_overrides, Mapping):
+            overrides_all_lower.update(str(key).lower() for key in extra_overrides)
+        if "connection_string" in overrides_lower:
+            for key in tuple(config):
+                lowered = str(key).lower()
+                if lowered in _DERIVED_CONNECTION_STRING_RESET_KEYS and lowered not in overrides_lower:
                     config.pop(key, None)
+            if "extra" not in overrides_lower:
+                config.pop("extra", None)
+        existing_extra = dict(config["extra"]) if isinstance(config.get("extra"), Mapping) else None
+        for group in _DERIVED_ALIAS_GROUPS:
+            if overrides_all_lower & group:
+                for key in tuple(config):
+                    lowered = str(key).lower()
+                    if lowered in group and lowered not in overrides_lower:
+                        config.pop(key, None)
+                if existing_extra is not None:
+                    existing_extra = {k: v for k, v in existing_extra.items() if str(k).lower() not in group}
+        if existing_extra is not None and "extra" not in overrides_lower:
+            if existing_extra:
+                config["extra"] = existing_extra
+            else:
+                config.pop("extra", None)
         return config
 
     def _build_replica_spec_overrides(self, spec_input: "str | bool | Mapping[str, Any]") -> dict[str, Any]:
@@ -429,24 +514,33 @@ def _resolve_connection_dialect_hint(features: "Mapping[str, Any]") -> str | Non
     return None
 
 
+def _resolve_driver_or_dsn(effective: "Mapping[str, Any]") -> str | None:
+    """Return the winning ``driver`` or ``dsn`` hint honoring top-level over ``extra`` precedence."""
+    extra = effective.get("extra")
+    extra_map = extra if isinstance(extra, Mapping) else {}
+    for wanted in ("driver", "dsn"):
+        for source in (effective, extra_map):
+            for key, value in source.items():
+                if str(key).lower() == wanted and value is not None:
+                    return str(value)
+    return None
+
+
 def _prepare_arrow_odbc_features(
     normalized: dict[str, Any], statement_config: "StatementConfig | None", driver_features: "Mapping[str, Any] | None"
 ) -> tuple["StatementConfig", dict[str, Any]]:
     effective = dict(normalized)
-    extra = effective.pop("extra", None)
-    if isinstance(extra, Mapping):
-        for key, value in extra.items():
-            if key not in effective or effective[key] is None:
-                effective[key] = value
     configured, features = apply_driver_features(statement_config or default_statement_config, driver_features)
+    dialect_hint = _resolve_connection_dialect_hint(features)
     if effective:
-        connection_string, _ = build_connection_config(effective)
+        connection_string, connect_kwargs = build_connection_config(effective, dialect=dialect_hint)
         features.setdefault("connection_string", redact_connection_secrets(connection_string))
-    if effective.get("driver") is not None:
-        features.setdefault("dbms_name", str(effective["driver"]))
-    elif effective.get("dsn") is not None:
-        features.setdefault("dbms_name", str(effective["dsn"]))
-    features["connection_autocommit"] = bool(effective.get("autocommit", True))
+        features["connection_autocommit"] = bool(connect_kwargs.get("autocommit", True))
+    else:
+        features["connection_autocommit"] = True
+    driver_or_dsn = _resolve_driver_or_dsn(effective)
+    if driver_or_dsn is not None:
+        features.setdefault("dbms_name", driver_or_dsn)
     return (configured if statement_config is not None else _resolve_statement_config(features)), features
 
 

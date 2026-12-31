@@ -85,13 +85,13 @@ class PsqlpyConnectionParams(TypedDict):
     """Psqlpy connection parameters."""
 
     dsn: NotRequired[str]
-    """PostgreSQL connection URI (``postgresql://user:pass@host:port/db``)."""
+    """PostgreSQL connection URI (``postgresql://user:pass@host:port/db``). When set, ``psqlpy`` ignores ``username``, ``password``, ``host``, ``hosts``, ``port``, ``ports``, ``db_name``, and ``target_session_attrs``."""
     username: NotRequired[str]
     """PostgreSQL role name used for authentication."""
     password: NotRequired[str]
     """Password for ``username``."""
     auth_token_provider: NotRequired["Callable[[], str] | Callable[[], Awaitable[str]]"]
-    """Callable or async callable returning a fresh password or IAM token when creating connections."""
+    """Callable or async callable invoked once per ``_create_pool()`` to supply the pool password."""
     db_name: NotRequired[str]
     """Target PostgreSQL database name."""
     host: NotRequired[str]
@@ -126,9 +126,9 @@ class PsqlpyConnectionParams(TypedDict):
     ca_file: NotRequired[str]
     """Path to a PEM root CA bundle used to verify server certificates."""
     target_session_attrs: NotRequired[
-        Literal["any", "read-write", "read-only", "primary", "standby", "prefer-standby"] | TargetSessionAttrs
+        Literal["any", "read-write", "read-only", "primary", "standby"] | TargetSessionAttrs
     ]
-    """Required server session state for multi-host routing (such as ``read-write``)."""
+    """Required server session state for multi-host routing (``any``, ``read-write``/``primary``, or ``read-only``/``standby``)."""
     options: NotRequired[str]
     """Command-line startup GUC options sent to the PostgreSQL backend."""
     application_name: NotRequired[str]
@@ -147,7 +147,7 @@ class PsqlpyPoolParams(PsqlpyConnectionParams):
     conn_recycling_method: NotRequired[Literal["clean", "fast", "verified"] | ConnRecyclingMethod]
     """Pool connection reset strategy (``clean``, ``fast``, or ``verified``) or ``ConnRecyclingMethod``."""
     max_db_pool_size: NotRequired[int]
-    """Maximum number of concurrent connections held by ``psqlpy.ConnectionPool``."""
+    """Maximum number of concurrent connections held by ``psqlpy.ConnectionPool`` (must be ``>= 2``)."""
     configure: NotRequired["Callable[..., Any]"]
     """Optional pool connection configuration callback."""
     extra: NotRequired["dict[str, Any]"]
@@ -421,10 +421,13 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         return bool(self._pg_textsearch_available)
 
     async def create_connection(self) -> "PsqlpyConnection":
-        """Create a single async connection (not from pool).
+        """Acquire an initialized connection from the config's pool, creating the pool if needed.
+
+        Unlike adapters with standalone driver connect APIs, ``psqlpy`` exposes
+        connections exclusively through ``ConnectionPool``.
 
         Returns:
-            A psqlpy Connection instance.
+            A psqlpy Connection instance acquired from the pool.
         """
         self._require_leased_tenant_connection()
         pool = self.connection_instance
@@ -471,6 +474,8 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             conn_cfg["options"] = self._explicit_options
         else:
             conn_cfg.pop("options", None)
+        if self._user_configure is not None:
+            conn_cfg["configure"] = self._user_configure
         if isinstance(direct_dsn, str):
             for key in _PSQLPY_ENDPOINT_IDENTITY_KEYS:
                 conn_cfg.pop(key, None)
@@ -509,9 +514,19 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
+        extra_override = overrides.get("extra")
+        extra_map: Mapping[str, Any] = extra_override if isinstance(extra_override, Mapping) else {}
+        effective_overrides: dict[str, Any] = dict(extra_map)
+        for key, value in overrides.items():
+            if key == "extra":
+                continue
+            if value is not None or key not in effective_overrides:
+                effective_overrides[key] = value
         aliases = ("dsn", "conninfo", "url", "connection_string")
-        explicit_dsn = next((overrides[key] for key in aliases if overrides.get(key) is not None), None)
-        if any(key in overrides for key in aliases):
+        explicit_dsn = next(
+            (effective_overrides[key] for key in aliases if effective_overrides.get(key) is not None), None
+        )
+        if explicit_dsn is not None:
             for key in _PSQLPY_ENDPOINT_IDENTITY_KEYS:
                 config.pop(key, None)
             config.update({
@@ -519,16 +534,22 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
                 for key, value in overrides.items()
                 if key in _PSQLPY_ENDPOINT_IDENTITY_KEYS and key not in aliases
             })
-            if explicit_dsn is not None:
-                config["dsn"] = explicit_dsn
-        for canonical, aliases_for_field in (("db_name", ("database", "dbname", "db")), ("username", ("user",))):
-            if canonical not in overrides:
+            config["dsn"] = explicit_dsn
+        for canonical, aliases_for_field in (
+            ("db_name", ("db_name", "database", "dbname", "db")),
+            ("username", ("username", "user")),
+        ):
+            top_val = next((overrides[key] for key in aliases_for_field if overrides.get(key) is not None), None)
+            extra_val = next((extra_map[key] for key in aliases_for_field if extra_map.get(key) is not None), None)
+            chosen = top_val if top_val is not None else extra_val
+            if chosen is not None:
                 for key in aliases_for_field:
-                    if key in overrides:
-                        config[canonical] = overrides[key]
-                        break
-            for key in aliases_for_field:
-                config.pop(key, None)
+                    config.pop(key, None)
+                config[canonical] = chosen
+            else:
+                for key in aliases_for_field:
+                    if key != canonical:
+                        config.pop(key, None)
         identity_fields = {
             "host",
             "hosts",
@@ -542,23 +563,29 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
             "db",
             "db_name",
             "target_session_attrs",
+            "load_balance_hosts",
         }
-        if isinstance(config.get("dsn"), str) and identity_fields.intersection(overrides):
-            normalized_overrides = build_connection_config(overrides)
+        if isinstance(config.get("dsn"), str) and identity_fields.intersection(effective_overrides):
+            override_for_build: dict[str, Any] = {k: v for k, v in overrides.items() if k != "extra"}
+            if extra_map:
+                override_for_build["extra"] = dict(extra_map)
+            normalized_overrides = build_connection_config(override_for_build)
             for key in identity_fields:
-                if key in overrides and overrides[key] is None:
+                if key in effective_overrides and effective_overrides[key] is None:
                     normalized_overrides[key] = None
-            for canonical, aliases_for_field in (("db_name", ("database", "dbname", "db")), ("username", ("user",))):
+            for canonical, none_aliases in (("db_name", ("database", "dbname", "db")), ("username", ("user",))):
                 if canonical not in normalized_overrides and any(
-                    alias in overrides and overrides[alias] is None for alias in aliases_for_field
+                    alias in effective_overrides and effective_overrides[alias] is None for alias in none_aliases
                 ):
                     normalized_overrides[canonical] = None
             config["dsn"] = self._merge_derived_dsn(config["dsn"], normalized_overrides)
-        if "options" not in overrides:
+        if "options" not in effective_overrides:
             if self._explicit_options is None:
                 config.pop("options", None)
             else:
                 config["options"] = self._explicit_options
+        if self._user_configure is not None and "configure" not in effective_overrides:
+            config["configure"] = self._user_configure
         return config
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
@@ -616,6 +643,12 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
                     if attrs == TargetSessionAttrs.Any
                     else ("read-write" if attrs == TargetSessionAttrs.ReadWrite else "read-only")
                 )
+        if "load_balance_hosts" in overrides:
+            lb_hosts = overrides["load_balance_hosts"]
+            if lb_hosts is None:
+                fields.pop("load_balance_hosts", None)
+            else:
+                fields["load_balance_hosts"] = "disable" if lb_hosts == LoadBalanceHosts.Disable else "random"
         parts = []
         for key, value in fields.items():
             escaped = value.replace("\\", "\\\\").replace("'", "\\'")
@@ -696,10 +729,19 @@ class PsqlpyConfig(AsyncDatabaseConfig[PsqlpyConnection, "ConnectionPool", Psqlp
         raw_cfg.pop("configure", None)
         pool_cfg = build_connection_config(raw_cfg)
         if callable(auth_token_provider):
+            if "dsn" in pool_cfg:
+                msg = (
+                    "auth_token_provider cannot be combined with 'dsn' in psqlpy because "
+                    "psqlpy ignores 'password' when 'dsn' is set; use host, port, username, and db_name instead."
+                )
+                raise ImproperConfigurationError(msg)
             token_result = auth_token_provider()
             if inspect.isawaitable(token_result):
                 token_result = await token_result
-            pool_cfg["password"] = str(token_result)
+            if not isinstance(token_result, str):
+                msg = "auth_token_provider must return a string token"
+                raise ImproperConfigurationError(msg)
+            pool_cfg["password"] = token_result
         try:
             return ConnectionPool(**pool_cfg)
         except PsqlpyError as exc:

@@ -53,9 +53,11 @@ Asynchronous MySQL and MariaDB adapter built on `asyncmy`. Inherited execution m
 | `connect_timeout` | `int or float` | - | TCP handshake and authentication timeout in seconds. |
 | `read_default_file` | `str` | - | Path to a MySQL `my.cnf` option file. |
 | `read_default_group` | `str` | - | Option group name read from `read_default_file`. |
-| `autocommit` | `bool` | - | Enable MySQL autocommit mode on new connections. |
+| `autocommit` | `bool or None` | - | Enable MySQL autocommit mode on new connections, or `None` to use the server default. |
 | `allow_local_infile` | `bool` | - | Permit client-side `LOAD DATA LOCAL INFILE` transfers. |
+| `allow_public_key_retrieval` | `bool` | - | Allow retrieving the server RSA public key during `caching_sha2_password` authentication. |
 | `local_infile` | `bool` | - | Alias enabling `LOAD DATA LOCAL INFILE` support. |
+| `enable_cleartext_plugin` | `bool` | - | Enable the `mysql_clear_password` client authentication plugin. |
 | `ssl` | `AsyncmySSLParams or ssl.SSLContext or dict[str, Any]` | - | TLS configuration mapping or `ssl.SSLContext` instance. |
 | `sql_mode` | `str` | - | Session `sql_mode` string applied when the connection opens. |
 | `init_command` | `str` | - | SQL statement executed immediately after authentication. |
@@ -66,9 +68,12 @@ Asynchronous MySQL and MariaDB adapter built on `asyncmy`. Inherited execution m
 | `cursor_class` | `type[AsyncmyRawCursor] or type[AsyncmyDictCursor]` | - | Cursor class alias normalized for `asyncmy` connections. |
 | `cursor_cls` | `type[AsyncmyRawCursor] or type[AsyncmyDictCursor]` | - | Default `asyncmy` cursor class used by raw connections. |
 | `max_allowed_packet` | `int` | `16 MiB` | Maximum client packet size in bytes (defaults to `16 MiB` in `asyncmy`). |
+| `password_creator` | `Callable[[], str or bytes or Awaitable[str or bytes]]` | - | Sync or async callable returning a fresh password before each connection attempt. |
 | `program_name` | `str` | - | Client program name reported in `performance_schema.session_connect_attrs`. |
+| `query_callback` | `Callable[[Any, str, float], Any]` | - | Callback invoked as `callback(cursor, query, elapsed_ms)` after each statement. |
 | `read_timeout` | `int or float` | - | Socket read timeout in seconds for query responses. |
 | `server_public_key` | `str or bytes` | - | RSA public key PEM used for `caching_sha2_password` / `sha256_password` exchange. |
+| `sock` | `socket.socket` | - | Pre-connected socket used instead of opening a TCP or Unix socket. |
 | `stmt_cache_size` | `int` | - | Maximum prepared statements cached per `asyncmy` connection. |
 | `use_unicode` | `bool` | `True` | Decode string columns into Python `str` values (defaults to `True`). |
 | `extra` | `dict[str, Any]` | - | Additional keyword arguments forwarded to `asyncmy.connect` / `create_pool`. Explicit options take precedence. |

@@ -89,7 +89,7 @@ Read credentials from your environment or secret manager.
     })
     ```
     `private_key` accepts DER bytes, PEM text, a path, or a private key object.
-    Use `private_key_passphrase` for encrypted keys, or `private_key_file` with `private_key_file_pwd`.
+    Use `private_key_passphrase` for encrypted keys, or `private_key_file` with `private_key_password` (the deprecated `private_key_file_pwd` alias is still accepted by the driver).
 === "Profile and query tags"
 
     ```python

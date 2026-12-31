@@ -149,11 +149,11 @@ class PyMysqlConnectionParams(TypedDict):
     init_command: NotRequired[str]
     """SQL statement executed immediately after authentication."""
     connect_timeout: NotRequired[PyMysqlTimeout]
-    """TCP handshake and authentication timeout in seconds."""
+    """Positive finite TCP handshake and authentication timeout in seconds (at most ``31536000``)."""
     read_timeout: NotRequired[PyMysqlTimeout]
-    """Socket read timeout in seconds for server responses."""
+    """Positive finite socket read timeout in seconds for server responses."""
     write_timeout: NotRequired[PyMysqlTimeout]
-    """Socket write timeout in seconds for outgoing packets."""
+    """Positive finite socket write timeout in seconds for outgoing packets."""
     autocommit: NotRequired[bool]
     """Enable MySQL autocommit mode on new connections."""
     allow_local_infile: NotRequired[bool]
@@ -239,9 +239,12 @@ class PyMysqlDriverFeatures(TypedDict):
 _CLOUD_SQL_DIRECT_CONNECTION_KEYS: Final = frozenset((
     "bind_address",
     "database",
+    "defer_connect",
     "host",
     "password",
     "port",
+    "read_default_file",
+    "read_default_group",
     "ssl",
     "ssl_ca",
     "ssl_cert",
@@ -253,6 +256,8 @@ _CLOUD_SQL_DIRECT_CONNECTION_KEYS: Final = frozenset((
     "unix_socket",
     "user",
 ))
+_PYMYSQL_MAX_CONNECT_TIMEOUT: Final[int] = 31536000
+_PYMYSQL_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("connect_timeout", "read_timeout", "write_timeout")
 _PYMYSQL_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
     "allow_local_infile",
     "autocommit",
@@ -324,6 +329,9 @@ def build_connection_config(
         dsn_params = _normalize_dsn_params(parse_mysql_dsn(dsn))
         for key, value in dsn_params.items():
             config.setdefault(key, value)
+    if "connect_timeout" in config and config["connect_timeout"] is None:
+        config.pop("connect_timeout")
+    _validate_pymysql_timeouts(config)
     if not (config.get("read_default_file") or config.get("read_default_group")):
         config.setdefault("host", "localhost")
         config.setdefault("port", 3306)
@@ -698,27 +706,66 @@ def _read_option_file_ssl_params(read_default_file: str | None, read_default_gro
     return values
 
 
+def _validate_pymysql_timeouts(config: dict[str, Any]) -> None:
+    """Reject non-positive, boolean, non-finite, or out-of-range PyMySQL timeout values."""
+    for key in _PYMYSQL_TIMEOUT_KEYS:
+        value = config.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            msg = f"PyMySQL parameter '{key}' must be a positive finite number."
+            raise ImproperConfigurationError(msg)
+        if key == "connect_timeout" and value > _PYMYSQL_MAX_CONNECT_TIMEOUT:
+            msg = f"PyMySQL parameter 'connect_timeout' must be <= {_PYMYSQL_MAX_CONNECT_TIMEOUT}."
+            raise ImproperConfigurationError(msg)
+
+
 def _normalize_pymysql_tls(config: dict[str, Any]) -> dict[str, Any]:
-    """Build a verifying ``SSLContext`` when PyMySQL would silently weaken TLS or drop option-file TLS."""
-    if config.get("ssl_disabled") or isinstance(config.get("ssl"), ssl.SSLContext):
+    """Build a verifying ``SSLContext`` when PyMySQL would silently weaken TLS or drop option-file TLS.
+
+    PyMySQL 1.2.0 replaces a caller-supplied ``SSLContext`` with an unverified dict
+    when flat ``ssl_*`` keys are also present, drops ``ssl_ca`` verification unless
+    ``ssl_verify_cert=True``, and ignores ``ssl_verify_cert=False`` for option-file
+    TLS settings.
+    """
+    existing_ssl = config.get("ssl")
+    if (
+        existing_ssl is not None
+        and existing_ssl is not False
+        and not isinstance(existing_ssl, (ssl.SSLContext, Mapping))
+    ):
+        msg = (
+            "PyMySQL parameter 'ssl' must be an ssl.SSLContext, a mapping, False, or None; configure TLS using "
+            "'ssl_disabled', 'ssl_ca', 'ssl_verify_cert', 'ssl_verify_identity', or an ssl.SSLContext."
+        )
+        raise ImproperConfigurationError(msg)
+    has_flat_ssl = any(config.get(key) is not None for key in _PYMYSQL_FLAT_SSL_KEYS)
+    if isinstance(existing_ssl, ssl.SSLContext):
+        if has_flat_ssl:
+            msg = (
+                "PyMySQL cannot combine an ssl.SSLContext in 'ssl' with flat 'ssl_*' options; "
+                "configure verification and client certificates directly on the SSLContext."
+            )
+            raise ImproperConfigurationError(msg)
+        return config
+    if config.get("ssl_disabled"):
         return config
     ssl_verify_cert = config.get("ssl_verify_cert")
     ssl_verify_identity = config.get("ssl_verify_identity")
     if ssl_verify_identity is True and ssl_verify_cert is False:
         msg = "ssl_verify_identity=True requires certificate verification and cannot be combined with ssl_verify_cert=False."
         raise ImproperConfigurationError(msg)
-    has_flat_ssl = any(config.get(key) for key in _PYMYSQL_FLAT_SSL_KEYS)
-    existing_ssl = config.get("ssl")
     ssl_mapping = dict(existing_ssl) if isinstance(existing_ssl, Mapping) else {}
     option_file_ssl = (
         _read_option_file_ssl_params(config.get("read_default_file"), config.get("read_default_group"))
         if has_flat_ssl
         else {}
     )
-    has_ca = bool(config.get("ssl_ca") or ssl_mapping.get("ca") or ssl_mapping.get("capath"))
-    needs_verifying_context = bool((ssl_verify_cert is True or ssl_verify_identity is True) and not has_ca)
+    needs_verifying_context = bool(
+        ssl_verify_cert is True or ssl_verify_identity is True or (has_flat_ssl and ssl_verify_cert is not False)
+    )
     needs_option_merge = bool(has_flat_ssl and option_file_ssl)
-    needs_mapping_merge = bool(has_flat_ssl and ssl_mapping and not config.get("ssl_ca"))
+    needs_mapping_merge = bool(has_flat_ssl and ssl_mapping)
     if not (needs_verifying_context or needs_option_merge or needs_mapping_merge):
         return config
     merged: dict[str, Any] = {**option_file_ssl, **ssl_mapping}
@@ -731,11 +778,7 @@ def _normalize_pymysql_tls(config: dict[str, Any]) -> dict[str, Any]:
     if config.get("ssl_key_password") is not None:
         merged["password"] = config["ssl_key_password"]
     ctx = ssl.create_default_context(cafile=merged.get("ca"), capath=merged.get("capath"))
-    verify_cert = bool(
-        ssl_verify_cert is True or ssl_verify_identity is True or merged.get("ca") or merged.get("capath")
-    )
-    if ssl_verify_cert is False and ssl_verify_identity is not True:
-        verify_cert = False
+    verify_cert = ssl_verify_cert is not False or ssl_verify_identity is True
     default_check_hostname = False if (ssl_verify_cert is True and ssl_verify_identity is None) else verify_cert
     ctx.check_hostname = (
         bool(ssl_verify_identity)

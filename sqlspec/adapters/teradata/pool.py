@@ -10,6 +10,7 @@ from sqlspec.adapters.teradata.core import (
     create_mapped_exception,
     format_query_band,
     render_query_band_sql,
+    resolve_sconnect_autocommit,
 )
 from sqlspec.driver._pool import SyncBoundedConnectionPool, _PooledEntry, ping_sync_connection
 from sqlspec.exceptions import (
@@ -65,7 +66,11 @@ class TeradataConnectionPool(SyncBoundedConnectionPool):
             retire_nested_on_close=True,
         )
         self._connection_config = build_connection_config(connection_config)
-        self._autocommit_baseline = self._connection_config.pop("autocommit", True)
+        explicit_autocommit = self._connection_config.pop("autocommit", None)
+        if explicit_autocommit is not None:
+            self._autocommit_baseline = bool(explicit_autocommit)
+        else:
+            self._autocommit_baseline = resolve_sconnect_autocommit(self._connection_config.get("sConnectParams"))
         self._clean_release_ids: set[int] = set()
         self._dirty_query_band_ids: set[int] = set()
         self._on_connection_create = on_connection_create

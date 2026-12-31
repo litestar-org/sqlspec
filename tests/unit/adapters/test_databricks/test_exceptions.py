@@ -164,11 +164,11 @@ def test_format_databricks_identifier_invalid(invalid: Any) -> None:
             },
             "qmark",
         ),
-        ({"dsn": "databricks://host?http_path=/sql/1&paramstyle=named", "extra": {"paramstyle": "qmark"}}, "named"),
+        ({"dsn": "databricks://host?http_path=/sql/1&paramstyle=named", "extra": {"paramstyle": "qmark"}}, "qmark"),
     ],
 )
 def test_resolve_paramstyle_valid(config: dict[str, Any] | None, expected: str) -> None:
-    """resolve_paramstyle respects explicit > dsn > extra precedence with qmark default."""
+    """resolve_paramstyle respects explicit > extra > dsn precedence with qmark default."""
     assert resolve_paramstyle(config) == expected
 
 
@@ -190,7 +190,7 @@ def test_resolve_paramstyle_invalid(config: dict[str, Any]) -> None:
 
 
 def test_normalize_connection_params_dsn_and_precedence() -> None:
-    """databricks:// DSN fields parse cleanly while explicit keys take precedence and paramstyle is stripped."""
+    """databricks:// DSN fields parse cleanly with explicit > extra > dsn precedence and paramstyle stripped."""
     config = {
         "dsn": (
             "databricks://token:test-token-placeholder@adb.cloud.databricks.com/cat/sch"
@@ -198,14 +198,14 @@ def test_normalize_connection_params_dsn_and_precedence() -> None:
         ),
         "schema": "override",
         "pool_min_size": 1,
-        "extra": {"catalog": "ignored_extra", "user_agent_entry": "sqlspec-test", "pool_timeout": 5.0},
+        "extra": {"catalog": "extra_catalog", "user_agent_entry": "sqlspec-test", "pool_timeout": 5.0},
     }
     assert resolve_paramstyle(config) == "named"
     params = normalize_connection_params(config, require_endpoint=True)
     assert params == {
         "server_hostname": "adb.cloud.databricks.com",
         "access_token": "test-token-placeholder",
-        "catalog": "cat",
+        "catalog": "extra_catalog",
         "schema": "override",
         "http_path": "/sql/1",
         "user_agent_entry": "sqlspec-test",

@@ -257,27 +257,43 @@ def build_connection_config(config: "Mapping[str, Any] | None") -> "dict[str, An
     if "application_name" in result:
         app_name = result.pop("application_name")
         if app_name is not None:
-            server_settings.setdefault("application_name", str(app_name))
+            server_settings["application_name"] = str(app_name)
     if "cluster" in result:
         cluster = result.pop("cluster")
-        if cluster:
-            name = str(cluster)
-            if _CLUSTER_NAME_PATTERN.fullmatch(name) is None:
-                msg = (
-                    f"CockroachDB cluster name {name!r} may contain only letters, "
-                    "digits, hyphens, underscores, and periods."
-                )
+        if cluster is not None:
+            if not isinstance(cluster, str):
+                msg = "cluster must be a string"
                 raise ImproperConfigurationError(msg)
-            routing = f"--cluster={name}"
-            existing = server_settings.get("options")
-            server_settings["options"] = f"{existing} {routing}" if existing else routing
+            if cluster:
+                if _CLUSTER_NAME_PATTERN.fullmatch(cluster) is None:
+                    msg = (
+                        f"CockroachDB cluster name {cluster!r} may contain only letters, "
+                        "digits, hyphens, underscores, and periods."
+                    )
+                    raise ImproperConfigurationError(msg)
+                routing = f"--cluster={cluster}"
+                existing = server_settings.get("options")
+                filtered_tokens: list[str] = []
+                skip_next = False
+                for option_arg in existing.split() if isinstance(existing, str) else ():
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if option_arg == "--cluster":
+                        skip_next = True
+                        continue
+                    if option_arg.startswith("--cluster="):
+                        continue
+                    filtered_tokens.append(option_arg)
+                filtered_tokens.append(routing)
+                server_settings["options"] = " ".join(filtered_tokens)
     if "default_transaction_use_follower_reads" in result:
         val = result.pop("default_transaction_use_follower_reads")
         if val is not None:
             if not isinstance(val, bool):
                 msg = "default_transaction_use_follower_reads must be a boolean"
                 raise ImproperConfigurationError(msg)
-            server_settings.setdefault("default_transaction_use_follower_reads", "on" if val else "off")
+            server_settings["default_transaction_use_follower_reads"] = "on" if val else "off"
     for key in ("results_buffer_size", "statement_timeout", "idle_in_transaction_session_timeout"):
         if key not in result:
             continue

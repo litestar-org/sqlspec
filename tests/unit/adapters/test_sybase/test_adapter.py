@@ -2643,3 +2643,75 @@ def test_sybase_stream_skips_resolve_column_names_for_lowercase_dict_rows(monkey
         rows = list(stream)
 
     assert rows == [{"id": 1, "user_name": "Ada"}]
+
+
+def test_sybase_timeout_type_is_int() -> None:
+    """SybaseTimeout narrows to int matching pymssql integer truncation behavior."""
+    from sqlspec.adapters.sybase.config import SybaseTimeout
+
+    assert SybaseTimeout is int
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_server", "expected_database", "expected_user", "expected_alias_flag"),
+    [
+        ({"host": "top.local", "extra": {"server": "fallback.local"}}, "top.local", None, None, None),
+        ({"db": "top_db", "extra": {"database": "fallback_db"}}, "localhost", "top_db", None, None),
+        ({"username": "top_u", "extra": {"user": "fallback_u"}}, "localhost", None, "top_u", None),
+        ({"server_alias": "TOP_ASE", "port": 5100, "extra": {"freetds_server": "FB_ASE"}}, "TOP_ASE", None, None, True),
+    ],
+)
+def test_sybase_config_extra_alias_precedence(
+    raw_config: dict[str, Any],
+    expected_server: str,
+    expected_database: str | None,
+    expected_user: str | None,
+    expected_alias_flag: bool | None,
+) -> None:
+    """Top-level aliases beat extra canonical keys without mutating caller dicts."""
+    original = dict(raw_config)
+    original_extra = dict(raw_config["extra"])
+    config = SybaseConfig(connection_config=raw_config)
+    assert config.connection_config["server"] == expected_server
+    assert config.connection_config.get("database") == expected_database
+    assert config.connection_config.get("user") == expected_user
+    assert config.connection_config.get("_sybase_server_alias") is expected_alias_flag
+    assert raw_config == original
+    assert raw_config["extra"] == original_extra
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_server", "expected_port", "expected_alias"),
+    [
+        ({"extra": {"host": "reader:5002", "db": "ro_db", "username": "ro_u"}}, "reader", 5002, None),
+        ({"extra": {"freetds_server": "ASE_RO", "port": 5200}}, "ASE_RO", 5200, True),
+        ({"host": "top_reader", "extra": {"server": "fb_reader"}}, "top_reader", 5000, None),
+    ],
+)
+def test_sybase_derive_pool_inspects_extra_alias_overrides(
+    overrides: dict[str, Any], expected_server: str, expected_port: int, expected_alias: bool | None
+) -> None:
+    """merge_sybase_derive_overrides applies extra alias overrides while top-level overrides win."""
+    primary = SybaseConfig(connection_config={"server": "writer", "port": 5000, "database": "app", "user": "rw"})
+    derived = primary.derive_pool(**overrides)
+    assert derived.connection_config["server"] == expected_server
+    assert derived.connection_config["port"] == expected_port
+    assert derived.connection_config.get("_sybase_server_alias") is expected_alias
+    if "db" in overrides.get("extra", {}):
+        assert derived.connection_config["database"] == "ro_db"
+        assert derived.connection_config["user"] == "ro_u"
+
+
+@pytest.mark.parametrize("timeout_key", ["timeout", "login_timeout"])
+@pytest.mark.parametrize("bad_value", [0.5, 10.0, True, False, -1, "5"])
+def test_sybase_rejects_invalid_timeout_values(timeout_key: str, bad_value: Any) -> None:
+    """Non-integer floats, booleans, strings, and negative values are rejected for FreeTDS timeouts."""
+    with pytest.raises(ImproperConfigurationError, match=timeout_key):
+        SybaseConfig(connection_config={"server": "localhost", timeout_key: bad_value})
+
+
+@pytest.mark.parametrize("query", ["timeout=0.5", "login_timeout=1.5", "timeout=-1", "login_timeout=abc"])
+def test_sybase_replica_endpoint_rejects_invalid_timeout_queries(query: str) -> None:
+    """Replica URL query parsing rejects non-integer or negative timeout values."""
+    with pytest.raises(ImproperConfigurationError):
+        parse_sybase_replica_endpoint(f"sybase://reader:5000/app?{query}")

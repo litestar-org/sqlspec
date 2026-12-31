@@ -37,11 +37,12 @@ from sqlspec.exceptions import (
     SQLSpecError,
 )
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils._config_aliases import pop_alias
+from sqlspec.utils._config_aliases import parse_bool_option, pop_alias
 from sqlspec.utils.config_tools import normalize_connection_config, parse_mysql_dsn
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
+    import socket
     import ssl
     from collections.abc import Awaitable, Callable
     from types import TracebackType
@@ -67,6 +68,7 @@ _ASYNCMY_POOL_KEYS = _ASYNCMY_POOL_ONLY_KEYS | {"echo"}
 _ASYNCMY_SHARED_POOL_KEYS: Final = frozenset(("echo",))
 _ASYNCMY_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
     "allow_local_infile",
+    "allow_public_key_retrieval",
     "autocommit",
     "binary_prefix",
     "charset",
@@ -77,6 +79,7 @@ _ASYNCMY_SUPPORTED_DSN_KEYS: Final[frozenset[str]] = frozenset({
     "database",
     "db",
     "echo",
+    "enable_cleartext_plugin",
     "host",
     "init_command",
     "local_infile",
@@ -155,12 +158,16 @@ class AsyncmyConnectionParams(TypedDict):
     """Path to a MySQL ``my.cnf`` option file."""
     read_default_group: NotRequired[str]
     """Option group name read from ``read_default_file``."""
-    autocommit: NotRequired[bool]
-    """Enable MySQL autocommit mode on new connections."""
+    autocommit: NotRequired[bool | None]
+    """Enable MySQL autocommit mode on new connections, or ``None`` to use the server default."""
     allow_local_infile: NotRequired[bool]
     """Permit client-side ``LOAD DATA LOCAL INFILE`` transfers."""
+    allow_public_key_retrieval: NotRequired[bool]
+    """Allow retrieving the server RSA public key during ``caching_sha2_password`` authentication."""
     local_infile: NotRequired[bool]
     """Alias enabling ``LOAD DATA LOCAL INFILE`` support."""
+    enable_cleartext_plugin: NotRequired[bool]
+    """Enable the ``mysql_clear_password`` client authentication plugin."""
     ssl: NotRequired["AsyncmySSLParams | ssl.SSLContext | dict[str, Any]"]
     """TLS configuration mapping or ``ssl.SSLContext`` instance."""
     sql_mode: NotRequired[str]
@@ -181,12 +188,18 @@ class AsyncmyConnectionParams(TypedDict):
     """Default ``asyncmy`` cursor class used by raw connections."""
     max_allowed_packet: NotRequired[int]
     """Maximum client packet size in bytes (defaults to ``16 MiB`` in ``asyncmy``)."""
+    password_creator: NotRequired["Callable[[], str | bytes | Awaitable[str | bytes]]"]
+    """Sync or async callable returning a fresh password before each connection attempt."""
     program_name: NotRequired[str]
     """Client program name reported in ``performance_schema.session_connect_attrs``."""
+    query_callback: NotRequired["Callable[[Any, str, float], Any]"]
+    """Callback invoked as ``callback(cursor, query, elapsed_ms)`` after each statement."""
     read_timeout: NotRequired[int | float]
     """Socket read timeout in seconds for query responses."""
     server_public_key: NotRequired[str | bytes]
     """RSA public key PEM used for ``caching_sha2_password`` / ``sha256_password`` exchange."""
+    sock: NotRequired["socket.socket"]
+    """Pre-connected socket used instead of opening a TCP or Unix socket."""
     stmt_cache_size: NotRequired[int]
     """Maximum prepared statements cached per ``asyncmy`` connection."""
     use_unicode: NotRequired[bool]
@@ -614,12 +627,16 @@ def _normalize_dsn_params(dsn_params: dict[str, Any]) -> dict[str, Any]:
     if "allow_local_infile" in normalized or "local_infile" in normalized:
         allow_local_infile = bool(normalized.pop("allow_local_infile", False))
         normalized["local_infile"] = bool(normalized.get("local_infile", False) or allow_local_infile)
+    for bool_key in ("allow_public_key_retrieval", "enable_cleartext_plugin"):
+        raw_value = normalized.get(bool_key)
+        if isinstance(raw_value, str):
+            normalized[bool_key] = parse_bool_option(bool_key, raw_value)
     return normalized
 
 
 def _normalize_connection_config(connection_config: "Mapping[str, Any] | None") -> "dict[str, Any]":
     """Normalize SQLSpec asyncmy config keys before storing them."""
-    config = normalize_connection_config(connection_config)
+    config = normalize_connection_config(connection_config, none_significant_keys=("autocommit",))
 
     if "cursor_class" in config:
         cursor_class = config.pop("cursor_class")
@@ -641,7 +658,7 @@ def _split_pool_config(connection_config: "Mapping[str, Any]") -> "tuple[dict[st
     connection_kwargs: dict[str, Any] = {}
 
     for key, value in connection_config.items():
-        if value is None:
+        if value is None and key != "autocommit":
             continue
         if key in _ASYNCMY_POOL_KEYS:
             pool_kwargs[key] = value

@@ -77,6 +77,7 @@ Pass `AsyncpgConnectionConfig` and `AsyncpgPoolConfig` keys inside `connection_c
 | `target_session_attrs` | `AsyncpgTargetSessionAttrs` | - | Required server session role when connecting to multi-host targets (such as `read-write`). |
 | `krbsrvname` | `str` | - | Kerberos service principal name used for GSSAPI authentication. |
 | `gsslib` | `AsyncpgGSSLib` | - | GSSAPI library backend (`gssapi` or `sspi` on Windows). |
+| `init_size` | `int or None` | `min_size` | Initial number of connections opened during pool startup (defaults to `min_size` when `None`). |
 | `min_size` | `int` | - | Minimum number of connections maintained in the pool. |
 | `max_size` | `int` | - | Maximum number of concurrent connections allowed in the pool. |
 | `max_queries` | `int` | - | Number of executed queries after which a pooled connection is closed and replaced. |

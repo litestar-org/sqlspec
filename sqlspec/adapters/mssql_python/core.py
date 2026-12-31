@@ -119,6 +119,10 @@ _CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
 }
 _CONNECT_KWARG_KEYS: Final[set[str]] = {"autocommit", "attrs_before", "native_uuid", "token_provider", "retry_policy"}
 _LOGIN_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("timeout", "connection_timeout", "login_timeout")
+_EXTRA_CANONICAL_KEY_LOOKUP: Final[dict[str, str]] = {
+    **_CANONICAL_KEY_LOOKUP,
+    **dict.fromkeys(_LOGIN_TIMEOUT_KEYS, "timeout"),
+}
 _POOL_CONFIG_KEYS: Final[set[str]] = {
     "pool_size",
     "pool_idle_timeout",
@@ -552,10 +556,10 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
         raise ImproperConfigurationError(msg)
     if isinstance(extra, Mapping):
         present_canonical = {
-            _CANONICAL_KEY_LOOKUP.get(str(k).lower(), str(k)).lower() for k, v in config.items() if v is not None
+            _EXTRA_CANONICAL_KEY_LOOKUP.get(str(k).lower(), str(k)).lower() for k, v in config.items() if v is not None
         }
         for extra_key, extra_value in extra.items():
-            canonical = _CANONICAL_KEY_LOOKUP.get(str(extra_key).lower(), str(extra_key)).lower()
+            canonical = _EXTRA_CANONICAL_KEY_LOOKUP.get(str(extra_key).lower(), str(extra_key)).lower()
             if canonical not in present_canonical:
                 config[str(extra_key)] = extra_value
                 if extra_value is not None:
@@ -573,8 +577,9 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
         connect_kwargs["timeout"] = timeout
     for key in _POOL_CONFIG_KEYS:
         config.pop(key, None)
-    for key in _IGNORED_CONNECTION_CONFIG_KEYS:
-        config.pop(key, None)
+    for key in tuple(config):
+        if str(key).lower() in _IGNORED_CONNECTION_CONFIG_KEYS:
+            config.pop(key, None)
 
     connection_string = config.pop("connection_string", None)
     if connection_string is not None:
@@ -592,7 +597,7 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
         raise ValueError(msg)
     config["server"] = _append_port(str(server), config.pop("port", None))
 
-    parts: list[str] = []
+    emitted: dict[str, str] = {}
     for keys, option_name, strict in _CONNECTION_STRING_KEYS:
         value = pop_alias(
             config,
@@ -604,21 +609,23 @@ def build_connection_config(params: "Mapping[str, Any]") -> tuple[str, dict[str,
         if value is None:
             continue
         value = _normalize_option_value(option_name, value)
-        parts.append(f"{option_name}={_format_connection_value(option_name, value)}")
+        emitted[option_name.lower()] = f"{option_name}={_format_connection_value(option_name, value)}"
 
     for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
-            value = _normalize_option_value(canonical_key, value)
-            parts.append(f"{canonical_key}={_format_connection_value(canonical_key, value)}")
+            canonical_lower = canonical_key.lower()
+            if canonical_lower not in emitted:
+                value = _normalize_option_value(canonical_key, value)
+                emitted[canonical_lower] = f"{canonical_key}={_format_connection_value(canonical_key, value)}"
 
-    return ";".join(parts) + ";", connect_kwargs
+    return ";".join(emitted.values()) + ";", connect_kwargs
 
 
 def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapping[str, Any]") -> dict[str, Any]:
-    """Resolve clone aliases without mutating inherited endpoint options."""
+    """Resolve clone aliases without mutating inherited endpoint or timeout options."""
     result = dict(raw_config)
-    groups = [aliases for aliases, _, _ in _CONNECTION_STRING_KEYS]
+    groups = [*(aliases for aliases, _, _ in _CONNECTION_STRING_KEYS), _LOGIN_TIMEOUT_KEYS]
     if "connection_string" in overrides:
         for key in tuple(result):
             if key.lower() in _CANONICAL_KEY_LOOKUP and key not in overrides:
@@ -634,15 +641,15 @@ def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapp
             overrides_lower.add(str(key).lower())
     extra = dict(result.get("extra") or {})
     for aliases in groups:
-        canonical = _CANONICAL_KEY_LOOKUP[aliases[0]]
+        canonical = _EXTRA_CANONICAL_KEY_LOOKUP[aliases[0]]
         if canonical.lower() in overrides_lower or any(alias in overrides_lower for alias in aliases):
             for key in tuple(result):
-                if _CANONICAL_KEY_LOOKUP.get(key.lower(), key) == canonical and key not in overrides:
+                if _EXTRA_CANONICAL_KEY_LOOKUP.get(key.lower(), key) == canonical and key not in overrides:
                     result.pop(key, None)
             extra = {
                 key: value
                 for key, value in extra.items()
-                if str(_CANONICAL_KEY_LOOKUP.get(str(key).lower(), key)).lower() != canonical.lower()
+                if str(_EXTRA_CANONICAL_KEY_LOOKUP.get(str(key).lower(), key)).lower() != canonical.lower()
             }
     if extra:
         result["extra"] = extra
@@ -653,14 +660,18 @@ def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapp
 
 
 def resolve_configured_database(config: "Mapping[str, Any]") -> str | None:
-    """Resolve a target database from discrete options or an ODBC string."""
+    """Resolve a target database from discrete options or an ODBC string.
+
+    ``mssql-python`` only accepts the ``Database`` keyword and rejects
+    ``Initial Catalog``.
+    """
     value = config.get("database", config.get("db"))
     if value is None:
         value = next(
             (
                 value
                 for key, value in parse_odbc_connection_string(str(config.get("connection_string", "")))
-                if key.lower() in {"database", "initial catalog"}
+                if key.lower() == "database"
             ),
             None,
         )
@@ -751,11 +762,14 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
         error_prefix="Conflicting mssql-python connection aliases",
     )
     port = config.pop("port", None)
+    written_discrete: set[str] = set()
     if server is not None:
         options["server"] = ("Server", _format_connection_value("Server", _append_port(str(server), port)))
+        written_discrete.add("server")
     elif port is not None and "server" in options:
         disp, val = options["server"]
         options["server"] = (disp, _format_connection_value(disp, _append_port(val, port)))
+        written_discrete.add("server")
 
     for keys, option_name, strict in _CONNECTION_STRING_KEYS:
         if option_name == "Server":
@@ -769,13 +783,18 @@ def _merge_connection_string(raw_conn_str: str, config: dict[str, Any]) -> str:
         )
         if value is not None:
             value = _normalize_option_value(option_name, value)
-            options[option_name.lower()] = (option_name, _format_connection_value(option_name, value))
+            lower_name = option_name.lower()
+            options[lower_name] = (option_name, _format_connection_value(option_name, value))
+            written_discrete.add(lower_name)
 
     for key, value in config.items():
         if value is not None:
             canonical_key = _CANONICAL_KEY_LOOKUP.get(key.lower(), key)
-            value = _normalize_option_value(canonical_key, value)
-            options[canonical_key.lower()] = (canonical_key, _format_connection_value(canonical_key, value))
+            lower_key = canonical_key.lower()
+            if lower_key not in written_discrete:
+                value = _normalize_option_value(canonical_key, value)
+                options[lower_key] = (canonical_key, _format_connection_value(canonical_key, value))
+                written_discrete.add(lower_key)
 
     return ";".join(f"{name}={val}" for name, val in options.values()) + ";"
 

@@ -59,9 +59,9 @@ Synchronous MySQL and MariaDB adapter built on `pymysql`. Inherited execution me
 | `client_flag` | `int` | - | Bitmask of MySQL `CLIENT_*` protocol capability flags. |
 | `cursorclass` | `type[PyMysqlRawCursor]` | - | Default PyMySQL cursor class instantiated by `conn.cursor()`. |
 | `init_command` | `str` | - | SQL statement executed immediately after authentication. |
-| `connect_timeout` | `PyMysqlTimeout` | - | TCP handshake and authentication timeout in seconds. |
-| `read_timeout` | `PyMysqlTimeout` | - | Socket read timeout in seconds for server responses. |
-| `write_timeout` | `PyMysqlTimeout` | - | Socket write timeout in seconds for outgoing packets. |
+| `connect_timeout` | `PyMysqlTimeout` | - | Positive finite TCP handshake and authentication timeout in seconds (at most `31536000`). |
+| `read_timeout` | `PyMysqlTimeout` | - | Positive finite socket read timeout in seconds for server responses. |
+| `write_timeout` | `PyMysqlTimeout` | - | Positive finite socket write timeout in seconds for outgoing packets. |
 | `autocommit` | `bool` | - | Enable MySQL autocommit mode on new connections. |
 | `allow_local_infile` | `bool` | - | Alias enabling `LOAD DATA LOCAL INFILE` transfers. |
 | `local_infile` | `bool` | - | Permit client-side `LOAD DATA LOCAL INFILE` transfers. |

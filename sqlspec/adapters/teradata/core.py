@@ -30,7 +30,7 @@ from sqlspec.exceptions import (
     redact_connection_secrets,
     with_cause,
 )
-from sqlspec.utils._config_aliases import pop_alias
+from sqlspec.utils._config_aliases import parse_bool_option, pop_alias
 from sqlspec.utils.serializers._json import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
 
@@ -58,6 +58,7 @@ __all__ = (
     "resolve_column_names",
     "resolve_many_rowcount",
     "resolve_rowcount",
+    "resolve_sconnect_autocommit",
     "split_schema_and_table",
 )
 
@@ -178,18 +179,22 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
     """Normalize friendly connection options without changing caller mappings."""
     result = dict(connection_config)
     extra = result.pop("extra", None)
+    top_user = pop_alias(result, ("user", "username"))
+    if top_user is not None:
+        result["user"] = top_user
     if extra is not None:
         if not isinstance(extra, Mapping):
             msg = "Teradata connection parameter 'extra' must be a mapping"
             raise ImproperConfigurationError(msg)
-        for key, value in extra.items():
+        extra_dict = dict(extra)
+        extra_user = pop_alias(extra_dict, ("user", "username"))
+        if extra_user is not None:
+            result.setdefault("user", extra_user)
+        for key, value in extra_dict.items():
             if key not in result or result[key] is None:
                 result[key] = value
     for key in ("pool_min_size", "pool_max_size", "pool_timeout", "pool_recycle_seconds", "health_check_interval"):
         result.pop(key, None)
-    user = pop_alias(result, ("user", "username"))
-    if user is not None:
-        result["user"] = user
     has_explicit_port = "port" in result and result["port"] is not None
     raw_port = result.pop("port", None)
     if raw_port is None:
@@ -200,6 +205,15 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
             result["dbs_port"] = str(parsed_port)
         else:
             result.setdefault("dbs_port", str(parsed_port))
+    if result.get("https_port") is not None:
+        _parse_teradata_port(result["https_port"])
+    if (
+        "sConnectParams" in result
+        and isinstance(result["sConnectParams"], str)
+        and not result["sConnectParams"].strip()
+    ):
+        msg = "Teradata sConnectParams must be a non-empty JSON string"
+        raise ImproperConfigurationError(msg)
     if result.get("sConnectParams") is None:
         if result.get("host"):
             result.setdefault("dbs_port", DEFAULT_TERADATA_PORT)
@@ -209,6 +223,44 @@ def build_connection_config(connection_config: Mapping[str, Any]) -> dict[str, A
         if isinstance(result.get(key), bool):
             result[key] = str(result[key]).lower()
     return {k: v for k, v in result.items() if v is not None}
+
+
+def resolve_sconnect_autocommit(s_connect_params: Any) -> bool:
+    """Resolve the autocommit baseline from an ``sConnectParams`` JSON payload.
+
+    Args:
+        s_connect_params: Raw ``sConnectParams`` JSON string or ``None``.
+
+    Returns:
+        Parsed boolean autocommit value, defaulting to ``True`` when absent.
+
+    Raises:
+        ImproperConfigurationError: If ``s_connect_params`` is empty or invalid JSON.
+    """
+    if s_connect_params is None:
+        return True
+    if not isinstance(s_connect_params, str) or not s_connect_params.strip():
+        msg = "Teradata sConnectParams must be a non-empty JSON string"
+        raise ImproperConfigurationError(msg)
+    try:
+        parsed = from_json(s_connect_params)
+    except Exception as exc:
+        msg = "Teradata sConnectParams must be valid JSON"
+        raise with_cause(ImproperConfigurationError(msg), exc) from exc
+    if not isinstance(parsed, Mapping):
+        msg = "Teradata sConnectParams JSON payload must be an object"
+        raise ImproperConfigurationError(msg)
+    for key, value in parsed.items():
+        if str(key).lower() == "autocommit":
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                return parse_bool_option(
+                    "autocommit", value, error_message="Teradata sConnectParams autocommit must be a boolean"
+                )
+            msg = "Teradata sConnectParams autocommit must be a boolean"
+            raise ImproperConfigurationError(msg)
+    return True
 
 
 def format_query_band(query_band: Mapping[str, str] | str) -> str:
@@ -412,6 +464,8 @@ def merge_teradata_derive_overrides(base_config: Mapping[str, Any], overrides: M
         pool_keys = ("pool_min_size", "pool_max_size", "pool_timeout", "pool_recycle_seconds", "health_check_interval")
         config = {key: config[key] for key in pool_keys if key in config}
         config["sConnectParams"] = explicit["sConnectParams"]
+        if "extra" in explicit:
+            config["extra"] = explicit["extra"]
     elif "host" in explicit:
         config.pop("sConnectParams", None)
     if "port" in explicit and "dbs_port" not in explicit:

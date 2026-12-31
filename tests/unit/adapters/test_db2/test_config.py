@@ -797,3 +797,37 @@ def test_db2_url_dsn_rejects_bad_schemes_fragments_ports_and_query_keys(bad_dsn:
     with pytest.raises(ImproperConfigurationError) as exc_info:
         build_connection_config({"dsn": bad_dsn})
     assert "SecretCanary99" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("config_cls", [Db2SyncConfig, Db2AsyncConfig])
+def test_db2_rejects_unknown_key_even_when_none(config_cls: Any) -> None:
+    """Unknown keys are validated before stripping None values."""
+    with pytest.raises(ImproperConfigurationError, match="bogus"):
+        build_connection_config({"database": "SAMPLE", "bogus": None})
+    with pytest.raises(ImproperConfigurationError, match="bogus"):
+        config_cls(connection_config={"database": "SAMPLE", "bogus": None})
+
+
+@pytest.mark.parametrize("async_key", ["max_size", "acquire_timeout"])
+@pytest.mark.parametrize("value", [5, None])
+def test_db2_sync_config_rejects_async_pool_keys(async_key: str, value: Any) -> None:
+    """Db2SyncConfig rejects async-only pool parameters even when set to None."""
+    with pytest.raises(ImproperConfigurationError, match="Async-only"):
+        Db2SyncConfig(connection_config={"database": "SAMPLE", async_key: value})
+
+
+@pytest.mark.parametrize(
+    ("spec_input", "expected_read_only"),
+    [
+        ({"hostname": "standby", "read_only": None}, True),
+        ({"dsn": "DATABASE=ro;HOSTNAME=standby;READONLY=0;", "read_only": None}, False),
+    ],
+)
+def test_db2_replica_overrides_treats_none_read_only_as_unset(
+    spec_input: dict[str, Any], expected_read_only: bool
+) -> None:
+    """_build_db2_replica_overrides applies standby default or DSN read_only when override is None."""
+    from sqlspec.adapters.db2.config import _build_db2_replica_overrides
+
+    result = _build_db2_replica_overrides(spec_input, {"database": "SAMPLE"})
+    assert result["connection_config_overrides"]["read_only"] is expected_read_only

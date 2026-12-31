@@ -582,10 +582,6 @@ def test_mysqlconnector_async_config_inherited_methods() -> None:
     assert session_ctx is not None
 
 
-def test_mysqlconnector_sync_dispatch_execute_script_counts_statements() -> None:
-    """dispatch_execute_script runs each split statement and reports accurate counts."""
-
-
 def test_mysqlconnectorsyncconfig_replica_shorthands_preserve_overrides() -> None:
     from sqlspec.adapters.mysqlconnector.config import MysqlConnectorSyncConfig
 
@@ -1141,3 +1137,145 @@ def test_mysqlconnector_alias_option_files_and_async_force_ipv6() -> None:
         build_connection_config({"dsn": "mysql://u:p@h/db?ssl_mode=REQUIRED"})
     with pytest.raises(ImproperConfigurationError, match="ssl"):
         build_connection_config({"dsn": "mysql://u:p@h/db?ssl=true"})
+
+
+@pytest.mark.parametrize("timeout_key", ["connection_timeout", "connect_timeout", "read_timeout", "write_timeout"])
+@pytest.mark.parametrize("bad_value", [1.5, 5.0, -1, True, False, "5"])
+def test_mysqlconnector_rejects_non_int_or_negative_timeouts(timeout_key: str, bad_value: Any) -> None:
+    """mysql-connector timeouts must be non-negative integers."""
+    with pytest.raises(ImproperConfigurationError, match="non-negative integer"):
+        build_connection_config({timeout_key: bad_value})
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_key", "expected_value"),
+    [
+        ("read_timeout=5", "read_timeout", 5),
+        ("write_timeout=0", "write_timeout", 0),
+        ("connect_timeout=12", "connection_timeout", 12),
+    ],
+)
+def test_mysqlconnector_dsn_coerces_integral_timeouts_to_int(
+    query: str, expected_key: str, expected_value: int
+) -> None:
+    """Integer-valued DSN timeout strings are coerced to int for mysql-connector."""
+    cfg = build_connection_config({"dsn": f"mysql://u:p@h/db?{query}"})
+    assert cfg[expected_key] == expected_value
+    assert type(cfg[expected_key]) is int
+
+
+@pytest.mark.parametrize("query", ["read_timeout=1.5", "write_timeout=-2", "connection_timeout=0.5"])
+def test_mysqlconnector_dsn_rejects_fractional_or_negative_timeouts(query: str) -> None:
+    """Fractional or negative DSN timeouts raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="non-negative integer"):
+        build_connection_config({"dsn": f"mysql://u:p@h/db?{query}"})
+
+
+def test_mysqlconnector_dns_srv_port_handling() -> None:
+    """dns_srv=True omits default port and rejects an explicit port from dict or DSN."""
+    cfg = build_connection_config({"host": "_mysql._tcp.example.com", "dns_srv": True})
+    assert "port" not in cfg
+
+    dsn_cfg = build_connection_config({"dsn": "mysql://u:p@srv.example.com/db?dns_srv=true"})
+    assert "port" not in dsn_cfg
+
+    with pytest.raises(ImproperConfigurationError, match="dns_srv"):
+        build_connection_config({"host": "srv.example.com", "dns_srv": True, "port": 3306})
+    with pytest.raises(ImproperConfigurationError, match="dns_srv"):
+        build_connection_config({"dsn": "mysql://u:p@srv.example.com:3307/db?dns_srv=true"})
+
+
+def test_mysqlconnector_derive_overrides_option_file_aliases() -> None:
+    """derive_pool normalizes read_default_file and read_default_group overrides over inherited option keys."""
+    primary = MysqlConnectorSyncConfig(connection_config={"option_files": "/etc/a.cnf", "option_groups": "client"})
+    derived = primary.derive_pool(read_default_file="/etc/b.cnf", read_default_group="app")
+    assert derived.connection_config["option_files"] == "/etc/b.cnf"
+    assert derived.connection_config["option_groups"] == "app"
+    assert "read_default_file" not in derived.connection_config
+    assert "read_default_group" not in derived.connection_config
+
+
+def test_mysqlconnector_sync_create_pool_rejects_failover() -> None:
+    """Sync MySQLConnectionPool rejects failover and directs callers to replicas=."""
+    config = MysqlConnectorSyncConfig(connection_config={"failover": [{"host": "r1"}]})
+    with pytest.raises(ImproperConfigurationError, match="replicas="):
+        config._create_pool()
+
+
+@pytest.mark.parametrize(
+    ("query", "key", "expected"),
+    [
+        ("client_flags=2048", "client_flags", 2048),
+        ("client_flags=2048,-2", "client_flags", [2048, -2]),
+        ("tls_versions=TLSv1.2,TLSv1.3", "tls_versions", ["TLSv1.2", "TLSv1.3"]),
+        (
+            "tls_ciphersuites=TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256",
+            "tls_ciphersuites",
+            ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"],
+        ),
+    ],
+)
+def test_mysqlconnector_dsn_parses_client_flags_and_tls_lists(query: str, key: str, expected: Any) -> None:
+    """DSN client_flags, tls_versions, and tls_ciphersuites parse into native driver types."""
+    cfg = build_connection_config({"dsn": f"mysql://u:p@h/db?{query}"})
+    assert cfg[key] == expected
+
+
+@pytest.mark.parametrize("query", ["client_flags=abc", "client_flags=,", "tls_versions=,", "tls_ciphersuites=,"])
+def test_mysqlconnector_dsn_rejects_malformed_flags_or_tls_lists(query: str) -> None:
+    """Malformed DSN client_flags or TLS list values raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError):
+        build_connection_config({"dsn": f"mysql://u:p@h/db?{query}"})
+
+
+@pytest.mark.parametrize("connection_config", [{"option_groups": ["app"]}, {"read_default_group": "app"}])
+def test_mysqlconnector_option_groups_requires_option_files(connection_config: dict[str, Any]) -> None:
+    """option_groups without option_files raises ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="option_files"):
+        build_connection_config(connection_config)
+
+
+@pytest.mark.parametrize(
+    "tls_config",
+    [
+        {"ssl_ca": "/ca.pem"},
+        {"ssl_cert": "/cert.pem"},
+        {"ssl_key": "/key.pem"},
+        {"ssl_ca": "/ca.pem", "ssl_cert": "/cert.pem"},
+        {"ssl_ca": "/ca.pem", "ssl_key": "/key.pem"},
+        {"ssl_disabled": True, "ssl_ca": "/ca.pem"},
+    ],
+)
+def test_mysqlconnector_async_rejects_incomplete_tls_tuple(tls_config: dict[str, Any]) -> None:
+    """Async mysql-connector rejects ssl_ca/ssl_cert/ssl_key without both ssl_cert and ssl_key."""
+    with pytest.raises(ImproperConfigurationError, match="ssl_cert"):
+        MysqlConnectorAsyncConfig(connection_config=tls_config)
+
+
+@pytest.mark.parametrize(
+    "tls_config",
+    [
+        {"ssl_cert": "/cert.pem", "ssl_key": "/key.pem"},
+        {"ssl_ca": "/ca.pem", "ssl_cert": "/cert.pem", "ssl_key": "/key.pem"},
+    ],
+)
+def test_mysqlconnector_async_accepts_complete_tls_pair(tls_config: dict[str, Any]) -> None:
+    """Async mysql-connector accepts configurations that supply both ssl_cert and ssl_key."""
+    config = MysqlConnectorAsyncConfig(connection_config=tls_config)
+    assert config.connection_config["ssl_cert"] == "/cert.pem"
+    assert config.connection_config["ssl_key"] == "/key.pem"
+
+
+def test_mysqlconnector_typeddict_webauthn_and_int_timeouts() -> None:
+    """webauthn_callback takes one str argument and timeout annotations are int."""
+    from collections.abc import Callable
+    from typing import NotRequired, get_args, get_type_hints
+
+    hints = get_type_hints(MysqlConnectorSyncConnectionParams, include_extras=True)
+    webauthn_inner = get_args(hints["webauthn_callback"])[0]
+    assert Callable[[str], None] in get_args(webauthn_inner)
+    assert str in get_args(webauthn_inner)
+    assert hints["connection_timeout"] == NotRequired[int]
+    assert hints["connect_timeout"] == NotRequired[int]
+    assert hints["read_timeout"] == NotRequired[int]
+    assert hints["write_timeout"] == NotRequired[int]

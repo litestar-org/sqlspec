@@ -115,7 +115,7 @@ class AdbcConnectionParams(TypedDict):
     adbc_driver_manager_entrypoint: NotRequired[str]
     """Explicit ``adbc_driver_manager`` C initialization entrypoint symbol."""
     autocommit: NotRequired[bool]
-    """Enable autocommit mode on newly opened DB-API ADBC connections."""
+    """Enable autocommit mode on newly opened DB-API ADBC connections (GizmoSQL defaults to ``False``)."""
     batch_size: NotRequired[int]
     """Target Arrow ``RecordBatch`` row count during streaming reads and ingests."""
     query_timeout: NotRequired[float]

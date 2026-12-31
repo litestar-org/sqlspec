@@ -345,6 +345,7 @@ _COPY_JOB_FIELDS: Final[tuple[str, ...]] = (
     "reservation",
     "schema_update_options",
     "script_options",
+    "table_definitions",
     "time_partitioning",
     "udf_resources",
     "use_legacy_sql",

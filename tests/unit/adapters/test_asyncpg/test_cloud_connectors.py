@@ -1349,3 +1349,136 @@ async def test_connector_wrapper_omits_unset_credentials(connector_kind: str) ->
     assert "user" not in call_kwargs
     assert "password" not in call_kwargs
     assert "db" not in call_kwargs
+
+
+@pytest.mark.parametrize("connector_kind", ["cloud_sql", "alloydb"])
+@pytest.mark.parametrize("use_async_provider", [False, True])
+async def test_connector_resolves_auth_token_provider_instead_of_passing_callable(
+    connector_kind: str, use_async_provider: bool
+) -> None:
+    """Connector wrappers resolve sync or async auth_token_provider and never pass the callable as password."""
+    mock_connector = MagicMock()
+    mock_connector.connect = AsyncMock(return_value=_StubConnection())
+    mock_connector.connect_async = AsyncMock(return_value=_StubConnection())
+
+    def sync_provider() -> str:
+        return "fresh-sync-token"
+
+    async def async_provider() -> str:
+        return "fresh-async-token"
+
+    provider = async_provider if use_async_provider else sync_provider
+    expected_token = "fresh-async-token" if use_async_provider else "fresh-sync-token"
+
+    if connector_kind == "cloud_sql":
+        with patch("sqlspec.adapters.asyncpg.config.CLOUD_SQL_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "database": "d", "auth_token_provider": provider},
+                driver_features={"enable_cloud_sql": True, "cloud_sql_instance": "p:r:i"},
+            )
+            config._cloud_sql_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                await mock_pool.call_args.kwargs["connect"]()
+            call_kwargs = mock_connector.connect_async.await_args.kwargs
+    else:
+        with patch("sqlspec.adapters.asyncpg.config.ALLOYDB_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "database": "d", "auth_token_provider": provider},
+                driver_features={
+                    "enable_alloydb": True,
+                    "alloydb_instance_uri": "projects/p/locations/l/clusters/c/instances/i",
+                },
+            )
+            config._alloydb_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                await mock_pool.call_args.kwargs["connect"]()
+            call_kwargs = mock_connector.connect.await_args.kwargs
+
+    assert call_kwargs["password"] == expected_token
+    assert not callable(call_kwargs["password"])
+
+
+@pytest.mark.parametrize("connector_kind", ["cloud_sql", "alloydb"])
+@pytest.mark.parametrize("bad_token", [None, 123, b"bytes-token"])
+async def test_connector_rejects_non_string_auth_token(connector_kind: str, bad_token: Any) -> None:
+    """Connector wrappers reject None or non-string auth_token_provider returns."""
+    mock_connector = MagicMock()
+    mock_connector.connect = AsyncMock(return_value=_StubConnection())
+    mock_connector.connect_async = AsyncMock(return_value=_StubConnection())
+
+    if connector_kind == "cloud_sql":
+        with patch("sqlspec.adapters.asyncpg.config.CLOUD_SQL_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "auth_token_provider": lambda: bad_token},
+                driver_features={"enable_cloud_sql": True, "cloud_sql_instance": "p:r:i"},
+            )
+            config._cloud_sql_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                with pytest.raises(ImproperConfigurationError, match="string token"):
+                    await mock_pool.call_args.kwargs["connect"]()
+    else:
+        with patch("sqlspec.adapters.asyncpg.config.ALLOYDB_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "auth_token_provider": lambda: bad_token},
+                driver_features={
+                    "enable_alloydb": True,
+                    "alloydb_instance_uri": "projects/p/locations/l/clusters/c/instances/i",
+                },
+            )
+            config._alloydb_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                with pytest.raises(ImproperConfigurationError, match="string token"):
+                    await mock_pool.call_args.kwargs["connect"]()
+
+
+@pytest.mark.parametrize("connector_kind", ["cloud_sql", "alloydb"])
+async def test_connector_iam_auth_skips_auth_token_provider(connector_kind: str) -> None:
+    """IAM auth omits password and does not invoke auth_token_provider on cloud connectors."""
+    called = False
+
+    def provider() -> str:
+        nonlocal called
+        called = True
+        return "unused-token"
+
+    mock_connector = MagicMock()
+    mock_connector.connect = AsyncMock(return_value=_StubConnection())
+    mock_connector.connect_async = AsyncMock(return_value=_StubConnection())
+
+    if connector_kind == "cloud_sql":
+        with patch("sqlspec.adapters.asyncpg.config.CLOUD_SQL_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "password": "pw", "auth_token_provider": provider},
+                driver_features={
+                    "enable_cloud_sql": True,
+                    "cloud_sql_instance": "p:r:i",
+                    "cloud_sql_enable_iam_auth": True,
+                },
+            )
+            config._cloud_sql_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                await mock_pool.call_args.kwargs["connect"]()
+            call_kwargs = mock_connector.connect_async.await_args.kwargs
+    else:
+        with patch("sqlspec.adapters.asyncpg.config.ALLOYDB_CONNECTOR_INSTALLED", True):
+            config = AsyncpgConfig(
+                connection_config={"user": "u", "password": "pw", "auth_token_provider": provider},
+                driver_features={
+                    "enable_alloydb": True,
+                    "alloydb_instance_uri": "projects/p/locations/l/clusters/c/instances/i",
+                    "enable_alloydb_iam_auth": True,
+                },
+            )
+            config._alloydb_connector = mock_connector
+            with patch("sqlspec.adapters.asyncpg.config.asyncpg_create_pool", new_callable=AsyncMock) as mock_pool:
+                await config._create_pool()
+                await mock_pool.call_args.kwargs["connect"]()
+            call_kwargs = mock_connector.connect.await_args.kwargs
+
+    assert called is False
+    assert "password" not in call_kwargs

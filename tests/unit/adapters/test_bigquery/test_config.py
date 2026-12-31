@@ -340,3 +340,77 @@ def test_bigquery_on_connection_create_error_propagates_directly(monkeypatch: Mo
         config.create_connection()
     assert closed is True
     assert config._connection_instance is None
+
+
+@pytest.mark.parametrize(
+    "replica_url",
+    [
+        pytest.param("bigquery://user:secret_pw@reader/mart", id="user-and-password"),
+        pytest.param("bigquery://tok@reader/mart", id="user-only"),
+    ],
+)
+def test_bigquery_replica_url_rejects_userinfo_without_echoing(replica_url: str) -> None:
+    """Replica URLs reject userinfo credentials without echoing netloc secrets."""
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    with pytest.raises(ImproperConfigurationError, match="userinfo") as caught:
+        BigQueryConfig(connection_config={"project": "writer"}, replicas=replica_url)
+    assert "secret_pw" not in str(caught.value)
+    assert "tok@" not in str(caught.value)
+
+
+def test_bigquery_replica_url_omits_empty_dataset_and_accepts_query_dataset() -> None:
+    """Replica URLs without a path omit dataset_id while accepting dataset_id query params."""
+    no_dataset = BigQueryConfig(connection_config={"project": "writer"}, replicas="bigquery://reader")
+    assert "dataset_id" not in no_dataset.replica_groups["default"].configs[0].connection_config
+
+    query_dataset = BigQueryConfig(
+        connection_config={"project": "writer"}, replicas="bigquery://reader?dataset_id=analytics"
+    )
+    assert query_dataset.replica_groups["default"].configs[0].connection_config["dataset_id"] == "analytics"
+
+
+def test_bigquery_create_connection_redacts_project_in_error(monkeypatch: MonkeyPatch) -> None:
+    """Project values containing secret markers are redacted in connection errors."""
+    from sqlspec.exceptions import ImproperConfigurationError
+
+    def boom(**_kwargs: Any) -> Any:
+        msg = "failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(BigQueryConfig, "connection_type", boom)
+    cfg = BigQueryConfig(connection_config={"project": "postgresql://admin:s3cr3t@host/db"})
+    with pytest.raises(ImproperConfigurationError) as caught:
+        cfg.create_connection()
+    assert "s3cr3t" not in str(caught.value)
+
+
+def test_bigquery_copy_job_config_copies_table_definitions_and_labels() -> None:
+    """copy_job_config preserves table_definitions and _setup_default_job_config copies labels."""
+    from google.cloud.bigquery import ExternalConfig
+
+    from sqlspec.adapters.bigquery.core import copy_job_config
+
+    ext = ExternalConfig("CSV")
+    source = QueryJobConfig(table_definitions={"ext_tbl": ext})
+    target = QueryJobConfig()
+    copy_job_config(source, target)
+    assert target.table_definitions is not None
+    assert target.table_definitions["ext_tbl"].to_api_repr() == ext.to_api_repr()
+
+    empty_source = QueryJobConfig()
+    copy_job_config(empty_source, target)
+    assert target.table_definitions["ext_tbl"].to_api_repr() == ext.to_api_repr()
+
+    labels = {"env": "prod"}
+    cfg = BigQueryConfig(connection_config={"project": "p", "labels": labels})
+    labels["env"] = "mutated"
+    assert cfg.connection_config["default_query_job_config"].labels == {"env": "prod"}
+
+
+def test_bigquery_connection_params_client_options_accepts_mapping() -> None:
+    """BigQueryConnectionParams.client_options allows Mapping[str, Any]."""
+    from collections.abc import Mapping
+
+    hint = str(BigQueryConnectionParams.__annotations__["client_options"])
+    assert Mapping.__name__ in hint

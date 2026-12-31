@@ -1,7 +1,9 @@
 """Spanner configuration."""
 
 import contextlib
+import os
 import warnings
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Protocol, TypedDict, cast
@@ -55,7 +57,7 @@ from sqlspec.utils.deprecation import warn_deprecation
 from sqlspec.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from logging import Logger
     from types import TracebackType
@@ -158,7 +160,7 @@ class SpannerConnectionParams(TypedDict):
     default_transaction_options: "NotRequired[DefaultTransactionOptions]"
     """Default isolation level or read-lock mode applied to read-write transactions."""
     experimental_host: "NotRequired[str]"
-    """Direct single-endpoint Spanner or emulator host address."""
+    """Deprecated in ``google-cloud-spanner`` 3.72.3; prefer ``client_options={'api_endpoint': ...}`` with ``instance_type='omni'``."""
     disable_builtin_metrics: "NotRequired[bool]"
     """Disable built-in Cloud Monitoring client-side metric export."""
     client_context: "NotRequired[dict[str, str]]"
@@ -242,7 +244,7 @@ class SpannerPoolParams(SpannerConnectionParams):
     labels: "NotRequired[dict[str, str]]"
     """Alias for ``session_labels`` forwarded to pool session creation."""
     ping_interval: "NotRequired[int]"
-    """Background keepalive ping interval in seconds for ``PingingPool``."""
+    """Background keepalive ping interval in seconds for ``PingingPool`` (SQLSpec defaults to ``1800``; upstream defaults to ``3000``)."""
     max_age_minutes: "NotRequired[int]"
     """Maximum session age in minutes before pool rotation."""
 
@@ -823,9 +825,14 @@ class SpannerSyncConfig(SyncDatabaseConfig["SpannerSyncConnection", "AbstractSes
         capabilities["arrow_export_enabled"] = arrow_ready
         return capabilities
 
+    def _prepare_derived_connection_config(
+        self, config: dict[str, Any], overrides: "Mapping[str, Any]"
+    ) -> dict[str, Any]:
+        return _prepare_spanner_derived_connection_config(config, overrides)
+
     def _get_client(self) -> "Client":
         if self._client is None:
-            self._client = Client(**_connection_kwargs_for(self.connection_config, _CLIENT_CONFIG_FIELDS))
+            self._client = Client(**_client_kwargs(self.connection_config))
         return self._client
 
     def _create_pool(self) -> "AbstractSessionPool":
@@ -1397,9 +1404,14 @@ class SpannerAsyncConfig(AsyncDatabaseConfig["SpannerAsyncConnection", "AsyncAbs
         capabilities["arrow_export_enabled"] = arrow_ready
         return capabilities
 
+    def _prepare_derived_connection_config(
+        self, config: dict[str, Any], overrides: "Mapping[str, Any]"
+    ) -> dict[str, Any]:
+        return _prepare_spanner_derived_connection_config(config, overrides)
+
     def _get_client(self) -> "AsyncClient":
         if self._client is None:
-            self._client = AsyncClient(**_connection_kwargs_for(self.connection_config, _CLIENT_CONFIG_FIELDS))
+            self._client = AsyncClient(**_client_kwargs(self.connection_config))
         return self._client
 
     async def _create_pool(self) -> "AsyncAbstractSessionPool":
@@ -1453,6 +1465,58 @@ class _SyncClosableProtocol(Protocol):
     def close(self) -> None: ...
 
 
+def _prepare_spanner_derived_connection_config(
+    config: dict[str, Any], overrides: "Mapping[str, Any]"
+) -> dict[str, Any]:
+    """Clear inherited canonical keys when derive_pool overrides an alias."""
+    for alias, canonical in (
+        ("project_id", "project"),
+        ("instance", "instance_id"),
+        ("database", "database_id"),
+        ("db", "database_id"),
+    ):
+        if alias in overrides and canonical not in overrides:
+            config.pop(canonical, None)
+    return build_connection_config(config)
+
+
+def _validate_omni_and_instance_options(config: "dict[str, Any]") -> None:
+    """Validate Spanner Omni, credential pairing, and instance sizing rules."""
+    raw_instance_type = config.get("instance_type")
+    effective_instance_type: str | None = None
+    if raw_instance_type is not None:
+        if not isinstance(raw_instance_type, str) or raw_instance_type.lower() not in {"cloud", "omni"}:
+            msg = "Spanner instance_type must be 'cloud' or 'omni'."
+            raise ImproperConfigurationError(msg)
+        effective_instance_type = raw_instance_type.lower()
+    if config.get("experimental_host") is not None:
+        effective_instance_type = "omni"
+    has_username = config.get("username") is not None
+    has_password = config.get("password") is not None
+    if has_username != has_password:
+        msg = "Spanner Omni authentication requires both username and password."
+        raise ImproperConfigurationError(msg)
+    if (has_username or has_password) and effective_instance_type != "omni":
+        msg = "Spanner username and password require instance_type='omni' (or experimental_host)."
+        raise ImproperConfigurationError(msg)
+    if effective_instance_type == "omni":
+        endpoint = config.get("experimental_host")
+        if not endpoint:
+            client_options = config.get("client_options")
+            if isinstance(client_options, Mapping):
+                endpoint = client_options.get("api_endpoint")
+            else:
+                endpoint = getattr(client_options, "api_endpoint", None)
+        if not endpoint:
+            msg = "Spanner instance_type='omni' requires experimental_host or client_options.api_endpoint."
+            raise ImproperConfigurationError(msg)
+    node_count = config.get("node_count")
+    processing_units = config.get("processing_units")
+    if node_count is not None and processing_units is not None and processing_units != node_count * 1000:
+        msg = "Spanner node_count and processing_units disagree; processing_units must equal node_count * 1000."
+        raise ImproperConfigurationError(msg)
+
+
 def _prepare_settings(
     connection_config: "SpannerPoolParams | dict[str, Any] | None",
     driver_features: "SpannerDriverFeatures | dict[str, Any] | None",
@@ -1469,6 +1533,7 @@ def _prepare_settings(
     if "min_sessions" in config:
         msg = "Spanner session pools do not support 'min_sessions'; use 'size' or 'target_size'."
         raise ImproperConfigurationError(msg)
+    _validate_omni_and_instance_options(config)
 
     raw_driver_features: dict[str, Any] = dict(driver_features) if driver_features else {}
     if "session_labels" in raw_driver_features:
@@ -1483,7 +1548,18 @@ def _prepare_settings(
     if legacy_session_labels is not None and "session_labels" not in config and "labels" not in config:
         config["session_labels"] = legacy_session_labels
 
-    config.setdefault("size", config.pop("max_sessions", 10))
+    pool_type = config.get("pool_type", default_pool_type)
+    if "max_sessions" in config:
+        if "size" in config:
+            msg = "Spanner session pools cannot combine 'max_sessions' with 'size'."
+            raise ImproperConfigurationError(msg)
+        if isinstance(pool_type, type) and issubclass(pool_type, (BurstyPool, AsyncBurstyPool)):
+            msg = "Spanner BurstyPool does not support 'max_sessions'; use 'target_size'."
+            raise ImproperConfigurationError(msg)
+        max_sessions = config.pop("max_sessions")
+        if max_sessions is not None:
+            config["size"] = max_sessions
+    config.setdefault("size", 10)
     config.setdefault("pool_type", default_pool_type)
     return config, raw_driver_features
 
@@ -1499,6 +1575,22 @@ def _require_database_ids(connection_config: "dict[str, Any]") -> "tuple[str, st
 
 def _connection_kwargs_for(connection_config: "dict[str, Any]", fields: "frozenset[str] | set[str]") -> dict[str, Any]:
     return {field: connection_config[field] for field in fields if connection_config.get(field) is not None}
+
+
+def _client_kwargs(connection_config: "dict[str, Any]") -> dict[str, Any]:
+    client_kwargs = _connection_kwargs_for(connection_config, _CLIENT_CONFIG_FIELDS)
+    emulator_host = connection_config.get("emulator_host")
+    if (
+        emulator_host
+        and not os.environ.get("SPANNER_EMULATOR_HOST")
+        and client_kwargs.get("credentials") is None
+        and client_kwargs.get("client_options") is None
+    ):
+        from google.auth.credentials import AnonymousCredentials
+
+        client_kwargs["credentials"] = AnonymousCredentials()  # type: ignore[no-untyped-call]
+        client_kwargs["client_options"] = {"api_endpoint": emulator_host}
+    return client_kwargs
 
 
 def _instance_kwargs(connection_config: "dict[str, Any]") -> dict[str, Any]:

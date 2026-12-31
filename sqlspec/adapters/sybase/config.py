@@ -24,9 +24,14 @@ from sqlspec.adapters.sybase.pool import SybaseConnectionPool
 from sqlspec.config import ExtensionConfigs, SyncDatabaseConfig
 from sqlspec.core import TypeCoercionCapabilities
 from sqlspec.driver import SyncPoolConnectionContext, SyncPoolSessionFactory
-from sqlspec.exceptions import DatabaseConnectionError, OperationalError, ReadOnlyTransactionError, SQLSpecError
+from sqlspec.exceptions import (
+    DatabaseConnectionError,
+    ImproperConfigurationError,
+    OperationalError,
+    ReadOnlyTransactionError,
+    SQLSpecError,
+)
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
@@ -41,7 +46,7 @@ __all__ = (
     "SybaseTimeout",
 )
 
-SybaseTimeout = int | float
+SybaseTimeout = int
 
 
 class SybaseConnectionParams(TypedDict):
@@ -70,9 +75,9 @@ class SybaseConnectionParams(TypedDict):
     port: NotRequired[int | str]
     """TCP port number; required for section aliases, otherwise defaults to 5000 when omitted from ``server``."""
     timeout: NotRequired[SybaseTimeout]
-    """Query execution timeout in seconds."""
+    """Per-connection query execution timeout as a non-negative integer in seconds (``0`` means wait indefinitely)."""
     login_timeout: NotRequired[SybaseTimeout]
-    """Login and connection timeout in seconds."""
+    """Login and connection timeout as a non-negative integer in seconds. Process-wide in FreeTDS via ``dbsetlogintime()``."""
     charset: NotRequired[str]
     """Client character set encoding."""
     as_dict: NotRequired[bool]
@@ -180,7 +185,14 @@ class SybaseConfig(SyncDatabaseConfig[SybaseConnection, SybaseConnectionPool, Sy
         observability_config: "ObservabilityConfig | None" = None,
         **kwargs: Any,
     ) -> None:
-        connection_config = build_connection_config(normalize_connection_config(connection_config))
+        raw_config = dict(connection_config) if connection_config else {}
+        extra = raw_config.get("extra")
+        if extra is not None and not isinstance(extra, Mapping):
+            msg = "The 'extra' field in connection_config must be a mapping."
+            raise ImproperConfigurationError(msg)
+        if isinstance(extra, Mapping):
+            raw_config["extra"] = dict(extra)
+        connection_config = build_connection_config(raw_config)
 
         statement_config = statement_config or default_statement_config
         statement_config, driver_features = apply_driver_features(statement_config, driver_features)

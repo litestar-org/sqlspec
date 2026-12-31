@@ -63,7 +63,7 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `conn_attrs` | `dict[str, str]` | - | Custom key/value attributes exposed in `performance_schema.session_connect_attrs`. |
 | `init_command` | `str` | - | SQL statement executed immediately after establishing a connection. |
 | `auth_plugin` | `str` | - | Default client authentication plugin name (such as `caching_sha2_password`). |
-| `webauthn_callback` | `Callable[[], None] or str` | - | Callback invoked during FIDO/WebAuthn challenge-response authentication. |
+| `webauthn_callback` | `Callable[[str], None] or str` | - | Callback invoked during FIDO/WebAuthn challenge-response authentication. |
 | `openid_token_file` | `str` | - | Path to a file containing an OpenID Connect identity token. |
 | `use_unicode` | `bool` | `True` | Decode character columns into Python `str` values (defaults to `True`). |
 | `charset` | `str` | `'utf8mb4'` | Connection character set (defaults to `'utf8mb4'`). |
@@ -73,10 +73,10 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `sql_mode` | `str` | - | Session `sql_mode` flags applied at connection startup. |
 | `get_warnings` | `bool` | - | Automatically fetch MySQL warnings after each statement. |
 | `raise_on_warnings` | `bool` | - | Raise a Python exception whenever the server reports a SQL warning. |
-| `connection_timeout` | `int or float` | - | Connection establishment timeout in seconds. |
-| `connect_timeout` | `int or float` | - | Alias for `connection_timeout` in seconds. |
-| `read_timeout` | `int or float` | - | Socket read timeout in seconds for server responses. |
-| `write_timeout` | `int or float` | - | Socket write timeout in seconds for outgoing packets. |
+| `connection_timeout` | `int` | - | Non-negative connection establishment timeout in integer seconds. |
+| `connect_timeout` | `int` | - | Alias for `connection_timeout` in non-negative integer seconds. |
+| `read_timeout` | `int` | - | Non-negative socket read timeout in integer seconds for server responses. |
+| `write_timeout` | `int` | - | Non-negative socket write timeout in integer seconds for outgoing packets. |
 | `client_flags` | `MysqlConnectorClientFlags` | - | MySQL `ClientFlag` bitmask or sequence of capability flags. |
 | `buffered` | `bool` | - | Default `buffered` cursor setting across statements on the connection. |
 | `raw` | `bool` | - | Default `raw` cursor setting returning unconverted wire bytes. |
@@ -138,7 +138,7 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `conn_attrs` | `dict[str, str]` | - | Custom key/value attributes exposed in `performance_schema.session_connect_attrs`. |
 | `init_command` | `str` | - | SQL statement executed immediately after establishing a connection. |
 | `auth_plugin` | `str` | - | Default client authentication plugin name (such as `caching_sha2_password`). |
-| `webauthn_callback` | `Callable[[], None] or str` | - | Callback invoked during FIDO/WebAuthn challenge-response authentication. |
+| `webauthn_callback` | `Callable[[str], None] or str` | - | Callback invoked during FIDO/WebAuthn challenge-response authentication. |
 | `openid_token_file` | `str` | - | Path to a file containing an OpenID Connect identity token. |
 | `use_unicode` | `bool` | `True` | Decode character columns into Python `str` values (defaults to `True`). |
 | `charset` | `str` | `'utf8mb4'` | Connection character set (defaults to `'utf8mb4'`). |
@@ -148,10 +148,10 @@ Synchronous and asynchronous MySQL and MariaDB adapters built on `mysql-connecto
 | `sql_mode` | `str` | - | Session `sql_mode` flags applied at connection startup. |
 | `get_warnings` | `bool` | - | Automatically fetch MySQL warnings after each statement. |
 | `raise_on_warnings` | `bool` | - | Raise a Python exception whenever the server reports a SQL warning. |
-| `connection_timeout` | `int or float` | - | Connection establishment timeout in seconds. |
-| `connect_timeout` | `int or float` | - | Alias for `connection_timeout` in seconds. |
-| `read_timeout` | `int or float` | - | Socket read timeout in seconds for server responses. |
-| `write_timeout` | `int or float` | - | Socket write timeout in seconds for outgoing packets. |
+| `connection_timeout` | `int` | - | Non-negative connection establishment timeout in integer seconds. |
+| `connect_timeout` | `int` | - | Alias for `connection_timeout` in non-negative integer seconds. |
+| `read_timeout` | `int` | - | Non-negative socket read timeout in integer seconds for server responses. |
+| `write_timeout` | `int` | - | Non-negative socket write timeout in integer seconds for outgoing packets. |
 | `client_flags` | `MysqlConnectorClientFlags` | - | MySQL `ClientFlag` bitmask or sequence of capability flags. |
 | `buffered` | `bool` | - | Default `buffered` cursor setting across statements on the connection. |
 | `raw` | `bool` | - | Default `raw` cursor setting returning unconverted wire bytes. |

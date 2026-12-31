@@ -262,7 +262,6 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
                 "primary": TargetSessionAttrs.ReadWrite,
                 "read-only": TargetSessionAttrs.ReadOnly,
                 "standby": TargetSessionAttrs.ReadOnly,
-                "prefer-standby": TargetSessionAttrs.ReadOnly,
             },
         ),
         (
@@ -279,8 +278,15 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             msg = f"Invalid {key}: {value!r}"
             raise ImproperConfigurationError(msg)
         config[key] = choices[value.lower()]
-    if "auth_token_provider" in config and config["auth_token_provider"] is None:
-        config.pop("auth_token_provider", None)
+    if "auth_token_provider" in config:
+        if config["auth_token_provider"] is None:
+            config.pop("auth_token_provider", None)
+        elif "dsn" in config:
+            msg = (
+                "auth_token_provider cannot be combined with 'dsn' in psqlpy because "
+                "psqlpy ignores 'password' when 'dsn' is set; use host, port, username, and db_name instead."
+            )
+            raise ImproperConfigurationError(msg)
     return config
 
 

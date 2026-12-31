@@ -269,3 +269,44 @@ def test_async_config_rejects_enable_alloydb() -> None:
                 "alloydb_instance_uri": "projects/p/locations/r/clusters/c/instances/i",
             },
         )
+
+
+@pytest.mark.parametrize("bad_token", [None, 42])
+async def test_psycopg_auth_token_provider_validation_and_alloydb_alignment(
+    monkeypatch: pytest.MonkeyPatch, mock_alloydb_module: MagicMock, bad_token: Any
+) -> None:
+    """auth_token_provider rejects non-string/async sync returns and skips AlloyDB in _connection_kwargs."""
+    _ = mock_alloydb_module
+    sync_cfg = PsycopgSyncConfig(connection_config={"host": "localhost", "auth_token_provider": lambda: bad_token})
+    with pytest.raises(ImproperConfigurationError, match="string token"):
+        sync_cfg._connection_kwargs()
+
+    async def _async_token() -> str:
+        return "async-tok"
+
+    async_in_sync_cfg = PsycopgSyncConfig(connection_config={"host": "localhost", "auth_token_provider": _async_token})
+    with pytest.raises(ImproperConfigurationError, match="synchronously"):
+        async_in_sync_cfg._connection_kwargs()
+
+    async_cfg = PsycopgAsyncConfig(connection_config={"host": "localhost", "auth_token_provider": lambda: bad_token})
+    monkeypatch.setattr(async_cfg, "_connection_kwargs", lambda: (MagicMock(), "", {}))
+    with pytest.raises(ImproperConfigurationError, match="string token"):
+        await async_cfg.create_connection()
+
+    called = False
+
+    def _never_called() -> str:
+        nonlocal called
+        called = True
+        return "unused"
+
+    with patch("sqlspec.adapters.psycopg.config.ALLOYDB_CONNECTOR_INSTALLED", True):
+        alloydb_cfg = PsycopgSyncConfig(
+            connection_config={"user": "u", "password": "pw", "dbname": "app", "auth_token_provider": _never_called},
+            driver_features={
+                "enable_alloydb": True,
+                "alloydb_instance_uri": "projects/p/locations/r/clusters/c/instances/i",
+            },
+        )
+        alloydb_cfg._connection_kwargs()
+    assert called is False

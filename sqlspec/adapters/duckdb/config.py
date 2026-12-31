@@ -14,6 +14,7 @@ from sqlspec.adapters.duckdb.core import (
     build_statement_config,
     default_statement_config,
     extract_post_connect_config,
+    validate_duckdb_access_mode,
     validate_duckdb_replica_config,
 )
 from sqlspec.adapters.duckdb.driver import DuckDBDriver, DuckDBExceptionHandler
@@ -55,6 +56,8 @@ class DuckDBConnectionParams(TypedDict):
     """Database file path, ``':memory:'`` / ``':memory:<name>'`` memory identifier, or MotherDuck URI."""
     read_only: NotRequired[bool]
     """Open the database file in read-only mode without taking a write lock."""
+    access_mode: NotRequired[str]
+    """DuckDB database access mode (``'AUTOMATIC'``, ``'READ_ONLY'``, or ``'READ_WRITE'``)."""
     config: NotRequired["dict[str, Any]"]
     """Raw DuckDB engine configuration dictionary merged with modeled settings."""
     memory_limit: NotRequired[str]
@@ -78,7 +81,7 @@ class DuckDBConnectionParams(TypedDict):
     allow_unsigned_extensions: NotRequired[bool]
     """Permit loading unsigned local or third-party DuckDB extension binaries."""
     extension_directory: NotRequired[str]
-    """Custom filesystem directory where DuckDB stores downloaded extensions."""
+    """Custom filesystem directory where DuckDB stores downloaded extensions. Deprecated in DuckDB 2.0.1; use ``extension_directories``."""
     custom_extension_repository: NotRequired[str]
     """Custom HTTP or local repository URL searched when installing extensions."""
     autoinstall_extension_repository: NotRequired[str]
@@ -90,7 +93,7 @@ class DuckDBConnectionParams(TypedDict):
     secret_directory: NotRequired[str]
     """Filesystem directory storing persistent DuckDB secret files."""
     enable_object_cache: NotRequired[bool]
-    """Cache parsed Parquet metadata and object-store footers in memory."""
+    """Cache parsed Parquet metadata and object-store footers in memory. Deprecated in DuckDB 2.0.1."""
     parquet_metadata_cache: NotRequired[bool]
     """Enable caching of Parquet file footers across repeated scans."""
     enable_external_file_cache: NotRequired[bool]
@@ -316,6 +319,7 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
 
         if connection_config.get("database") in {None, ":memory:", ""}:
             connection_config["database"] = f":memory:sqlspec_{uuid4().hex}"
+        validate_duckdb_access_mode(connection_config)
 
         features: dict[str, Any] = dict(driver_features) if driver_features else {}
         self._user_connection_hook = cast(
@@ -327,9 +331,17 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
         serializer = features.setdefault("json_serializer", to_json)
 
         feature_flags = cast("dict[str, Any]", features.get("extension_flags", {}))
+        nested_config = connection_config.get("config")
+        nested_mapping = nested_config if isinstance(nested_config, Mapping) else {}
         for key, value in feature_flags.items():
-            connection_config.setdefault(key, value)
-        declared_flags = {key: connection_config[key] for key in EXTENSION_FLAG_KEYS if key in connection_config}
+            if connection_config.get(key) is None and nested_mapping.get(key) is None:
+                connection_config[key] = value
+        declared_flags: dict[str, Any] = {}
+        for key in EXTENSION_FLAG_KEYS:
+            if connection_config.get(key) is not None:
+                declared_flags[key] = connection_config[key]
+            elif nested_mapping.get(key) is not None:
+                declared_flags[key] = nested_mapping[key]
         if feature_flags or declared_flags:
             features["extension_flags"] = {**feature_flags, **declared_flags}
 
@@ -413,9 +425,16 @@ class DuckDBConfig(SyncDatabaseConfig[DuckDBConnection, DuckDBConnectionPool, Du
     def _prepare_derived_connection_config(
         self, config: dict[str, Any], overrides: Mapping[str, Any]
     ) -> dict[str, Any]:
-        if config.get("read_only", False):
-            validate_duckdb_replica_config(self.connection_config, config)
-        return super()._prepare_derived_connection_config(config, overrides)
+        normalized_overrides = normalize_connection_config(overrides)
+        result = normalize_connection_config(config)
+        override_db = pop_alias(normalized_overrides, ("database", "db", "path", "file"))
+        if override_db is not None:
+            for alias in ("database", "db", "path", "file"):
+                result.pop(alias, None)
+            result["database"] = override_db
+        if result.get("read_only", False):
+            validate_duckdb_replica_config(self.connection_config, result)
+        return super()._prepare_derived_connection_config(result, overrides)
 
     def _create_pool(self) -> DuckDBConnectionPool:
         """Create connection pool from configuration."""

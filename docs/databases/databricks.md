@@ -82,7 +82,7 @@ Read credentials from your environment or secret manager.
         }
     )
     ```
-    `auth_type="pat"` is optional when passing `access_token`. You can also pass a `databricks://token:<token>@<host>/<catalog>/<schema>?http_path=...` string in `dsn`; explicit keys in `connection_config` always take precedence over parsed DSN values.
+    `auth_type="pat"` is optional when passing `access_token`. You can also pass a `databricks://token:<token>@<host>/<catalog>/<schema>?http_path=...` string in `dsn`; precedence is explicit top-level option, then `extra`, then parsed DSN values.
 === "OAuth (U2M and M2M)"
 
     ```python

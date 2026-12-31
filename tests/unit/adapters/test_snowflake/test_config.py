@@ -87,7 +87,7 @@ def test_password_token_provider_and_profile_default(monkeypatch: pytest.MonkeyP
 def test_private_key_path_and_der() -> None:
     assert normalize_connection_params({"private_key": Path("/keys/key.p8"), "private_key_passphrase": "secret"}) == {
         "private_key_file": "/keys/key.p8",
-        "private_key_file_pwd": "secret",
+        "private_key_password": "secret",
         "authenticator": "SNOWFLAKE_JWT",
         "paramstyle": "qmark",
     }
@@ -345,7 +345,8 @@ def test_derived_auth_and_passphrase_aliases_do_not_mutate_parent_or_eagerly_res
         connection_config_overrides={"session_parameters": {"QUERY_TAG": "explicit"}},
     )
     normalized = normalize_connection_params(changed.connection_config)
-    assert normalized["private_key_file_pwd"] == "new"
+    assert normalized["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in normalized
     assert normalized["session_parameters"]["QUERY_TAG"] == "explicit"
     assert primary.connection_config["private_key_file_pwd"] == "old"
     assert primary.connection_config["session_parameters"]["QUERY_TAG"] == "parent"

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.machinery import ModuleSpec
+from pathlib import Path
 from types import ModuleType
 from typing import Any, cast, get_type_hints
 from unittest.mock import MagicMock
@@ -1958,9 +1959,9 @@ def test_snowflake_private_key_object_and_encrypted_der(as_der: bool) -> None:
     assert options["adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_password"] == "secret"
 
 
-@pytest.mark.parametrize("value", [1, "yes", None])
+@pytest.mark.parametrize("value", [1, "yes"])
 def test_snowflake_rejects_invalid_boolean_options(value: Any) -> None:
-    """Boolean driver options reject ambiguous values."""
+    """Boolean driver options reject ambiguous non-None values."""
     with pytest.raises(ImproperConfigurationError, match="boolean"):
         build_connection_config({"driver": "snowflake", "tls_skip_verify": value})
 
@@ -2359,3 +2360,190 @@ def test_adbc_driver_implicit_transaction_and_flightsql_info_cache_isolation() -
 
     sub_conn = _SubConnection()
     assert AdbcDriver._detect_flightsql_connection(cast("Any", sub_conn)) is False
+
+
+@pytest.mark.parametrize(
+    ("field", "option_key"),
+    [
+        ("keep_session_alive", "adbc.snowflake.sql.client_option.keep_session_alive"),
+        ("ocsp_fail_open_mode", "adbc.snowflake.sql.client_option.ocsp_fail_open_mode"),
+        ("tls_skip_verify", "adbc.snowflake.sql.client_option.tls_skip_verify"),
+        ("use_high_precision", "adbc.snowflake.sql.client_option.use_high_precision"),
+    ],
+)
+def test_snowflake_boolean_options_treat_none_as_unset(field: str, option_key: str) -> None:
+    """None on Snowflake boolean convenience options is treated as unset instead of raising."""
+    normalized = build_connection_config({"driver": "snowflake", "account": "acct", field: None})
+    assert option_key not in normalized["db_kwargs"]
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_key", "expected_value"),
+    [
+        pytest.param(
+            {
+                "driver": "snowflake",
+                "account": "top_acct",
+                "extra": {"adbc.snowflake.sql.account": "extra_acct", "QUERY_TAG": "extra_tag", "TIMEZONE": "PST"},
+                "session_parameters": {"QUERY_TAG": "session_tag", "TIMEZONE": "UTC"},
+                "query_tag": "top_tag",
+            },
+            "QUERY_TAG",
+            "top_tag",
+            id="snowflake-top-over-session-over-extra",
+        ),
+        pytest.param(
+            {
+                "driver": "snowflake",
+                "account": "top_acct",
+                "extra": {"adbc.snowflake.sql.account": "extra_acct"},
+                "db_kwargs": {"adbc.snowflake.sql.account": "db_kw_acct"},
+            },
+            "adbc.snowflake.sql.account",
+            "db_kw_acct",
+            id="snowflake-db-kwargs-beats-top-and-extra",
+        ),
+        pytest.param(
+            {"driver": "bigquery", "project_id": "top-proj", "extra": {"adbc.bigquery.sql.project_id": "extra-proj"}},
+            "adbc.bigquery.sql.project_id",
+            "top-proj",
+            id="bigquery-top-beats-extra",
+        ),
+        pytest.param(
+            {"driver": "oracle", "host": "top-ora", "extra": {"oracle.host": "extra-ora"}},
+            "oracle.host",
+            "top-ora",
+            id="oracle-top-beats-extra",
+        ),
+        pytest.param(
+            {"driver": "db2", "host": "top-db2", "extra": {"db2.host": "extra-db2"}},
+            "db2.host",
+            "top-db2",
+            id="db2-top-beats-extra",
+        ),
+        pytest.param(
+            {
+                "driver": "flightsql",
+                "uri": "grpc://localhost:31337",
+                "username": "top_user",
+                "extra": {"username": "extra_user"},
+            },
+            "username",
+            "top_user",
+            id="flightsql-top-beats-extra",
+        ),
+        pytest.param(
+            {"driver": "quack", "token": "top_tok", "extra": {"adbc.quack.token": "extra_tok"}},
+            "adbc.quack.token",
+            "top_tok",
+            id="quack-top-beats-extra",
+        ),
+    ],
+)
+def test_adbc_precedence_top_level_beats_extra(
+    raw_config: dict[str, Any], expected_key: str, expected_value: str
+) -> None:
+    """Explicit top-level convenience fields beat extra (and session_parameters) across backends."""
+    normalized = build_connection_config(raw_config)
+    assert normalized["db_kwargs"][expected_key] == expected_value
+
+
+def test_adbc_snowflake_session_parameters_beat_extra() -> None:
+    """Snowflake session_parameters outrank extra while yielding to top-level query_tag."""
+    normalized = build_connection_config({
+        "driver": "snowflake",
+        "extra": {"TIMEZONE": "PST", "QUERY_TAG": "extra"},
+        "session_parameters": {"TIMEZONE": "UTC", "QUERY_TAG": "session"},
+        "query_tag": "top",
+    })
+    assert normalized["db_kwargs"]["TIMEZONE"] == "UTC"
+    assert normalized["db_kwargs"]["QUERY_TAG"] == "top"
+
+
+def test_adbc_auth_token_provider_backend_fixes() -> None:
+    """auth_token_provider rejects BigQuery, maps Oracle token, and overwrites stale FlightSQL header."""
+    with pytest.raises(ImproperConfigurationError, match="BigQuery"):
+        build_connection_config({"driver": "bigquery", "auth_token_provider": lambda: "tok"})
+
+    oracle_cfg = build_connection_config({
+        "driver": "oracle",
+        "uri": "oracle://localhost:1521/FREEPDB1",
+        "db_kwargs": {"oracle.auth.token": "stale"},
+        "auth_token_provider": lambda: "fresh_oracle_tok",
+    })
+    assert oracle_cfg["db_kwargs"]["oracle.auth.token"] == "fresh_oracle_tok"
+
+    flightsql_cfg = build_connection_config({
+        "driver": "flightsql",
+        "uri": "grpc://localhost:31337",
+        "db_kwargs": {"adbc.flight.sql.authorization_header": "Bearer stale"},
+        "auth_token_provider": lambda: "fresh_tok",
+    })
+    assert flightsql_cfg["db_kwargs"]["adbc.flight.sql.authorization_header"] == "Bearer fresh_tok"
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected"),
+    [
+        pytest.param(
+            {"uri": "bigquery://uri-proj/uri-ds"},
+            {"adbc.bigquery.sql.project_id": "uri-proj", "adbc.bigquery.sql.dataset_id": "uri-ds"},
+            id="uri-only",
+        ),
+        pytest.param(
+            {"uri": "bigquery://uri-proj/uri-ds", "project_id": "top-proj"},
+            {"adbc.bigquery.sql.project_id": "top-proj", "adbc.bigquery.sql.dataset_id": "uri-ds"},
+            id="top-level-overrides-uri-project",
+        ),
+        pytest.param(
+            {"uri": "bigquery://uri-proj"}, {"adbc.bigquery.sql.project_id": "uri-proj"}, id="uri-without-dataset"
+        ),
+    ],
+)
+def test_adbc_bigquery_parses_uri_project_and_dataset(raw_config: dict[str, Any], expected: dict[str, str]) -> None:
+    """BigQuery parses project_id and dataset_id from bigquery:// URIs before popping uri."""
+    normalized = build_connection_config(raw_config)
+    assert "uri" not in normalized
+    assert normalized["db_kwargs"] == expected
+
+
+def test_adbc_postgres_aliases_and_integer_connect_timeout() -> None:
+    """PostgreSQL ADBC supports user/db aliases and rejects fractional connection_timeout."""
+    resolved = build_connection_config({
+        "driver": "postgres",
+        "host": "pg.internal",
+        "user": "alice",
+        "db": "analytics",
+        "connection_timeout": 5.0,
+    })
+    assert resolved["uri"] == "postgresql://alice@pg.internal/analytics?connect_timeout=5"
+
+    with pytest.raises(ImproperConfigurationError, match="integer"):
+        build_connection_config({"driver": "postgres", "host": "pg.internal", "connection_timeout": 1.5})
+
+
+def test_adbc_teradata_string_port_and_orphan_database_error(
+    optional_driver_imports: Callable[[str, bool], None],
+) -> None:
+    """Teradata ADBC parses string ports and rejects database without host or uri."""
+    optional_driver_imports("adbc_driver_teradata", True)
+    resolved = build_connection_config({"driver": "teradata", "host": "td.corp", "port": "1026", "database": "sales"})
+    assert resolved["uri"] == "teradata://td.corp:1026/sales"
+
+    with pytest.raises(ImproperConfigurationError, match="database requires host or uri"):
+        build_connection_config({"driver": "teradata", "database": "sales"})
+
+
+def test_adbc_db2_cli_dsn_validates_connect_timeout() -> None:
+    """Db2 CLI DSN validates CONNECTTIMEOUT via _parse_adbc_timeout."""
+    valid = build_connection_config({"dsn": "DATABASE=SAMPLE;HOSTNAME=db.internal;CONNECTTIMEOUT=10;"})
+    assert valid["db_kwargs"]["db2.connect_timeout_seconds"] == "10"
+
+    with pytest.raises(ImproperConfigurationError, match="CONNECTTIMEOUT"):
+        build_connection_config({"dsn": "DATABASE=SAMPLE;HOSTNAME=db.internal;CONNECTTIMEOUT=abc;"})
+
+
+def test_adbc_connection_params_autocommit_docstring_mentions_gizmosql() -> None:
+    """AdbcConnectionParams documents GizmoSQL autocommit=False default."""
+    source = Path(import_module("sqlspec.adapters.adbc.config").__file__ or "").read_text(encoding="utf-8")
+    assert "GizmoSQL defaults to ``False``" in source

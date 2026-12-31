@@ -276,7 +276,8 @@ async def test_psycopg_async_minimal_pool_omits_prepare_threshold(monkeypatch: p
 
 
 @pytest.mark.parametrize(
-    ("open_value", "expect_open_call"), [({}, True), ({"open": True}, True), ({"open": False}, False)]
+    ("open_value", "expect_open_call"),
+    [({}, True), ({"open": True}, True), ({"open": None}, True), ({"open": False}, False)],
 )
 async def test_psycopg_async_pool_always_constructs_closed(
     monkeypatch: pytest.MonkeyPatch, open_value: "dict[str, Any]", expect_open_call: bool
@@ -1496,6 +1497,79 @@ def test_psycopg_free_threaded_runtime_log_once(
     matching = [record for record in caplog.records if expected_substring in record.getMessage()]
     assert len(matching) == 1
     assert matching[0].levelno == expected_level
+
+
+@pytest.mark.parametrize("config_cls", [PsycopgSyncConfig, PsycopgAsyncConfig])
+async def test_psycopg_kwargs_none_and_top_level_precedence(
+    monkeypatch: pytest.MonkeyPatch, config_cls: type[PsycopgSyncConfig] | type[PsycopgAsyncConfig]
+) -> None:
+    """kwargs=None does not raise and explicit top-level keys beat connection_config['kwargs']."""
+    if config_cls is PsycopgSyncConfig:
+        _CapturedSyncPool.calls.clear()
+        monkeypatch.setattr(psycopg_config, "ConnectionPool", _CapturedSyncPool)
+        config_cls(connection_config={"conninfo": "postgresql://localhost/db", "kwargs": None})._create_pool()  # type: ignore[arg-type]
+        cfg = config_cls(
+            connection_config={"host": "top-host", "kwargs": {"host": "kwargs-host", "prepare_threshold": 0}},
+            driver_features={"pooler_mode": "transaction"},
+        )
+        cfg._create_pool()
+        _, pool_kwargs = _CapturedSyncPool.calls[-1]
+    else:
+        assert config_cls is PsycopgAsyncConfig
+        _CapturedAsyncPool.calls.clear()
+        monkeypatch.setattr(psycopg_config, "AsyncConnectionPool", _CapturedAsyncPool)
+        async_none_cfg = PsycopgAsyncConfig(connection_config={"conninfo": "postgresql://localhost/db", "kwargs": None})  # type: ignore[arg-type]
+        await async_none_cfg._create_pool()
+        async_cfg = PsycopgAsyncConfig(
+            connection_config={"host": "top-host", "kwargs": {"host": "kwargs-host", "prepare_threshold": 0}},
+            driver_features={"pooler_mode": "transaction"},
+        )
+        await async_cfg._create_pool()
+        _, pool_kwargs = _CapturedAsyncPool.calls[-1]
+
+    assert pool_kwargs["kwargs"]["host"] == "top-host"
+    assert pool_kwargs["kwargs"]["prepare_threshold"] is None
+
+
+@pytest.mark.parametrize("config_cls", [PsycopgSyncConfig, PsycopgAsyncConfig])
+def test_psycopg_derive_pool_extra_dsn_dsn_none_and_direct_host_clears_port(
+    config_cls: type[PsycopgSyncConfig] | type[PsycopgAsyncConfig],
+) -> None:
+    """derive_pool honors extra['dsn'], preserves endpoints on dsn=None, and direct host drops pooler port."""
+    primary = config_cls(
+        connection_config={
+            "host": "h1",
+            "port": 6432,
+            "user": "u1",
+            "dbname": "d1",
+            "kwargs": {"host": "kw-host", "application_name": "app"},
+        }
+    )
+    none_dsn = primary.derive_pool(dsn=None)
+    assert none_dsn.connection_config["host"] == "h1"
+    assert none_dsn.connection_config["user"] == "u1"
+    assert none_dsn.connection_config["dbname"] == "d1"
+
+    host_override = primary.derive_pool(host="h2")
+    assert host_override.connection_config["host"] == "h2"
+    assert host_override.connection_config["kwargs"] == {"application_name": "app"}
+
+    extra_dsn = primary.derive_pool(extra={"dsn": "postgresql://reader/ro"})
+    assert extra_dsn.connection_config["conninfo"] == "postgresql://reader/ro"
+    assert "host" not in extra_dsn.connection_config
+    assert "port" not in extra_dsn.connection_config
+    assert "user" not in extra_dsn.connection_config
+    assert "dbname" not in extra_dsn.connection_config
+
+    direct_cfg = config_cls(
+        connection_config={"conninfo": "postgresql://app:secret@pooler:6432/mydb?sslmode=require"},
+        driver_features={"pooler_mode": "transaction", "direct_dsn": {"host": "direct.internal"}},
+    ).derive_direct_config()
+    parsed = conninfo_to_dict(direct_cfg.connection_config["conninfo"])
+    assert "port" not in parsed
+    assert parsed["dbname"] == "mydb"
+    assert parsed["sslmode"] == "require"
+    assert direct_cfg.connection_config["host"] == "direct.internal"
 
 
 @pytest.mark.parametrize(

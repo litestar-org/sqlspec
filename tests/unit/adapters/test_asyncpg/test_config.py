@@ -873,3 +873,67 @@ async def test_asyncpg_connect_timeout_aliases_init_size_and_derived_port(monkey
     assert captured["timeout"] == 3.0
     assert "connect_timeout" not in captured
     assert "init_size" not in captured
+
+
+def test_asyncpg_derive_pool_extra_overrides_dsn_none_and_multihost_ports() -> None:
+    """derive_pool handles extra overrides, preserves endpoints on dsn=None, and reconciles port lists."""
+    primary = AsyncpgConfig(
+        connection_config={
+            "host": "h1",
+            "port": 5432,
+            "user": "u1",
+            "password": "p1",
+            "database": "d1",
+            "timeout": 10.0,
+            "server_settings": {"application_name": "parent"},
+        }
+    )
+    timeout_child = primary.derive_pool(extra={"connect_timeout": 5.0})
+    assert timeout_child.connection_config["timeout"] == 5.0
+    assert "connect_timeout" not in timeout_child.connection_config
+
+    dsn_child = primary.derive_pool(extra={"dsn": "postgresql://reader/other"})
+    assert dsn_child.connection_config["dsn"] == "postgresql://reader/other"
+    assert "host" not in dsn_child.connection_config
+    assert "port" not in dsn_child.connection_config
+    assert "user" not in dsn_child.connection_config
+    assert "database" not in dsn_child.connection_config
+
+    settings_child = primary.derive_pool(extra={"server_settings": {"application_name": "child"}})
+    assert settings_child.connection_config["server_settings"] == {"application_name": "child"}
+
+    none_dsn_child = primary.derive_pool(dsn=None)
+    assert none_dsn_child.connection_config["host"] == "h1"
+    assert none_dsn_child.connection_config["user"] == "u1"
+    assert none_dsn_child.connection_config["password"] == "p1"
+    assert none_dsn_child.connection_config["database"] == "d1"
+
+    multi_primary = AsyncpgConfig(connection_config={"host": ["h1", "h2"], "port": [5432, 5433]})
+    single_child = multi_primary.derive_pool(host="h3")
+    assert single_child.connection_config["host"] == "h3"
+    assert "port" not in single_child.connection_config
+
+    direct_extra = AsyncpgConfig(
+        connection_config={"host": "pooler", "port": 6432},
+        driver_features={"pooler_mode": "transaction", "direct_dsn": {"extra": {"host": "direct", "port": 5432}}},
+    ).derive_direct_config()
+    assert direct_extra.connection_config["host"] == "direct"
+    assert direct_extra.connection_config["port"] == 5432
+    assert "init_size" in AsyncpgPoolConfig.__annotations__
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("postgresql://u:p@h1:26257/db", 26257),
+        ("postgresql://u:p@h1:26257,h2:26258/db", [26257, 26258]),
+        ("postgresql://u:p@h1,h2/db?port=5433,5434", [5433, 5434]),
+        ("postgresql://u:p@h1/db?port=6432", 6432),
+        ("postgresql://u:p@[::1]:5435/db", 5435),
+        ("host=h1 port=5436 dbname=db", 5436),
+        ("postgresql://u:p@h1:26257,h2/db", None),
+    ],
+)
+def test_asyncpg_extract_dsn_port(dsn: str, expected: int | list[int] | None) -> None:
+    """_extract_dsn_port supports single-host, multi-host, IPv6, query, and conninfo ports."""
+    assert config_mod._extract_dsn_port(dsn) == expected  # pyright: ignore[reportPrivateUsage]

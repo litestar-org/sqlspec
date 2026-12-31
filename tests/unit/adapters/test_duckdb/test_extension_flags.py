@@ -46,6 +46,22 @@ def test_duckdb_config_merges_existing_extension_flags() -> None:
     assert config.connection_config["allow_community_extensions"] is True
 
 
+def test_duckdb_extension_flags_do_not_override_nested_config() -> None:
+    """Nested connection_config['config'] flags must not be overridden by extension_flags defaults."""
+    from sqlspec.adapters.duckdb.core import build_connection_config
+
+    config = DuckDBConfig(
+        connection_config={"database": ":memory:", "config": {"enable_external_access": False}},
+        driver_features={"extension_flags": {"enable_external_access": True}},
+    )
+
+    assert "enable_external_access" not in config.connection_config
+    assert config.connection_config["config"]["enable_external_access"] is False
+    assert config.driver_features["extension_flags"]["enable_external_access"] is False
+    built = build_connection_config(config.connection_config)
+    assert built["config"]["enable_external_access"] is False
+
+
 @pytest.mark.parametrize(
     ("flag", "value", "setting"),
     [

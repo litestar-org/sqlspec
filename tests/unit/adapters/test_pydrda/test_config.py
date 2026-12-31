@@ -98,6 +98,7 @@ def test_default_config_populates_localhost_and_sample(config_cls: type[Any]) ->
                 "user": "appuser",
                 "password": "test-token-placeholder",
                 "use_ssl": True,
+                "ssl_client_cert_path": "/etc/ssl/ca.pem",
                 "timeout": 15.0,
                 "current_schema": "app",
                 "autocommit": False,
@@ -111,6 +112,7 @@ def test_default_config_populates_localhost_and_sample(config_cls: type[Any]) ->
                 "user": "appuser",
                 "password": "test-token-placeholder",
                 "use_ssl": True,
+                "ssl_client_cert_path": "/etc/ssl/ca.pem",
                 "timeout": 15.0,
                 "current_schema": "app",
                 "autocommit": False,
@@ -119,7 +121,10 @@ def test_default_config_populates_localhost_and_sample(config_cls: type[Any]) ->
             },
         ),
         (
-            {"dsn": "db2://u1:test-token-placeholder@db2-a:50002/SALES?use_ssl=true", "port": 50009},
+            {
+                "dsn": "db2://u1:test-token-placeholder@db2-a:50002/SALES?use_ssl=true&ssl_client_cert_path=/etc/ssl/ca.pem",
+                "port": 50009,
+            },
             {
                 "host": "db2-a",
                 "database": "SALES",
@@ -127,6 +132,7 @@ def test_default_config_populates_localhost_and_sample(config_cls: type[Any]) ->
                 "user": "u1",
                 "password": "test-token-placeholder",
                 "use_ssl": True,
+                "ssl_client_cert_path": "/etc/ssl/ca.pem",
                 "autocommit": True,
             },
         ),
@@ -637,3 +643,54 @@ async def test_async_provide_session_does_not_mask_body_exception_on_rollback_fa
         assert pool.checked_out() == 0
     finally:
         await config.close_pool()
+
+
+@pytest.mark.parametrize("config_cls", [PydrdaSyncConfig, PydrdaAsyncConfig])
+def test_pydrda_rejects_unknown_key_even_when_none(config_cls: type[Any]) -> None:
+    """Unknown keys are validated before stripping None values."""
+    with pytest.raises(ImproperConfigurationError, match="bogus"):
+        build_connection_config({"host": "h", "database": "d", "bogus": None})
+    with pytest.raises(ImproperConfigurationError, match="bogus"):
+        config_cls(connection_config={"host": "h", "database": "d", "bogus": None})
+
+
+@pytest.mark.parametrize("async_key", ["max_size", "acquire_timeout"])
+@pytest.mark.parametrize("value", [5, None])
+def test_pydrda_sync_config_rejects_async_pool_keys(async_key: str, value: Any) -> None:
+    """PydrdaSyncConfig rejects async-only pool parameters even when set to None."""
+    with pytest.raises(ImproperConfigurationError, match="Async-only"):
+        PydrdaSyncConfig(connection_config={"host": "h", "database": "d", async_key: value})
+
+
+@pytest.mark.parametrize(
+    "bad_tls_config",
+    [
+        {"host": "h", "database": "d", "use_ssl": True},
+        {"host": "h", "database": "d", "use_ssl": True, "ssl_client_cert_path": ""},
+        {"host": "h", "database": "d", "use_ssl": True, "ssl_client_cert_path": "   "},
+        {"host": "h", "database": "d", "use_ssl": False, "ssl_client_cert_path": ""},
+        {"host": "h", "database": "d", "use_ssl": False, "ssl_client_cert_path": "/etc/ssl/ca.pem"},
+        {"host": "h", "database": "d", "ssl_client_cert_path": "/etc/ssl/ca.pem"},
+        {
+            "dsn": "db2://h/d?use_ssl=true&ssl_client_cert_path=/etc/ssl/ca.pem",
+            "use_ssl": False,
+            "ssl_client_cert_path": "/etc/ssl/other.pem",
+        },
+        {"dsn": "db2://h/d?use_ssl=true&use_ssl=false"},
+        {"dsn": "db2://h/d?timeout=5&TIMEOUT=10"},
+    ],
+)
+def test_pydrda_rejects_invalid_coupled_tls_and_duplicate_dsn_query_keys(bad_tls_config: dict[str, Any]) -> None:
+    """Coupled TLS invariants and duplicate DSN query parameters raise ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError):
+        build_connection_config(bad_tls_config)
+
+
+def test_pydrda_use_ssl_false_override_strips_dsn_cert_path() -> None:
+    """Overriding a TLS DSN with top-level use_ssl=False strips the inherited DSN cert path."""
+    cfg = build_connection_config({
+        "dsn": "db2://h/d?use_ssl=true&ssl_client_cert_path=/etc/ssl/ca.pem",
+        "use_ssl": False,
+    })
+    assert cfg["use_ssl"] is False
+    assert "ssl_client_cert_path" not in cfg

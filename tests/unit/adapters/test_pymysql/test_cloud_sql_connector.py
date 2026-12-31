@@ -103,6 +103,9 @@ def test_cloud_sql_setup_strips_direct_connection_parameters(mock_cloud_sql_modu
                 "user": "testuser",
                 "password": "testpass",
                 "database": "testdb",
+                "defer_connect": True,
+                "read_default_file": "/etc/my.cnf",
+                "read_default_group": "client",
                 "autocommit": True,
                 "charset": "utf8mb4",
             },
@@ -120,6 +123,9 @@ def test_cloud_sql_setup_strips_direct_connection_parameters(mock_cloud_sql_modu
     assert "user" not in pool._connection_parameters
     assert "password" not in pool._connection_parameters
     assert "database" not in pool._connection_parameters
+    assert "defer_connect" not in pool._connection_parameters
+    assert "read_default_file" not in pool._connection_parameters
+    assert "read_default_group" not in pool._connection_parameters
     assert pool._connection_parameters["autocommit"] is True
     assert pool._connection_parameters["charset"] == "utf8mb4"
 

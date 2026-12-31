@@ -736,3 +736,35 @@ def test_provide_session_with_tenant_switches_and_restores_schema() -> None:
         "USE SCHEMA `default`",
         "SELECT current_catalog(), current_schema()",
     ]
+
+
+def test_databricks_azure_sp_m2m_maps_and_preserves_explicit_client_credentials() -> None:
+    """azure-sp-m2m maps client_id/client_secret to azure_* keys without overriding explicit azure_* values."""
+    from sqlspec.adapters.databricks.core import normalize_connection_params
+
+    mapped = normalize_connection_params({"auth_type": "azure-sp-m2m", "client_id": "cid", "client_secret": "csec"})
+    assert mapped["azure_client_id"] == "cid"
+    assert mapped["azure_client_secret"] == "csec"
+    assert "client_id" not in mapped
+    assert "client_secret" not in mapped
+
+    preserved = normalize_connection_params({
+        "auth_type": "azure-sp-m2m",
+        "client_id": "alias_cid",
+        "client_secret": "alias_csec",
+        "extra": {"azure_client_id": "explicit_cid", "azure_client_secret": "explicit_csec"},
+    })
+    assert preserved["azure_client_id"] == "explicit_cid"
+    assert preserved["azure_client_secret"] == "explicit_csec"
+    assert "client_id" not in preserved
+    assert "client_secret" not in preserved
+
+
+@pytest.mark.parametrize("auth_type", ["pat", "databricks-oauth", "azure-oauth"])
+def test_databricks_non_m2m_auth_strips_client_credentials(auth_type: str) -> None:
+    """pat, databricks-oauth, and azure-oauth strip unused client_id and client_secret keys."""
+    from sqlspec.adapters.databricks.core import normalize_connection_params
+
+    normalized = normalize_connection_params({"auth_type": auth_type, "client_id": "cid", "client_secret": "csec"})
+    assert "client_id" not in normalized
+    assert "client_secret" not in normalized

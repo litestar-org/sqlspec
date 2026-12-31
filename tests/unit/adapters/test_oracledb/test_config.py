@@ -2866,3 +2866,378 @@ def test_oracle_provide_pool_inherits_locked_base(config_cls: type[Any], base_cl
     """OracleSyncConfig and OracleAsyncConfig inherit provide_pool instead of using unlocked overrides."""
     assert "provide_pool" not in config_cls.__dict__
     assert config_cls.provide_pool is base_cls.provide_pool
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "extra_token_fields",
+    [
+        pytest.param({}, id="none"),
+        pytest.param({"access_token": ""}, id="empty-access-token"),
+        pytest.param({"token_auth": "   "}, id="blank-token-auth"),
+        pytest.param({"token_location": None}, id="none-token-location"),
+        pytest.param({"extra_auth_params": {}}, id="empty-extra-auth-params"),
+    ],
+)
+async def test_oracle_externalauth_defaults_homogeneous_false_without_token_auth(
+    asynchronous: bool, extra_token_fields: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-token externalauth pools default homogeneous=False without mutating caller PoolParams."""
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_create_pool(**kwargs: Any) -> object:
+        seen_kwargs.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    monkeypatch.setattr(
+        oracle_config_module.oracledb, "create_pool_async" if asynchronous else "create_pool", fake_create_pool
+    )
+    pool_params = oracledb.PoolParams(externalauth=True)
+    assert pool_params.homogeneous is True
+    config_cls = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    config = config_cls(connection_config={"params": pool_params, **extra_token_fields})
+    result = config._create_pool()  # pyright: ignore[reportPrivateUsage]
+    if isawaitable(result):
+        await result
+
+    assert seen_kwargs["homogeneous"] is False
+    assert pool_params.homogeneous is True
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "token_fields",
+    [
+        pytest.param({"access_token": "tok"}, id="access-token"),
+        pytest.param({"token_auth": "OCI_TOKEN"}, id="token-auth"),
+        pytest.param({"token_location": "/tmp/tokens"}, id="token-location"),
+        pytest.param({"extra_auth_params": {"profile": "DEFAULT"}}, id="extra-auth-params"),
+    ],
+)
+async def test_oracle_externalauth_with_token_auth_preserves_homogeneous(
+    asynchronous: bool, token_fields: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Token-auth pools never auto-default homogeneous=False."""
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_create_pool(**kwargs: Any) -> object:
+        seen_kwargs.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    monkeypatch.setattr(
+        oracle_config_module.oracledb, "create_pool_async" if asynchronous else "create_pool", fake_create_pool
+    )
+    config_cls = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    config = config_cls(connection_config={"externalauth": True, **token_fields})
+    result = config._create_pool()  # pyright: ignore[reportPrivateUsage]
+    if isawaitable(result):
+        await result
+
+    assert "homogeneous" not in seen_kwargs
+
+
+@pytest.mark.parametrize(
+    ("conn_cfg", "expected_msg"),
+    [
+        pytest.param(
+            {"thick_mode": True, "externalauth": True, "homogeneous": True},
+            "without token auth requires homogeneous=False",
+            id="non-token-homogeneous-true",
+        ),
+        pytest.param(
+            {"thick_mode": True, "externalauth": True, "homogeneous": True, "extra_auth_params": {}},
+            "without token auth requires homogeneous=False",
+            id="empty-extra-auth-homogeneous-true",
+        ),
+        pytest.param(
+            {"thick_mode": True, "externalauth": True, "token_auth": "OCI_TOKEN", "homogeneous": False},
+            "token authentication requires homogeneous=True",
+            id="token-homogeneous-false",
+        ),
+        pytest.param(
+            {"thick_mode": True, "externalauth": False, "access_token": "tok"},
+            "token authentication requires externalauth=True",
+            id="token-externalauth-false",
+        ),
+        pytest.param(
+            {"thick_mode": True, "params": oracledb.PoolParams(token_auth="OCI_TOKEN", homogeneous=False)},
+            "token authentication requires homogeneous=True",
+            id="token-params-homogeneous-false",
+        ),
+    ],
+)
+def test_oracle_thick_mode_externalauth_coupled_validation(
+    conn_cfg: dict[str, Any], expected_msg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Thick-mode pools reject invalid externalauth/homogeneous/token-auth combinations."""
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: False)
+    create_pool = Mock()
+    monkeypatch.setattr(oracle_config_module.oracledb, "create_pool", create_pool)
+    config = OracleSyncConfig(connection_config=conn_cfg)
+
+    with pytest.raises(ImproperConfigurationError, match=expected_msg):
+        config._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    create_pool.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_oracle_standalone_create_connection_strips_homogeneous_with_externalauth(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone connect calls strip homogeneous even when externalauth=True is set."""
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_connect(**kwargs: Any) -> object:
+        seen_kwargs.update(kwargs)
+        return _StubConnection()
+
+    async def fake_connect_async(**kwargs: Any) -> object:
+        seen_kwargs.update(kwargs)
+        return _StubConnection()
+
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    monkeypatch.setattr(
+        oracle_config_module.oracledb,
+        "connect_async" if asynchronous else "connect",
+        fake_connect_async if asynchronous else fake_connect,
+    )
+    config_cls = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    config = config_cls(connection_config={"dsn": "localhost/xe", "externalauth": True, "homogeneous": False})
+    result = config.create_connection()
+    if isawaitable(result):
+        await result
+
+    assert seen_kwargs["externalauth"] is True
+    assert "homogeneous" not in seen_kwargs
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_dsn", "expected_user"),
+    [
+        pytest.param(
+            {"url": "top-host/svc", "extra": {"dsn": "extra-host/svc"}, "username": "top_user", "extra_noop": 1},
+            "top-host/svc",
+            "top_user",
+            id="top-url-beats-extra-dsn",
+        ),
+        pytest.param(
+            {
+                "connection_string": "top-cs/svc",
+                "topology": OracleTopologyConfig(
+                    endpoints=(OracleEndpoint(host="topo-host", port=1521),), service_name="topo_svc"
+                ),
+                "username": "top_user",
+                "extra": {"dsn": "extra-host/svc", "user": "extra_user"},
+            },
+            "top-cs/svc",
+            "top_user",
+            id="top-connection-string-and-username-beat-topology-and-extra",
+        ),
+        pytest.param(
+            {
+                "topology": OracleTopologyConfig(
+                    endpoints=(OracleEndpoint(host="topo-host", port=1521),), service_name="topo_svc"
+                ),
+                "extra": {"dsn": "extra-host/svc", "username": "extra_user"},
+            },
+            "(SERVICE_NAME=topo_svc)",
+            "extra_user",
+            id="top-topology-beats-extra-dsn",
+        ),
+    ],
+)
+def test_oracle_build_connection_config_alias_precedence(
+    raw_config: dict[str, Any], expected_dsn: str, expected_user: str
+) -> None:
+    """Top-level DSN and user aliases outrank topology and extra aliases."""
+    extra_input = raw_config.get("extra")
+    extra_snapshot = dict(extra_input) if isinstance(extra_input, dict) else None
+    built = build_connection_config(raw_config)
+    assert expected_dsn in built["dsn"]
+    assert built["user"] == expected_user
+    assert "url" not in built
+    assert "connection_string" not in built
+    assert "username" not in built
+    if extra_snapshot is not None:
+        assert raw_config["extra"] == extra_snapshot
+
+
+@pytest.mark.parametrize(
+    ("overrides", "absent_key", "expected_key", "expected_value"),
+    [
+        pytest.param({"username": "new_user"}, "username", "user", "new_user", id="username-replaces-user"),
+        pytest.param({"url": "new-host/newsvc"}, "url", "dsn", "new-host/newsvc", id="url-replaces-dsn"),
+        pytest.param(
+            {"connection_string": "cs-host/cssvc"},
+            "connection_string",
+            "dsn",
+            "cs-host/cssvc",
+            id="connection-string-replaces-dsn",
+        ),
+        pytest.param({"instance_name": "inst2"}, None, "instance_name", "inst2", id="instance-name-clears-source-dsn"),
+    ],
+)
+def test_oracle_derive_pool_clears_canonical_keys_for_aliases_and_instance_name(
+    overrides: dict[str, Any], absent_key: str | None, expected_key: str, expected_value: str
+) -> None:
+    """derive_pool clears inherited canonical keys when alias or instance_name overrides are supplied."""
+    base = OracleSyncConfig(
+        connection_config={
+            "user": "old_user",
+            "password": "pw",
+            "topology": OracleTopologyConfig(
+                endpoints=(OracleEndpoint(host="old-host", port=1521),), service_name="old_svc"
+            ),
+        }
+    )
+    derived = base.derive_pool(connection_config_overrides=overrides)
+    if absent_key is not None:
+        assert absent_key not in derived.connection_config
+    assert derived.connection_config[expected_key] == expected_value
+    if "instance_name" in overrides:
+        assert "old_svc" not in derived.connection_config.get("dsn", "")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_oracle_create_pool_strips_connect_only_conn_class_and_pool(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_create_pool strips connect-only conn_class and pool keys."""
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_create_pool(**kwargs: Any) -> object:
+        seen_kwargs.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    monkeypatch.setattr(
+        oracle_config_module.oracledb, "create_pool_async" if asynchronous else "create_pool", fake_create_pool
+    )
+    config_cls = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    config = config_cls(connection_config={"dsn": "localhost/xe", "conn_class": object, "pool": object()})
+    result = config._create_pool()  # pyright: ignore[reportPrivateUsage]
+    if isawaitable(result):
+        await result
+
+    assert "conn_class" not in seen_kwargs
+    assert "pool" not in seen_kwargs
+
+
+def test_oracle_extra_wallet_zip_extracted_and_cleaned_up_on_close_pool() -> None:
+    """wallet_zip passed inside extra is tracked and removed when close_pool runs."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("ewallet.pem", b"pem-bytes")
+    extra = {"wallet_zip": buf.getvalue()}
+    config = OracleSyncConfig(
+        connection_instance=Mock(),
+        connection_config={"user": "admin", "password": "pw", "dsn": "localhost/xe", "extra": extra},
+    )
+    wallet_dir = config._extracted_wallet_dir  # pyright: ignore[reportPrivateUsage]
+    assert wallet_dir is not None
+    assert wallet_dir.exists()
+    assert "wallet_zip" in extra
+    assert "wallet_zip" not in config.connection_config
+    config._close_pool()  # pyright: ignore[reportPrivateUsage]
+    assert not wallet_dir.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_oracle_create_connection_maps_oracledb_error(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """create_connection wraps native oracledb.Error via create_mapped_exception."""
+    native_error = InterfaceError("DPY-4011: connection closed")
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: True)
+    if asynchronous:
+        monkeypatch.setattr(oracle_config_module.oracledb, "connect_async", AsyncMock(side_effect=native_error))
+    else:
+        monkeypatch.setattr(oracle_config_module.oracledb, "connect", Mock(side_effect=native_error))
+    config_cls = OracleAsyncConfig if asynchronous else OracleSyncConfig
+    config = config_cls(connection_config={"dsn": "localhost/xe"})
+
+    with pytest.raises(SQLSpecError) as caught:
+        await _create_standalone_oracle_connection(config)
+
+    assert not isinstance(caught.value, NativeOracleError)
+
+
+async def test_oracle_async_rejects_already_active_thick_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OracleAsyncConfig rejects active Thick mode even without thick_mode options."""
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: False)
+    create_pool_async = Mock()
+    connect_async = AsyncMock()
+    monkeypatch.setattr(oracle_config_module.oracledb, "create_pool_async", create_pool_async)
+    monkeypatch.setattr(oracle_config_module.oracledb, "connect_async", connect_async)
+    config = OracleAsyncConfig(connection_config={"dsn": "localhost/xe"})
+
+    with pytest.raises(ImproperConfigurationError, match="only supports Thin mode"):
+        await config._create_pool()  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ImproperConfigurationError, match="only supports Thin mode"):
+        await config.create_connection()
+
+    create_pool_async.assert_not_called()
+    connect_async.assert_not_called()
+
+
+@pytest.mark.parametrize("config_type", [OracleSyncConfig, OracleAsyncConfig])
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"dsn": "host:1521/svc"}, id="implicit-tcp-easy-connect"),
+        pytest.param({"dsn": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521)))"}, id="explicit-tcp-tns"),
+        pytest.param({"protocol": "tcp", "dsn": "tcps://host/svc"}, id="conflicting-protocol"),
+    ],
+)
+def test_oracle_deepsec_requires_explicit_tcps(config_type: type[Any], params: dict[str, Any]) -> None:
+    """Deep Data Security rejects default plain-TCP Easy Connect and conflicting protocols."""
+    from sqlspec.adapters.oracledb import OracleEndUserSecurityConfig
+
+    hook = OracleSessionContextConfig(end_user_security=OracleEndUserSecurityConfig("token"))
+    with pytest.raises(ImproperConfigurationError, match="TCPS"):
+        config_type(connection_config=params, driver_features={"session_context_hook": hook})
+
+
+@pytest.mark.parametrize("config_type", [OracleSyncConfig, OracleAsyncConfig])
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"protocol": "tcps", "dsn": "host:1522/svc"}, id="protocol-tcps"),
+        pytest.param({"dsn": "tcps://host:1522/svc"}, id="tcps-uri"),
+        pytest.param({"dsn": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=h)(PORT=1522)))"}, id="tcps-tns"),
+    ],
+)
+def test_oracle_deepsec_accepts_explicit_tcps(config_type: type[Any], params: dict[str, Any]) -> None:
+    """Deep Data Security accepts explicit TCPS protocol, URI scheme, or TNS descriptor."""
+    from sqlspec.adapters.oracledb import OracleEndUserSecurityConfig
+
+    hook = OracleSessionContextConfig(end_user_security=OracleEndUserSecurityConfig("token"))
+    config = config_type(connection_config=params, driver_features={"session_context_hook": hook})
+    assert config.driver_features["session_context_hook"] is hook
+
+
+def test_oracle_thick_mode_warns_when_config_dir_ignored(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Warn when config_dir is set while Thick mode is already active with DSN passthrough."""
+    monkeypatch.setattr(oracle_config_module.oracledb, "is_thin_mode", lambda: False)
+    monkeypatch.setattr(oracle_config_module.oracledb, "create_pool", lambda **_kwargs: object())
+    config = OracleSyncConfig(connection_config={"dsn": "ORCL", "config_dir": "/oracle/admin"})
+
+    with caplog.at_level("WARNING", logger=oracle_config_module.__name__):
+        config._create_pool()  # pyright: ignore[reportPrivateUsage]
+
+    assert "config_dir" in caplog.text
+
+
+def test_oracle_connection_params_docstrings_corrected() -> None:
+    """OracleConnectionParams documents accurate pool_alias, token_auth, and use_eztls semantics."""
+    source = Path(oracle_config_module.__file__).read_text(encoding="utf-8")
+    assert "AZURE_TOKEN" not in source
+    assert "AZURE_SERVICE_PRINCIPAL" in source
+    assert "AZURE_MANAGED_IDENTITY" in source
+    assert "Thin or Thick mode" in source
+    assert "Enable Oracle EZTLS simplified TLS configuration in Thin mode." not in source
