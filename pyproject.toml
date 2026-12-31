@@ -438,6 +438,13 @@ filename = "sqlspec/__metadata__.py"
 replace = '__version__ = "{new_version}"'
 search = '__version__ = "{current_version}"'
 
+[[tool.bumpversion.files]]
+filename = "docs/changelog.md"
+ignore_missing_version = true
+include_bumps = ["patch", "minor", "major"]
+replace = "### v{new_version}"
+search = "### Unreleased"
+
 [tool.codespell]
 ignore-words-list = "te,ECT,SELCT,froms,ccompiler,BRIN,ageIn,notin,DOUB,checkin"
 skip = 'uv.lock'
