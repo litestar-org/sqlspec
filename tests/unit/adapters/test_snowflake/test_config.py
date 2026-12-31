@@ -388,6 +388,27 @@ def test_normalize_mixed_private_key_password_top_level_beats_extra() -> None:
     assert "private_key_file_pwd" not in normalized
 
 
+@pytest.mark.parametrize("extra_pwd_key", ["private_key_password", "private_key_file_pwd"])
+def test_private_key_passphrase_beats_extra_password_aliases(extra_pwd_key: str) -> None:
+    """Top-level private_key_passphrase overrides extra key password aliases in direct and derived configs."""
+    direct = normalize_connection_params({
+        "account": "acct",
+        "private_key_file": "writer.pem",
+        "private_key_passphrase": "new",
+        "extra": {extra_pwd_key: "old"},
+    })
+    assert direct["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in direct
+
+    primary = SnowflakeConfig(connection_config={"account": "acct", "user": "writer", "private_key_file": "writer.pem"})
+    derived = primary.derive_pool(private_key_passphrase="new", extra={extra_pwd_key: "old", "role": "ANALYST"})
+    assert extra_pwd_key not in derived.connection_config.get("extra", {})
+    assert derived.connection_config["extra"] == {"role": "ANALYST"}
+    normalized = normalize_connection_params(derived.connection_config)
+    assert normalized["private_key_password"] == "new"
+    assert "private_key_file_pwd" not in normalized
+
+
 def test_derive_pool_honors_explicit_paramstyle_override() -> None:
     """SnowflakeConfig.derive_pool updates execution parameter style when paramstyle is overridden."""
     from sqlspec.core.parameters._types import ParameterStyle

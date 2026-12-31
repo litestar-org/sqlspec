@@ -241,7 +241,7 @@ def normalize_connection_params(connection_config: Mapping[str, Any]) -> dict[st
     if extra_user is not None:
         params.setdefault("user", extra_user)
     extra_key_password = pop_alias(extra_dict, ("private_key_password", "private_key_file_pwd"))
-    if extra_key_password is not None:
+    if extra_key_password is not None and params.get("private_key_passphrase") is None:
         params.setdefault("private_key_password", extra_key_password)
     for key, value in extra_dict.items():
         if (value is not None or key == "application") and key not in POOL_CONFIG_KEYS:
@@ -340,9 +340,20 @@ def merge_snowflake_derive_overrides(base_config: Mapping[str, Any], overrides: 
         result.pop("private_key_file_pwd", None)
         shadowed.add("private_key_file_pwd")
     extra = result.get("extra")
-    if (type(extra) is dict or isinstance(extra, Mapping)) and "extra" not in overrides:
-        extra = {key: value for key, value in extra.items() if key not in shadowed}
-        result["extra"] = extra
+    if type(extra) is dict or isinstance(extra, Mapping):
+        if "extra" not in overrides:
+            extra = {key: value for key, value in extra.items() if key not in shadowed}
+            result["extra"] = extra
+        elif overrides.get("private_key_passphrase") is not None:
+            extra = {
+                key: value
+                for key, value in extra.items()
+                if key not in {"private_key_password", "private_key_file_pwd"} or key in overrides
+            }
+            if extra:
+                result["extra"] = extra
+            else:
+                result.pop("extra", None)
     if "session_parameters" not in overrides:
         inherited_session = result.get("session_parameters")
         if inherited_session is None and (type(extra) is dict or isinstance(extra, Mapping)):
