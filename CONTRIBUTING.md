@@ -149,4 +149,13 @@ make release bump=patch
 make pre-release version=0.70.0-alpha.1
 ```
 
+### Changelog Entries
+
+Add user-visible changes to `docs/changelog.md` under `### Unreleased` in the same PR (creating the heading directly under `## Recent Updates` if it is not present):
+
+- Group bullets under `**Breaking changes:**`, `**Deprecated:**`, `**Added:**`, `**Changed:**`, or `**Fixed:**`.
+- Write plain, user-facing summaries referencing exact public names and link the PR (`([#1234](https://github.com/litestar-org/sqlspec/pull/1234))`).
+- Skip internal-only edits and version-bump lines.
+- During `make release bump=patch|minor|major`, `bump-my-version` automatically renames `### Unreleased` to `### v{new_version}` (skipping pre-releases and missing headings). Optionally add a short theme suffix (`### v{new_version} - ...`) in the release PR.
+
 See the [SQLSpec Releases](/releases/) guide for versioning schemes, pre-release cadences, deprecation policies, and the automated CI publishing pipeline.

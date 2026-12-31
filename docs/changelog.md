@@ -7,44 +7,46 @@ important operational fixes.
 
 ## Recent Updates
 
-### Unreleased
+### v0.79.0 - Optional CLI, automated extension schemas, adapter alignment, and core fixes
 
 **Breaking changes:**
 
 * Removed `rich-click` from base dependencies. The `sqlspec[cli]` extra now installs only `click`. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
 * Running `sqlspec` without Click installed prints an install hint for `sqlspec[cli]` and exits with code 1. When `rich` or `rich-click` is already installed, SQLSpec uses it for styled output. Otherwise it prints plain text. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* `migration_mode="versioned"` is no longer accepted for the built-in `events` and `litestar` extensions (third-party extensions can still use it). Those extensions now create and update their own tables automatically. Existing recorded extension migrations still pass `verify --strict`, and `downgrade base` still drops extension tables. ([#1079](https://github.com/litestar-org/sqlspec/pull/1079))
+* Removed deprecated APIs: Spanner `provide_read_session()`; Flask, Sanic, and Starlette `get_or_create_session()`; Litestar `pool_provider_maker`, `connection_provider_maker`, `session_provider_maker`, `provide_request_session`, and `provide_request_connection` (including `_sync` and `_async` forms); `create_cache_key()`; `try_hydrate_tuple_row*_to_msgspec()`; deprecated `sqlspec.utils.type_guards` helpers; `SQLCommenterAttributes`; `TeradataLitestarConfig`; `row_deletion_policy` on Spanner Litestar stores; and MySQL and MariaDB `*_by_name` DDL queries. ([#1079](https://github.com/litestar-org/sqlspec/pull/1079))
+
+**Deprecated:**
+
+* Deprecated rarely used helpers for planned removal in `0.81.0`, including `ensure_arrow_table`, `PortalManager.get_instance`, `CreateMaterializedView.refresh_mode`, `BaseInputConverter`, `SQLResult.add_statement_result`, `append_wire_sqlcomment`, `merge_db2_table_lists`, `merge_teradata_table_lists`, `BigQueryMetadataScope.dataset_prefix`, `DataDictionaryMixin.get_cached_version`, `adbc_driver_manager_entrypoint`, `resolve_poll_interval`, and `extract_duality_etag`. ([#1079](https://github.com/litestar-org/sqlspec/pull/1079))
 
 **Changed:**
 
 * Loaded `click`, `rich-click`, `rich`, `sqlspec.config`, and migration modules on demand across `sqlspec.cli`, `sqlspec.migrations`, and `sqlspec.extensions.litestar`. Importing `SQLSpecPlugin` no longer loads CLI packages, and `sqlspec --help` no longer loads `sqlglot`. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
 * Added `-y` and `--yes` as aliases for `--no-prompt` on migration commands. Added `--no-package` to `sqlspec init`, hid the deprecated `adk` group from help, and ordered commands by workflow. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* `upgrade --dry-run` now prints the statements extensions would run without changing the database. Retired indexes are dropped only when the database reports they exist, and manual table-change errors name the column and statement to run. ([#1079](https://github.com/litestar-org/sqlspec/pull/1079))
+* Shared common logic across drivers, extensions, and adapters (including `select_to_storage()`, session cleanup, catalog helpers, PostgreSQL event helpers, Db2 and pydrda Litestar base stores, and web extension teardown helpers) with no public API changes. ([#1078](https://github.com/litestar-org/sqlspec/pull/1078))
+* Moved MySQL bulk-load encoding off the event loop, cached output converters, reduced per-row work across adapters, and loaded Prometheus and OpenTelemetry dependencies on first use. ([#1077](https://github.com/litestar-org/sqlspec/pull/1077))
 * Explicit connection options now take precedence over the same key in `extra` across adapters, and `extra` accepts any `Mapping`. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `parse_odbc_connection_string()` raises `ImproperConfigurationError` for malformed segments that were previously ignored. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Removed connection options that installed drivers do not accept, including 15 `psqlpy` options, `asyncmy` `write_timeout`, `pymssql` and `sybase` `conv`, and `snowflake` `ocsp_fail_open`, `insecure_mode`, `network_timeout`, and `socket_timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
 * Replaced Teradata `sJson` with `sConnectParams` and Databricks `_user_agent_entry` with `user_agent_entry`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
 * Unknown URL schemes and unsupported DSN options now raise `ImproperConfigurationError`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
 * `mssql_python` applies `command_timeout` to the acquired connection separately from the login `timeout`. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
+* Updated the removal target for deprecated `0.77.0` APIs from `0.78.0` to `0.80.0`. This covers the Google ADK extension (`sqlspec.extensions.adk`, `sqlspec[adk]`, adapter ADK stores, `extension_config["adk"]`, and `sqlspec adk` CLI commands), `create_cache_key()`, deprecated `sqlspec.utils.type_guards` helpers, and the `try_hydrate_tuple_row*_to_msgspec()` wrappers. ([#1058](https://github.com/litestar-org/sqlspec/pull/1058))
+* Added warm-path caches for filtered SQL, count and pagination rewrites, named-parameter execution, and CTE builder compilation. Built-in filters now generate deterministic bind names and run in `WHERE`, `ORDER BY`, and pagination order. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055), [#1056](https://github.com/litestar-org/sqlspec/pull/1056))
+* Switched table metadata introspection to a single dependency-ordered catalog query across SQL Server, Db2, Teradata, SQL Anywhere, and Sybase. ([#1056](https://github.com/litestar-org/sqlspec/pull/1056))
+* Expanded unit test coverage across core compilation, builders, migrations, data dictionaries, storage, schema codecs, web extensions, and database adapters, added `Final` annotations across compiled module globals, and updated `tools/scripts/bench_subsystems.py` to freeze GC across rounds and wrap SQLite INSERT baselines in matching per-batch transactions. ([#1058](https://github.com/litestar-org/sqlspec/pull/1058))
+* Upgraded locked dependencies in `uv.lock` (`adbc-driver-db2` 0.3.3, `authlib` 1.10.0, `cloud-sql-python-connector` 1.24.4, `fastapi` 0.168.4, `griffelib` 2.5.0, `httpcore2` 2.18.2, `httpx2` 2.18.2, `mkdocstrings-python` 2.0.12, `polyfactory` 3.5.1, `prek` 0.6.2, `psycopg` and `psycopg-binary` 3.3.11, `pyarrow-stubs` 26.0.1.20261223, `pygments` 2.21.1, `types-protobuf` 7.37.0.20261223, `types-psutil` 7.2.2.20261223, and `types-pytz` 2026.6.0.20261223). Excluded `pyarrow==27.0.0` across Arrow extras (`pyarrow>=14.0.1,!=27.0.0`) due to an upstream JSONL reader capacity regression on records larger than ~1 MiB ([apache/arrow#56351](https://github.com/apache/arrow/issues/56351)).
 
 **Fixed:**
 
 * Fixed alias registration for `make-migration` and `database` on plain Click without modifying `click.Group` globally. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
 * Routed CLI configuration errors to stderr and escaped exception text before rendering. ([#1082](https://github.com/litestar-org/sqlspec/pull/1082))
+* Fixed `StatementConfig.replace()` mutating the original validator, bounded internal caches with `clear_all_caches()` clearing them, made Oracle `MERGE` check every row when inferring column types, made free-threaded cache access and `provide_pool()` locking thread-safe, tracked `aiosqlite` transaction state off the event loop, marked BigQuery transactions active only after start, stopped failed `ack()` calls from triggering `nack()`, committed Litestar session renewals on owned connections (with Oracle reading before commit), and made Snowflake `select_to_arrow(..., native_only=True)` raise when native Arrow results are unavailable. ([#1077](https://github.com/litestar-org/sqlspec/pull/1077))
 * Standardized connection and DSN error messages across adapters. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * `derive_pool()` `extra` overrides replace inherited connection options. ([#1075](https://github.com/litestar-org/sqlspec/pull/1075))
 * Aligned connection and pool options with the installed driver across adapters. ([#1076](https://github.com/litestar-org/sqlspec/pull/1076))
-
-### v0.79.0 - Core caching, migration, catalog, storage, and adapter fixes
-
-**Changed:**
-
-* Updated the removal target for deprecated `0.77.0` APIs from `0.78.0` to `0.80.0`. This covers the Google ADK extension (`sqlspec.extensions.adk`, `sqlspec[adk]`, adapter ADK stores, `extension_config["adk"]`, and `sqlspec adk` CLI commands), `create_cache_key()`, deprecated `sqlspec.utils.type_guards` helpers, and the `try_hydrate_tuple_row*_to_msgspec()` wrappers. ([#1058](https://github.com/litestar-org/sqlspec/pull/1058))
-* Added warm-path caches for filtered SQL, count and pagination rewrites, named-parameter execution, and CTE builder compilation. Built-in filters now generate deterministic bind names and run in `WHERE`, `ORDER BY`, and pagination order. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055), [#1056](https://github.com/litestar-org/sqlspec/pull/1056))
-* Switched table metadata introspection to a single dependency-ordered catalog query across SQL Server, Db2, Teradata, SQL Anywhere, and Sybase. ([#1056](https://github.com/litestar-org/sqlspec/pull/1056))
-* Expanded unit test coverage across core compilation, builders, migrations, data dictionaries, storage, schema codecs, web extensions, and database adapters, added `Final` annotations across compiled module globals, and updated `tools/scripts/bench_subsystems.py` to freeze GC across rounds and wrap SQLite INSERT baselines in matching per-batch transactions. ([#1058](https://github.com/litestar-org/sqlspec/pull/1058))
-* Upgraded locked dependencies in `uv.lock` (`adbc-driver-db2` 0.3.3, `authlib` 1.10.0, `fastapi` 0.168.4, `griffelib` 2.5.0, `mkdocstrings-python` 2.0.12, `prek` 0.6.2, and `pyarrow-stubs` 26.0.1.20261221). Excluded `pyarrow==27.0.0` across Arrow extras (`pyarrow>=14.0.1,!=27.0.0`) due to an upstream JSONL reader capacity regression on records larger than ~1 MiB ([apache/arrow#56351](https://github.com/apache/arrow/issues/56351)).
-
-**Fixed:**
-
 * Fixed transformer error propagation, cache isolation, and parameter conversion and rebinding across `SQL`, `StatementConfig`, `SQLProcessor`, and `ParameterProcessor`. Fixed `QueryBuilder` identifier quoting, dialect-aware `WHERE` parsing, CTE cache keys, `Values` batches, `MERGE` type widening, DDL clauses, and Sybase, Teradata, and Db2 dialect generation. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055), [#1056](https://github.com/litestar-org/sqlspec/pull/1056))
 * Fixed `CursorFilter`, `LimitOffsetFilter`, `select_with_total()`, `execute_many()`, `split_sql_script()`, and `sqlcommenter` edge cases, including non-transactional SQLite directives, Oracle slash terminators, and trailing line comments. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055))
 * Closed checkout and cancellation races in `AsyncBoundedConnectionPool` and `SyncTaskConnectionPool`, fixed transaction and read-routing bugs in `SQLSpecAsyncService` and `SQLSpecSyncService`, updated `SpanManager.end_span()` to clean up on `BaseException` cancellations, and fixed dialect literal redaction. ([#1055](https://github.com/litestar-org/sqlspec/pull/1055))
