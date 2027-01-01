@@ -1387,14 +1387,18 @@ def _format_fts_options(options: "tuple[str, ...]") -> str:
 def _datetime_to_julian(dt: datetime) -> float:
     """Convert datetime to Julian Day number for SQLite storage."""
     res = datetime_to_julian(dt)
-    assert res is not None
+    if res is None:
+        msg = "Expected non-null datetime value for Julian conversion."
+        raise ValueError(msg)
     return res
 
 
 def _julian_to_datetime(julian: float) -> datetime:
     """Convert Julian Day number back to datetime."""
     res = julian_to_datetime(julian)
-    assert res is not None
+    if res is None:
+        msg = "Expected non-null Julian value for datetime conversion."
+        raise ValueError(msg)
     return res
 
 

@@ -767,56 +767,47 @@ skip-magic-trailing-comma = true
 [tool.ruff.lint]
 explicit-preview-rules = true
 extend-safe-fixes = ["TC"]
-extend-select = ["ASYNC119", "DOC402"]
-fixable = ["ALL"]
+extend-select = [
+  "missing-docstring-yields-section",
+  "yield-in-context-manager-in-async-generator",
+]
 ignore = [
-  "A002",     # ruff - function argument is shadowing a python builtin
-  "A005",     # flake8 - Module `x` shadows a Python standard-library module
-  "ANN401",   # Dynamically typed expressions (typing.Any) are disallowed
-  "ARG001",   # Unused function argument
-  "ARG002",   # Unused method argument
-  "ASYNC109", # async function definition with a `timeout` parameter
-  "B010",     # flake8-bugbear - do not call setattr with a constant attribute value
-  "B903",     # class could be a dataclass or named tuple
-  "B904",     # Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None`
-  "BLE001",   # pylint - Blind exception
-  "COM812",   # flake8-comma - Missing trailing comma
-  "CPY001",   # pycodestyle - Missing copyright notice at the top of the file
-  "D101",     # pydocstyle - missing docstring in public class
-  "D102",     # pydocstyle - missing docstring in public method
-  "D103",     # pydocstyle - missing docstring in public function
-  "D105",     # pydocstyle - missing docstring in magic method
-  "D107",     # pydocstyle - missing docstring in __init__
-  "D202",     # pydocstyle - no blank lines allowed after function docstring
-  "D415",     # pydocstyle - first line should end with a period, question mark, or exclamation point
-  "DOC201",   # pydocstyle - Missing return statement
-  "DOC202",   # pydocstyle - Code should not have a return section in the docstring
-  "DOC501",   # pydocstyle - Missing raise information in docstring
-  "E501",     # pycodestyle line too long, handled by ruff format
-  "FBT001",   # Boolean-typed positional argument in function definition
-  "FBT002",   # Boolean default positional argument in function definition
-  "FBT003",   # Boolean positional value in function call
-  "ISC001",   # Ruff formatter incompatible
-  "PLC0415",  # pylint - `import` should be at the top of the file
-  "PLR0904",  # too many public methods
-  "PLR0911",  # pylint - Too many return statements
-  "PLR0912",  # pylint - Too many branches
-  "PLR0913",  # pylint - Too many arguments in function definition
-  "PLR0914",  # pylint - Too many statements
-  "PLR0915",  # pylint - Too many lines in module
-  "PLR0916",  # pylint - Too many statements in function
-  "PLR0917",  # pylint - Too many statements in class
-  "PLR6301",  # method could be static or class method
-  "PLW0603",  # Using the global statement to update is discouraged
-  "PLW0717",  # too many statements in try block
-  "PLW2901",  # pylint - for loop variable overwritten by assignment target
-  "PYI036",   # pyright - Missing type annotation for `__aexit__`
-  "RUF012",   # Ruff-specific rule - annotated with classvar
-  "RUF029",   # Ruff - function is declared as async but has no awaitable calls
-  "RUF067",   # ruff - init should only have import statements
-  "S101",     # S101 - Use of assert
-  "S608",     # ruff - Possible sql injection
-  "SLF001",   # ruff - access of private method outside of class
+  "any-type",
+  "bad-exit-annotation",
+  "blank-line-after-function-docstring",
+  "boolean-annotated-positional-parameter",
+  "boolean-positional-parameter-default",
+  "boolean-positional-value-in-call",
+  "catch-exception-or-base-exception",
+  "class-as-data-structure",
+  "global-statement",
+  "import-outside-top-level",
+  "line-too-long",
+  "missing-copyright-notice",
+  "missing-docstring-returns-section",
+  "missing-trailing-comma",
+  "non-empty-init-module",
+  "private-member-access",
+  "raise-without-from-inside-except",
+  "redefined-for-or-with-target",
+  "setattr-with-constant",
+  "suspicious-sql-string-construction",
+  "too-many-branches",
+  "too-many-locals",
+  "too-many-parameters",
+  "too-many-positional-parameters",
+  "too-many-public-methods",
+  "too-many-return-statements",
+  "too-many-statements",
+  "too-many-statements-in-try-clause",
+  "undocumented-magic-method",
+  "undocumented-public-function",
+  "undocumented-public-init",
+  "undocumented-public-method",
+  "undocumented-raised-exception",
+  "unused-function-parameter",
+  "unused-method-parameter",
+  "unused-self",
 ]
 preview = true
 select = ["ALL"]
@@ -829,56 +820,87 @@ max-complexity = 25
 
 [tool.ruff.lint.pylint]
 max-bool-expr = 10
-max-branches = 20
-max-locals = 20
 max-nested-blocks = 7
-max-returns = 15
-
-[tool.ruff.lint.pep8-naming]
-classmethod-decorators = ["classmethod"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["sqlspec", "tests"]
 split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
-"docs/examples/**" = ["B", "DTZ", "PLR2004", "RET", "S", "T201", "TC"]
-"sqlspec/adapters/spanner/config.py" = ["PLC2801"]
-"sqlspec/migrations/utils.py" = ["S404"]
+"docs/examples/**" = [
+  "assert",
+  "hardcoded-password-string",
+  "magic-value-comparison",
+  "mutable-class-default",
+  "print",
+  "undocumented-public-class",
+  "unnecessary-assign",
+  "unused-async",
+]
+"sqlspec/adapters/aiomysql/driver.py" = ["async-function-with-timeout"]
+"sqlspec/adapters/asyncmy/driver.py" = ["async-function-with-timeout"]
+"sqlspec/adapters/databricks/driver.py" = ["too-many-boolean-expressions"]
+"sqlspec/adapters/mysqlconnector/driver.py" = ["async-function-with-timeout"]
+"sqlspec/adapters/oracledb/driver.py" = ["async-function-with-timeout"]
+"sqlspec/adapters/psqlpy/events/_hub.py" = ["async-function-with-timeout"]
+"sqlspec/adapters/spanner/config.py" = ["unnecessary-dunder-call"]
+"sqlspec/adapters/spanner/core.py" = ["async-function-with-timeout"]
+"sqlspec/builder/_ddl.py" = ["too-many-boolean-expressions"]
+"sqlspec/builder/_explain.py" = ["builtin-parameter-shadowing"]
+"sqlspec/builder/_factory.py" = ["builtin-parameter-shadowing"]
+"sqlspec/core/explain.py" = ["builtin-parameter-shadowing"]
+"sqlspec/core/splitter.py" = ["builtin-parameter-shadowing"]
+"sqlspec/core/statement.py" = ["builtin-parameter-shadowing", "too-many-boolean-expressions"]
+"sqlspec/dialects/**" = ["mutable-class-default"]
+"sqlspec/driver/_async.py" = ["extraneous-docstring-returns-section"]
+"sqlspec/driver/_common.py" = ["too-many-boolean-expressions"]
+"sqlspec/driver/_sync.py" = ["extraneous-docstring-returns-section"]
+"sqlspec/driver/_tenant.py" = ["async-function-with-timeout"]
+"sqlspec/driver/_wire_arrow.py" = ["unused-async"]
+"sqlspec/extensions/adk/artifact/store.py" = ["extraneous-docstring-returns-section"]
+"sqlspec/extensions/adk/migrations/0002_create_mssql_python_memory.py" = ["unused-async"]
+"sqlspec/extensions/litestar/handlers.py" = ["unused-async"]
+"sqlspec/migrations/utils.py" = ["suspicious-subprocess-import"]
+"sqlspec/protocols.py" = ["extraneous-docstring-returns-section"]
+"sqlspec/typing.py" = ["stdlib-module-shadowing"]
+"sqlspec/utils/arrow_helpers.py" = ["unused-async"]
+"sqlspec/utils/concurrency/_tasks.py" = ["async-function-with-timeout"]
 "tests/**/*.*" = [
   "A",
+  "ANN",
   "ARG",
   "B",
-  "BLE",
-  "C901",
   "D",
+  "DOC",
   "DTZ",
   "EM",
-  "FBT",
   "G",
   "N",
-  "PGH",
   "PIE",
+  "PLC",
   "PLR",
   "PLW",
+  "PT",
   "PTH",
   "RSE",
   "S",
-  "S101",
   "SIM",
   "TC",
   "TRY",
-  "PT012",
-  "INP001",
-  "DOC",
-  "ERA001",
-  "SLF001",
-  "PLC",
-  "PT",
-  "PERF203",
-  "ANN",
+  "async-function-with-timeout",
+  "complex-structure",
+  "implicit-namespace-package",
+  "mutable-class-default",
+  "unused-async",
 ]
-"tools/**/*.*" = ["D", "ARG", "EM", "TRY", "G", "FBT", "S603", "F811", "PLW0127", "PLR0911", "TID251"]
+"tools/**/*.*" = [
+  "D",
+  "EM",
+  "TRY",
+  "assert",
+  "banned-api",
+  "subprocess-without-shell-equals-true",
+]
 
 [tool.ruff.lint.flake8-tidy-imports]
 # Disallow all relative imports.

@@ -62,7 +62,7 @@ class SQLSpec:
 
     __slots__ = ("__weakref__", "_configs", "_loader", "_loader_runtime", "_observability_config")
 
-    _live_instances: "ClassVar[weakref.WeakSet[SQLSpec]]" = weakref.WeakSet()
+    _live_instances: ClassVar[weakref.WeakSet["SQLSpec"]] = weakref.WeakSet()
     _atexit_registered: ClassVar[bool] = False
 
     def __init__(

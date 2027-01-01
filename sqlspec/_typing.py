@@ -561,7 +561,7 @@ class DTODataStub(Protocol[T]):
 
 @dataclass_transform()
 class AttrsInstanceStub:
-    """Placeholder Implementation for attrs classes"""
+    """Placeholder implementation for attrs classes."""
 
     __attrs_attrs__: ClassVar[tuple[Any, ...]] = ()
     __slots__ = ()
@@ -575,37 +575,37 @@ class AttrsInstanceStub:
 
 
 def attrs_asdict_stub(*args: Any, **kwargs: Any) -> "dict[str, Any]":  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return {}
 
 
 def attrs_define_stub(*args: Any, **kwargs: Any) -> Any:  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return _attrs_define_identity
 
 
 def attrs_field_stub(*args: Any, **kwargs: Any) -> Any:  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return None
 
 
 def attrs_fields_stub(*args: Any, **kwargs: Any) -> "tuple[Any, ...]":  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return ()
 
 
 def attrs_has_stub(*args: Any, **kwargs: Any) -> bool:  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return False
 
 
 def cattrs_unstructure_stub(*args: Any, **kwargs: Any) -> Any:  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return {}
 
 
 def cattrs_structure_stub(*args: Any, **kwargs: Any) -> Any:  # noqa: ARG001
-    """Placeholder implementation"""
+    """Placeholder implementation."""
     return {}
 
 
