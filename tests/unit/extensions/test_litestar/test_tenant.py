@@ -46,7 +46,11 @@ from sqlspec.extensions.litestar import (
     resolve_litestar_tenant,
     set_request_tenant,
 )
+from sqlspec.extensions.litestar._tenant_resolution import _DEFAULT_ROUTE_PLAN_CACHE, clear_route_tenant_plans
+from sqlspec.extensions.litestar.plugin import SQLSpecTenantRequestMiddleware, _TenantResolutionTarget
+from sqlspec.extensions.litestar.tenant import resolve_route_tenant
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
+from tests.unit.extensions._tenant_configs import AsyncRecordingStrategy, TenantAiosqliteConfig
 from tests.unit.extensions.test_litestar._request import within_tenant_request
 
 if TYPE_CHECKING:
@@ -848,3 +852,62 @@ async def test_require_tenant_initializes_frozenset_and_pool_key_writes_visible_
     assert tenant_receipt_key("alpha_pool") not in cfg_state.tenant_receipt_keys
     resolved = resolve_route_tenant(scope, cfg_state.tenant_settings, cfg_state.tenant_receipt_keys)
     assert resolved == TenantContextPayload("acme")
+
+
+async def test_require_tenant_prefers_mounted_litestar_app_over_outer_scope_app() -> None:
+    """Mounted ASGI scopes resolve SQLSpec plugin config from scope['litestar_app'] before scope['app']."""
+    config = TenantAiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        driver_features={"tenant_strategy": AsyncRecordingStrategy()},
+        extension_config={
+            "litestar": {"session_key": "mounted_db", "connection_key": "mounted_conn", "pool_key": "mounted_pool"}
+        },
+    )
+    plugin = SQLSpecPlugin(config)
+    mounted_app = Litestar([], openapi_config=None, plugins=[plugin])
+    outer_app = Litestar([], openapi_config=None)
+    guard = require_tenant(config_key="mounted_pool")
+    scope: dict[str, Any] = {
+        "type": "http",
+        "app": outer_app,
+        "litestar_app": mounted_app,
+        "user": {"tenant_ids": ("acme",)},
+        "headers": [],
+        "path_params": {},
+    }
+
+    await _invoke_guard(guard, scope, app=outer_app)
+
+    cfg_state = plugin._dependency_state("mounted_pool")
+    assert cfg_state is not None
+    assert resolve_route_tenant(
+        scope, cfg_state.tenant_settings, cfg_state.tenant_receipt_keys
+    ) == TenantContextPayload("acme")
+
+
+def test_tenant_request_middleware_isolates_route_plan_cache_per_instance() -> None:
+    """Each SQLSpecTenantRequestMiddleware owns an isolated route-plan cache even for slotted handlers."""
+
+    class _SlottedHandler:
+        __slots__ = ("opt",)
+
+        def __init__(self, *, bypass: bool) -> None:
+            self.opt = {"tenant_bypass": bypass}
+
+    clear_route_tenant_plans()
+    config_a = AiosqliteConfig(connection_config={"database": ":memory:"})
+    config_b = AiosqliteConfig(connection_config={"database": ":memory:"})
+    mw_a = SQLSpecTenantRequestMiddleware(
+        targets=(_TenantResolutionTarget(config=config_a, settings=TenantResolutionSettings(), receipt_state_keys=()),)
+    )
+    mw_b = SQLSpecTenantRequestMiddleware(
+        targets=(_TenantResolutionTarget(config=config_b, settings=TenantResolutionSettings(), receipt_state_keys=()),)
+    )
+
+    slotted_handler = _SlottedHandler(bypass=True)
+    scope = cast("Scope", {"type": "http", "route_handler": slotted_handler})
+    resolved = mw_a._resolve(scope, config_a)
+    assert resolved == TenantContextPayload.bypass()
+    assert id(slotted_handler) in mw_a._plan_cache._fallback
+    assert id(slotted_handler) not in mw_b._plan_cache._fallback
+    assert id(slotted_handler) not in _DEFAULT_ROUTE_PLAN_CACHE._fallback

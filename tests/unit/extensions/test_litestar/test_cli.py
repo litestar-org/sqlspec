@@ -1,14 +1,15 @@
 """Unit tests for Litestar CLI integration with SQLSpec."""
 
 import asyncio
+import copy
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar
-from litestar.cli._utils import LitestarEnv, LitestarGroup
 from litestar.cli.commands.sessions import sessions_group
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.stores.memory import MemoryStore
@@ -19,7 +20,31 @@ from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.adapters.sqlite.litestar import SqliteStore
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar import SQLSpecPlugin
+from sqlspec.extensions.litestar import cli as litestar_cli
+from sqlspec.extensions.litestar._compat import load_litestar_group
 from sqlspec.extensions.litestar.cli import add_sessions_delete_expired_command, get_database_migration_plugin
+from sqlspec.utils._console import LazyConsole
+
+
+def _load_litestar_env_cls() -> type[Any]:
+    try:
+        from litestar.cli import LitestarEnv  # type: ignore[attr-defined]
+    except ImportError:
+        from litestar.cli._utils import LitestarEnv as PrivateEnv
+
+        return PrivateEnv
+    return cast("type[Any]", LitestarEnv)
+
+
+def _clone_sessions_group() -> Any:
+    cloned = copy.copy(sessions_group)
+    cloned.commands = dict(sessions_group.commands)
+    cloned.commands.pop("delete-expired", None)
+    return cloned
+
+
+LitestarEnv = _load_litestar_env_cls()
+LitestarGroup = load_litestar_group()
 
 
 def test_database_commands_receive_litestar_context_once() -> None:
@@ -98,7 +123,10 @@ sys.path.insert(0, {str(repo_root)!r})
 sys.modules["rich_click"] = None
 
 from litestar import Litestar
-from litestar.cli._utils import LitestarEnv, LitestarGroup
+try:
+    from litestar.cli import LitestarEnv, LitestarGroup
+except ImportError:
+    from litestar.cli._utils import LitestarEnv, LitestarGroup
 from sqlspec import SQLSpec
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.extensions.litestar import SQLSpecPlugin
@@ -126,8 +154,8 @@ for args, expected in (
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
 
 
-def test_database_group_raises_litestar_missing_dependency_without_click() -> None:
-    """Accessing database_group without Click raises Litestar's MissingDependencyException for litestar[cli]."""
+def test_database_group_raises_sqlspec_import_error_without_click() -> None:
+    """Accessing database_group without Click raises LitestarMissingDependencyError naming sqlspec[cli]."""
     repo_root = Path(sqlspec_pkg.__file__).resolve().parents[1]
     script = f"""
 import sys
@@ -136,18 +164,54 @@ sys.path.insert(0, {str(repo_root)!r})
 for mod in ("click", "rich", "rich_click"):
     sys.modules[mod] = None
 
-from litestar.exceptions import MissingDependencyException
+from sqlspec.extensions.litestar._compat import LitestarMissingDependencyError
 import sqlspec.extensions.litestar as ext
 
 try:
     _ = ext.database_group
-except MissingDependencyException as exc:
-    assert "litestar[cli]" in str(exc), str(exc)
+except ImportError as exc:
+    assert isinstance(exc, LitestarMissingDependencyError), type(exc)
+    assert exc.name == "click", exc.name
+    assert "sqlspec[cli]" in str(exc), str(exc)
+    assert "litestar[cli]" not in str(exc), str(exc)
 else:
-    raise AssertionError("Expected MissingDependencyException")
+    raise AssertionError("Expected LitestarMissingDependencyError")
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_importing_cli_module_does_not_mutate_sessions_group() -> None:
+    """Importing sqlspec.extensions.litestar.cli leaves Litestar's sessions_group untouched until on_cli_init."""
+    repo_root = Path(sqlspec_pkg.__file__).resolve().parents[1]
+    script = f"""
+import sys
+
+sys.path.insert(0, {str(repo_root)!r})
+
+from litestar.cli.commands.sessions import sessions_group
+import sqlspec.extensions.litestar.cli
+
+assert "delete-expired" not in sessions_group.commands
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_on_cli_init_attaches_delete_expired_idempotently() -> None:
+    """Calling on_cli_init attaches sessions delete-expired once without mutating global sessions_group."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    plugin = SQLSpecPlugin(config)
+    cli = LitestarGroup(name="litestar")
+    sessions_cmd = _clone_sessions_group()
+    cli.add_command(sessions_cmd, name="sessions")
+
+    plugin.on_cli_init(cli)
+    first_cmd = sessions_cmd.commands["delete-expired"]
+    plugin.on_cli_init(cli)
+
+    assert sessions_cmd.commands["delete-expired"] is first_cmd
+    assert "delete-expired" not in sessions_group.commands
 
 
 def test_database_group_alias_resolves_through_litestar_group() -> None:
@@ -175,27 +239,31 @@ def test_add_sessions_delete_expired_command_handles_missing_sessions_module(mon
     add_sessions_delete_expired_command()
 
 
-def test_sessions_delete_expired_reports_unsupported_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    """delete-expired warns when the configured session store is not a BaseSQLSpecStore."""
-    printed: list[str] = []
-    monkeypatch.setattr("litestar.cli._utils.console.print", lambda msg: printed.append(str(msg)))
-
+def test_sessions_delete_expired_reports_unsupported_store() -> None:
+    """delete-expired writes an error message to stderr when the store is not a BaseSQLSpecStore."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    plugin = SQLSpecPlugin(config)
     session_config = ServerSideSessionConfig(store="sessions")
-    app = Litestar(route_handlers=[], middleware=[session_config.middleware], stores={"sessions": MemoryStore()})
+    app = Litestar(
+        route_handlers=[], middleware=[session_config.middleware], plugins=[plugin], stores={"sessions": MemoryStore()}
+    )
     env = LitestarEnv(app_path="test:app", app=app, cwd=Path.cwd(), is_app_factory=False)
+    cli = LitestarGroup(name="litestar")
+    cli.add_command(_clone_sessions_group(), name="sessions")
+    plugin.on_cli_init(cli)
 
-    result = CliRunner().invoke(sessions_group, ["delete-expired"], obj=env)
+    result = CliRunner().invoke(cli, ["sessions", "delete-expired"], obj=env)
 
     assert result.exit_code == 0, result.output
-    assert any("MemoryStore does not support deleting expired sessions" in line for line in printed)
+    assert "MemoryStore does not support deleting expired sessions" in result.stderr
 
 
 @pytest.mark.parametrize(
     ("expired_keys", "cli_args", "expected_fragment"),
     [
-        ([], ["delete-expired"], "No expired sessions found"),
-        (["k1", "k2"], ["delete-expired"], "Deleted 2 expired session(s)"),
-        (["k1"], ["delete-expired", "--verbose"], "Successfully deleted 1 expired session(s)"),
+        ([], ["sessions", "delete-expired"], "No expired sessions found"),
+        (["k1", "k2"], ["sessions", "delete-expired"], "Deleted 2 expired session(s)"),
+        (["k1"], ["sessions", "delete-expired", "--verbose"], "Successfully deleted 1 expired session(s)"),
     ],
     ids=["none-expired", "deleted-default", "deleted-verbose"],
 )
@@ -208,10 +276,11 @@ def test_sessions_delete_expired_with_real_sqlite_store(
 ) -> None:
     """delete-expired deletes expired rows from a real SQLite session store and prints summary."""
     printed: list[str] = []
-    monkeypatch.setattr("litestar.cli._utils.console.print", lambda msg: printed.append(str(msg)))
+    monkeypatch.setattr(litestar_cli.console, "print", lambda msg: printed.append(str(msg)))
 
     db_path = str(tmp_path / "cli_sessions.db")
     config = SqliteConfig(connection_config={"database": db_path})
+    plugin = SQLSpecPlugin(config)
     store = SqliteStore(config)
 
     async def seed_store() -> None:
@@ -223,10 +292,15 @@ def test_sessions_delete_expired_with_real_sqlite_store(
     try:
         asyncio.run(seed_store())
         session_config = ServerSideSessionConfig(store="sessions")
-        app = Litestar(route_handlers=[], middleware=[session_config.middleware], stores={"sessions": store})
+        app = Litestar(
+            route_handlers=[], middleware=[session_config.middleware], plugins=[plugin], stores={"sessions": store}
+        )
         env = LitestarEnv(app_path="test:app", app=app, cwd=Path.cwd(), is_app_factory=False)
+        cli = LitestarGroup(name="litestar")
+        cli.add_command(_clone_sessions_group(), name="sessions")
+        plugin.on_cli_init(cli)
 
-        result = CliRunner().invoke(sessions_group, cli_args, obj=env)
+        result = CliRunner().invoke(cli, cli_args, obj=env)
 
         assert result.exit_code == 0, result.output
         assert any(expected_fragment in line for line in printed)
@@ -235,3 +309,8 @@ def test_sessions_delete_expired_with_real_sqlite_store(
             assert asyncio.run(store.exists(key)) is False
     finally:
         config.close_pool()
+
+
+def test_litestar_cli_uses_sqlspec_lazy_console() -> None:
+    """Litestar CLI uses SQLSpec's LazyConsole rather than private litestar.cli._utils.console."""
+    assert isinstance(litestar_cli.console, LazyConsole)

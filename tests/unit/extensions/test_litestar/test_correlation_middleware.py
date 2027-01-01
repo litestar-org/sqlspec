@@ -23,8 +23,8 @@ async def _call_middleware(
     *,
     headers: tuple[str, ...] = ("x-request-id",),
 ) -> None:
-    middleware = CorrelationMiddleware(app, headers=headers)
-    await middleware(cast("Any", scope), cast("Any", _noop_receive), cast("Any", _noop_send))
+    middleware = CorrelationMiddleware(headers=headers)
+    await middleware(cast("Any", app))(cast("Any", scope), cast("Any", _noop_receive), cast("Any", _noop_send))
 
 
 async def test_litestar_correlation_middleware_restores_previous_correlation_id() -> None:
@@ -140,7 +140,7 @@ async def test_litestar_correlation_middleware_cleanup_tolerates_missing_key() -
 def test_litestar_correlation_and_cleanup_middleware_ordering(enable_sqlcommenter: bool) -> None:
     """CorrelationMiddleware runs outer to ConnectionCleanupMiddleware on app init."""
     from litestar import Litestar, get
-    from litestar.middleware import DefineMiddleware
+    from litestar.middleware import ASGIMiddleware, DefineMiddleware
     from litestar.testing import TestClient
 
     from sqlspec import SQLSpec
@@ -163,7 +163,10 @@ def test_litestar_correlation_and_cleanup_middleware_ordering(enable_sqlcommente
     app = Litestar(route_handlers=[health], plugins=[plugin])
 
     middleware_classes = [
-        entry.middleware if isinstance(entry, DefineMiddleware) else entry for entry in app.middleware
+        type(entry)
+        if isinstance(entry, ASGIMiddleware)
+        else (entry.middleware if isinstance(entry, DefineMiddleware) else entry)
+        for entry in app.middleware
     ]
     assert middleware_classes.index(CorrelationMiddleware) < middleware_classes.index(ConnectionCleanupMiddleware)
     if enable_sqlcommenter:

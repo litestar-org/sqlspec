@@ -113,18 +113,43 @@ async def test_litestar_middleware_sets_context() -> None:
 
     handler = MagicMock()
     handler.fn.__name__ = "get_users"
+    handler.fn.__qualname__ = "UserController.get_users"
     handler.owner = MagicMock()
     handler.owner.__name__ = "UserController"
 
     scope: dict = {"type": "http", "path": "/api/users", "route_handler": handler}
 
-    middleware = SQLCommenterMiddleware(mock_app)  # type: ignore[arg-type]
-    await middleware(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
+    middleware = SQLCommenterMiddleware()
+    await middleware(mock_app)(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
 
     assert captured_attrs is not None
     assert captured_attrs["route"] == "/api/users"
     assert captured_attrs["action"] == "get_users"
     assert captured_attrs["controller"] == "UserController"
+    assert captured_attrs["framework"] == "litestar"
+
+
+async def test_litestar_middleware_sets_action_without_handler_owner() -> None:
+    from types import SimpleNamespace
+
+    from sqlspec.extensions.litestar.plugin import SQLCommenterMiddleware
+
+    captured_attrs: Mapping[str, str] | None = None
+
+    async def mock_app(scope: dict, receive: object, send: object) -> None:
+        nonlocal captured_attrs
+        captured_attrs = SQLCommenterContext.get()
+
+    def get_orders() -> None:
+        return None
+
+    scope: dict = {"type": "http", "path": "/api/orders", "route_handler": SimpleNamespace(fn=get_orders)}
+    middleware = SQLCommenterMiddleware()
+    await middleware(mock_app)(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
+
+    assert captured_attrs is not None
+    assert captured_attrs["route"] == "/api/orders"
+    assert captured_attrs["action"] == "get_orders"
     assert captured_attrs["framework"] == "litestar"
 
 
@@ -135,8 +160,8 @@ async def test_litestar_middleware_cleans_up_context() -> None:
         pass
 
     scope: dict = {"type": "http", "path": "/test"}
-    middleware = SQLCommenterMiddleware(mock_app)  # type: ignore[arg-type]
-    await middleware(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
+    middleware = SQLCommenterMiddleware()
+    await middleware(mock_app)(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
 
     assert SQLCommenterContext.get() is None
 
@@ -151,8 +176,8 @@ async def test_litestar_middleware_passes_non_http() -> None:
         called = True
 
     scope: dict = {"type": "websocket", "path": "/ws"}
-    middleware = SQLCommenterMiddleware(mock_app)  # type: ignore[arg-type]
-    await middleware(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
+    middleware = SQLCommenterMiddleware()
+    await middleware(mock_app)(scope, AsyncMock(), AsyncMock())  # type: ignore[arg-type]
 
     assert called
     assert SQLCommenterContext.get() is None

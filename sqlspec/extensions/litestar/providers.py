@@ -6,6 +6,7 @@ This module contains functions to create dependency providers for services and f
 import copy
 import datetime as dt
 import inspect
+from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum
 from functools import partial
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from litestar import Request
 from litestar.datastructures import State
-from litestar.di import NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.exceptions import ValidationException
 from litestar.params import QueryParameter, SkipValidation
 from litestar.utils.signature import ParsedSignature
@@ -77,11 +78,13 @@ from sqlspec.extensions._filter_providers import (
     validate_pagination_bounds,
 )
 from sqlspec.extensions._filter_providers import DependencyDefaults as _BaseDependencyDefaults
-from sqlspec.extensions.litestar.handlers import _HAS_V3_DI, _build_di_provider
+from sqlspec.extensions.litestar._compat import build_filter_provider
 from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.text import camelize
 
 if TYPE_CHECKING:
+    from litestar.di import Provide
+
     from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
 
 __all__ = (
@@ -89,6 +92,7 @@ __all__ = (
     "BooleanOrNone",
     "ChoiceField",
     "DTorNone",
+    "DependencyCache",
     "DependencyDefaults",
     "FieldNameType",
     "FilterConfig",
@@ -119,42 +123,66 @@ DEPENDENCY_DEFAULTS: Final = DependencyDefaults()
 
 
 class DependencyCache:
-    """Thread-safe dependency cache for memoizing dynamically generated dependencies."""
+    """Thread-safe bounded LRU dependency cache for memoizing generated filter dependencies."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_size: int | None = 256) -> None:
         self._lock: Final = _Lock()
-        self.dependencies: dict[int | str, dict[str, Provide]] = {}
+        self._max_size: Final = max_size
+        self.dependencies: OrderedDict[int | str, dict[str, Provide]] = OrderedDict()
 
-    def add_dependencies(self, key: int | str, dependencies: dict[str, Provide]) -> None:
+    def add_dependencies(self, key: int | str, dependencies: dict[str, "Provide"]) -> None:
+        """Store filter dependencies under ``key``, evicting the least recently used entry if full."""
+        if self._max_size is not None and self._max_size <= 0:
+            return
         with self._lock:
-            updated = dict(self.dependencies)
-            updated[key] = dependencies
-            self.dependencies = updated
+            if key in self.dependencies:
+                self.dependencies.move_to_end(key)
+            self.dependencies[key] = dependencies
+            if self._max_size is not None:
+                while len(self.dependencies) > self._max_size:
+                    self.dependencies.popitem(last=False)
 
-    def get_dependencies(self, key: int | str) -> dict[str, Provide] | None:
-        return self.dependencies.get(key)
+    def get_dependencies(self, key: int | str) -> dict[str, "Provide"] | None:
+        """Return cached filter dependencies for ``key``, or ``None`` if absent."""
+        with self._lock:
+            deps = self.dependencies.get(key)
+            if deps is not None:
+                self.dependencies.move_to_end(key)
+            return deps
+
+    def clear(self) -> None:
+        """Remove all cached dependency entries."""
+        with self._lock:
+            self.dependencies.clear()
 
 
 dep_cache = DependencyCache()
 
 
 def create_filter_dependencies(
-    config: FilterConfig, dep_defaults: DependencyDefaults = DEPENDENCY_DEFAULTS
-) -> dict[str, Provide]:
+    config: FilterConfig,
+    dep_defaults: DependencyDefaults = DEPENDENCY_DEFAULTS,
+    *,
+    cache: DependencyCache | None = None,
+) -> dict[str, "Provide"]:
     """Create a dependency provider for the combined filter function.
 
     Args:
         config: FilterConfig instance with desired settings.
-        dep_defaults: Dependency defaults to use for the filter dependencies
+        dep_defaults: Dependency defaults to use for the filter dependencies.
+        cache: Optional isolated ``DependencyCache`` instance. Defaults to the
+            bounded module-level ``dep_cache`` so module-scope route decorators
+            reuse filter definitions.
 
     Returns:
         A dependency provider function for the combined filter function.
     """
+    target_cache = dep_cache if cache is None else cache
     cache_key, env_secret = resolve_filter_cache_key(config, dep_defaults)
-    if (deps := dep_cache.get_dependencies(cache_key)) is not None:
+    if (deps := target_cache.get_dependencies(cache_key)) is not None:
         return deps
     deps = _create_statement_filters(config, dep_defaults, env_secret=env_secret)
-    dep_cache.add_dependencies(cache_key, deps)
+    target_cache.add_dependencies(cache_key, deps)
     return deps
 
 
@@ -539,7 +567,7 @@ class _ChoicesFilterProvider:
 
 def _create_statement_filters(
     config: FilterConfig, dep_defaults: DependencyDefaults = DEPENDENCY_DEFAULTS, *, env_secret: str | None = None
-) -> dict[str, Provide]:
+) -> dict[str, "Provide"]:
     """Create filter dependencies based on configuration.
 
     Args:
@@ -756,27 +784,11 @@ def _bind_provider(context: Any, provider: Callable[..., Any]) -> Callable[..., 
     return set_provider_metadata(partial(provider, context), context.signature, context.annotations)
 
 
-def _create_provide(provider: Callable[..., Any], *, key: str | None = None) -> Provide:
-    is_async = inspect.iscoroutinefunction(getattr(provider, "func", provider))
+def _create_provide(provider: Callable[..., Any], *, key: str | None = None) -> "Provide":
     parsed_signature = ParsedSignature.from_signature(
         inspect.signature(provider), getattr(provider, "__annotations__", {})
     )
-    if _HAS_V3_DI:
-        return cast(
-            "Provide",
-            _build_di_provider(
-                provider,
-                key=key,
-                kind="named",
-                scope="handler",
-                sync_to_thread=None if is_async else False,
-                signature=parsed_signature,
-                copyable=True,
-            ),
-        )
-    dependency = Provide(provider) if is_async else Provide(provider, sync_to_thread=False)
-    dependency.parsed_fn_signature = parsed_signature
-    return dependency
+    return cast("Provide", build_filter_provider(provider, key=key, parsed_signature=parsed_signature))
 
 
 def _provide_collection_filter(context: _CollectionFilterProvider, **kwargs: Any) -> Any:

@@ -54,7 +54,7 @@ duckdb = ["duckdb>=1.1.0", "pytz>=2023.3", "pyarrow>=14.0.1,!=27.0.0"]
 fastapi = ["fastapi>=0.115.3"]
 flask = ["flask>=3.0.0"]
 fsspec = ["fsspec>=2024.2.0"]
-litestar = ["litestar>=2.23.0"]
+litestar = ["litestar>=2.25.0"]
 msgspec = ["msgspec>=0.18.6"]
 mssql-python = ["mssql-python>=1.13"]
 mypyc = ["librt>=0.17.0", "sqlglot[c]>=30.38.0"]
@@ -221,9 +221,6 @@ requires = ["hatchling", "hatch-mypyc"]
 dev-mode-dirs = ["."]
 exclude = ["/.github", "/docs", "/tests", "/tools", "/uv.lock"]
 force-include = { "tools/hatch_build.py" = "tools/hatch_build.py" }
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["sqlspec"]
@@ -639,10 +636,6 @@ module = [
 ]
 
 [[tool.mypy.overrides]]
-disable_error_code = "ignore-without-code"
-module = "sqlspec.extensions.litestar.providers"
-
-[[tool.mypy.overrides]]
 disable_error_code = "ignore-without-code,method-assign,attr-defined,unused-ignore,assignment,no-untyped-def,return-value"
 module = "tests.*"
 
@@ -662,6 +655,7 @@ warn_unused_ignores = true
 [tool.pyright]
 disableBytesTypePromotions = true
 exclude = ["**/node_modules", "**/__pycache__", ".venv", "tools", "docs", "tmp", ".tmp", ".bugs", "**/.*"]
+executionEnvironments = [{ root = "sqlspec/extensions/litestar", reportPrivateImportUsage = "error" }]
 include = ["sqlspec", "tests"]
 pythonVersion = "3.11"
 reportMissingTypeStubs = false

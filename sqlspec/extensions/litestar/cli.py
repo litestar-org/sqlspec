@@ -1,56 +1,32 @@
 """Litestar CLI integration for SQLSpec migrations."""
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
-
-from litestar.exceptions import MissingDependencyException
+from typing import TYPE_CHECKING, Final
 
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
+from sqlspec.extensions.litestar._compat import LitestarMissingDependencyError, load_litestar_group
+from sqlspec.utils._console import LazyConsole
+from sqlspec.utils.logging import get_logger
 
 try:
     from sqlspec.cli import COMMAND_ORDER, add_migration_commands, alias_group, click  # type: ignore[attr-defined]
 except MissingDependencyError as exc:
     package_name = "click"
-    raise MissingDependencyException(package_name, extra="cli") from exc
+    raise LitestarMissingDependencyError(package_name, extra="cli") from exc
 
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 from sqlspec.utils.concurrency import run_async
 
 if TYPE_CHECKING:
+    from click import Group
     from litestar import Litestar
 
     from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
 
 __all__ = ("add_sessions_delete_expired_command", "database_group", "get_database_migration_plugin")
 
-
-def _load_litestar_group() -> type[Any]:
-    """Load ``LitestarGroup`` from public ``litestar.cli`` before private ``_utils``."""
-    try:
-        from litestar.cli import LitestarGroup  # type: ignore[attr-defined]
-    except ImportError:
-        pass
-    else:
-        return LitestarGroup  # type: ignore[no-any-return]
-    try:
-        from litestar.cli._utils import LitestarGroup as PrivateLitestarGroup
-    except ImportError as exc:
-        package_name = "click"
-        raise MissingDependencyException(package_name, extra="cli") from exc
-    return PrivateLitestarGroup
-
-
-def _load_litestar_console() -> Any:
-    """Load Litestar's shared CLI console, preferring public ``litestar.cli``."""
-    try:
-        from litestar.cli import console as public_console  # type: ignore[attr-defined]
-    except ImportError:
-        public_console = None
-    if public_console is not None:
-        return public_console
-    from litestar.cli._utils import console as private_console
-
-    return private_console
+logger: Final = get_logger("sqlspec.extensions.litestar.cli")
+console: Final = LazyConsole()
 
 
 def get_database_migration_plugin(app: "Litestar") -> "SQLSpecPlugin":
@@ -73,7 +49,7 @@ def get_database_migration_plugin(app: "Litestar") -> "SQLSpecPlugin":
     raise ImproperConfigurationError(msg)
 
 
-_DatabaseGroup = alias_group(_load_litestar_group(), command_order=COMMAND_ORDER)
+_DatabaseGroup = alias_group(load_litestar_group(), command_order=COMMAND_ORDER)
 
 
 @click.group(cls=_DatabaseGroup, name="db", aliases=["database"])
@@ -85,15 +61,37 @@ def database_group(ctx: "click.Context") -> None:
 add_migration_commands(database_group)
 
 
-def add_sessions_delete_expired_command() -> None:
-    """Add delete-expired command to Litestar's sessions CLI group."""
+def add_sessions_delete_expired_command(cli: "Group | None" = None) -> None:
+    """Attach the ``delete-expired`` command to Litestar's ``sessions`` CLI group.
+
+    When ``cli`` is supplied (for example from :meth:`SQLSpecPlugin.on_cli_init`),
+    the command attaches to ``cli.commands["sessions"]`` if present rather than
+    mutating module globals at import time. Repeated calls are idempotent.
+
+    Args:
+        cli: Optional root Litestar Click group. When omitted, falls back to
+            Litestar's module-level ``sessions_group``.
+    """
     try:
-        console = _load_litestar_console()
         from litestar.cli.commands.sessions import get_session_backend, sessions_group
     except ImportError:
+        logger.debug(
+            "Skipping 'sessions delete-expired' CLI registration: Litestar sessions CLI unavailable", exc_info=True
+        )
         return
 
-    @sessions_group.command("delete-expired")  # type: ignore[untyped-decorator]
+    if cli is not None:
+        candidate = cli.commands.get("sessions")
+        if not isinstance(candidate, click.Group):
+            return
+        target_group = candidate
+    else:
+        target_group = sessions_group
+
+    if "delete-expired" in target_group.commands:
+        return
+
+    @target_group.command("delete-expired")
     @click.option(
         "--verbose", is_flag=True, default=False, help="Show detailed information about the cleanup operation"
     )
@@ -107,7 +105,7 @@ def add_sessions_delete_expired_command() -> None:
         store = backend.config.get_store_from_app(app)
 
         if not isinstance(store, BaseSQLSpecStore):
-            console.print(f"[red]{type(store).__name__} does not support deleting expired sessions")
+            click.echo(f"{type(store).__name__} does not support deleting expired sessions", err=True)
             return
 
         async def _delete_expired() -> int:
@@ -122,6 +120,3 @@ def add_sessions_delete_expired_command() -> None:
                 console.print(f"[green]Deleted {count} expired session(s)")
         else:
             console.print("[yellow]No expired sessions found")
-
-
-add_sessions_delete_expired_command()

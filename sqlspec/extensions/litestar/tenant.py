@@ -10,6 +10,7 @@ from litestar.exceptions import NotAuthorizedException, PermissionDeniedExceptio
 
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar._tenant_resolution import (
+    RouteTenantPlanCache,
     TenantResolutionSettings,
     is_scope_authenticated,
     resolve_tenant_from_auth,
@@ -103,7 +104,11 @@ def resolve_litestar_tenant(
 
 
 def resolve_route_tenant(
-    scope: MutableMapping[str, Any], settings: TenantResolutionSettings, receipt_state_keys: Sequence[str]
+    scope: MutableMapping[str, Any],
+    settings: TenantResolutionSettings,
+    receipt_state_keys: Sequence[str],
+    *,
+    plan_cache: RouteTenantPlanCache | None = None,
 ) -> "Awaitable[TenantContextPayload | None] | TenantContextPayload | None":
     """Resolve the route tenant using precomputed receipt scope keys and the cached route plan.
 
@@ -111,11 +116,12 @@ def resolve_route_tenant(
         scope: The ASGI connection scope.
         settings: Tenant resolution settings for the database configuration.
         receipt_state_keys: Scope state keys of keyed receipts, checked before the shared receipt.
+        plan_cache: Optional instance-scoped ``RouteTenantPlanCache`` owned by middleware.
 
     Returns:
         The resolved payload, None, or an awaitable resolving to either.
     """
-    plan = route_tenant_plan(scope.get("route_handler"))
+    plan = route_tenant_plan(scope.get("route_handler"), cache=plan_cache)
     if plan.bypass:
         return TenantContextPayload.bypass()
     state = cast("Scope", scope)
@@ -297,7 +303,7 @@ def _resolve_guard_tenant(
 def _plugin_tenant_context(
     connection: "ASGIConnection[Any, Any, Any, Any]", config_key: Any
 ) -> tuple[TenantResolutionSettings, str | None, tuple[str, ...]]:
-    app = getattr(connection, "app", None) or connection.scope.get("app")
+    app = connection.scope.get("litestar_app") or getattr(connection, "app", None) or connection.scope.get("app")
     state = getattr(app, "state", None) if app is not None else None
     if state is None:
         fallback_key = config_key if isinstance(config_key, str) else None
@@ -364,7 +370,7 @@ def _lookup_plugin_config_state(plugin: Any, config_key: Any) -> Any:
 def _plugin_tenant_settings(
     connection: "ASGIConnection[Any, Any, Any, Any]", config_key: Any
 ) -> TenantResolutionSettings:
-    app = getattr(connection, "app", None) or connection.scope.get("app")
+    app = connection.scope.get("litestar_app") or getattr(connection, "app", None) or connection.scope.get("app")
     state = getattr(app, "state", None) if app is not None else None
     if state is None:
         return TenantResolutionSettings()

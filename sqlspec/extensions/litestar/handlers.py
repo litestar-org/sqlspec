@@ -8,22 +8,18 @@ __signature__/__annotations__ at runtime for dependency injection.
 
 import asyncio
 import contextlib
-import copy
-import functools
 import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Annotated, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
-from litestar import di as _litestar_di
 from litestar.connection import ASGIConnection
 from litestar.constants import HTTP_RESPONSE_START, WEBSOCKET_CLOSE, WEBSOCKET_DISCONNECT
 from litestar.datastructures import State
-from litestar.di import Dependency, NamedDependency, Provide
+from litestar.di import NamedDependency
 from litestar.enums import ScopeType
 from litestar.params import SkipValidation
 from litestar.types import Scope
-from litestar.utils.scope.state import ScopeState
 
 from sqlspec.driver import DeferredAsyncSession
 from sqlspec.exceptions import ImproperConfigurationError
@@ -33,14 +29,18 @@ from sqlspec.extensions._web_common import (
     should_commit_status,
     validate_commit_rollback_overlap,
 )
+from sqlspec.extensions.litestar._compat import build_di_provider, named_dependency_marker
 from sqlspec.extensions.litestar._utils import (
     clear_request_session,
     delete_sqlspec_scope_state,
     get_sqlspec_scope_state,
+    is_response_started,
+    mark_response_started,
     publish_request_session,
     set_sqlspec_scope_state,
 )
 from sqlspec.utils.config_tools import normalize_extension_status_codes
+from sqlspec.utils.logging import get_logger
 from sqlspec.utils.sync_tools import ensure_async_, with_ensure_async_
 from sqlspec.utils.tenant import TenantContext, TenantContextPayload
 
@@ -72,9 +72,7 @@ __all__ = (
 )
 
 _REQUEST_EXCEPTION_KEY: Final = "request_exception"
-_PROVIDER_CLS: Final[Any] = getattr(_litestar_di, "Provider", None)
-_HAS_V3_DI: Final[bool] = _PROVIDER_CLS is not None
-_COPYABLE_PROVIDER_CLS: Any = None
+logger: Final = get_logger("sqlspec.extensions.litestar")
 
 
 async def record_request_exception(exc: BaseException, scope: "Scope") -> None:
@@ -218,8 +216,8 @@ def lifespan_handler_maker(
                 else:
                     await ensure_async_(config.close_pool)()
             except Exception as e:
-                if app.logger:
-                    app.logger.warning("Error closing database pool for %s. Error: %s", pool_key, e)
+                target_logger = app.logger or logger
+                target_logger.warning("Error closing database pool for %s. Error: %s", pool_key, e)
 
     return lifespan_handler
 
@@ -346,7 +344,7 @@ def db_connection_provider_maker(
                 )
                 raise
             delete_sqlspec_scope_state(scope, provider_owned_key)
-            if scope.get("type") == ScopeType.HTTP and not ScopeState.from_scope(scope).response_started:
+            if scope.get("type") == ScopeType.HTTP and not is_response_started(scope):
                 set_sqlspec_scope_state(scope, ctx_scope_key, context_manager)
                 return
             delete_sqlspec_scope_state(scope, connection_key)
@@ -401,7 +399,7 @@ def db_session_provider_maker(
     auto_begin = should_auto_begin_on_write(config, commit_mode)
     is_manual = commit_mode == "manual"
 
-    async def provide_session(*args: Any, **kwargs: Any) -> "AsyncGenerator[DriverT, None]":
+    async def provide_session(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
         connection_obj = args[0] if args else kwargs.get(connection_dependency_key)
         scope = cast("Scope | None", args[1] if len(args) > 1 else kwargs.get("scope"))
         if scope is not None and session_scope_key is not None:
@@ -520,6 +518,8 @@ def _request_lifecycle_handler_maker(
         )
 
     async def handler(message: "Message", scope: "Scope") -> None:
+        if message["type"] == HTTP_RESPONSE_START:
+            mark_response_started(scope)
         connection = get_sqlspec_scope_state(scope, connection_scope_key)
         if connection is None or get_sqlspec_scope_state(scope, provider_owned_key):
             return
@@ -611,11 +611,13 @@ async def _finalize_request_transaction(session: Any, connection: Any, *, commit
         except BaseException:
             rollback_target = session if session is not None and hasattr(session, "rollback") else connection
             if hasattr(rollback_target, "rollback"):
-                with contextlib.suppress(Exception):
+                try:
                     if rollback_target is session and session_is_async:
                         await rollback_target.rollback()
                     else:
                         await ensure_async_(rollback_target.rollback)()
+                except Exception:
+                    logger.debug("Rollback failed after commit error", exc_info=True)
             raise
         return
     rollback_target = session if session is not None and hasattr(session, "rollback") else connection
@@ -847,6 +849,15 @@ async def _open_request_resource_async(
     tenant_key: str | None = None,
     tenant_cache_key: str | None = None,
 ) -> Any:
+    """Open and cache a replica or routing request resource on ``scope``.
+
+    Synchronous context managers wrap via :func:`with_ensure_async_` on the
+    calling task and thread rather than dispatching ``__enter__`` and ``__exit__``
+    across thread-pool workers. This preserves thread and task affinity for
+    ``threading.RLock`` write leases (such as ``SqliteConfig(..., replicas=True)``),
+    lazy primary leases in ``SyncRoutingSession``, and task-local SQLite/DuckDB
+    connection holders.
+    """
     current = get_sqlspec_scope_state(scope, resource_key)
     if current is not None:
         return current
@@ -867,65 +878,11 @@ async def _open_request_resource_async(
             if isinstance(context, AbstractAsyncContextManager):
                 value = await context.__aenter__()
             else:
-                value = context.__enter__()
+                context = with_ensure_async_(context)
+                value = await context.__aenter__()
         set_sqlspec_scope_state(scope, ctx_key or f"{resource_key}_ctx", context)
         set_sqlspec_scope_state(scope, resource_key, value)
         return value
-
-
-def _build_copyable_provider_cls() -> Any:
-    """Create a Litestar 3 ``Provider`` subclass whose deepcopy reuses immutable parsed signatures."""
-    if _PROVIDER_CLS is None:
-        return None
-
-    class _CopyableProvider(_PROVIDER_CLS):  # type: ignore[misc]
-        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
-            sync_flag = self.sync_to_thread if self._form.name == "SYNC" else None
-            copied = type(self)(
-                copy.deepcopy(self.fn, memo),
-                kind=self.kind,
-                scope=self.scope,
-                key=self._explicit_key,
-                sync_to_thread=sync_flag,
-                signature=self._signature,
-            )
-            memo[id(self)] = copied
-            return copied
-
-    return _CopyableProvider
-
-
-def _is_sync_provider_callable(fn: Callable[..., Any]) -> bool:
-    """Return whether ``fn`` (unwrapping ``functools.partial``) is a plain synchronous callable."""
-    target: Any = fn
-    while isinstance(target, functools.partial):
-        target = target.func
-    return not (
-        inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target) or inspect.isgeneratorfunction(target)
-    )
-
-
-def _build_di_provider(
-    fn: Callable[..., Any],
-    *,
-    key: Any = None,
-    kind: str | None = None,
-    scope: str = "handler",
-    sync_to_thread: bool | None = None,
-    signature: Any = None,
-    copyable: bool = False,
-) -> Any:
-    """Build a Litestar 3 ``Provider`` or Litestar 2 ``Provide`` for ``fn``."""
-    global _COPYABLE_PROVIDER_CLS
-    if _HAS_V3_DI:
-        if copyable and _COPYABLE_PROVIDER_CLS is None:
-            _COPYABLE_PROVIDER_CLS = _build_copyable_provider_cls()
-        resolved_sync = sync_to_thread if (sync_to_thread is not None and _is_sync_provider_callable(fn)) else None
-        provider_cls = _COPYABLE_PROVIDER_CLS if copyable and _COPYABLE_PROVIDER_CLS is not None else _PROVIDER_CLS
-        return provider_cls(fn, kind=kind, scope=scope, key=key, sync_to_thread=resolved_sync, signature=signature)
-    if sync_to_thread is not None:
-        return Provide(fn, sync_to_thread=sync_to_thread)
-    return Provide(fn)
 
 
 def _build_sync_pool_provider(pool_key: str, return_type: Any = Any) -> Callable[[State], Any]:
@@ -974,8 +931,7 @@ def _wrap_session_provider_for_v3(
 ) -> Callable[..., AsyncGenerator[Any, None]]:
     """Wrap a session async-generator provider to inject named connection and ``ASGIConnection`` on Litestar 3."""
     cm_factory = contextlib.asynccontextmanager(fn)
-    dependency_fn: Any = Dependency
-    conn_annotation = SkipValidation[Annotated[connection_type, dependency_fn(key=connection_key, kind="named")]]
+    conn_annotation = named_dependency_marker(connection_type, connection_key)
     asgi_annotation = ASGIConnection[Any, Any, Any, Any]
     return_annotation = AsyncGenerator[driver_type, None]
 
@@ -1002,9 +958,7 @@ def _wrap_session_provider_for_v3(
 
 def _build_type_alias_provider(named_key: str, target_type: type[Any], *, scope: str) -> Any:
     """Create a Litestar 3 typed ``Provider`` delegating to an existing named dependency key."""
-    dependency_fn: Any = Dependency
-    target_any: Any = target_type
-    value_annotation = SkipValidation[Annotated[target_any, dependency_fn(key=named_key, kind="named")]]
+    value_annotation = named_dependency_marker(target_type, named_key)
 
     def provide_by_type(value: Any) -> Any:
         return value
@@ -1014,4 +968,4 @@ def _build_type_alias_provider(named_key: str, target_type: type[Any], *, scope:
         return_annotation=target_type,
     )
     provide_by_type.__annotations__ = {"value": value_annotation, "return": target_type}
-    return _build_di_provider(provide_by_type, key=target_type, kind="type", scope=scope, sync_to_thread=False)
+    return build_di_provider(provide_by_type, key=target_type, kind="type", scope=scope, sync_to_thread=False)

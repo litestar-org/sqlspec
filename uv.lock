@@ -6550,7 +6550,7 @@ requires-dist = [
     { name = "ibm-db", marker = "extra == 'db2'", specifier = ">=3.3.0" },
     { name = "librt", marker = "extra == 'mypyc'", specifier = ">=0.17.0" },
     { name = "librt", marker = "extra == 'performance'", specifier = ">=0.17.0" },
-    { name = "litestar", marker = "extra == 'litestar'", specifier = ">=2.23.0" },
+    { name = "litestar", marker = "extra == 'litestar'", specifier = ">=2.25.0" },
     { name = "msgspec", marker = "extra == 'msgspec'", specifier = ">=0.18.6" },
     { name = "msgspec", marker = "extra == 'performance'", specifier = ">=0.18.6" },
     { name = "mssql-python", marker = "extra == 'mssql-python'", specifier = ">=1.13" },

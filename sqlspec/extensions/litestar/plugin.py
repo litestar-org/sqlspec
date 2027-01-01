@@ -7,7 +7,6 @@ import logging
 import types
 from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from threading import Lock as _Lock
 from typing import (
@@ -27,14 +26,12 @@ from typing import (
 )
 
 from litestar.constants import HTTP_RESPONSE_START
-from litestar.di import Provide
 from litestar.enums import ScopeType
 from litestar.exceptions import ClientException, HTTPException, NotFoundException
 from litestar.exceptions.responses import create_exception_response
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.plugins import CLIPlugin, InitPlugin, OpenAPISchemaPlugin
 from litestar.status_codes import HTTP_409_CONFLICT, HTTP_500_INTERNAL_SERVER_ERROR
-from litestar.utils.scope.state import ScopeState
 
 from sqlspec.base import SQLSpec, coerce_sqlspec
 from sqlspec.config import (
@@ -61,18 +58,27 @@ from sqlspec.extensions._web_common import (
     should_commit_status,
     uses_request_routing,
 )
+from sqlspec.extensions.litestar._compat import (
+    HAS_V3_DI,
+    app_from_scope,
+    build_di_provider,
+    make_middleware_constraints,
+    resolve_exception_handlers,
+    resolve_handler_controller,
+)
+from sqlspec.extensions.litestar._tenant_resolution import RouteTenantPlanCache
 from sqlspec.extensions.litestar._utils import (
-    _SCOPE_NAMESPACE,
     delete_sqlspec_scope_state,
+    get_sqlspec_scope_namespace,
     get_sqlspec_scope_state,
+    is_response_started,
+    mark_response_started,
     publish_request_session,
     request_session_scope,
     set_sqlspec_scope_state,
 )
 from sqlspec.extensions.litestar.handlers import (
-    _HAS_V3_DI,
     _REQUEST_EXCEPTION_KEY,
-    _build_di_provider,
     _build_sync_pool_provider,
     _build_sync_replica_pool_provider,
     _build_type_alias_provider,
@@ -124,7 +130,6 @@ if TYPE_CHECKING:
 
     from click import Group
     from litestar import Litestar, Request, Response
-    from litestar._openapi.schema_generation.schema import SchemaCreator
     from litestar.config.app import AppConfig
     from litestar.datastructures.state import State
     from litestar.openapi.spec import Schema
@@ -142,6 +147,7 @@ if TYPE_CHECKING:
 
     from sqlspec.config import LitestarConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+    from sqlspec.extensions.litestar._compat import OpenAPISchemaCreator
     from sqlspec.loader import SQLFileLoader
 
     AnyDatabaseConfig: TypeAlias = (
@@ -203,7 +209,7 @@ def not_found_error_handler(request: "Request[Any, Any, Any]", exc: NotFoundErro
     """
     http_exc = NotFoundException(detail="Not Found")
     http_exc.__cause__ = exc
-    return _render_http_exception(request, http_exc, _resolve_exception_handlers(request))
+    return _render_http_exception(request, http_exc, resolve_exception_handlers(request))
 
 
 def integrity_error_handler(request: "Request[Any, Any, Any]", exc: IntegrityError) -> "Response[Any]":
@@ -214,7 +220,7 @@ def integrity_error_handler(request: "Request[Any, Any, Any]", exc: IntegrityErr
     subclass take precedence, and handlers for a later class in the error's MRO or for status
     500 receive the original exception.
     """
-    handlers = _resolve_exception_handlers(request)
+    handlers = resolve_exception_handlers(request)
     exc_mro = type(exc).__mro__
     broader_handler = next(
         (handlers[cls] for cls in exc_mro[exc_mro.index(IntegrityError) + 1 :] if cls in handlers),
@@ -227,7 +233,66 @@ def integrity_error_handler(request: "Request[Any, Any, Any]", exc: IntegrityErr
     return _render_http_exception(request, http_exc, handlers)
 
 
-class CorrelationMiddleware:
+class SQLSpecTenantRequestMiddleware(ASGIMiddleware):
+    """Bind one lazy tenant resolver for each HTTP or WebSocket request.
+
+    Installed only when a registered configuration enables ``tenant_strategy``. Request start
+    costs one context variable assignment; route bypass, connection receipts, the extractor, and
+    verified auth resolution run when a lease, session, or ``TenantContext`` first needs the
+    tenant. Pending resolutions finish before the final response message, and the binding is
+    reset when the ASGI call returns.
+    """
+
+    scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+
+    def __init__(self, *, targets: "tuple[_TenantResolutionTarget, ...]") -> None:
+        self._targets = {id(target.config): target for target in targets}
+        self._keys = tuple(target.config for target in targets)
+        self._default = targets[0] if targets else None
+        self._plan_cache = RouteTenantPlanCache()
+
+    async def handle(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
+        """Bind the lazy resolver for the downstream call and restore the caller afterwards."""
+        if scope.get("type") not in _ASGI_SCOPE_TYPES or self._default is None:
+            await next_app(scope, receive, send)
+            return
+        binding = TenantRequestBinding(
+            lambda key: self._resolve(scope, key),
+            keys=self._keys,
+            ambient=TenantContext.current_binding(),
+            missing=lambda _key: raise_missing_tenant_http_exception(cast("Mapping[str, Any]", scope)),
+        )
+        token = TenantContext.bind_request(binding)
+        try:
+            if scope.get("type") == ScopeType.HTTP:
+
+                async def frozen_send(message: "Message") -> None:
+                    message_type = cast("str", message["type"])
+                    if message_type == "http.response.pathsend" or (
+                        message_type == "http.response.body" and not message.get("more_body", False)
+                    ):
+                        await binding.freeze_async()
+                    await send(message)
+
+                await next_app(scope, receive, frozen_send)
+            else:
+                await next_app(scope, receive, send)
+        finally:
+            TenantContext.reset(token)
+
+    def _resolve(self, scope: "Scope", key: Any) -> Any:
+        target = self._targets.get(id(key), self._default)
+        if target is None:
+            return None
+        return resolve_route_tenant(
+            cast("MutableMapping[str, Any]", scope),
+            target.settings,
+            target.receipt_state_keys,
+            plan_cache=self._plan_cache,
+        )
+
+
+class CorrelationMiddleware(ASGIMiddleware):
     """ASGI middleware that binds a correlation ID to each HTTP request.
 
     Only headers matching the configured ``headers`` allowlist are decoded from
@@ -239,14 +304,13 @@ class CorrelationMiddleware:
     tuple, pass through unchanged.
 
     Args:
-        app: The downstream ASGI application.
         headers: Request header names to check, in priority order.
     """
 
-    __slots__ = ("_app", "_extractor", "_header_bytes", "_header_lengths", "_headers")
+    scopes = (ScopeType.HTTP,)
+    constraints = make_middleware_constraints(before=(SQLSpecTenantRequestMiddleware,))
 
-    def __init__(self, app: "ASGIApp", *, headers: tuple[str, ...]) -> None:
-        self._app = app
+    def __init__(self, *, headers: tuple[str, ...]) -> None:
         self._headers = headers
         self._extractor = (
             CorrelationExtractor(
@@ -264,9 +328,14 @@ class CorrelationMiddleware:
         )
         self._header_lengths: frozenset[int] = frozenset(len(raw_header) for raw_header in self._header_bytes)
 
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    @property
+    def headers(self) -> tuple[str, ...]:
+        """Return configured correlation header names in priority order."""
+        return self._headers
+
+    async def handle(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
         if scope.get("type") != ScopeType.HTTP or self._extractor is None:
-            await self._app(scope, receive, send)
+            await next_app(scope, receive, send)
             return
 
         raw_headers = scope.get("headers")
@@ -290,67 +359,49 @@ class CorrelationMiddleware:
         CorrelationContext.set(header_value)
         set_sqlspec_scope_state(scope, CORRELATION_STATE_KEY, header_value)
         try:
-            await self._app(scope, receive, send)
+            await next_app(scope, receive, send)
         finally:
             delete_sqlspec_scope_state(scope, CORRELATION_STATE_KEY)
             CorrelationContext.set(previous_correlation_id)
 
 
-class SQLSpecTenantRequestMiddleware:
-    """Bind one lazy tenant resolver for each HTTP or WebSocket request.
+class SQLCommenterMiddleware(ASGIMiddleware):
+    """ASGI middleware that populates SQLCommenterContext with Litestar request attributes.
 
-    Installed only when a registered configuration enables ``tenant_strategy``. Request start
-    costs one context variable assignment; route bypass, connection receipts, the extractor, and
-    verified auth resolution run when a lease, session, or ``TenantContext`` first needs the
-    tenant. Pending resolutions finish before the final response message, and the binding is
-    reset when the ASGI call returns.
+    Extracts route, controller, and action from the Litestar scope and sets them
+    in :class:`~sqlspec.core.sqlcommenter.SQLCommenterContext` for the
+    duration of the request.
     """
 
-    __slots__ = ("_app", "_default", "_keys", "_targets")
+    scopes = (ScopeType.HTTP,)
+    constraints = make_middleware_constraints(before=(SQLSpecTenantRequestMiddleware,), unique=True)
 
-    def __init__(self, app: "ASGIApp", *, targets: "tuple[_TenantResolutionTarget, ...]") -> None:
-        self._app = app
-        self._targets = {id(target.config): target for target in targets}
-        self._keys = tuple(target.config for target in targets)
-        self._default = targets[0] if targets else None
-
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        """Bind the lazy resolver for the downstream call and restore the caller afterwards."""
-        if scope.get("type") not in _ASGI_SCOPE_TYPES or self._default is None:
-            await self._app(scope, receive, send)
+    async def handle(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
+        if scope.get("type") != ScopeType.HTTP:
+            await next_app(scope, receive, send)
             return
-        binding = TenantRequestBinding(
-            lambda key: self._resolve(scope, key),
-            keys=self._keys,
-            ambient=TenantContext.current_binding(),
-            missing=lambda _key: raise_missing_tenant_http_exception(cast("Mapping[str, Any]", scope)),
-        )
-        token = TenantContext.bind_request(binding)
+
+        attrs: dict[str, str] = {"route": scope.get("path", ""), "framework": "litestar"}
+        handler = scope.get("route_handler")
+        if handler is not None:
+            fn = getattr(handler, "fn", None)
+            if fn is not None:
+                fn_name = getattr(fn, "__name__", None)
+                if isinstance(fn_name, str):
+                    attrs["action"] = fn_name
+            controller_name = resolve_handler_controller(handler)
+            if controller_name is not None:
+                attrs["controller"] = controller_name
+
+        previous = SQLCommenterContext.get()
+        SQLCommenterContext.set(attrs)
         try:
-            if scope.get("type") == ScopeType.HTTP:
-
-                async def frozen_send(message: "Message") -> None:
-                    message_type = cast("str", message["type"])
-                    if message_type == "http.response.pathsend" or (
-                        message_type == "http.response.body" and not message.get("more_body", False)
-                    ):
-                        await binding.freeze_async()
-                    await send(message)
-
-                await self._app(scope, receive, frozen_send)
-            else:
-                await self._app(scope, receive, send)
+            await next_app(scope, receive, send)
         finally:
-            TenantContext.reset(token)
-
-    def _resolve(self, scope: "Scope", key: Any) -> Any:
-        target = self._targets.get(id(key), self._default)
-        if target is None:
-            return None
-        return resolve_route_tenant(cast("MutableMapping[str, Any]", scope), target.settings, target.receipt_state_keys)
+            SQLCommenterContext.set(previous)
 
 
-class ConnectionCleanupMiddleware:
+class ConnectionCleanupMiddleware(ASGIMiddleware):
     """ASGI middleware guaranteeing residual HTTP request connections are finalized and released.
 
     Installs the request session holder that dependency providers fill and session stores
@@ -359,10 +410,13 @@ class ConnectionCleanupMiddleware:
     ``http.response.start`` during streaming responses or ``after_response`` hooks.
     """
 
-    __slots__ = ("_all_target_keys", "_app", "_routing_targets", "_targets")
+    scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
+    constraints = make_middleware_constraints(
+        before=(("litestar.middleware.compression.CompressionMiddleware", True), SQLSpecTenantRequestMiddleware),
+        unique=True,
+    )
 
-    def __init__(self, app: "ASGIApp", *, targets: "tuple[_ConnectionCleanupTarget, ...]") -> None:
-        self._app = app
+    def __init__(self, *, targets: "tuple[_ConnectionCleanupTarget, ...]") -> None:
         self._targets = targets
         self._routing_targets = tuple(target for target in targets if target.enable_routing_middleware)
         target_keys: set[str] = set()
@@ -375,16 +429,21 @@ class ConnectionCleanupMiddleware:
             target_keys.add(target.stream_deferred_scope_key)
         self._all_target_keys: frozenset[str] = frozenset(target_keys)
 
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    @property
+    def targets(self) -> "tuple[_ConnectionCleanupTarget, ...]":
+        """Return cleanup targets managed by this middleware instance."""
+        return self._targets
+
+    async def handle(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
         if scope.get("type") not in _ASGI_SCOPE_TYPES or not self._targets:
-            await self._app(scope, receive, send)
+            await next_app(scope, receive, send)
             return
         with request_session_scope():
-            await self._route_request(scope, receive, send)
+            await self._route_request(scope, receive, send, next_app)
 
-    async def _route_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    async def _route_request(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
         if not self._routing_targets:
-            await self._run_request(scope, receive, send)
+            await self._run_request(scope, receive, send, next_app)
             return
         payload = RoutingContext.current() or RoutingContextPayload()
         for target in self._routing_targets:
@@ -402,9 +461,9 @@ class ConnectionCleanupMiddleware:
                 primary_pin_secret=target.primary_pin_secret,
             )
         async with RoutingContext.scope(payload):
-            await self._run_request(scope, receive, send)
+            await self._run_request(scope, receive, send, next_app)
 
-    async def _run_request(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    async def _run_request(self, scope: "Scope", receive: "Receive", send: "Send", next_app: "ASGIApp") -> None:
         response_started = False
         response_complete = False
         response_status: int | None = None
@@ -414,6 +473,7 @@ class ConnectionCleanupMiddleware:
             if message["type"] == HTTP_RESPONSE_START:
                 response_started = True
                 response_status = message["status"]
+                mark_response_started(scope)
             elif message["type"] == "http.response.body":
                 if not message.get("more_body", False):
                     response_complete = True
@@ -423,14 +483,14 @@ class ConnectionCleanupMiddleware:
 
         caught_exc: BaseException | None = None
         try:
-            await self._app(scope, receive, send_wrapper)
+            await next_app(scope, receive, send_wrapper)
         except BaseException as exc:
             caught_exc = exc
             raise
         finally:
-            namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+            namespace = get_sqlspec_scope_namespace(scope)
             if namespace and not self._all_target_keys.isdisjoint(namespace):
-                started = response_started or bool(ScopeState.from_scope(scope).response_started)
+                started = response_started or is_response_started(scope)
                 try:
                     await self._cleanup_scope(
                         scope,
@@ -442,6 +502,9 @@ class ConnectionCleanupMiddleware:
                 except Exception:
                     if caught_exc is None or isinstance(caught_exc, Exception):
                         raise
+                    logger.debug(
+                        "Cleanup error suppressed while propagating %s", type(caught_exc).__name__, exc_info=True
+                    )
 
     async def _cleanup_scope(
         self,
@@ -452,7 +515,7 @@ class ConnectionCleanupMiddleware:
         response_complete: bool,
         response_status: int | None,
     ) -> None:
-        namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+        namespace = get_sqlspec_scope_namespace(scope)
         if not namespace or self._all_target_keys.isdisjoint(namespace):
             return
         recorded_exc = namespace.get(_REQUEST_EXCEPTION_KEY)
@@ -489,8 +552,12 @@ class ConnectionCleanupMiddleware:
                 try:
                     if connection is not None and getattr(transaction_target or connection, "pinned_to_primary", True):
                         if effective_exc is not None:
-                            with suppress(Exception):
+                            try:
                                 await _finalize_request_transaction(transaction_target, connection, commit=False)
+                            except Exception:
+                                logger.debug(
+                                    "Rollback failed during error teardown for %s", target.connection_key, exc_info=True
+                                )
                         elif target.commit_mode == "manual":
                             await _finalize_request_transaction(transaction_target, connection, commit=False)
                         else:
@@ -648,21 +715,24 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
     enabling seamless bidirectional conversion between NumPy arrays and JSON
     for vector embedding workflows.
 
+    Middleware and Plugin Ordering:
+        Litestar executes ``InitPlugin.on_app_init`` hooks in registration order.
+        ``SQLSpecPlugin`` prepends ``CorrelationMiddleware``, ``SQLCommenterMiddleware``,
+        and ``ConnectionCleanupMiddleware`` outer to existing middleware, and appends
+        ``SQLSpecTenantRequestMiddleware`` inner to existing middleware. When pairing
+        ``ServerSideSessionConfig`` backed by a :class:`BaseSQLSpecStore` with
+        ``SQLSpecPlugin``, register the session middleware via
+        ``Litestar(middleware=[session_config.middleware], plugins=[SQLSpecPlugin(...)])``
+        or list ``SQLSpecPlugin`` after any plugin that registers ``SessionMiddleware`` so
+        ``ConnectionCleanupMiddleware`` wraps session middleware. Multiple ``SQLSpecPlugin``
+        instances merge their cleanup targets into a fresh ``ConnectionCleanupMiddleware``
+        instance without mutating earlier entries and deduplicate ``SQLCommenterMiddleware``.
+
     Session Table Migrations:
         The Litestar extension includes migrations for creating session storage tables.
         To include these migrations in your database migration workflow, add 'litestar'
         to the include_extensions list in your migration configuration.
     """
-
-    __slots__ = (
-        "_correlation_headers",
-        "_enable_sqlcommenter_middleware",
-        "_pagination_cursor_encrypted",
-        "_pagination_cursor_secret",
-        "_pagination_cursor_ttl",
-        "_plugin_configs",
-        "_sqlspec",
-    )
 
     def __init__(
         self,
@@ -760,7 +830,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         Args:
             cli: The Click command group to add commands to.
         """
-        from sqlspec.extensions.litestar.cli import database_group
+        from sqlspec.extensions.litestar.cli import add_sessions_delete_expired_command, database_group
 
         cli.add_command(database_group)
         if "database" not in cli.commands:
@@ -768,6 +838,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             database_alias.name = "database"
             database_alias.hidden = True
             cli.add_command(database_alias, name="database")
+        add_sessions_delete_expired_command(cli)
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Configure Litestar application with SQLSpec database integration.
@@ -781,21 +852,17 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             The updated application configuration instance.
         """
         self._ensure_dependency_keys()
-        app_config.state.sqlspec = self
         existing_plugins = cast("tuple[SQLSpecPlugin, ...]", getattr(app_config.state, "_sqlspec_plugins", ()))
+        self._ensure_cross_plugin_dependency_keys(existing_plugins)
+        app_config.state.sqlspec = self
         if self not in existing_plugins:
             app_config.state._sqlspec_plugins = (*existing_plugins, self)
-        app_config.signature_types.extend([SQLSpec, DatabaseConfigProtocol, SyncConfigT, AsyncConfigT])
-
         signature_namespace = {"ConnectionT": ConnectionT, "PoolT": PoolT, "DriverT": DriverT, "SchemaT": SchemaT}
         app_scope = _resolve_v3_app_scope(app_config)
+        handler_scope = _resolve_v3_handler_scope(app_config)
 
         for state in self._plugin_configs:
             state.annotation = type(state.config)
-            app_config.signature_types.append(state.annotation)
-            app_config.signature_types.append(state.config.connection_type)
-            app_config.signature_types.append(state.config.driver_type)
-
             signature_namespace.update(state.config.get_signature_namespace())
 
             if state.manage_lifespan:
@@ -812,28 +879,16 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 ):
                     self._raise_di_handlers_not_initialized(state.session_key)
                 app_config.before_send.append(state.before_send_handler)
-                self._register_state_dependencies(app_config, state, app_scope)
+                self._register_state_dependencies(app_config, state, app_scope, handler_scope)
 
-        self._register_v3_type_dependencies(app_config, app_scope)
+        self._register_v3_type_dependencies(app_config, handler_scope)
+        self._configure_signatures(app_config, signature_namespace)
 
         if self._plugin_configs:
             if app_config.after_exception is None:
                 app_config.after_exception = []
             if record_request_exception not in app_config.after_exception:
                 app_config.after_exception.append(record_request_exception)
-
-        if signature_namespace:
-            app_config.signature_namespace.update(signature_namespace)
-
-        if NUMPY_INSTALLED and (ndarray_type := _get_litestar_numpy_array_type()) is not None:
-            import numpy as np
-
-            numpy_namespace = _NumpySignatureNamespace(np, ndarray_type)
-            app_config.signature_namespace.update({
-                "np": numpy_namespace,
-                "numpy": numpy_namespace,
-                "ndarray": ndarray_type,
-            })
 
         if not any(isinstance(p, _OffsetPaginationSchemaPlugin) for p in app_config.plugins):
             app_config.plugins.append(_OffsetPaginationSchemaPlugin())
@@ -848,77 +903,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         if sqlspec_decoders:
             app_config.type_decoders = [*(app_config.type_decoders or []), *sqlspec_decoders]
 
-        new_middlewares: list[DefineMiddleware] = []
-        tenant_targets = self._tenant_targets()
-        if self._correlation_headers:
-            existing_correlation = self._find_middleware(app_config.middleware, CorrelationMiddleware)
-            if existing_correlation is not None:
-                headers_honored = self._correlation_headers == TRACE_CONTEXT_FALLBACK_HEADERS or (
-                    isinstance(existing_correlation, DefineMiddleware)
-                    and tuple(existing_correlation.kwargs.get("headers", ())) == self._correlation_headers
-                )
-                log_with_context(
-                    logger,
-                    logging.DEBUG if headers_honored else logging.WARNING,
-                    "extension.init",
-                    framework="litestar",
-                    stage="correlation_middleware_skipped",
-                    reason="already_installed",
-                    unapplied_correlation_headers=None if headers_honored else list(self._correlation_headers),
-                )
-            else:
-                new_middlewares.append(DefineMiddleware(CorrelationMiddleware, headers=self._correlation_headers))
-        if self._enable_sqlcommenter_middleware:
-            new_middlewares.append(DefineMiddleware(SQLCommenterMiddleware))
-        cleanup_targets = tuple(
-            _ConnectionCleanupTarget(
-                connection_key=state.connection_key,
-                session_key=state.session_key,
-                commit_mode=state.commit_mode,
-                bind_key=state.config.bind_key,
-                default_routing_mode=state.default_routing_mode,
-                enable_routing_middleware=state.uses_request_routing,
-                routing_header_bytes=state.routing_header_bytes,
-                primary_pin_cookie=state.primary_pin_cookie,
-                primary_pin_secret=state.primary_pin_secret,
-                extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
-                extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
-                is_async=state.is_async,
-                auto_begin_on_write=state.auto_begin_on_write,
-            )
-            for state in self._plugin_configs
-        ) + tuple(
-            _ConnectionCleanupTarget(
-                connection_key=key,
-                session_key=key,
-                commit_mode=mode,
-                extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
-                extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
-                is_async=state.is_async,
-                auto_begin_on_write=should_auto_begin_on_write(state.config, mode),
-            )
-            for state in self._plugin_configs
-            for key, mode in state.resource_cleanup_modes
-            if key is not None
-        )
-        if cleanup_targets:
-            existing_cleanup = self._find_middleware(app_config.middleware, ConnectionCleanupMiddleware)
-            if isinstance(existing_cleanup, DefineMiddleware):
-                prior_targets = tuple(existing_cleanup.kwargs.get("targets", ()))
-                seen_keys = {item.connection_key for item in prior_targets}
-                merged_targets = prior_targets + tuple(
-                    item for item in cleanup_targets if item.connection_key not in seen_keys
-                )
-                existing_cleanup.kwargs["targets"] = merged_targets
-            elif existing_cleanup is None:
-                new_middlewares.append(DefineMiddleware(ConnectionCleanupMiddleware, targets=cleanup_targets))
-        if new_middlewares:
-            app_config.middleware = [*new_middlewares, *(app_config.middleware or [])]
-        if tenant_targets:
-            app_config.middleware = [
-                *(app_config.middleware or []),
-                DefineMiddleware(SQLSpecTenantRequestMiddleware, targets=tenant_targets),
-            ]
+        self._configure_middleware(app_config)
 
         log_with_context(
             logger,
@@ -1449,15 +1434,144 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         return tuple(dict.fromkeys(header.lower() for header in header_order if header))
 
     @staticmethod
-    def _find_middleware(middleware: "Iterable[Middleware] | None", middleware_type: type[Any]) -> "Middleware | None":
-        """Return the first entry in the middleware stack that installs ``middleware_type``."""
-        for entry in middleware or ():
+    def _find_middleware_with_index(
+        middleware: "Iterable[Middleware] | None", middleware_type: type[Any]
+    ) -> "tuple[int | None, Middleware | None]":
+        """Return the index and entry of the first middleware installing ``middleware_type``."""
+        for index, entry in enumerate(middleware or ()):
             candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
             if isinstance(candidate, middleware_type) or (
                 isinstance(candidate, type) and issubclass(candidate, middleware_type)
             ):
-                return entry
-        return None
+                return index, entry
+        return None, None
+
+    @classmethod
+    def _find_middleware(
+        cls, middleware: "Iterable[Middleware] | None", middleware_type: type[Any]
+    ) -> "Middleware | None":
+        """Return the first entry in the middleware stack that installs ``middleware_type``."""
+        _, entry = cls._find_middleware_with_index(middleware, middleware_type)
+        return entry
+
+    def _configure_signatures(self, app_config: "AppConfig", signature_namespace: "dict[str, Any]") -> None:
+        """Register SQLSpec signature types and preserve user-supplied signature namespace entries."""
+        sig_types: list[Any] = [SQLSpec, DatabaseConfigProtocol, SyncConfigT, AsyncConfigT]
+        for state in self._plugin_configs:
+            if state.annotation is not None:
+                sig_types.append(state.annotation)
+            sig_types.extend((state.config.connection_type, state.config.driver_type))
+        for sig_type in sig_types:
+            if sig_type not in app_config.signature_types:
+                app_config.signature_types.append(sig_type)
+        for name, value in signature_namespace.items():
+            app_config.signature_namespace.setdefault(name, value)
+        if NUMPY_INSTALLED and (ndarray_type := _get_litestar_numpy_array_type()) is not None:
+            import numpy as np
+
+            numpy_namespace = _NumpySignatureNamespace(np, ndarray_type)
+            for name, value in (("np", numpy_namespace), ("numpy", numpy_namespace), ("ndarray", ndarray_type)):
+                app_config.signature_namespace.setdefault(name, value)
+
+    def _configure_middleware(self, app_config: "AppConfig") -> None:
+        """Register SQLSpec ASGI middleware, merge cleanup targets immutably, and validate ordering."""
+        existing_middleware: list[Middleware] = list(app_config.middleware or [])
+        middleware_changed = False
+        new_middlewares: list[Middleware] = []
+        tenant_targets = self._tenant_targets()
+        if self._correlation_headers:
+            existing_correlation = self._find_middleware(existing_middleware, CorrelationMiddleware)
+            if existing_correlation is not None:
+                existing_headers = (
+                    existing_correlation.headers
+                    if isinstance(existing_correlation, CorrelationMiddleware)
+                    else (
+                        tuple(existing_correlation.kwargs.get("headers", ()))
+                        if isinstance(existing_correlation, DefineMiddleware)
+                        else ()
+                    )
+                )
+                headers_honored = self._correlation_headers in (TRACE_CONTEXT_FALLBACK_HEADERS, existing_headers)
+                log_with_context(
+                    logger,
+                    logging.DEBUG if headers_honored else logging.WARNING,
+                    "extension.init",
+                    framework="litestar",
+                    stage="correlation_middleware_skipped",
+                    reason="already_installed",
+                    unapplied_correlation_headers=None if headers_honored else list(self._correlation_headers),
+                )
+            else:
+                new_middlewares.append(CorrelationMiddleware(headers=self._correlation_headers))
+        if (
+            self._enable_sqlcommenter_middleware
+            and self._find_middleware(existing_middleware, SQLCommenterMiddleware) is None
+        ):
+            new_middlewares.append(SQLCommenterMiddleware())
+        cleanup_targets = tuple(
+            _ConnectionCleanupTarget(
+                connection_key=state.connection_key,
+                session_key=state.session_key,
+                commit_mode=state.commit_mode,
+                bind_key=state.config.bind_key,
+                default_routing_mode=state.default_routing_mode,
+                enable_routing_middleware=state.uses_request_routing,
+                routing_header_bytes=state.routing_header_bytes,
+                primary_pin_cookie=state.primary_pin_cookie,
+                primary_pin_secret=state.primary_pin_secret,
+                extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
+                extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
+                is_async=state.is_async,
+                auto_begin_on_write=state.auto_begin_on_write,
+            )
+            for state in self._plugin_configs
+        ) + tuple(
+            _ConnectionCleanupTarget(
+                connection_key=key,
+                session_key=key,
+                commit_mode=mode,
+                extra_commit_statuses=frozenset(state.extra_commit_statuses or ()),
+                extra_rollback_statuses=frozenset(state.extra_rollback_statuses or ()),
+                is_async=state.is_async,
+                auto_begin_on_write=should_auto_begin_on_write(state.config, mode),
+            )
+            for state in self._plugin_configs
+            for key, mode in state.resource_cleanup_modes
+            if key is not None
+        )
+        if cleanup_targets:
+            existing_cleanup_idx, existing_cleanup = self._find_middleware_with_index(
+                existing_middleware, ConnectionCleanupMiddleware
+            )
+            if existing_cleanup is not None and existing_cleanup_idx is not None:
+                prior_targets = (
+                    existing_cleanup.targets
+                    if isinstance(existing_cleanup, ConnectionCleanupMiddleware)
+                    else (
+                        tuple(existing_cleanup.kwargs.get("targets", ()))
+                        if isinstance(existing_cleanup, DefineMiddleware)
+                        else ()
+                    )
+                )
+                seen_keys = {item.connection_key for item in prior_targets}
+                merged_targets = prior_targets + tuple(
+                    item for item in cleanup_targets if item.connection_key not in seen_keys
+                )
+                existing_middleware[existing_cleanup_idx] = ConnectionCleanupMiddleware(targets=merged_targets)
+                middleware_changed = True
+            else:
+                new_middlewares.append(ConnectionCleanupMiddleware(targets=cleanup_targets))
+        if new_middlewares:
+            existing_middleware = [*new_middlewares, *existing_middleware]
+            middleware_changed = True
+        if tenant_targets:
+            existing_middleware = [*existing_middleware, SQLSpecTenantRequestMiddleware(targets=tenant_targets)]
+            middleware_changed = True
+        if middleware_changed:
+            app_config.middleware = existing_middleware
+        _validate_middleware_order(app_config.middleware or ())
+        if cleanup_targets and _validate_session_middleware_order not in app_config.on_startup:
+            app_config.on_startup.append(_validate_session_middleware_order)
 
     def _tenant_configs(self) -> "tuple[Any, ...]":
         """Return the tenant-enabled configurations in registration order."""
@@ -1475,7 +1589,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
 
     def _read_request_parts(self, request: Any, key: Any = None) -> tuple[PluginConfigState, Any, Any]:
         scope = request if isinstance(request, dict) else request.scope
-        app = scope.get("app")
+        app = app_from_scope(scope)
         state = app.state if app is not None else None
         selected = self._plugin_configs[0] if key is None else self._registry_state(key)
         if selected is None:
@@ -1656,7 +1770,9 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         return state
 
     @staticmethod
-    def _register_state_dependencies(app_config: "AppConfig", state: PluginConfigState, app_scope: str) -> None:
+    def _register_state_dependencies(
+        app_config: "AppConfig", state: PluginConfigState, app_scope: str, handler_scope: str
+    ) -> None:
         """Register named Litestar dependency providers for one configuration state."""
         connection_provider = state.connection_provider
         pool_provider = state.pool_provider
@@ -1665,98 +1781,130 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             return
         replica_conn_provider = db_replica_connection_provider_maker(state.config, state.replica_connection_key)
         replica_session_provider = db_replica_session_provider_maker(state.config, state.replica_session_key)
-        if _HAS_V3_DI:
+        if HAS_V3_DI:
             pool_type = _resolve_config_pool_type(state.config)
             pool_return_type: Any = pool_type if pool_type is not None else Any
             dependencies = cast("MutableMapping[Any, Any]", app_config.dependencies)
-            dependencies.update({
-                state.connection_key: _build_di_provider(
+            v3_providers: dict[str, Any] = {
+                state.connection_key: build_di_provider(
                     _wrap_scope_agen_for_v3(connection_provider, state.config.connection_type),
                     key=state.connection_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
-                state.pool_key: _build_di_provider(
+                state.pool_key: build_di_provider(
                     _build_sync_pool_provider(state.pool_key, pool_return_type),
                     key=state.pool_key,
                     kind="named",
                     scope=app_scope,
                     sync_to_thread=False,
                 ),
-                state.session_key: _build_di_provider(
+                state.session_key: build_di_provider(
                     _wrap_session_provider_for_v3(
                         session_provider, state.connection_key, state.config.connection_type, state.config.driver_type
                     ),
                     key=state.session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
-                state.replica_connection_key: _build_di_provider(
+                state.replica_connection_key: build_di_provider(
                     _wrap_scope_agen_for_v3(replica_conn_provider, state.config.connection_type),
                     key=state.replica_connection_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
-                state.replica_pool_key: _build_di_provider(
+                state.replica_pool_key: build_di_provider(
                     _build_sync_replica_pool_provider(state.pool_key, state.replica_pool_key),
                     key=state.replica_pool_key,
                     kind="named",
                     scope=app_scope,
                     sync_to_thread=False,
                 ),
-                state.replica_session_key: _build_di_provider(
+                state.replica_session_key: build_di_provider(
                     _wrap_scope_agen_for_v3(replica_session_provider, state.config.driver_type),
                     key=state.replica_session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
-            })
+            }
             if state.routing_session_key is not None:
                 routing_provider = db_routing_session_provider_maker(state.config, state.routing_session_key)
                 routing_return_type: Any = AsyncRoutingSession if state.is_async else Any
-                dependencies[state.routing_session_key] = _build_di_provider(
+                v3_providers[state.routing_session_key] = build_di_provider(
                     _wrap_scope_agen_for_v3(routing_provider, routing_return_type),
                     key=state.routing_session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 )
+            for dep_key, provider in v3_providers.items():
+                dependencies.setdefault(dep_key, provider)
             return
 
-        app_config.dependencies.update({
-            state.connection_key: Provide(connection_provider),
-            state.pool_key: Provide(pool_provider),
-            state.session_key: Provide(session_provider),
-            state.replica_connection_key: Provide(replica_conn_provider),
-            state.replica_pool_key: Provide(db_replica_pool_provider_maker(state.pool_key, state.replica_pool_key)),
-            state.replica_session_key: Provide(replica_session_provider),
-        })
+        v2_providers: dict[str, Any] = {
+            state.connection_key: build_di_provider(connection_provider),
+            state.pool_key: build_di_provider(pool_provider),
+            state.session_key: build_di_provider(session_provider),
+            state.replica_connection_key: build_di_provider(replica_conn_provider),
+            state.replica_pool_key: build_di_provider(
+                db_replica_pool_provider_maker(state.pool_key, state.replica_pool_key)
+            ),
+            state.replica_session_key: build_di_provider(replica_session_provider),
+        }
         if state.routing_session_key is not None:
-            app_config.dependencies[state.routing_session_key] = Provide(
+            v2_providers[state.routing_session_key] = build_di_provider(
                 db_routing_session_provider_maker(state.config, state.routing_session_key)
             )
+        for dep_key, provider in v2_providers.items():
+            app_config.dependencies.setdefault(dep_key, provider)
 
-    def _register_v3_type_dependencies(self, app_config: "AppConfig", app_scope: str) -> None:
-        """Auto-register typed Litestar 3 providers for unique concrete pool, connection, and driver types."""
-        if not _HAS_V3_DI:
+    def _register_v3_type_dependencies(self, app_config: "AppConfig", handler_scope: str) -> None:
+        """Auto-register typed Litestar 3 providers for unique concrete pool, connection, and driver types.
+
+        Counts enabled configurations across every registered :class:`SQLSpecPlugin` on the
+        application and removes earlier auto-registered aliases when a second plugin makes a
+        concrete type ambiguous, without ever overwriting user-supplied typed providers.
+        Forwarding aliases register on ``handler_scope`` so app- or route-level handler-scoped
+        overrides of named pool keys never trigger ``CaptiveDependencyError``.
+        """
+        if not HAS_V3_DI:
             return
-        candidates: list[tuple[type[Any], str, str]] = []
-        for state in self._plugin_configs:
-            if state.disable_di:
-                continue
-            pool_type = _resolve_config_pool_type(state.config)
-            if pool_type is not None:
-                candidates.append((pool_type, state.pool_key, app_scope))
-            connection_type = getattr(state.config, "connection_type", None)
-            if _is_injectable_concrete_type(connection_type):
-                candidates.append((connection_type, state.connection_key, "handler"))
-            driver_type = getattr(state.config, "driver_type", None)
-            if _is_injectable_concrete_type(driver_type):
-                candidates.append((driver_type, state.session_key, "handler"))
-        counts = Counter(target_type for target_type, _, _ in candidates)
+        registered_plugins = cast("tuple[SQLSpecPlugin, ...]", getattr(app_config.state, "_sqlspec_plugins", (self,)))
+        all_candidates: list[tuple[type[Any], str]] = []
+        own_candidates: list[tuple[type[Any], str]] = []
+        for plugin in registered_plugins:
+            for state in plugin._plugin_configs:
+                if state.disable_di:
+                    continue
+                entries: list[tuple[type[Any], str]] = []
+                pool_type = _resolve_config_pool_type(state.config)
+                if pool_type is not None:
+                    entries.append((pool_type, state.pool_key))
+                connection_type = getattr(state.config, "connection_type", None)
+                if _is_injectable_concrete_type(connection_type):
+                    entries.append((connection_type, state.connection_key))
+                driver_type = getattr(state.config, "driver_type", None)
+                if _is_injectable_concrete_type(driver_type):
+                    entries.append((driver_type, state.session_key))
+                all_candidates.extend(entries)
+                if plugin is self:
+                    own_candidates.extend(entries)
+
+        counts = Counter(target_type for target_type, _ in all_candidates)
         dependencies = cast("MutableMapping[Any, Any]", app_config.dependencies)
-        for target_type, named_key, scope in candidates:
-            if counts[target_type] == 1:
-                dependencies.setdefault(target_type, _build_type_alias_provider(named_key, target_type, scope=scope))
+        auto_type_keys = cast("set[type[Any]] | None", getattr(app_config.state, "_sqlspec_auto_type_keys", None))
+        if auto_type_keys is None:
+            auto_type_keys = set()
+            app_config.state._sqlspec_auto_type_keys = auto_type_keys
+
+        for target_type, count in counts.items():
+            if count > 1 and target_type in auto_type_keys:
+                dependencies.pop(target_type, None)
+                auto_type_keys.discard(target_type)
+
+        for target_type, named_key in own_candidates:
+            if counts[target_type] == 1 and target_type not in dependencies:
+                dependencies[target_type] = _build_type_alias_provider(named_key, target_type, scope=handler_scope)
+                auto_type_keys.add(target_type)
 
     def _setup_di_handlers(self, state: PluginConfigState) -> None:
         """Build the dependency providers and before-send handler for the plugin state."""
@@ -2021,6 +2169,36 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     raise ImproperConfigurationError(msg)
                 seen.add(key)
 
+    def _ensure_cross_plugin_dependency_keys(self, existing_plugins: "tuple[SQLSpecPlugin, ...]") -> None:
+        """Validate that separate SQLSpecPlugin instances do not collide on active DI or lifespan keys."""
+        existing_keys: set[str] = set()
+        for plugin in existing_plugins:
+            if plugin is self:
+                continue
+            for state in plugin._plugin_configs:
+                if not state.disable_di:
+                    existing_keys.update(key for key in state.dependency_keys if key is not None)
+                elif state.manage_lifespan:
+                    existing_keys.add(state.pool_key)
+                    existing_keys.add(state.replica_pool_key)
+        if not existing_keys:
+            return
+        for state in self._plugin_configs:
+            candidate_keys: Iterable[str | None] = (
+                state.dependency_keys
+                if not state.disable_di
+                else (state.pool_key, state.replica_pool_key)
+                if state.manage_lifespan
+                else ()
+            )
+            for key in candidate_keys:
+                if key is not None and key in existing_keys:
+                    msg = (
+                        f"Database dependency key {key!r} collides with another SQLSpecPlugin registered on "
+                        "the same Litestar application. Configure unique session_key, connection_key, and pool_key values."
+                    )
+                    raise ImproperConfigurationError(msg)
+
     def _raise_missing_connection(self, connection_key: str) -> NoReturn:
         """Raise error when connection is not found in scope."""
         msg = f"No database connection found in scope for key '{connection_key}'. "
@@ -2066,46 +2244,6 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         raise KeyError(msg)
 
 
-class SQLCommenterMiddleware:
-    """ASGI middleware that populates SQLCommenterContext with Litestar request attributes.
-
-    Extracts route, controller, and action from the Litestar scope and sets them
-    in :class:`~sqlspec.core.sqlcommenter.SQLCommenterContext` for the
-    duration of the request.
-    """
-
-    __slots__ = ("app",)
-
-    def __init__(self, app: "ASGIApp") -> None:
-        self.app = app
-
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        if scope.get("type") != ScopeType.HTTP:
-            await self.app(scope, receive, send)
-            return
-
-        attrs: dict[str, str] = {"route": scope.get("path", ""), "framework": "litestar"}
-        handler = scope.get("route_handler")
-        if handler is not None and hasattr(handler, "fn") and hasattr(handler, "owner"):
-            fn = handler.fn
-            if fn is not None:
-                fn_name = getattr(fn, "__name__", None)
-                if isinstance(fn_name, str):
-                    attrs["action"] = fn_name
-            owner = handler.owner
-            if owner is not None:
-                owner_name = getattr(owner, "__name__", None)
-                if isinstance(owner_name, str):
-                    attrs["controller"] = owner_name
-
-        previous = SQLCommenterContext.get()
-        SQLCommenterContext.set(attrs)
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            SQLCommenterContext.set(previous)
-
-
 class _OffsetPaginationSchemaPlugin(OpenAPISchemaPlugin):
     """OpenAPI schema plugin expanding OffsetPagination[T] into a concrete schema.
 
@@ -2118,7 +2256,9 @@ class _OffsetPaginationSchemaPlugin(OpenAPISchemaPlugin):
         origin = getattr(value, "__origin__", value)
         return isinstance(origin, type) and issubclass(origin, OffsetPagination)
 
-    def to_openapi_schema(self, field_definition: "FieldDefinition", schema_creator: "SchemaCreator") -> "Schema":
+    def to_openapi_schema(
+        self, field_definition: "FieldDefinition", schema_creator: "OpenAPISchemaCreator"
+    ) -> "Schema":
         from litestar.openapi.spec import OpenAPIType, Schema
         from litestar.typing import FieldDefinition
 
@@ -2217,11 +2357,23 @@ def _is_injectable_concrete_type(value: Any) -> TypeGuard[type[Any]]:
 
 
 def _resolve_v3_app_scope(app_config: "AppConfig") -> str:
-    """Return ``"app"`` on Litestar 3 when app scope is enabled, otherwise ``"handler"``."""
-    if not _HAS_V3_DI:
+    """Return the Litestar 3 app-lifetime DI scope, preferring ``"app"`` when present."""
+    if not HAS_V3_DI:
         return "handler"
     configured_scopes = getattr(app_config, "dependency_scopes", None)
-    return "app" if configured_scopes is None or "app" in configured_scopes else "handler"
+    if not configured_scopes:
+        return "app"
+    return "app" if "app" in configured_scopes else configured_scopes[0]
+
+
+def _resolve_v3_handler_scope(app_config: "AppConfig") -> str:
+    """Return the Litestar 3 per-handler DI scope, preferring ``"handler"`` when present."""
+    if not HAS_V3_DI:
+        return "handler"
+    configured_scopes = getattr(app_config, "dependency_scopes", None)
+    if not configured_scopes:
+        return "handler"
+    return "handler" if "handler" in configured_scopes else configured_scopes[-1]
 
 
 def _resolve_config_pool_type(config: "DatabaseConfigProtocol[Any, Any, Any]") -> type[Any] | None:
@@ -2251,18 +2403,6 @@ def _resolve_config_pool_type(config: "DatabaseConfigProtocol[Any, Any, Any]") -
             if _is_injectable_concrete_type(resolved):
                 return resolved
     return None
-
-
-def _resolve_exception_handlers(request: "Request[Any, Any, Any]") -> "ExceptionHandlersMap":
-    """Return the exception handlers resolved for the request's route, or the application's handlers."""
-    route_handler = request.scope.get("route_handler")
-    if route_handler is not None:
-        if _HAS_V3_DI:
-            handlers = getattr(route_handler, "exception_handlers", None)
-            if handlers is not None:
-                return cast("ExceptionHandlersMap", handlers)
-        return route_handler.resolve_exception_handlers()
-    return request.app.exception_handlers
 
 
 def _render_http_exception(
@@ -2328,3 +2468,72 @@ def _build_litestar_type_decoders() -> "list[tuple[Callable[[Any], bool], Callab
     if uuid_utils_uuid is not None:
         decoders.append((lambda t: t is uuid_utils_uuid, lambda t, v: t(str(v))))
     return decoders
+
+
+def _validate_middleware_order(middleware: "Sequence[Middleware]") -> None:
+    """Validate SQLSpec middleware ordering across Litestar 2.25 and 3."""
+    cleanup_indices: list[int] = []
+    tenant_indices: list[int] = []
+    for index, entry in enumerate(middleware):
+        candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
+        if isinstance(candidate, ConnectionCleanupMiddleware) or (
+            isinstance(candidate, type) and issubclass(candidate, ConnectionCleanupMiddleware)
+        ):
+            cleanup_indices.append(index)
+        elif isinstance(candidate, SQLSpecTenantRequestMiddleware) or (
+            isinstance(candidate, type) and issubclass(candidate, SQLSpecTenantRequestMiddleware)
+        ):
+            tenant_indices.append(index)
+    if cleanup_indices and tenant_indices and max(cleanup_indices) >= min(tenant_indices):
+        msg = "ConnectionCleanupMiddleware must precede SQLSpecTenantRequestMiddleware in the middleware stack."
+        raise ImproperConfigurationError(msg)
+
+
+def _validate_session_middleware_order(app: "Litestar") -> None:
+    """Warn at startup if SessionMiddleware backed by BaseSQLSpecStore runs outside ConnectionCleanupMiddleware."""
+    middleware = getattr(app, "middleware", None)
+    if not middleware:
+        return
+    cleanup_index: int | None = None
+    for index, entry in enumerate(middleware):
+        candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
+        if isinstance(candidate, ConnectionCleanupMiddleware) or (
+            isinstance(candidate, type) and issubclass(candidate, ConnectionCleanupMiddleware)
+        ):
+            cleanup_index = index
+            break
+    if cleanup_index is None:
+        return
+    from litestar.middleware.session.base import SessionMiddleware
+
+    from sqlspec.extensions.litestar.store import BaseSQLSpecStore
+
+    for index, entry in enumerate(middleware):
+        if index >= cleanup_index:
+            break
+        candidate = entry.middleware if isinstance(entry, DefineMiddleware) else entry
+        if not (
+            isinstance(candidate, SessionMiddleware)
+            or (isinstance(candidate, type) and issubclass(candidate, SessionMiddleware))
+        ):
+            continue
+        backend = (
+            entry.kwargs.get("backend") if isinstance(entry, DefineMiddleware) else getattr(candidate, "backend", None)
+        )
+        backend_config = getattr(backend, "config", None)
+        get_store_from_app = getattr(backend_config, "get_store_from_app", None)
+        if not callable(get_store_from_app):
+            continue
+        store = get_store_from_app(app)
+        if isinstance(store, BaseSQLSpecStore):
+            log_with_context(
+                logger,
+                logging.WARNING,
+                "extension.startup",
+                framework="litestar",
+                stage="middleware_order_warning",
+                reason="session_middleware_before_connection_cleanup",
+                session_middleware_index=index,
+                cleanup_middleware_index=cleanup_index,
+                store_name=getattr(backend_config, "store", None),
+            )
