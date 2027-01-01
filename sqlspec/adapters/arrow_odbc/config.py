@@ -395,27 +395,38 @@ class ArrowOdbcConfig(NoPoolSyncConfig[ArrowOdbcConnection, ArrowOdbcDriver]):
         self, config: dict[str, Any], overrides: "Mapping[str, Any]"
     ) -> dict[str, Any]:
         overrides_lower = {str(key).lower() for key in overrides}
+        has_extra_override = "extra" in overrides_lower
         extra_overrides = overrides.get("extra")
         overrides_all_lower = set(overrides_lower)
         if isinstance(extra_overrides, Mapping):
             overrides_all_lower.update(str(key).lower() for key in extra_overrides)
+        has_explicit_conn_str = any(
+            value is not None for key, value in overrides.items() if str(key).lower() == "connection_string"
+        )
+        existing_extra = dict(config["extra"]) if isinstance(config.get("extra"), Mapping) else None
         if "connection_string" in overrides_lower:
             for key in tuple(config):
                 lowered = str(key).lower()
                 if lowered in _DERIVED_CONNECTION_STRING_RESET_KEYS and lowered not in overrides_lower:
                     config.pop(key, None)
-            if "extra" not in overrides_lower:
+            if not has_extra_override:
                 config.pop("extra", None)
-        existing_extra = dict(config["extra"]) if isinstance(config.get("extra"), Mapping) else None
+                existing_extra = None
+            elif has_explicit_conn_str and existing_extra is not None:
+                existing_extra = {
+                    k: v
+                    for k, v in existing_extra.items()
+                    if str(k).lower() not in _DERIVED_CONNECTION_STRING_RESET_KEYS or str(k).lower() in overrides_lower
+                }
         for group in _DERIVED_ALIAS_GROUPS:
             if overrides_all_lower & group:
                 for key in tuple(config):
                     lowered = str(key).lower()
                     if lowered in group and lowered not in overrides_lower:
                         config.pop(key, None)
-                if existing_extra is not None:
+                if existing_extra is not None and (not has_extra_override or bool(overrides_lower & group)):
                     existing_extra = {k: v for k, v in existing_extra.items() if str(k).lower() not in group}
-        if existing_extra is not None and "extra" not in overrides_lower:
+        if existing_extra is not None:
             if existing_extra:
                 config["extra"] = existing_extra
             else:

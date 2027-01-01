@@ -475,8 +475,12 @@ def merge_databricks_derive_overrides(base_config: Mapping[str, Any], overrides:
     effective_overrides: Mapping[str, Any] = {**parsed_override, **overrides} if parsed_override else overrides
     _clear_shadowed_auth_keys(result, effective_overrides, shadowed)
     extra = result.get("extra")
-    if (type(extra) is dict or isinstance(extra, Mapping)) and "extra" not in overrides:
-        result["extra"] = {key: value for key, value in extra.items() if key not in shadowed}
+    if type(extra) is dict or isinstance(extra, Mapping):
+        cleaned_extra = {key: value for key, value in extra.items() if key not in shadowed}
+        if cleaned_extra:
+            result["extra"] = cleaned_extra
+        else:
+            result.pop("extra", None)
     for mapping_key in ("session_configuration", "query_tags"):
         if mapping_key in overrides:
             override_value = overrides[mapping_key]
@@ -1348,6 +1352,7 @@ def _normalize_authentication(params: dict[str, Any]) -> None:
         return
     if auth_type in {"databricks-oauth", "azure-oauth"}:
         params["auth_type"] = auth_type
+        params.pop("access_token", None)
         params.pop("client_id", None)
         params.pop("client_secret", None)
         return

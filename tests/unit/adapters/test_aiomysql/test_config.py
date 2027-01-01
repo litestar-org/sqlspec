@@ -686,3 +686,45 @@ def test_aiomysql_read_default_group_requires_read_default_file() -> None:
 def test_aiomysql_connection_params_declares_extra() -> None:
     """AiomysqlConnectionParams declares the extra fallback mapping field."""
     assert "extra" in AiomysqlConnectionParams.__annotations__
+
+
+def test_aiomysql_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
+    """derive_pool keeps an explicit top-level dsn ahead of endpoint keys in extra."""
+    parent = AiomysqlConfig(connection_config={"dsn": "mysql://writer_u@writer/rw"})
+    derived = parent.derive_pool(
+        dsn="mysql://reader_u@reader/ro",
+        extra={"host": "stale_extra", "database": "stale_db", "user": "stale_u", "port": 3307, "connect_timeout": 15},
+    )
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved["host"] == "reader"
+    assert resolved["db"] == "ro"
+    assert resolved["user"] == "reader_u"
+    assert resolved["port"] == 3306
+    assert resolved["connect_timeout"] == 15
+
+    alias_extra = parent.derive_pool(
+        dsn="mysql://reader_u@reader/ro", extra={"database": "stale_db", "username": "stale_u"}
+    )
+    alias_resolved = build_connection_config(alias_extra.connection_config)
+    assert alias_resolved["db"] == "ro"
+    assert alias_resolved["user"] == "reader_u"
+
+
+@pytest.mark.parametrize(
+    ("canonical_key", "parent_val", "alias_key", "alias_val"),
+    [
+        ("db", "old_db", "database", "new_db"),
+        ("user", "old_u", "username", "new_u"),
+        ("password", "old_pw", "passwd", "new_pw"),
+        ("local_infile", False, "allow_local_infile", True),
+    ],
+)
+def test_aiomysql_derive_pool_extra_aliases_override_parent_canonical_key(
+    canonical_key: str, parent_val: Any, alias_key: str, alias_val: Any
+) -> None:
+    """derive_pool extra alias overrides clear the inherited parent canonical key."""
+    parent = AiomysqlConfig(connection_config={"host": "db.internal", canonical_key: parent_val})
+    derived = parent.derive_pool(connection_config_overrides={"extra": {alias_key: alias_val}})
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved[canonical_key] == alias_val
+    assert alias_key not in resolved

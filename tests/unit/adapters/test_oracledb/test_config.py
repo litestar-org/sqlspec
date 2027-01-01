@@ -3241,3 +3241,116 @@ def test_oracle_connection_params_docstrings_corrected() -> None:
     assert "AZURE_MANAGED_IDENTITY" in source
     assert "Thin or Thick mode" in source
     assert "Enable Oracle EZTLS simplified TLS configuration in Thin mode." not in source
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+def test_oracle_config_explicit_dsn_and_aliases_beat_extra(config_cls: type[Any]) -> None:
+    """Direct init and derive_pool keep explicit DSN, aliases, and topology ahead of extra keys."""
+    direct = config_cls(
+        connection_config={"dsn": "reader/ro", "extra": {"host": "stale", "service_name": "stale", "user": "eu"}}
+    )
+    assert direct.connection_config["dsn"] == "reader/ro"
+    assert "host" not in direct.connection_config
+    assert "service_name" not in direct.connection_config
+    assert direct.connection_config["user"] == "eu"
+
+    aliased = config_cls(
+        connection_config={
+            "url": "top-host/svc",
+            "username": "top_user",
+            "extra": {"dsn": "extra-host/svc", "user": "extra_user"},
+        }
+    )
+    assert aliased.connection_config["dsn"] == "top-host/svc"
+    assert aliased.connection_config["user"] == "top_user"
+
+    topo = config_cls(
+        connection_config={
+            "topology": OracleTopologyConfig(
+                endpoints=(OracleEndpoint(host="topo-host", port=1521),), service_name="topo_svc"
+            ),
+            "extra": {"dsn": "extra-host/svc", "host": "stale", "service_name": "stale", "username": "extra_user"},
+        }
+    )
+    assert "(SERVICE_NAME=topo_svc)" in topo.connection_config["dsn"]
+    assert "host" not in topo.connection_config
+    assert "service_name" not in topo.connection_config
+    assert topo.connection_config["user"] == "extra_user"
+
+    parent = config_cls(connection_config={"dsn": "writer/rw", "user": "u"})
+    derived = parent.derive_pool(dsn="reader/ro", extra={"host": "stale", "service_name": "stale"})
+    assert derived.connection_config["dsn"] == "reader/ro"
+    assert "host" not in derived.connection_config
+    assert "service_name" not in derived.connection_config
+    assert derived.connection_config["user"] == "u"
+
+    with pytest.raises(ImproperConfigurationError, match="mapping"):
+        config_cls(connection_config={"dsn": "reader/ro", "extra": "not-a-mapping"})
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+@pytest.mark.parametrize(
+    "primary_kwargs",
+    [
+        {"dsn": "primary.example:1521/primary_svc"},
+        {"url": "primary.example:1521/primary_svc"},
+        {"connection_string": "primary.example:1521/primary_svc"},
+        {"host": "primary.example", "service_name": "primary_svc"},
+    ],
+)
+def test_oracle_shadowed_extra_topology_not_captured(config_cls: type[Any], primary_kwargs: dict[str, Any]) -> None:
+    """Shadowed extra topology is ignored at init and never leaks into derive_pool."""
+    shadow_topology = {
+        "endpoints": [{"host": "shadow.example"}],
+        "service_name": "shadow_svc",
+        "retry_count": 9,
+        "retry_delay": 4,
+    }
+    parent = config_cls(connection_config={**primary_kwargs, "extra": {"topology": shadow_topology}})
+    assert parent._source_topology is None
+    assert "retry_count" not in parent.connection_config
+    assert "retry_delay" not in parent.connection_config
+
+    derived_min = parent.derive_pool(min=2)
+    derived_svc = parent.derive_pool(service_name="analytics_svc")
+    derived_extra = parent.derive_pool(extra={"topology": shadow_topology})
+
+    assert derived_min._source_topology is None
+    assert "retry_count" not in derived_min.connection_config
+    assert "retry_delay" not in derived_min.connection_config
+    assert derived_svc._source_topology is None
+    assert "retry_count" not in derived_svc.connection_config
+    assert "retry_delay" not in derived_svc.connection_config
+    assert derived_extra._source_topology is None
+    assert "retry_count" not in derived_extra.connection_config
+    assert "retry_delay" not in derived_extra.connection_config
+
+    if "dsn" in parent.connection_config:
+        assert derived_min.connection_config["dsn"] == parent.connection_config["dsn"]
+        assert derived_extra.connection_config["dsn"] == parent.connection_config["dsn"]
+        assert "primary.example" in derived_svc.connection_config["dsn"]
+        assert "analytics_svc" in derived_svc.connection_config["dsn"]
+        assert "shadow.example" not in derived_svc.connection_config["dsn"]
+    else:
+        assert "dsn" not in derived_min.connection_config
+        assert "dsn" not in derived_svc.connection_config
+        assert "dsn" not in derived_extra.connection_config
+        assert derived_min.connection_config["host"] == "primary.example"
+        assert derived_min.connection_config["service_name"] == "primary_svc"
+        assert derived_svc.connection_config["host"] == "primary.example"
+        assert derived_svc.connection_config["service_name"] == "analytics_svc"
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+def test_oracle_none_endpoint_keys_do_not_shadow_extra_topology(config_cls: type[Any]) -> None:
+    """Explicit None endpoint keys do not block extra topology capture."""
+    parent = config_cls(
+        connection_config={
+            "dsn": None,
+            "host": None,
+            "extra": {"topology": {"endpoints": [{"host": "a.example"}], "service_name": "svc"}},
+        }
+    )
+    assert parent._source_topology is not None
+    derived = parent.derive_pool(service_name="svc_ro")
+    assert "SERVICE_NAME=svc_ro" in derived.connection_config["dsn"]

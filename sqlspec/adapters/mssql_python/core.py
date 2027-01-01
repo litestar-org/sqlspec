@@ -626,6 +626,7 @@ def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapp
     """Resolve clone aliases without mutating inherited endpoint or timeout options."""
     result = dict(raw_config)
     groups = [*(aliases for aliases, _, _ in _CONNECTION_STRING_KEYS), _LOGIN_TIMEOUT_KEYS]
+    has_explicit_conn_str = overrides.get("connection_string") is not None
     if "connection_string" in overrides:
         for key in tuple(result):
             if key.lower() in _CANONICAL_KEY_LOOKUP and key not in overrides:
@@ -634,28 +635,45 @@ def merge_connection_overrides(raw_config: "Mapping[str, Any]", overrides: "Mapp
             result.pop("port", None)
         if "extra" not in overrides:
             result.pop("extra", None)
-    overrides_lower = {str(key).lower() for key in overrides}
+    top_overrides_lower = {str(key).lower() for key in overrides}
+    overrides_lower = set(top_overrides_lower)
     extra_overrides = overrides.get("extra")
+    has_extra_override = "extra" in overrides
     if type(extra_overrides) is dict or isinstance(extra_overrides, Mapping):
         for key in extra_overrides:
             overrides_lower.add(str(key).lower())
-    extra = dict(result.get("extra") or {})
+    result.update(overrides)
+    raw_extra = result.get("extra")
+    extra: dict[str, Any] | None = (
+        dict(raw_extra) if (type(raw_extra) is dict or isinstance(raw_extra, Mapping)) else None
+    )
+    if has_explicit_conn_str and extra is not None:
+        extra = {
+            key: value
+            for key, value in extra.items()
+            if (str(key).lower() not in _CANONICAL_KEY_LOOKUP and str(key).lower() != "port") or key in overrides
+        }
     for aliases in groups:
         canonical = _EXTRA_CANONICAL_KEY_LOOKUP[aliases[0]]
         if canonical.lower() in overrides_lower or any(alias in overrides_lower for alias in aliases):
             for key in tuple(result):
                 if _EXTRA_CANONICAL_KEY_LOOKUP.get(key.lower(), key) == canonical and key not in overrides:
                     result.pop(key, None)
-            extra = {
-                key: value
-                for key, value in extra.items()
-                if str(_EXTRA_CANONICAL_KEY_LOOKUP.get(str(key).lower(), key)).lower() != canonical.lower()
-            }
-    if extra:
-        result["extra"] = extra
-    else:
-        result.pop("extra", None)
-    result.update(overrides)
+            if extra is not None and (
+                not has_extra_override
+                or canonical.lower() in top_overrides_lower
+                or any(alias in top_overrides_lower for alias in aliases)
+            ):
+                extra = {
+                    key: value
+                    for key, value in extra.items()
+                    if str(_EXTRA_CANONICAL_KEY_LOOKUP.get(str(key).lower(), key)).lower() != canonical.lower()
+                }
+    if extra is not None:
+        if extra:
+            result["extra"] = extra
+        else:
+            result.pop("extra", None)
     return result
 
 

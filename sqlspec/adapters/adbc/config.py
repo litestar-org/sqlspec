@@ -359,6 +359,26 @@ class _AdbcSessionConnectionHandler(SyncPoolSessionFactory):
                         cleanup_duckdb_profile_path(Path(driver_raw_path))
 
 
+_DERIVED_URI_EXTRA_KEYS: Final[frozenset[str]] = frozenset({
+    "uri",
+    "url",
+    "dsn",
+    "connection_string",
+    "path",
+    "host",
+    "hostname",
+    "port",
+    "database",
+    "db",
+    "dbname",
+    "server",
+    "user",
+    "username",
+    "password",
+    "account",
+})
+
+
 class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcConnection | None, AdbcDriver]):
     """ADBC configuration for Arrow Database Connectivity.
 
@@ -707,18 +727,37 @@ class AdbcConfig(SyncDatabaseConfig[AdbcConnection, AdbcConnectionPool | AdbcCon
         aliases = ("uri", "dsn", "url", "connection_string", "path")
         inherited = dict(self.connection_config.get("db_kwargs") or {})
         explicit_nested = dict(overrides.get("db_kwargs") or {})
+        has_uri_alias_key = any(key in overrides for key in aliases)
+        has_explicit_uri = any(overrides.get(key) is not None for key in aliases)
         seed: dict[str, Any] = {
             key: config[key] for key in ("driver_name", "driver", "driver_path", "entrypoint") if key in config
         }
-        if any(key in overrides for key in aliases):
+        if has_uri_alias_key:
             inherited.pop("uri", None)
             if "uri" not in overrides:
                 config.pop("uri", None)
+            if has_explicit_uri:
+                for alias_key in aliases:
+                    if alias_key not in overrides:
+                        config.pop(alias_key, None)
         else:
             uri = config.get("uri") or inherited.get("uri")
             if uri is not None:
                 seed["uri"] = uri
+        cleaned_extra: dict[str, Any] | None = None
+        current_extra = config.get("extra")
+        if has_explicit_uri and isinstance(current_extra, Mapping):
+            cleaned_extra = {k: v for k, v in current_extra.items() if str(k).lower() not in _DERIVED_URI_EXTRA_KEYS}
+            if cleaned_extra:
+                config["extra"] = cleaned_extra
+            else:
+                config.pop("extra", None)
         seed.update({key: value for key, value in overrides.items() if key != "db_kwargs"})
+        if has_explicit_uri and isinstance(current_extra, Mapping):
+            if cleaned_extra:
+                seed["extra"] = cleaned_extra
+            else:
+                seed.pop("extra", None)
         lifted = build_connection_config(seed).get("db_kwargs")
         if isinstance(lifted, Mapping):
             inherited.update(lifted)

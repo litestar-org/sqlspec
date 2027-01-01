@@ -1332,3 +1332,15 @@ def test_derive_pool_login_timeout_overrides_parent_timeout_aliases(parent_confi
     derived = parent.derive_pool(login_timeout=30)
     _, kwargs = build_connection_config(derived.connection_config)
     assert kwargs == {"timeout": 30}
+
+
+def test_mssql_python_derive_pool_connection_string_ignores_extra_endpoint_keys() -> None:
+    """derive_pool keeps an explicit connection_string ahead of stale endpoint keys in extra."""
+    parent = MssqlPythonConfig(connection_config={"server": "writer", "database": "rw"})
+    derived = parent.derive_pool(
+        connection_string="Server=reader;Database=ro",
+        extra={"server": "stale", "database": "stale_db", "autocommit": True},
+    )
+    conn_str, kwargs = build_connection_config(derived.connection_config)
+    assert conn_str == "Server=reader;Database=ro"
+    assert kwargs == {"autocommit": True}

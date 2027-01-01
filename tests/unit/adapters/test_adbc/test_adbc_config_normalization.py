@@ -2564,3 +2564,81 @@ def test_adbc_snowflake_accepts_mapping_proxy_db_kwargs() -> None:
         "db_kwargs": MappingProxyType({"adbc.snowflake.sql.warehouse": "WH_RO", "ignored": None}),
     })
     assert resolved["db_kwargs"] == {"adbc.snowflake.sql.account": "acct", "adbc.snowflake.sql.warehouse": "WH_RO"}
+
+
+@pytest.mark.parametrize(
+    ("driver", "primary_uri", "override_dsn", "stale_extra", "expected_uri", "expected_db_kwargs_uri"),
+    [
+        (
+            "postgresql",
+            "postgresql://w@writer/rw",
+            "postgresql://r@reader/ro",
+            {"uri": "postgresql://stale@stale/s"},
+            "postgresql://r@reader/ro",
+            "postgresql://r@reader/ro",
+        ),
+        (
+            "postgresql",
+            "postgresql://w@writer/rw",
+            "postgresql://r@reader/ro",
+            {"host": "stale_host", "database": "stale_db", "ssl_mode": "require"},
+            "postgresql://r@reader/ro",
+            "postgresql://r@reader/ro?sslmode=require",
+        ),
+        (
+            "oracle",
+            "oracle://w@writer/rw",
+            "oracle://r@reader/ro",
+            {"uri": "oracle://stale@stale/s"},
+            "oracle://r@reader/ro",
+            "oracle://r@reader/ro",
+        ),
+        (
+            "flightsql",
+            "grpc://writer:31337",
+            "grpc://reader:31337",
+            {"uri": "grpc://stale:31337"},
+            "grpc://reader:31337",
+            "grpc://reader:31337",
+        ),
+        (
+            "gizmosql",
+            "grpc://writer:31337",
+            "grpc://reader:31337",
+            {"uri": "grpc://stale:31337"},
+            "grpc://reader:31337",
+            "grpc://reader:31337",
+        ),
+        (
+            "snowflake",
+            "snowflake://w@writer/rw",
+            "snowflake://r@reader/ro",
+            {"uri": "snowflake://stale"},
+            "snowflake://r@reader/ro",
+            "r@reader/ro",
+        ),
+    ],
+)
+def test_adbc_derive_pool_explicit_dsn_ignores_extra_endpoint_keys(
+    driver: str,
+    primary_uri: str,
+    override_dsn: str,
+    stale_extra: dict[str, Any],
+    expected_uri: str,
+    expected_db_kwargs_uri: str,
+) -> None:
+    """derive_pool keeps an explicit top-level dsn ahead of uri, host, and database keys in extra."""
+    parent = AdbcConfig(connection_config={"driver": driver, "uri": primary_uri})
+    derived = parent.derive_pool(dsn=override_dsn, extra=stale_extra)
+    assert derived.connection_config["uri"] == expected_uri
+    assert "stale" not in repr(derived.connection_config)
+    db_kwargs = derived.connection_config.get("db_kwargs")
+    if isinstance(db_kwargs, dict):
+        assert db_kwargs.get("uri", expected_db_kwargs_uri) == expected_db_kwargs_uri
+    resolved = build_connection_config(derived.connection_config)
+    resolved_uri = resolved["db_kwargs"]["uri"] if driver == "snowflake" else resolved["uri"]
+    expected_resolved_uri = (
+        expected_db_kwargs_uri if driver == "snowflake" or "ssl_mode" in stale_extra else expected_uri
+    )
+    assert resolved_uri == expected_resolved_uri
+    assert "stale" not in repr(resolved)

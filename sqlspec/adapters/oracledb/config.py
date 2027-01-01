@@ -34,6 +34,7 @@ from sqlspec.adapters.oracledb._typing import oracledb_module as oracledb
 from sqlspec.adapters.oracledb._uuid_handlers import register_uuid_handlers
 from sqlspec.adapters.oracledb._vector_handlers import register_numpy_handlers
 from sqlspec.adapters.oracledb.core import (
+    ORACLE_DSN_ENDPOINT_KEYS,
     VALID_ORACLE_DRIVER_FEATURE_KEYS,
     OracleAcquireOptions,
     OracleEndpoint,
@@ -102,7 +103,6 @@ from sqlspec.driver import (
 )
 from sqlspec.exceptions import ImproperConfigurationError, redact_connection_secrets
 from sqlspec.extensions.events import EventRuntimeHints
-from sqlspec.utils.config_tools import normalize_connection_config
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -1526,10 +1526,19 @@ def _process_oracle_wallet_and_config(
     connection_config: "Mapping[str, Any] | None",
 ) -> "tuple[dict[str, Any], Path | None, OracleTopologyConfig | Any]":
     """Extract wallet zip, retain any created directory, and normalize connection configuration."""
-    normalized_conn = dict(normalize_connection_config(connection_config or {}))
+    normalized_conn = dict(connection_config or {})
     raw_extra = normalized_conn.get("extra")
+    if raw_extra is not None and not isinstance(raw_extra, Mapping):
+        msg = "The 'extra' field in connection_config must be a mapping."
+        raise ImproperConfigurationError(msg)
     extra_copy = dict(raw_extra) if isinstance(raw_extra, Mapping) else None
     raw_topology = normalized_conn.get("topology")
+    if (
+        raw_topology is None
+        and extra_copy is not None
+        and not any(normalized_conn.get(key) is not None for key in ORACLE_DSN_ENDPOINT_KEYS)
+    ):
+        raw_topology = extra_copy.get("topology")
     source_topology = OracleTopologyConfig(**raw_topology) if isinstance(raw_topology, Mapping) else raw_topology
     pending_wallet_dir: Path | None = None
     raw_wallet_source: Any = None
