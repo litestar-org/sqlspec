@@ -34,6 +34,7 @@ from sqlspec.adapters.oracledb._typing import oracledb_module as oracledb
 from sqlspec.adapters.oracledb._uuid_handlers import register_uuid_handlers
 from sqlspec.adapters.oracledb._vector_handlers import register_numpy_handlers
 from sqlspec.adapters.oracledb.core import (
+    ORACLE_DSN_ENDPOINT_KEYS,
     VALID_ORACLE_DRIVER_FEATURE_KEYS,
     OracleAcquireOptions,
     OracleEndpoint,
@@ -1532,7 +1533,11 @@ def _process_oracle_wallet_and_config(
         raise ImproperConfigurationError(msg)
     extra_copy = dict(raw_extra) if isinstance(raw_extra, Mapping) else None
     raw_topology = normalized_conn.get("topology")
-    if raw_topology is None and extra_copy is not None:
+    if (
+        raw_topology is None
+        and extra_copy is not None
+        and not any(normalized_conn.get(key) is not None for key in ORACLE_DSN_ENDPOINT_KEYS)
+    ):
         raw_topology = extra_copy.get("topology")
     source_topology = OracleTopologyConfig(**raw_topology) if isinstance(raw_topology, Mapping) else raw_topology
     pending_wallet_dir: Path | None = None
