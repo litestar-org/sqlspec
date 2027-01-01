@@ -3348,9 +3348,97 @@ def test_oracle_none_endpoint_keys_do_not_shadow_extra_topology(config_cls: type
         connection_config={
             "dsn": None,
             "host": None,
-            "extra": {"topology": {"endpoints": [{"host": "a.example"}], "service_name": "svc"}},
+            "extra": {
+                "dsn": None,
+                "host": None,
+                "topology": {"endpoints": [{"host": "a.example"}], "service_name": "svc"},
+            },
         }
     )
     assert parent._source_topology is not None
     derived = parent.derive_pool(service_name="svc_ro")
     assert "SERVICE_NAME=svc_ro" in derived.connection_config["dsn"]
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+@pytest.mark.parametrize(
+    "extra_endpoint",
+    [
+        {"dsn": "primary.example:1521/primary_svc"},
+        {"url": "primary.example:1521/primary_svc"},
+        {"connection_string": "primary.example:1521/primary_svc"},
+        {"host": "primary.example", "service_name": "primary_svc"},
+        {"sid": "ORCL"},
+        {"port": 1522},
+        {"protocol": "tcps"},
+    ],
+)
+def test_oracle_extra_sibling_endpoint_suppresses_extra_topology(
+    config_cls: type[Any], extra_endpoint: dict[str, Any]
+) -> None:
+    """Sibling endpoint keys inside extra suppress extra topology capture and merge."""
+    shadow_topology = {
+        "endpoints": [{"host": "shadow.example"}],
+        "service_name": "shadow_svc",
+        "retry_count": 9,
+        "retry_delay": 4,
+    }
+    direct_built = build_connection_config({"extra": {**extra_endpoint, "topology": shadow_topology}})
+    assert "retry_count" not in direct_built
+    assert "retry_delay" not in direct_built
+    assert "topology" not in direct_built
+
+    parent = config_cls(connection_config={"extra": {**extra_endpoint, "topology": shadow_topology}})
+    assert parent._source_topology is None
+    assert "retry_count" not in parent.connection_config
+    assert "retry_delay" not in parent.connection_config
+
+    derived_svc = parent.derive_pool(service_name="analytics_svc")
+    assert derived_svc._source_topology is None
+    assert "retry_count" not in derived_svc.connection_config
+    assert "retry_delay" not in derived_svc.connection_config
+
+    if any(key in extra_endpoint for key in ("dsn", "url", "connection_string")):
+        assert direct_built["dsn"] == "primary.example:1521/primary_svc"
+        assert parent.connection_config["dsn"] == "primary.example:1521/primary_svc"
+        assert "primary.example" in derived_svc.connection_config["dsn"]
+        assert "analytics_svc" in derived_svc.connection_config["dsn"]
+        assert "shadow.example" not in derived_svc.connection_config["dsn"]
+    elif "host" in extra_endpoint:
+        assert "dsn" not in direct_built
+        assert "dsn" not in parent.connection_config
+        assert "dsn" not in derived_svc.connection_config
+        assert parent.connection_config["host"] == "primary.example"
+        assert parent.connection_config["service_name"] == "primary_svc"
+        assert derived_svc.connection_config["host"] == "primary.example"
+        assert derived_svc.connection_config["service_name"] == "analytics_svc"
+    else:
+        assert "dsn" not in direct_built
+        assert "dsn" not in parent.connection_config
+        key, value = next(iter(extra_endpoint.items()))
+        assert parent.connection_config[key] == value
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+def test_oracle_derive_pool_extra_sibling_endpoint_and_protocol(config_cls: type[Any]) -> None:
+    """derive_pool suppresses sibling extra topology and keeps extra protocol with extra dsn."""
+    shadow_topology = {
+        "endpoints": [{"host": "shadow.example"}],
+        "service_name": "shadow_svc",
+        "retry_count": 9,
+        "retry_delay": 4,
+    }
+    parent = config_cls(connection_config={"dsn": "writer.example:1521/writer_svc"})
+    derived = parent.derive_pool(
+        extra={"dsn": "primary.example:1521/primary_svc", "protocol": "tcps", "topology": shadow_topology}
+    )
+    assert derived._source_topology is None
+    assert derived.connection_config["dsn"] == "primary.example:1521/primary_svc"
+    assert derived.connection_config["protocol"] == "tcps"
+    assert "retry_count" not in derived.connection_config
+    assert "retry_delay" not in derived.connection_config
+
+    rewritten = derived.derive_pool(service_name="analytics_svc")
+    assert "primary.example" in rewritten.connection_config["dsn"]
+    assert "analytics_svc" in rewritten.connection_config["dsn"]
+    assert "shadow.example" not in rewritten.connection_config["dsn"]

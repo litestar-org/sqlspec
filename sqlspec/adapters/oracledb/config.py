@@ -1537,6 +1537,7 @@ def _process_oracle_wallet_and_config(
         raw_topology is None
         and extra_copy is not None
         and not any(normalized_conn.get(key) is not None for key in ORACLE_DSN_ENDPOINT_KEYS)
+        and not any(extra_copy.get(key) is not None for key in ORACLE_DSN_ENDPOINT_KEYS if key != "topology")
     ):
         raw_topology = extra_copy.get("topology")
     source_topology = OracleTopologyConfig(**raw_topology) if isinstance(raw_topology, Mapping) else raw_topology
