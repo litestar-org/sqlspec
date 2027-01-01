@@ -13,7 +13,7 @@ important operational fixes.
 
 * `CorrelationMiddleware`, `ConnectionCleanupMiddleware`, `SQLCommenterMiddleware`, and `SQLSpecTenantRequestMiddleware` in `sqlspec.extensions.litestar` now subclass Litestar's `ASGIMiddleware` directly instead of taking `app` as their first `__init__` argument. Pass instances directly in `Litestar(middleware=[...])` without `DefineMiddleware`.
 * Raised the `sqlspec[litestar]` minimum version requirement from `litestar>=2.23.0` to `litestar>=2.25.0`.
-* Accessing `sqlspec.extensions.litestar.database_group` without Click installed now raises `LitestarMissingDependencyError` (a subclass of both `MissingDependencyError` and `ImportError`) instructing users to install `sqlspec[cli]` instead of Litestar's `MissingDependencyException`.
+* Accessing `sqlspec.extensions.litestar.database_group` without Click installed now raises `LitestarMissingDependencyError` (an `ImportError` subclass) instructing users to install `sqlspec[cli]` instead of Litestar's `MissingDependencyException`.
 
 **Changed:**
 

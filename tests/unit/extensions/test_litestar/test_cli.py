@@ -164,7 +164,6 @@ sys.path.insert(0, {str(repo_root)!r})
 for mod in ("click", "rich", "rich_click"):
     sys.modules[mod] = None
 
-from sqlspec.exceptions import MissingDependencyError
 from sqlspec.extensions.litestar._compat import LitestarMissingDependencyError
 import sqlspec.extensions.litestar as ext
 
@@ -172,7 +171,7 @@ try:
     _ = ext.database_group
 except ImportError as exc:
     assert isinstance(exc, LitestarMissingDependencyError), type(exc)
-    assert isinstance(exc, MissingDependencyError), type(exc)
+    assert exc.name == "click", exc.name
     assert "sqlspec[cli]" in str(exc), str(exc)
     assert "litestar[cli]" not in str(exc), str(exc)
 else:

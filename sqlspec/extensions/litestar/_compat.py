@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 from litestar import di as _litestar_di
 from litestar.params import SkipValidation
 
-from sqlspec.exceptions import MissingDependencyError
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from typing import TypeAlias
@@ -54,8 +52,19 @@ _MIDDLEWARE_CONSTRAINTS_CLS: Final[Any] = getattr(_CONSTRAINTS_MODULE, "Middlewa
 HAS_MIDDLEWARE_CONSTRAINTS: Final[bool] = _MIDDLEWARE_CONSTRAINTS_CLS is not None
 
 
-class LitestarMissingDependencyError(MissingDependencyError, ImportError):
+class LitestarMissingDependencyError(ImportError):
     """Raised when an optional dependency required by the Litestar CLI integration is absent."""
+
+    def __init__(self, package: str, install_package: str | None = None, extra: str | None = None) -> None:
+        resolved_extra = extra or install_package or package
+        resolved_pkg = install_package or package
+        msg = (
+            f"Package {package!r} is not installed but required. You can install it by running "
+            f"'pip install sqlspec[{resolved_extra}]' to install sqlspec with the required extra "
+            f"or 'pip install {resolved_pkg}' to install the package separately"
+        )
+        self.detail = msg
+        super().__init__(msg, name=package)
 
 
 def is_sync_provider_callable(fn: "Callable[..., Any]") -> bool:

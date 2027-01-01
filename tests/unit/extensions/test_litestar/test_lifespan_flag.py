@@ -21,7 +21,6 @@ from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.base import SQLSpec
 from sqlspec.config import SyncDatabaseConfig
-from sqlspec.exceptions import MissingDependencyError
 from sqlspec.extensions.litestar._compat import (
     HAS_V3_DI,
     LitestarMissingDependencyError,
@@ -388,7 +387,8 @@ def test_compat_resolve_handler_controller(resolver: Any, route_handler: Any, ex
 def test_compat_litestar_missing_dependency_error_mro() -> None:
     exc = LitestarMissingDependencyError("click", extra="cli")
     assert isinstance(exc, ImportError)
-    assert isinstance(exc, MissingDependencyError)
+    assert exc.name == "click"
+    assert exc.detail == str(exc)
     assert "sqlspec[cli]" in str(exc)
 
 
