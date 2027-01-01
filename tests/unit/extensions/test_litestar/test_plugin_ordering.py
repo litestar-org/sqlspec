@@ -18,14 +18,18 @@ import pytest
 from litestar import Litestar
 from litestar.config.app import AppConfig
 from litestar.constants import HTTP_RESPONSE_START
-from litestar.middleware import DefineMiddleware
+from litestar.middleware import ASGIMiddleware, DefineMiddleware
+from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.plugins import InitPlugin
+from litestar.testing import TestClient
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
+from sqlspec.adapters.aiosqlite.litestar import AiosqliteStore
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.base import SQLSpec
 from sqlspec.core import StatementConfig
 from sqlspec.exceptions import ImproperConfigurationError
+from sqlspec.extensions.litestar._compat import HAS_V3_DI
 from sqlspec.extensions.litestar._utils import get_sqlspec_scope_state, set_sqlspec_scope_state
 from sqlspec.extensions.litestar.handlers import autocommit_handler_maker, build_db_session
 from sqlspec.extensions.litestar.plugin import (
@@ -33,6 +37,7 @@ from sqlspec.extensions.litestar.plugin import (
     CorrelationMiddleware,
     SQLCommenterMiddleware,
     SQLSpecPlugin,
+    SQLSpecTenantRequestMiddleware,
     _ConnectionCleanupTarget,
 )
 from sqlspec.observability import ObservabilityConfig
@@ -137,10 +142,15 @@ def _build_plugin(*, correlation: bool = False, sqlcommenter: bool = False, **li
 
 
 def _middleware_types(app_config: AppConfig) -> list[type[object]]:
-    return [
-        cast("type[object]", cast("DefineMiddleware", middleware).middleware)
-        for middleware in app_config.middleware or []
-    ]
+    result: list[type[object]] = []
+    for middleware in app_config.middleware or []:
+        if isinstance(middleware, DefineMiddleware):
+            result.append(cast("type[object]", middleware.middleware))
+        elif isinstance(middleware, ASGIMiddleware):
+            result.append(type(middleware))
+        else:
+            result.append(cast("type[object]", middleware))
+    return result
 
 
 def test_on_app_init_middleware_on_app_init_installs_both_middlewares_when_enabled() -> None:
@@ -180,7 +190,7 @@ def test_on_app_init_middleware_on_app_init_preserves_existing_middlewares() -> 
 
 
 def test_existing_correlation_middleware_not_duplicated() -> None:
-    existing = DefineMiddleware(CorrelationMiddleware, headers=("x-app-request-id",))
+    existing = CorrelationMiddleware(headers=("x-app-request-id",))
     app_config = AppConfig(middleware=[DefineMiddleware(_ExistingMiddleware), existing])
     _build_plugin(correlation=True, sqlcommenter=True).on_app_init(app_config)
     assert _middleware_types(app_config) == [
@@ -190,7 +200,7 @@ def test_existing_correlation_middleware_not_duplicated() -> None:
         CorrelationMiddleware,
     ]
     assert app_config.middleware[-1] is existing
-    assert existing.kwargs == {"headers": ("x-app-request-id",)}
+    assert existing.headers == ("x-app-request-id",)
 
 
 def test_repeated_on_app_init_keeps_single_correlation_middleware() -> None:
@@ -200,17 +210,104 @@ def test_repeated_on_app_init_keeps_single_correlation_middleware() -> None:
     assert _middleware_types(app_config) == [CorrelationMiddleware, ConnectionCleanupMiddleware]
 
 
+def test_second_sqlspec_plugin_merges_cleanup_without_mutating_first_and_deduplicates_sqlcommenter() -> None:
+    """Multiple SQLSpecPlugin instances replace ConnectionCleanupMiddleware with a fresh instance and deduplicate SQLCommenterMiddleware."""
+    app_config = AppConfig()
+    plugin_one = _build_plugin(
+        correlation=True, sqlcommenter=True, session_key="db_one", connection_key="conn_one", pool_key="pool_one"
+    )
+    plugin_two = _build_plugin(
+        correlation=True, sqlcommenter=True, session_key="db_two", connection_key="conn_two", pool_key="pool_two"
+    )
+
+    plugin_one.on_app_init(app_config)
+    first_cleanup = next(m for m in app_config.middleware if isinstance(m, ConnectionCleanupMiddleware))
+    first_targets = first_cleanup.targets
+
+    plugin_two.on_app_init(app_config)
+    second_cleanup = next(m for m in app_config.middleware if isinstance(m, ConnectionCleanupMiddleware))
+
+    assert _middleware_types(app_config) == [CorrelationMiddleware, SQLCommenterMiddleware, ConnectionCleanupMiddleware]
+    assert second_cleanup is not first_cleanup
+    assert first_cleanup.targets == first_targets
+    assert {t.connection_key for t in second_cleanup.targets} >= {"conn_one", "conn_two"}
+
+
+def test_reversed_cleanup_and_tenant_middleware_raises_on_app_init() -> None:
+    """SQLSpecPlugin validates that ConnectionCleanupMiddleware precedes SQLSpecTenantRequestMiddleware."""
+    tenant_mw = SQLSpecTenantRequestMiddleware(targets=())
+    cleanup_mw = ConnectionCleanupMiddleware(targets=())
+    app_config = AppConfig(middleware=[tenant_mw, cleanup_mw])
+    with pytest.raises(ImproperConfigurationError, match="ConnectionCleanupMiddleware must precede"):
+        _build_plugin(correlation=False, sqlcommenter=False).on_app_init(app_config)
+
+
+class _PrependSessionMiddlewarePlugin(InitPlugin):
+    """Plugin that prepends SessionMiddleware ahead of already-registered SQLSpec middleware."""
+
+    def __init__(self, session_config: ServerSideSessionConfig) -> None:
+        self._session_config = session_config
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        app_config.middleware = [self._session_config.middleware, *(app_config.middleware or [])]
+        return app_config
+
+
+def test_startup_warns_when_sqlspec_session_middleware_precedes_cleanup(caplog: pytest.LogCaptureFixture) -> None:
+    """Startup check logs a warning when SessionMiddleware backed by BaseSQLSpecStore runs outside ConnectionCleanupMiddleware."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    store = AiosqliteStore(config)
+    session_config = ServerSideSessionConfig(store="sessions")
+    app_kwargs: dict[str, Any] = {} if HAS_V3_DI else {"logging_config": None}
+    app = Litestar(
+        route_handlers=[],
+        plugins=[SQLSpecPlugin(config), _PrependSessionMiddlewarePlugin(session_config)],
+        stores={"sessions": store},
+        **app_kwargs,
+    )
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        with TestClient(app):
+            pass
+    warning_stages = [
+        getattr(record, "extra_fields", {}).get("stage")
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert "middleware_order_warning" in warning_stages
+
+
+def test_startup_no_warning_when_cleanup_wraps_sqlspec_session_middleware(caplog: pytest.LogCaptureFixture) -> None:
+    """No startup warning is emitted when ConnectionCleanupMiddleware wraps SessionMiddleware."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    store = AiosqliteStore(config)
+    session_config = ServerSideSessionConfig(store="sessions")
+    app_kwargs: dict[str, Any] = {} if HAS_V3_DI else {"logging_config": None}
+    app = Litestar(
+        route_handlers=[],
+        middleware=[session_config.middleware],
+        plugins=[SQLSpecPlugin(config)],
+        stores={"sessions": store},
+        **app_kwargs,
+    )
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        with TestClient(app):
+            pass
+    warning_stages = [
+        getattr(record, "extra_fields", {}).get("stage")
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert "middleware_order_warning" not in warning_stages
+
+
 class _SubclassedCorrelationMiddleware(CorrelationMiddleware):
-    __slots__ = ()
+    pass
 
 
 @pytest.mark.parametrize(
     "existing",
-    [
-        DefineMiddleware(_SubclassedCorrelationMiddleware, headers=("x-app-request-id",)),
-        _SubclassedCorrelationMiddleware,
-    ],
-    ids=["define_middleware", "bare_class"],
+    [_SubclassedCorrelationMiddleware(headers=("x-app-request-id",)), _SubclassedCorrelationMiddleware],
+    ids=["instance", "bare_class"],
 )
 def test_existing_correlation_middleware_subclass_not_duplicated(existing: Any) -> None:
     app_config = AppConfig(middleware=[existing])
@@ -227,7 +324,7 @@ def test_existing_correlation_middleware_subclass_not_duplicated(existing: Any) 
 def test_skipped_correlation_middleware_warns_about_unapplied_header_settings(
     litestar_settings: "dict[str, Any]", caplog: pytest.LogCaptureFixture
 ) -> None:
-    app_config = AppConfig(middleware=[DefineMiddleware(CorrelationMiddleware, headers=("x-app-request-id",))])
+    app_config = AppConfig(middleware=[CorrelationMiddleware(headers=("x-app-request-id",))])
     plugin = _build_plugin(correlation=True, **litestar_settings)
     with caplog.at_level(logging.DEBUG, logger="sqlspec.extensions.litestar"):
         plugin.on_app_init(app_config)
@@ -237,9 +334,9 @@ def test_skipped_correlation_middleware_warns_about_unapplied_header_settings(
 @pytest.mark.parametrize(
     ("existing", "litestar_settings"),
     [
-        (DefineMiddleware(CorrelationMiddleware, headers=("x-app-request-id",)), {}),
+        (CorrelationMiddleware(headers=("x-app-request-id",)), {}),
         (
-            DefineMiddleware(_SubclassedCorrelationMiddleware, headers=("x-custom-id", "x-tenant-trace")),
+            _SubclassedCorrelationMiddleware(headers=("x-custom-id", "x-tenant-trace")),
             {
                 "correlation_header": "x-custom-id",
                 "correlation_headers": ["x-tenant-trace"],
@@ -250,7 +347,7 @@ def test_skipped_correlation_middleware_warns_about_unapplied_header_settings(
     ids=["default_headers", "matching_headers"],
 )
 def test_skipped_correlation_middleware_does_not_warn(
-    existing: DefineMiddleware, litestar_settings: "dict[str, Any]", caplog: pytest.LogCaptureFixture
+    existing: CorrelationMiddleware, litestar_settings: "dict[str, Any]", caplog: pytest.LogCaptureFixture
 ) -> None:
     app_config = AppConfig(middleware=[existing])
     plugin = _build_plugin(correlation=True, **litestar_settings)
@@ -329,13 +426,13 @@ async def test_connection_cleanup_middleware_owns_deferred_streaming_sessions(sc
             await before_send(end_msg, scope)
             assert session.connection is conn
 
-    middleware = ConnectionCleanupMiddleware(app, targets=(target,))
+    middleware = ConnectionCleanupMiddleware(targets=(target,))
     scope: Any = {"type": "http", "state": {}}
     if scenario == "raised_exception":
         with pytest.raises(RuntimeError, match="mid-stream crash"):
-            await middleware(scope, AsyncMock(), AsyncMock())
+            await middleware(app)(scope, AsyncMock(), AsyncMock())
     else:
-        await middleware(scope, AsyncMock(), AsyncMock())
+        await middleware(app)(scope, AsyncMock(), AsyncMock())
 
     if expected_op == "commit":
         tx.commit.assert_awaited_once()

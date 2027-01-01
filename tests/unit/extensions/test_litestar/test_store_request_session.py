@@ -21,13 +21,13 @@ from sqlspec.adapters.aiosqlite.litestar import AiosqliteStore
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.adapters.sqlite.litestar import SqliteStore
 from sqlspec.extensions.litestar import SQLSpecPlugin
+from sqlspec.extensions.litestar._compat import build_di_provider
 from sqlspec.extensions.litestar._utils import (
     clear_request_session,
     publish_request_session,
     request_session_scope,
     resolve_store_lease,
 )
-from sqlspec.extensions.litestar.handlers import _build_di_provider
 
 TABLE = "litestar_session"
 KINDS = ["aiosqlite", "sqlite"]
@@ -104,8 +104,8 @@ class Harness:
         @get(
             "/sibling-fail",
             dependencies={
-                "settings": _build_di_provider(provide_settings, key="settings", kind="named"),
-                "extra": _build_di_provider(provide_extra, key="extra", kind="named"),
+                "settings": build_di_provider(provide_settings, key="settings", kind="named"),
+                "extra": build_di_provider(provide_extra, key="extra", kind="named"),
             },
         )
         async def sibling_fail(

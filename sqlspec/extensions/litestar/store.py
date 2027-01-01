@@ -1,4 +1,10 @@
-"""Base session store classes for Litestar integration."""
+"""Base session store classes for Litestar integration.
+
+Litestar's ``Store`` methods receive no ``scope`` or ``connection`` parameter,
+so ``_PINNED_LEASE`` (a ``ContextVar``) forwards the caller task's resolved
+``StoreLease`` into synchronous worker threads inside ``_run_sync()`` and resets
+the token in its ``finally:`` block.
+"""
 
 import contextlib
 import re
@@ -863,8 +869,10 @@ class SyncCursorSQLSpecStore(BaseSyncSQLSpecStore[ConfigT]):
 
     def _close_cursor_if_needed(self, cursor: Any) -> None:
         if type(self)._close_direct_cursor and cursor is not None:
-            with contextlib.suppress(Exception):
+            try:
                 cursor.close()
+            except Exception:
+                logger.debug("Ignoring cursor.close() error during session store cleanup", exc_info=True)
 
     def _run_guarded_sync(self, fn: "Callable[[], ReturnT]", *, missing_default: ReturnT) -> ReturnT:
         try:

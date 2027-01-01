@@ -4,6 +4,8 @@
 
 ## Installation
 
+SQLSpec supports `litestar>=2.25.0` and Litestar 3. Install the `litestar` extra to use the plugin, and add the `cli` extra (`click` only) if you use the `litestar db` or `litestar sessions delete-expired` CLI commands:
+
 === "uv"
 
     ```bash
@@ -46,6 +48,16 @@ By default, a single configuration registers `db_session`, `db_connection`, and 
 <span id="configuration-options"></span>
 Configure `extension_config["litestar"]` (`LitestarConfig`) per database configuration; see the [LitestarConfig options](/reference/extensions/litestar/#sqlspec.config.LitestarConfig) for all keys and defaults.
 
+**Middleware and plugin ordering**: Litestar runs `InitPlugin.on_app_init` hooks in list order, and `SQLSpecPlugin` installs its middleware directly as `ASGIMiddleware` instances:
+
+- `CorrelationMiddleware`, `SQLCommenterMiddleware`, and `ConnectionCleanupMiddleware` are prepended before existing application middleware.
+- `SQLSpecTenantRequestMiddleware` is appended after application middleware when a database configuration enables `tenant_strategy`.
+- When pairing `ServerSideSessionConfig` backed by a `BaseSQLSpecStore` with `SQLSpecPlugin`, pass `middleware=[session_config.middleware]` to `Litestar(...)` or list `SQLSpecPlugin` after any plugin that registers `SessionMiddleware`. This places `ConnectionCleanupMiddleware` outside `SessionMiddleware` so session writes share the request transaction. A startup check logs a warning if the order is reversed.
+- If you pass your own `CorrelationMiddleware(headers=...)` instance in `Litestar(middleware=[...])`, `SQLSpecPlugin` keeps it and skips installing a duplicate.
+- Registering multiple `SQLSpecPlugin` instances merges their cleanup targets into a fresh `ConnectionCleanupMiddleware` instance and deduplicates `SQLCommenterMiddleware`.
+
+`CorrelationMiddleware` and `ConnectionCleanupMiddleware` subclass `ASGIMiddleware` directly and no longer accept an `app` argument in `__init__`. Pass instances directly in `Litestar(middleware=[...])` instead of wrapping them in `DefineMiddleware`.
+
 ## Multi-Database Dependency Keys
 
 When an application connects to multiple databases (for example, a transactional primary database and a read-heavy analytics database), pass the list of configurations to `SQLSpecPlugin([...])` with a distinct `bind_key` and `session_key` on each configuration:
@@ -72,7 +84,7 @@ A config with replicas exposes `db_replica_session`, `db_replica_connection`, an
 
 For direct access, use `get_db_replica_session(request)` or `provide_db_replica_session` and its `_sync`/`_async` forms. The `provide_db_routing_session*` helpers return routing sessions. Read connection helpers use the same names with `connection` in place of `session`. Pass a config or bind key to choose the database.
 
-Tenant middleware binds the captured `TenantContextPayload` around each physical checkout, including readers. `SQLSpecRoutingMiddleware` scopes primary pins and reads stateless hints. Check tenant access in the normal request path. See [Read Replicas](../learn/recipes/read-replicas.md) for fallback and freshness choices.
+Tenant middleware binds the captured `TenantContextPayload` around each physical checkout, including readers. `ConnectionCleanupMiddleware` scopes primary pins and reads stateless hints. Check tenant access in the normal request path. See [Read Replicas](../learn/recipes/read-replicas.md) for fallback and freshness choices.
 
 ## Automatic HTTP 404 and 409 Exception Mapping
 
@@ -238,7 +250,9 @@ app = Litestar(
 )
 ```
 
-**Litestar CLI Commands** — Registering `SQLSpecPlugin` mounts SQLSpec's migration commands under `litestar db` (aliased as `litestar database`) and adds a `delete-expired` maintenance command under Litestar's `sessions` CLI group:
+`SQLSpecChannelsBackend` leaves `output_queue_capacity` set to `None` (unbounded) by default because `ChannelsPlugin` bounds per-subscriber backlogs separately. Pass a positive integer to cap the internal event queue. Because SQLSpec's event queue targets durable delivery rather than replay, `get_history()` always returns an empty list.
+
+**Litestar CLI Commands**: Install `sqlspec[cli]` (or `click`) to enable the CLI integration. During `SQLSpecPlugin.on_cli_init`, SQLSpec mounts migration commands under `litestar db` (aliased as `litestar database`) and attaches `delete-expired` to Litestar's `sessions` CLI group when that group and its dependencies are available:
 
 ```bash
 litestar db show-current-revision

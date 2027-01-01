@@ -1,7 +1,9 @@
 """Tests for the Litestar ``manage_lifespan`` setting and its interaction with ``disable_di``."""
 
+import functools
 import types
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
 from typing import Any, Union, cast
 from unittest.mock import MagicMock
 
@@ -18,8 +20,26 @@ from sqlspec.adapters.aiosqlite.litestar import AiosqliteStore
 from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool
 from sqlspec.base import SQLSpec
 from sqlspec.config import SyncDatabaseConfig
-from sqlspec.extensions.litestar.handlers import _HAS_V3_DI, _build_di_provider
-from sqlspec.extensions.litestar.plugin import SQLSpecPlugin, _is_injectable_concrete_type, _resolve_config_pool_type
+from sqlspec.exceptions import MissingDependencyError
+from sqlspec.extensions.litestar._compat import (
+    HAS_V3_DI,
+    LitestarMissingDependencyError,
+    _resolve_exception_handlers_v2,
+    _resolve_exception_handlers_v3,
+    _resolve_guards_v2,
+    _resolve_guards_v3,
+    _resolve_handler_controller_v2,
+    _resolve_handler_controller_v3,
+    app_from_scope,
+    build_di_provider,
+    is_sync_provider_callable,
+)
+from sqlspec.extensions.litestar.plugin import (
+    SQLSpecPlugin,
+    _is_injectable_concrete_type,
+    _resolve_config_pool_type,
+    _resolve_v3_app_scope,
+)
 
 
 def _init_app(*litestar_settings: "dict[str, Any]") -> AppConfig:
@@ -80,7 +100,7 @@ def test_disable_di_and_manage_lifespan_combinations(
             "db_connection_0_replica",
             "db_pool_0_replica",
         }
-        if _HAS_V3_DI:
+        if HAS_V3_DI:
             sample_config = AiosqliteConfig(connection_config={"database": ":memory:"})
             expected_keys.update({AiosqliteConnectionPool, sample_config.connection_type, sample_config.driver_type})
     assert set(app_config.dependencies) == expected_keys
@@ -133,7 +153,7 @@ def test_disable_di_manage_lifespan_serves_requests_with_user_provider() -> None
     with create_test_client(
         route_handlers=[read_value],
         plugins=[SQLSpecPlugin(sqlspec=sqlspec)],
-        dependencies={"session": _build_di_provider(provide_session, key="session", kind="named")},
+        dependencies={"session": build_di_provider(provide_session, key="session", kind="named")},
     ) as client:
         assert client.app.state.get("db_pool") is not None
         response = client.get("/value")
@@ -143,7 +163,7 @@ def test_disable_di_manage_lifespan_serves_requests_with_user_provider() -> None
     assert config.connection_instance is None
 
 
-@pytest.mark.skipif(not _HAS_V3_DI, reason="Litestar 3 typed DI provider registration only")
+@pytest.mark.skipif(not HAS_V3_DI, reason="Litestar 3 typed DI provider registration only")
 def test_v3_type_dependency_shares_named_session_and_respects_override() -> None:
     provider_cls = getattr(_litestar_di, "Provider")
     type_dependency = getattr(_litestar_di, "TypeDependency")
@@ -218,3 +238,172 @@ def test_resolve_config_pool_type_skips_union_annotations(config_cls: type[Any])
 )
 def test_is_injectable_concrete_type(candidate: Any, expected: bool) -> None:
     assert _is_injectable_concrete_type(candidate) is expected
+
+
+def _sync_fn(value: int) -> int:
+    return value
+
+
+async def _async_fn(value: int) -> int:
+    return value
+
+
+def _sync_gen(value: int) -> Iterator[int]:
+    yield value
+
+
+async def _async_gen(value: int) -> AsyncIterator[int]:
+    yield value
+
+
+class _SyncCallableObj:
+    def __call__(self, value: int) -> int:
+        return value
+
+
+class _AsyncCallableObj:
+    async def __call__(self, value: int) -> int:
+        return value
+
+
+class _SyncGenCallableObj:
+    def __call__(self, value: int) -> Iterator[int]:
+        yield value
+
+
+class _AsyncGenCallableObj:
+    async def __call__(self, value: int) -> AsyncIterator[int]:
+        yield value
+
+
+class _SampleController:
+    def list_items(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("fn", "expected"),
+    [
+        (_sync_fn, True),
+        (_async_fn, False),
+        (_sync_gen, False),
+        (_async_gen, False),
+        (functools.partial(_sync_fn, 1), True),
+        (functools.partial(_async_fn, 1), False),
+        (functools.partial(_sync_gen, 1), False),
+        (functools.partial(_async_gen, 1), False),
+        (_SyncCallableObj, True),
+        (_SyncCallableObj(), True),
+        (_AsyncCallableObj(), False),
+        (_SyncGenCallableObj(), False),
+        (_AsyncGenCallableObj(), False),
+        (functools.partial(_AsyncCallableObj(), 1), False),
+    ],
+    ids=[
+        "sync_fn",
+        "async_fn",
+        "sync_gen",
+        "async_gen",
+        "partial_sync",
+        "partial_async",
+        "partial_sync_gen",
+        "partial_async_gen",
+        "class_ctor",
+        "sync_obj",
+        "async_obj",
+        "sync_gen_obj",
+        "async_gen_obj",
+        "partial_async_obj",
+    ],
+)
+def test_compat_is_sync_provider_callable(fn: Any, expected: bool) -> None:
+    assert is_sync_provider_callable(fn) is expected
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [({"litestar_app": "mounted", "app": "outer"}, "mounted"), ({"app": "outer"}, "outer"), ({}, None)],
+    ids=["mounted_precedence", "app_fallback", "empty"],
+)
+def test_compat_app_from_scope(scope: dict[str, Any], expected: Any) -> None:
+    assert app_from_scope(scope) == expected
+
+
+@pytest.mark.parametrize(
+    ("resolver", "handler", "expected"),
+    [
+        (_resolve_guards_v3, SimpleNamespace(guards=("g1", "g2")), ["g1", "g2"]),
+        (_resolve_guards_v3, SimpleNamespace(resolve_guards=lambda: ("g3",)), ["g3"]),
+        (_resolve_guards_v2, SimpleNamespace(resolve_guards=lambda: ("g4",)), ["g4"]),
+        (_resolve_guards_v2, SimpleNamespace(), []),
+    ],
+    ids=["v3_attr", "v3_fallback", "v2_method", "v2_missing"],
+)
+def test_compat_resolve_guards(resolver: Any, handler: Any, expected: list[Any]) -> None:
+    assert resolver(handler) == expected
+
+
+@pytest.mark.parametrize(
+    ("resolver", "route_handler", "expected"),
+    [
+        (_resolve_exception_handlers_v3, SimpleNamespace(exception_handlers={400: "h1"}), {400: "h1"}),
+        (_resolve_exception_handlers_v3, None, {500: "app_h"}),
+        (_resolve_exception_handlers_v2, SimpleNamespace(resolve_exception_handlers=lambda: {404: "h2"}), {404: "h2"}),
+        (_resolve_exception_handlers_v2, None, {500: "app_h"}),
+    ],
+    ids=["v3_handler", "v3_app_fallback", "v2_handler", "v2_app_fallback"],
+)
+def test_compat_resolve_exception_handlers(resolver: Any, route_handler: Any, expected: dict[int, str]) -> None:
+    request = SimpleNamespace(
+        scope={"route_handler": route_handler} if route_handler is not None else {},
+        app=SimpleNamespace(exception_handlers={500: "app_h"}),
+    )
+    assert resolver(request) == expected
+
+
+def _local_fn_factory() -> Any:
+    def inner() -> None:
+        return None
+
+    return inner
+
+
+@pytest.mark.parametrize(
+    ("resolver", "route_handler", "expected"),
+    [
+        (_resolve_handler_controller_v3, SimpleNamespace(fn=_SampleController.list_items), "_SampleController"),
+        (_resolve_handler_controller_v3, SimpleNamespace(fn=_sync_fn), None),
+        (_resolve_handler_controller_v3, SimpleNamespace(fn=_local_fn_factory()), None),
+        (_resolve_handler_controller_v2, SimpleNamespace(owner=_SampleController), "_SampleController"),
+        (_resolve_handler_controller_v2, SimpleNamespace(owner=None), None),
+    ],
+    ids=["v3_method", "v3_module_fn", "v3_local_fn", "v2_owner", "v2_no_owner"],
+)
+def test_compat_resolve_handler_controller(resolver: Any, route_handler: Any, expected: str | None) -> None:
+    assert resolver(route_handler) == expected
+
+
+def test_compat_litestar_missing_dependency_error_mro() -> None:
+    exc = LitestarMissingDependencyError("click", extra="cli")
+    assert isinstance(exc, ImportError)
+    assert isinstance(exc, MissingDependencyError)
+    assert "sqlspec[cli]" in str(exc)
+
+
+@pytest.mark.parametrize(
+    ("has_v3", "dependency_scopes", "expected"),
+    [
+        (False, ("global", "request"), "handler"),
+        (True, None, "app"),
+        (True, (), "app"),
+        (True, ("global", "request"), "global"),
+        (True, ("app", "handler"), "app"),
+    ],
+    ids=["v2_fallback", "v3_none", "v3_empty", "v3_custom_outermost", "v3_default_app"],
+)
+def test_resolve_v3_app_scope_uses_outermost_configured_scope(
+    monkeypatch: pytest.MonkeyPatch, has_v3: bool, dependency_scopes: tuple[str, ...] | None, expected: str
+) -> None:
+    monkeypatch.setattr("sqlspec.extensions.litestar.plugin.HAS_V3_DI", has_v3)
+    app_config = cast("AppConfig", SimpleNamespace(dependency_scopes=dependency_scopes))
+    assert _resolve_v3_app_scope(app_config) == expected

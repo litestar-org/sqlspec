@@ -1,5 +1,8 @@
 """Test handlers for SQLSpec Litestar extension."""
 
+import logging
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -7,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from litestar.constants import HTTP_RESPONSE_START
 from litestar.datastructures import State
-from litestar.utils.scope.state import ScopeState
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 from sqlspec.adapters.asyncpg.config import AsyncpgConfig
@@ -16,7 +18,9 @@ from sqlspec.adapters.sqlite.config import SqliteConfig
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar import get_sqlspec_scope_state, set_sqlspec_scope_state
+from sqlspec.extensions.litestar._utils import is_response_started, mark_response_started
 from sqlspec.extensions.litestar.handlers import (
+    _open_request_resource_async,
     autocommit_handler_maker,
     build_db_session,
     db_connection_provider_maker,
@@ -490,8 +494,6 @@ async def test_connection_provider_websocket_clean_exit() -> None:
 
 async def test_connection_provider_response_already_started() -> None:
     """Connection provider exits immediately if response has already started."""
-    from litestar.utils.scope.state import ScopeState
-
     connection_key = "test_connection"
     pool_key = "test_pool"
     mock_conn = MagicMock()
@@ -505,7 +507,7 @@ async def test_connection_provider_response_already_started() -> None:
     state = MagicMock()
     state.get.return_value = MagicMock()
     scope = cast("Scope", {"type": "http"})
-    ScopeState.from_scope(scope).response_started = True
+    mark_response_started(scope, create=True)
 
     gen = provider(state, scope)
     await anext(gen)
@@ -515,6 +517,21 @@ async def test_connection_provider_response_already_started() -> None:
     assert cm_fake.exit_args == (None, None, None)
     assert get_sqlspec_scope_state(scope, f"{connection_key}_ctx") is None
     assert get_sqlspec_scope_state(scope, connection_key) is None
+
+
+async def test_before_send_marks_response_started_only_when_sqlspec_state_present() -> None:
+    """before_send marks response started for active SQLSpec scopes and leaves non-DB scopes untouched."""
+    handler = autocommit_handler_maker("db_connection")
+    empty_scope = cast("Scope", {"type": "http", "state": {}})
+    await handler(cast("Message", {"type": HTTP_RESPONSE_START, "status": 200}), empty_scope)
+    assert empty_scope["state"] == {}
+    assert is_response_started(empty_scope) is False
+
+    db_scope = cast("Scope", {"type": "http", "state": {}})
+    set_sqlspec_scope_state(db_scope, "db_connection", MagicMock())
+    set_sqlspec_scope_state(db_scope, "db_connection_provider_owned", True)
+    await handler(cast("Message", {"type": HTTP_RESPONSE_START, "status": 200}), db_scope)
+    assert is_response_started(db_scope) is True
 
 
 async def test_connection_provider_body_error_forwards_exception() -> None:
@@ -751,10 +768,10 @@ async def test_connection_cleanup_middleware_handles_aborts_and_post_start_sessi
         set_sqlspec_scope_state(scope, "db_connection_ctx", cm_cancel)
         raise asyncio.CancelledError()
 
-    middleware_cancel = ConnectionCleanupMiddleware(cancelling_app, targets=(target,))
+    middleware_cancel = ConnectionCleanupMiddleware(targets=(target,))
     scope_cancel = cast("Scope", {"type": "http", "state": {}})
     with pytest.raises(asyncio.CancelledError):
-        await middleware_cancel(scope_cancel, AsyncMock(), AsyncMock())
+        await middleware_cancel(cancelling_app)(scope_cancel, AsyncMock(), AsyncMock())
 
     conn_cancel.rollback.assert_awaited_once()
     assert cm_cancel.exit_args is not None
@@ -768,9 +785,9 @@ async def test_connection_cleanup_middleware_handles_aborts_and_post_start_sessi
         set_sqlspec_scope_state(scope, "db_connection", conn_silent)
         set_sqlspec_scope_state(scope, "db_connection_ctx", cm_silent)
 
-    middleware_silent = ConnectionCleanupMiddleware(silent_abort_app, targets=(target,))
+    middleware_silent = ConnectionCleanupMiddleware(targets=(target,))
     scope_silent = cast("Scope", {"type": "http", "state": {}})
-    await middleware_silent(scope_silent, AsyncMock(), AsyncMock())
+    await middleware_silent(silent_abort_app)(scope_silent, AsyncMock(), AsyncMock())
 
     conn_silent.rollback.assert_awaited_once()
     assert cm_silent.exit_args is not None
@@ -787,9 +804,9 @@ async def test_connection_cleanup_middleware_handles_aborts_and_post_start_sessi
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    middleware_stream = ConnectionCleanupMiddleware(streaming_app, targets=(target,))
+    middleware_stream = ConnectionCleanupMiddleware(targets=(target,))
     scope_stream = cast("Scope", {"type": "http", "state": {}})
-    await middleware_stream(scope_stream, AsyncMock(), AsyncMock())
+    await middleware_stream(streaming_app)(scope_stream, AsyncMock(), AsyncMock())
 
     conn_stream.commit.assert_awaited_once()
     conn_stream.rollback.assert_not_awaited()
@@ -884,11 +901,11 @@ async def test_connection_cleanup_middleware_commit_failure_rolls_back_and_forwa
         set_sqlspec_scope_state(scope, "db_connection_ctx", cm_stream)
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    middleware = ConnectionCleanupMiddleware(streaming_app, targets=(target,))
+    middleware = ConnectionCleanupMiddleware(targets=(target,))
     scope = cast("Scope", {"type": "http", "state": {}})
 
     with pytest.raises(RuntimeError) as exc_info:
-        await middleware(scope, AsyncMock(), AsyncMock())
+        await middleware(streaming_app)(scope, AsyncMock(), AsyncMock())
 
     assert exc_info.value is commit_err
     conn_stream.commit.assert_awaited_once()
@@ -933,11 +950,11 @@ async def test_connection_cleanup_middleware_isolates_multi_db_teardown() -> Non
         set_sqlspec_scope_state(scope, "db2_connection_ctx", cm2)
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    middleware = ConnectionCleanupMiddleware(two_db_app, targets=(target1, target2))
+    middleware = ConnectionCleanupMiddleware(targets=(target1, target2))
     scope = cast("Scope", {"type": "http", "state": {}})
 
     with pytest.raises(RuntimeError, match="db1 exit boom"):
-        await middleware(scope, AsyncMock(), AsyncMock())
+        await middleware(two_db_app)(scope, AsyncMock(), AsyncMock())
 
     conn1.commit.assert_awaited_once()
     conn2.commit.assert_awaited_once()
@@ -959,11 +976,11 @@ async def test_connection_cleanup_middleware_isolates_multi_db_teardown() -> Non
         set_sqlspec_scope_state(scope, "db2_connection_ctx", cm2_b)
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    middleware_b = ConnectionCleanupMiddleware(cancel_second_app, targets=(target1, target2))
+    middleware_b = ConnectionCleanupMiddleware(targets=(target1, target2))
     scope_b = cast("Scope", {"type": "http", "state": {}})
 
     with pytest.raises(asyncio.CancelledError):
-        await middleware_b(scope_b, AsyncMock(), AsyncMock())
+        await middleware_b(cancel_second_app)(scope_b, AsyncMock(), AsyncMock())
 
     assert cm2_b.exit_args is not None
     assert cm2_b.exit_args[0] is asyncio.CancelledError
@@ -1413,7 +1430,7 @@ async def test_connection_provider_direct_exit_emits_session_end_and_detaches_se
     scope_type = "websocket" if exit_mode == "websocket" else "http"
     scope = cast("Scope", {"type": scope_type})
     if exit_mode == "response_started":
-        ScopeState.from_scope(scope).response_started = True
+        mark_response_started(scope, create=True)
 
     conn_gen = conn_provider(state, scope)
     try:
@@ -1725,3 +1742,62 @@ async def test_db_connection_provider_maker_rolls_back_on_normal_websocket_exit(
 
     mock_conn.commit.assert_not_awaited()
     mock_conn.rollback.assert_awaited_once()
+
+
+async def test_lifespan_logs_pool_close_error_when_app_logger_is_none(caplog: pytest.LogCaptureFixture) -> None:
+    """lifespan_handler_maker falls back to the SQLSpec module logger when app.logger is None."""
+    mock_config = MagicMock()
+    mock_config.is_async = True
+    mock_config.has_replicas = False
+    mock_config.create_pool = AsyncMock(return_value="pool-handle")
+    mock_config.close_pool = AsyncMock(side_effect=RuntimeError("pool shutdown boom"))
+
+    lifespan = lifespan_handler_maker(mock_config, "db_pool")
+    app = MagicMock()
+    app.state = {}
+    app.logger = None
+
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        async with lifespan(app):
+            assert app.state["db_pool"] == "pool-handle"
+
+    assert any("Error closing database pool for db_pool" in rec.getMessage() for rec in caplog.records)
+
+
+async def test_open_request_resource_async_preserves_sync_context_thread_affinity() -> None:
+    """_open_request_resource_async enters and exits sync context managers on the same thread."""
+    enter_thread_ids: list[int] = []
+    exit_thread_ids: list[int] = []
+    lock = threading.RLock()
+    resource = object()
+
+    @contextmanager
+    def sync_cm() -> "Generator[Any, None, None]":
+        lock.acquire()
+        enter_thread_ids.append(threading.get_ident())
+        try:
+            yield resource
+        finally:
+            exit_thread_ids.append(threading.get_ident())
+            lock.release()
+
+    mock_config = MagicMock()
+    mock_config.driver_features = {}
+    mock_config.provide_replica_connection.return_value = sync_cm()
+
+    scope = cast("Scope", {"type": "http", "state": {}})
+    acquired = await _open_request_resource_async(mock_config, scope, "db_replica_connection", "connection")
+    assert acquired is resource
+
+    ctx = get_sqlspec_scope_state(scope, "db_replica_connection_ctx")
+    await ctx.__aexit__(None, None, None)
+    assert enter_thread_ids == exit_thread_ids
+    assert lock.acquire(blocking=False) is True
+    lock.release()
+
+
+def test_db_session_provider_annotations_are_runtime_unquoted_types() -> None:
+    """DI provider functions expose runtime unquoted annotations compatible with Litestar 3."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    provider = db_session_provider_maker(config, "db_connection")
+    assert all(not isinstance(ann, str) for ann in provider.__annotations__.values())

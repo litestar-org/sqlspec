@@ -1,5 +1,7 @@
 """Litestar read and routing dependencies against separate SQLite databases."""
 
+import concurrent.futures
+import threading
 from typing import Any, cast
 
 import pytest
@@ -17,6 +19,7 @@ from sqlspec.driver._routing import SyncRoutingSession
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar import SQLSpecPlugin
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
+from sqlspec.utils.concurrency import get_default_async_executor
 from sqlspec.utils.routing import RoutingContext, RoutingEntry
 from tests.unit.driver.test_sync_routing_session import seed_routing_databases
 
@@ -299,3 +302,109 @@ def test_litestar_cross_config_duplicate_dependency_key_raises(
         create_test_client([ping], plugins=[plugin]),
     ):
         pass
+
+
+@pytest.mark.parametrize("route_path", ["/route-sync-false", "/route-async"], ids=["sync_to_thread_false", "async_def"])
+def test_sqlite_replicas_true_routing_writes_release_write_lock(tmp_path: Any, route_path: str) -> None:
+    """SqliteConfig(..., replicas=True) routing writes release the primary RLock without deadlocking background writers."""
+    db_path = str(tmp_path / "sqlite_replicas_routing.db")
+    config = SqliteConfig(
+        connection_config={"database": db_path},
+        replicas=True,
+        extension_config={"litestar": {"routing_session_key": "router", "commit_mode": "autocommit"}},
+    )
+    with config.provide_session() as setup_session:
+        setup_session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)")
+        setup_session.commit()
+
+    @post("/route-sync-false", sync_to_thread=False)
+    def route_sync_false(router: NamedDependency[Any]) -> dict[str, int]:
+        router.execute("INSERT INTO items (label) VALUES ('sync-false')")
+        return {"count": int(router.select_value("SELECT count(*) FROM items"))}
+
+    @post("/route-async")
+    async def route_async(router: NamedDependency[Any]) -> dict[str, int]:
+        router.execute("INSERT INTO items (label) VALUES ('async-def')")
+        return {"count": int(router.select_value("SELECT count(*) FROM items"))}
+
+    def _background_write() -> int:
+        with config.provide_session() as session:
+            session.execute("INSERT INTO items (label) VALUES ('background')")
+            session.commit()
+            return int(session.select_value("SELECT count(*) FROM items"))
+
+    try:
+        with create_test_client([route_sync_false, route_async], plugins=[SQLSpecPlugin(config)]) as client:
+            first = client.post(route_path)
+            second = client.post(route_path)
+            assert first.status_code == 201, first.text
+            assert second.status_code == 201, second.text
+            assert first.json() == {"count": 1}
+            assert second.json() == {"count": 2}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(_background_write).result(timeout=5.0) == 3
+    finally:
+        config.close_pool()
+
+
+@pytest.mark.parametrize(
+    "route_path", ["/replica-conn", "/replica-sess"], ids=["replica_connection", "replica_session"]
+)
+def test_sqlite_replicas_true_primary_pinned_replica_di_keeps_write_lock_balanced(
+    tmp_path: Any, route_path: str
+) -> None:
+    """Primary-pinned replica DI on SqliteConfig(..., replicas=True) releases the RLock even with multiple executor workers active."""
+    db_path = str(tmp_path / "sqlite_replicas_pinned.db")
+    config = SqliteConfig(
+        connection_config={"database": db_path},
+        replicas=True,
+        extension_config={"litestar": {"default_routing_mode": "primary", "commit_mode": "autocommit"}},
+    )
+    with config.provide_session() as setup_session:
+        setup_session.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)")
+        setup_session.commit()
+
+    executor = get_default_async_executor()
+    barrier = threading.Barrier(4)
+    warm_futures = [executor.submit(barrier.wait, 5.0) for _ in range(4)]
+    for future in warm_futures:
+        future.result(timeout=5.0)
+
+    @get("/replica-conn", sync_to_thread=False)
+    def replica_conn(db_replica_connection: NamedDependency[Any]) -> dict[str, int]:
+        row = db_replica_connection.execute("SELECT count(*) FROM items").fetchone()
+        return {"count": int(row[0])}
+
+    @get("/replica-sess", sync_to_thread=False)
+    def replica_sess(db_replica_session: NamedDependency[Any]) -> dict[str, int]:
+        return {"count": int(db_replica_session.select_value("SELECT count(*) FROM items"))}
+
+    @post("/primary-write", sync_to_thread=False)
+    def primary_write(db_session: NamedDependency[Any]) -> dict[str, int]:
+        db_session.execute("INSERT INTO items (label) VALUES ('primary')")
+        return {"count": int(db_session.select_value("SELECT count(*) FROM items"))}
+
+    def _background_write() -> int:
+        with config.provide_session() as session:
+            session.execute("INSERT INTO items (label) VALUES ('background')")
+            session.commit()
+            return int(session.select_value("SELECT count(*) FROM items"))
+
+    try:
+        with create_test_client([replica_conn, replica_sess, primary_write], plugins=[SQLSpecPlugin(config)]) as client:
+            first = client.get(route_path)
+            second = client.get(route_path)
+            assert first.status_code == 200, first.text
+            assert second.status_code == 200, second.text
+            assert first.json() == {"count": 0}
+            assert second.json() == {"count": 0}
+
+            write_response = client.post("/primary-write")
+            assert write_response.status_code == 201, write_response.text
+            assert write_response.json() == {"count": 1}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(_background_write).result(timeout=5.0) == 2
+    finally:
+        config.close_pool()

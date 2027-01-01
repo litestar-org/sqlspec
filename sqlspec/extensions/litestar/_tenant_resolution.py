@@ -1,20 +1,22 @@
 """Pure tenant resolution over verified authentication values in an ASGI scope."""
 
-import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Final, cast
+from typing import Any, Final
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
+from sqlspec.extensions.litestar._compat import resolve_guards
 from sqlspec.utils._lock import Lock as _Lock
 from sqlspec.utils.tenant._context import TenantContextPayload, is_tenant_bypass_route
 
 __all__ = (
     "RouteTenantPlan",
+    "RouteTenantPlanCache",
     "TenantResolutionSettings",
+    "clear_route_tenant_plans",
     "is_scope_authenticated",
     "resolve_tenant_from_auth",
     "route_tenant_plan",
@@ -62,56 +64,92 @@ class RouteTenantPlan:
 
 
 _NO_ROUTE_PLAN: Final = RouteTenantPlan(bypass=False, guard_parameters=())
-_ROUTE_PLANS: Final["WeakKeyDictionary[Any, RouteTenantPlan]"] = WeakKeyDictionary()
-_ROUTE_PLANS_FALLBACK: Final["OrderedDict[int, tuple[Any, RouteTenantPlan]]"] = OrderedDict()
-_ROUTE_PLANS_FALLBACK_LOCK: Final = _Lock()
 _ROUTE_PLANS_FALLBACK_MAX_SIZE: Final[int] = 1024
 
 
-def route_tenant_plan(route_handler: Any) -> RouteTenantPlan:
-    """Return the bypass marker and guard selector names of a route handler, computed once.
+class RouteTenantPlanCache:
+    """Bounded per-middleware or standalone cache of immutable route tenant plans.
 
     Weak-referenceable handlers use ``WeakKeyDictionary`` so entries release with
     the handler. Slotted handlers without ``__weakref__`` use a bounded lock-guarded
     LRU cache keyed by identity and verified with ``is``.
     """
-    if route_handler is None:
-        return _NO_ROUTE_PLAN
-    try:
-        cached = _ROUTE_PLANS.get(route_handler)
-    except TypeError:
-        handler_id = id(route_handler)
-        with _ROUTE_PLANS_FALLBACK_LOCK:
-            entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
-            if entry is not None and entry[0] is route_handler:
-                _ROUTE_PLANS_FALLBACK.move_to_end(handler_id)
-                return entry[1]
-        weakrefable = False
-    else:
-        if cached is not None:
-            return cached
-        weakrefable = True
-    plan = RouteTenantPlan(
-        bypass=scope_value(getattr(route_handler, "opt", None), "tenant_bypass") is True
-        or is_tenant_bypass_route(route_handler),
-        guard_parameters=tuple(_guard_parameters(route_handler)),
-    )
-    if weakrefable:
+
+    __slots__ = ("_fallback", "_fallback_lock", "_max_size", "_weak")
+
+    def __init__(self, *, max_size: int = _ROUTE_PLANS_FALLBACK_MAX_SIZE) -> None:
+        self._weak: WeakKeyDictionary[Any, RouteTenantPlan] = WeakKeyDictionary()
+        self._fallback: OrderedDict[int, tuple[Any, RouteTenantPlan]] = OrderedDict()
+        self._fallback_lock: Final = _Lock()
+        self._max_size: Final = max_size
+
+    def get(self, route_handler: Any) -> RouteTenantPlan:
+        """Return the cached ``RouteTenantPlan`` for ``route_handler``, computing it once."""
+        if route_handler is None:
+            return _NO_ROUTE_PLAN
         try:
-            _ROUTE_PLANS[route_handler] = plan
+            cached = self._weak.get(route_handler)
         except TypeError:
+            handler_id = id(route_handler)
+            with self._fallback_lock:
+                entry = self._fallback.get(handler_id)
+                if entry is not None and entry[0] is route_handler:
+                    self._fallback.move_to_end(handler_id)
+                    return entry[1]
             weakrefable = False
         else:
-            return plan
-    handler_id = id(route_handler)
-    with _ROUTE_PLANS_FALLBACK_LOCK:
-        entry = _ROUTE_PLANS_FALLBACK.get(handler_id)
-        if entry is not None and entry[0] is route_handler:
-            return entry[1]
-        if len(_ROUTE_PLANS_FALLBACK) >= _ROUTE_PLANS_FALLBACK_MAX_SIZE:
-            _ROUTE_PLANS_FALLBACK.popitem(last=False)
-        _ROUTE_PLANS_FALLBACK[handler_id] = (route_handler, plan)
-    return plan
+            if cached is not None:
+                return cached
+            weakrefable = True
+        plan = RouteTenantPlan(
+            bypass=scope_value(getattr(route_handler, "opt", None), "tenant_bypass") is True
+            or is_tenant_bypass_route(route_handler),
+            guard_parameters=tuple(_guard_parameters(route_handler)),
+        )
+        if weakrefable:
+            try:
+                self._weak[route_handler] = plan
+            except TypeError:
+                weakrefable = False
+            else:
+                return plan
+        handler_id = id(route_handler)
+        with self._fallback_lock:
+            entry = self._fallback.get(handler_id)
+            if entry is not None and entry[0] is route_handler:
+                return entry[1]
+            if len(self._fallback) >= self._max_size:
+                self._fallback.popitem(last=False)
+            self._fallback[handler_id] = (route_handler, plan)
+        return plan
+
+    def clear(self) -> None:
+        """Remove all cached route tenant plans."""
+        self._weak.clear()
+        with self._fallback_lock:
+            self._fallback.clear()
+
+
+_DEFAULT_ROUTE_PLAN_CACHE: Final = RouteTenantPlanCache()
+
+
+def route_tenant_plan(route_handler: Any, *, cache: RouteTenantPlanCache | None = None) -> RouteTenantPlan:
+    """Return the bypass marker and guard selector names of a route handler, computed once.
+
+    Args:
+        route_handler: Litestar route handler or ``None``.
+        cache: Optional instance-scoped cache; defaults to the standalone module cache.
+
+    Returns:
+        The immutable ``RouteTenantPlan`` for ``route_handler``.
+    """
+    target_cache = _DEFAULT_ROUTE_PLAN_CACHE if cache is None else cache
+    return target_cache.get(route_handler)
+
+
+def clear_route_tenant_plans() -> None:
+    """Clear the standalone module-level route tenant plan cache."""
+    _DEFAULT_ROUTE_PLAN_CACHE.clear()
 
 
 def scope_value(source: Any, key: str) -> Any:
@@ -267,17 +305,8 @@ def _tenant_role_memberships(value: Any) -> set[str]:
     return _memberships(value)
 
 
-def _is_litestar_v3_loaded() -> bool:
-    litestar_di = sys.modules.get("litestar.di")
-    return litestar_di is not None and getattr(litestar_di, "Provider", None) is not None
-
-
 def _guard_parameters(route_handler: Any) -> list[str]:
-    if _is_litestar_v3_loaded() and hasattr(route_handler, "guards"):
-        pending = list(cast("Iterable[Any]", getattr(route_handler, "guards", None) or ()))
-    else:
-        resolve_guards = getattr(route_handler, "resolve_guards", None)
-        pending = list(cast("Iterable[Any]", resolve_guards() or ())) if callable(resolve_guards) else []
+    pending = resolve_guards(route_handler)
     parameters: list[str] = []
     seen: set[int] = set()
     while pending:

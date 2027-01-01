@@ -30,6 +30,7 @@ from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar import providers as litestar_providers
 from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
 from sqlspec.extensions.litestar.providers import (
+    DependencyCache,
     FieldNameType,
     FilterConfig,
     _configured_filter_aggregator,
@@ -1263,3 +1264,32 @@ def test_collection_filter_provider_disambiguates_in_and_not_in_param_names() ->
     not_in_params = set(inspect.signature(_provider_fn(deps["status_not_in_filter"])).parameters)
     assert in_params == {"status_in_values"}
     assert not_in_params == {"status_not_in_values"}
+
+
+def test_dependency_cache_isolation_lru_eviction_and_clear() -> None:
+    """Isolated DependencyCache instances do not share entries, enforce max_size LRU eviction, and support clear()."""
+    cache_a = DependencyCache(max_size=2)
+    cache_b = DependencyCache(max_size=2)
+
+    cfg_1 = FilterConfig(id_filter=int, id_field="id_one")
+    cfg_2 = FilterConfig(id_filter=int, id_field="id_two")
+    cfg_3 = FilterConfig(id_filter=int, id_field="id_three")
+
+    deps_a1 = create_filter_dependencies(cfg_1, cache=cache_a)
+    deps_b1 = create_filter_dependencies(cfg_1, cache=cache_b)
+    assert deps_a1 is not deps_b1
+    assert dep_cache.dependencies == {}
+    assert len(cache_a.dependencies) == 1
+    assert len(cache_b.dependencies) == 1
+
+    create_filter_dependencies(cfg_2, cache=cache_a)
+    assert create_filter_dependencies(cfg_1, cache=cache_a) is deps_a1
+    create_filter_dependencies(cfg_3, cache=cache_a)
+    assert len(cache_a.dependencies) == 2
+
+    cache_a.clear()
+    assert len(cache_a.dependencies) == 0
+
+    disabled_cache = DependencyCache(max_size=0)
+    create_filter_dependencies(cfg_1, cache=disabled_cache)
+    assert len(disabled_cache.dependencies) == 0

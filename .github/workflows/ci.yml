@@ -1048,6 +1048,52 @@ jobs:
           PY
           )
 
+          uv venv "$tmp_root/venv-litestar-bare" --python 3.11
+          uv pip install --python "$tmp_root/venv-litestar-bare/bin/python" . "litestar>=2.25.0"
+          (
+            cd "$tmp_root"
+            PYTHONSAFEPATH=1 "$tmp_root/venv-litestar-bare/bin/python" - <<'PY'
+          import importlib.util
+          import sys
+          import warnings
+          from pathlib import Path
+
+          for pkg in ("click", "rich", "rich_click", "uvicorn"):
+              assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in bare Litestar 2 venv"
+
+          from litestar import Litestar
+          from litestar.exceptions import LitestarDeprecationWarning
+          import sqlspec
+          assert Path(sqlspec.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), sqlspec.__file__
+          from sqlspec import SQLSpec
+          from sqlspec.adapters.sqlite import SqliteConfig
+          from sqlspec.exceptions import MissingDependencyError
+          from sqlspec.extensions.litestar import SQLSpecPlugin
+          from sqlspec.extensions.litestar._compat import LitestarMissingDependencyError
+
+          with warnings.catch_warnings():
+              warnings.simplefilter("error", LitestarDeprecationWarning)
+              spec = SQLSpec()
+              spec.add_config(SqliteConfig(connection_config={"database": ":memory:"}))
+              app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(sqlspec=spec)])
+              assert app is not None
+
+          for mod in ("click", "rich", "rich_click", "uvicorn", "litestar.cli"):
+              assert mod not in sys.modules, f"{mod} should not load during app startup"
+
+          import sqlspec.extensions.litestar as ext
+
+          try:
+              _ = ext.database_group
+          except ImportError as exc:
+              assert isinstance(exc, LitestarMissingDependencyError), type(exc)
+              assert isinstance(exc, MissingDependencyError), type(exc)
+              assert "sqlspec[cli]" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected LitestarMissingDependencyError accessing database_group")
+          PY
+          )
+
   test-litestar-v3:
     needs: [ci-scope]
     if: needs.ci-scope.outputs.ci_required == 'true'
@@ -1068,7 +1114,7 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Verify bare Litestar 3 plugin import and CLI tests
+      - name: Verify bare Litestar 3 plugin import and unit tests
         run: |
           set -euo pipefail
           tmp_root="$(mktemp -d)"
@@ -1080,40 +1126,50 @@ jobs:
             PYTHONSAFEPATH=1 "$tmp_root/venv-bare/bin/python" - <<'PY'
           import importlib.util
           import sys
+          import warnings
           from pathlib import Path
 
-          for pkg in ("click", "rich", "rich_click"):
+          for pkg in ("click", "rich", "rich_click", "uvicorn"):
               assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in bare Litestar 3 venv"
 
           from litestar import Litestar
-          from litestar.exceptions import MissingDependencyException
+          from litestar.exceptions import LitestarDeprecationWarning
           import sqlspec
           assert Path(sqlspec.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), sqlspec.__file__
           from sqlspec import SQLSpec
           from sqlspec.adapters.sqlite import SqliteConfig
+          from sqlspec.exceptions import MissingDependencyError
           from sqlspec.extensions.litestar import SQLSpecPlugin
+          from sqlspec.extensions.litestar._compat import HAS_V3_DI, LitestarMissingDependencyError
 
-          spec = SQLSpec()
-          spec.add_config(SqliteConfig(connection_config={"database": ":memory:"}))
-          app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(sqlspec=spec)])
-          assert app is not None
-          for mod in ("click", "rich", "rich_click", "litestar.cli"):
+          assert HAS_V3_DI is True
+
+          with warnings.catch_warnings():
+              warnings.simplefilter("error", LitestarDeprecationWarning)
+              spec = SQLSpec()
+              spec.add_config(SqliteConfig(connection_config={"database": ":memory:"}))
+              app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(sqlspec=spec)])
+              assert app is not None
+
+          for mod in ("click", "rich", "rich_click", "uvicorn", "litestar.cli"):
               assert mod not in sys.modules, f"{mod} should not load during app startup"
 
           import sqlspec.extensions.litestar as ext
 
           try:
               _ = ext.database_group
-          except MissingDependencyException as exc:
-              assert "litestar[cli]" in str(exc), str(exc)
+          except ImportError as exc:
+              assert isinstance(exc, LitestarMissingDependencyError), type(exc)
+              assert isinstance(exc, MissingDependencyError), type(exc)
+              assert "sqlspec[cli]" in str(exc), str(exc)
           else:
-              raise AssertionError("Expected MissingDependencyException accessing database_group")
+              raise AssertionError("Expected LitestarMissingDependencyError accessing database_group")
           PY
           )
 
           uv venv "$tmp_root/venv-v3" --python 3.12
-          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=allow -e . "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" pytest pytest-timeout
-          "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar/test_cli.py -q
+          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=allow -e ".[aiosqlite,asyncpg,duckdb,msgspec,cli]" "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" pytest pytest-timeout pytest-mock
+          "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
 
   build-docs:
     needs:

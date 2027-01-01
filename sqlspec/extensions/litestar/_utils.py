@@ -1,4 +1,12 @@
-"""ASGI scope state utilities for the Litestar SQLSpec plugin."""
+"""ASGI scope state utilities for the Litestar SQLSpec plugin.
+
+Request-scoped values live under ``scope["state"]["_sqlspec"]``. The single
+task-scoped ``_REQUEST_HOLDER`` ``ContextVar`` exists solely because Litestar's
+``Store`` interface receives no ``scope`` or ``connection`` argument, so
+database-backed session stores need a task-local bridge to borrow the active
+request session and avoid deadlocking single-connection pools. The holder is
+installed and reset in ``request_session_scope()``'s ``finally:`` block.
+"""
 
 import asyncio
 from contextlib import contextmanager
@@ -14,7 +22,10 @@ __all__ = (
     "StoreLease",
     "clear_request_session",
     "delete_sqlspec_scope_state",
+    "get_sqlspec_scope_namespace",
     "get_sqlspec_scope_state",
+    "is_response_started",
+    "mark_response_started",
     "publish_request_session",
     "request_session_scope",
     "resolve_store_lease",
@@ -22,6 +33,7 @@ __all__ = (
 )
 
 _SCOPE_NAMESPACE: Final = "_sqlspec"
+_RESPONSE_STARTED_KEY: Final = "_sqlspec_response_started"
 
 
 class StoreLease(NamedTuple):
@@ -45,6 +57,21 @@ _REQUEST_HOLDER: Final["ContextVar[_RequestSessionHolder | None]"] = ContextVar(
 )
 
 
+def get_sqlspec_scope_namespace(scope: "Scope") -> "dict[str, Any] | None":
+    """Return the internal SQLSpec scope dictionary under ``scope["state"]`` if initialized.
+
+    Args:
+        scope: The ASGI connection scope.
+
+    Returns:
+        The SQLSpec state dictionary, or ``None`` if no SQLSpec state has been written.
+    """
+    state = cast("dict[str, Any] | None", scope.get("state"))
+    if state is None:
+        return None
+    return cast("dict[str, Any] | None", state.get(_SCOPE_NAMESPACE))
+
+
 def get_sqlspec_scope_state(scope: "Scope", key: str, default: Any = None, pop: bool = False) -> Any:
     """Get an internal value from connection scope state.
 
@@ -57,7 +84,7 @@ def get_sqlspec_scope_state(scope: "Scope", key: str, default: Any = None, pop: 
     Returns:
         Value mapped to ``key`` in internal connection scope namespace.
     """
-    namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+    namespace = get_sqlspec_scope_namespace(scope)
     if namespace is None:
         return default
     return namespace.pop(key, default) if pop else namespace.get(key, default)
@@ -71,7 +98,15 @@ def set_sqlspec_scope_state(scope: "Scope", key: str, value: Any) -> None:
         key: Key to set under internal namespace in scope state.
         value: Value for key.
     """
-    cast("dict[str, Any]", scope).setdefault(_SCOPE_NAMESPACE, {})[key] = value
+    state = cast("dict[str, Any] | None", scope.get("state"))
+    if state is None:
+        state = {}
+        cast("dict[str, Any]", scope)["state"] = state
+    namespace = cast("dict[str, Any] | None", state.get(_SCOPE_NAMESPACE))
+    if namespace is None:
+        namespace = {}
+        state[_SCOPE_NAMESPACE] = namespace
+    namespace[key] = value
 
 
 def delete_sqlspec_scope_state(scope: "Scope", key: str) -> None:
@@ -81,9 +116,41 @@ def delete_sqlspec_scope_state(scope: "Scope", key: str) -> None:
         scope: The connection scope.
         key: Key to remove under internal namespace in scope state.
     """
-    namespace = cast("dict[str, Any] | None", scope.get(_SCOPE_NAMESPACE))
+    namespace = get_sqlspec_scope_namespace(scope)
     if namespace is not None:
         namespace.pop(key, None)
+
+
+def mark_response_started(scope: "Scope", *, create: bool = False) -> None:
+    """Record that ``http.response.start`` has been sent for ``scope``.
+
+    When ``create`` is ``False`` (the default), non-database scopes without an
+    existing SQLSpec namespace are left untouched.
+
+    Args:
+        scope: The ASGI connection scope.
+        create: Whether to initialize ``scope["state"]["_sqlspec"]`` if absent.
+    """
+    namespace = get_sqlspec_scope_namespace(scope)
+    if namespace is None:
+        if not create:
+            return
+        set_sqlspec_scope_state(scope, _RESPONSE_STARTED_KEY, True)
+        return
+    namespace[_RESPONSE_STARTED_KEY] = True
+
+
+def is_response_started(scope: "Scope") -> bool:
+    """Return whether ``http.response.start`` has been recorded for ``scope``.
+
+    Args:
+        scope: The ASGI connection scope.
+
+    Returns:
+        ``True`` if response headers have started, otherwise ``False``.
+    """
+    namespace = get_sqlspec_scope_namespace(scope)
+    return bool(namespace.get(_RESPONSE_STARTED_KEY)) if namespace is not None else False
 
 
 @contextmanager

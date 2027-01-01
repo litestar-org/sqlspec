@@ -407,7 +407,7 @@ def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
     from litestar.testing import TestClient
     from litestar.utils.signature import ParsedSignature
 
-    from sqlspec.extensions.litestar.handlers import _build_di_provider
+    from sqlspec.extensions.litestar._compat import build_di_provider
 
     public_alias: Any = sqlspec.StatementParameters
     composed = public_alias | StatementFilter
@@ -439,8 +439,7 @@ def test_statement_parameters_compatible_with_msgspec_and_litestar() -> None:
         return type(params).__name__
 
     @get(
-        "/dep",
-        dependencies={"resolved": _build_di_provider(dep_fn, key="resolved", kind="named", sync_to_thread=False)},
+        "/dep", dependencies={"resolved": build_di_provider(dep_fn, key="resolved", kind="named", sync_to_thread=False)}
     )
     async def get_dep(resolved: NamedDependency[str]) -> str:
         return resolved

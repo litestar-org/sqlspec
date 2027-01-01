@@ -15,6 +15,7 @@ from litestar.config.app import AppConfig
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 from sqlspec.base import SQLSpec
+from sqlspec.extensions.litestar._compat import build_di_provider
 from sqlspec.extensions.litestar.plugin import SQLSpecPlugin
 from sqlspec.typing import NUMPY_INSTALLED
 from sqlspec.utils.serializers import DEFAULT_TYPE_ENCODERS
@@ -98,3 +99,29 @@ def test_plugin_does_not_set_before_or_after_response_hooks() -> None:
 
     assert app_config.before_request is None
     assert app_config.after_response is None
+
+
+def test_on_app_init_preserves_user_dependencies_and_signature_namespace_and_deduplicates_signature_types() -> None:
+    """User-defined dependencies and signature_namespace entries take precedence, and signature_types are deduplicated."""
+
+    def custom_session() -> str:
+        return "user-session"
+
+    custom_provider = build_di_provider(custom_session, key="db_session", kind="named", sync_to_thread=False)
+    sentinel_type = object()
+
+    plugin = _build_plugin()
+    app_config = AppConfig(
+        dependencies={"db_session": custom_provider},
+        signature_namespace={"ConnectionT": sentinel_type, "ndarray": sentinel_type},
+    )
+
+    plugin.on_app_init(app_config)
+    sig_types_after_first = list(app_config.signature_types)
+    plugin.on_app_init(app_config)
+
+    assert app_config.dependencies["db_session"] is custom_provider
+    assert app_config.signature_namespace["ConnectionT"] is sentinel_type
+    assert app_config.signature_namespace["ndarray"] is sentinel_type
+    assert app_config.signature_types == sig_types_after_first
+    assert len(app_config.signature_types) == len(set(app_config.signature_types))

@@ -172,15 +172,19 @@ def test_scope_state_reads_and_deletes_do_not_mutate_empty_scope(pop: bool) -> N
     sentinel = object()
 
     assert get_sqlspec_scope_state(scope, "missing", pop=pop) is None
+    assert "state" not in scope
     assert _SCOPE_NAMESPACE not in scope
     assert get_sqlspec_scope_state(scope, "missing", default=sentinel, pop=pop) is sentinel
+    assert "state" not in scope
     assert _SCOPE_NAMESPACE not in scope
 
     delete_sqlspec_scope_state(scope, "missing")
+    assert "state" not in scope
     assert _SCOPE_NAMESPACE not in scope
 
     set_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY, "conn-value")
-    assert _SCOPE_NAMESPACE in scope
+    assert _SCOPE_NAMESPACE not in scope
+    assert _SCOPE_NAMESPACE in scope["state"]
     assert get_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY) == "conn-value"
 
     delete_sqlspec_scope_state(scope, DEFAULT_CONNECTION_KEY)
@@ -266,7 +270,7 @@ async def test_cleanup_middleware_non_db_request_leaves_scope_untouched_and_allo
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    middleware = ConnectionCleanupMiddleware(non_db_app, targets=(target,))
+    middleware = ConnectionCleanupMiddleware(targets=(target,))
     scope = cast("HTTPScope", {"type": "http", "state": {}})
 
     async def noop_receive() -> dict[str, str]:
@@ -275,8 +279,9 @@ async def test_cleanup_middleware_non_db_request_leaves_scope_untouched_and_allo
     async def noop_send(_message: Any) -> None:
         return None
 
-    await middleware(cast("Any", scope), cast("Any", noop_receive), cast("Any", noop_send))
+    await middleware(cast("Any", non_db_app))(cast("Any", scope), cast("Any", noop_receive), cast("Any", noop_send))
     assert _SCOPE_NAMESPACE not in scope
+    assert _SCOPE_NAMESPACE not in scope["state"]
     assert lock_calls == 0
 
 

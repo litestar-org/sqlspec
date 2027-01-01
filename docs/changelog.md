@@ -7,6 +7,29 @@ important operational fixes.
 
 ## Recent Updates
 
+### Unreleased
+
+**Breaking changes:**
+
+* `CorrelationMiddleware`, `ConnectionCleanupMiddleware`, `SQLCommenterMiddleware`, and `SQLSpecTenantRequestMiddleware` in `sqlspec.extensions.litestar` now subclass Litestar's `ASGIMiddleware` directly instead of taking `app` as their first `__init__` argument. Pass instances directly in `Litestar(middleware=[...])` without `DefineMiddleware`.
+* Raised the `sqlspec[litestar]` minimum version requirement from `litestar>=2.23.0` to `litestar>=2.25.0`.
+* Accessing `sqlspec.extensions.litestar.database_group` without Click installed now raises `LitestarMissingDependencyError` (a subclass of both `MissingDependencyError` and `ImportError`) instructing users to install `sqlspec[cli]` instead of Litestar's `MissingDependencyException`.
+
+**Changed:**
+
+* Centralized Litestar 2.25 and Litestar 3 feature detection and compatibility helpers in `sqlspec.extensions.litestar._compat` and removed runtime `sys.modules` probes and top-level `Provide` imports.
+* Moved SQLSpec's per-request Litestar scope state from top-level `scope["_sqlspec"]` into `scope["state"]["_sqlspec"]` and removed `ScopeState` usage.
+* Added `MiddlewareConstraints` metadata on Litestar 3, an `on_app_init` ordering check for `ConnectionCleanupMiddleware` and `SQLSpecTenantRequestMiddleware`, and a startup warning when `SessionMiddleware` backed by `BaseSQLSpecStore` sits before `ConnectionCleanupMiddleware`.
+* Multiple `SQLSpecPlugin` instances now replace the existing `ConnectionCleanupMiddleware` with a new merged instance rather than mutating middleware kwargs in place, and deduplicate `SQLCommenterMiddleware`.
+* Added a bounded LRU limit (`max_size=256`), `clear()`, and an optional `cache` argument on `create_filter_dependencies()` for `DependencyCache`, and moved `SQLSpecTenantRequestMiddleware`'s route tenant plan cache onto each middleware instance.
+* Deferred `sessions delete-expired` CLI command registration from import time to `SQLSpecPlugin.on_cli_init()` and wrote unsupported-store diagnostics to stderr.
+
+**Fixed:**
+
+* Preserved user-supplied dependencies and `signature_namespace` entries during `SQLSpecPlugin.on_app_init()` and deduplicated `signature_types`.
+* Registered Litestar 3 app-lifetime pool providers under `app_config.dependency_scopes[0]` when configured instead of hardcoding `"app"`.
+* Fixed `SQLCommenterMiddleware` on Litestar 3 when `route_handler.owner` is absent, resolved mounted ASGI scopes via `scope["litestar_app"]`, and logged previously suppressed teardown, rollback, pool-close (when `app.logger` is `None`), cursor-close, and CLI import errors.
+
 ### v0.79.0 - Optional CLI, automated extension schemas, adapter alignment, and core fixes
 
 **Breaking changes:**
