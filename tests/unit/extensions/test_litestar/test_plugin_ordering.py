@@ -199,8 +199,10 @@ def test_existing_correlation_middleware_not_duplicated() -> None:
         _ExistingMiddleware,
         CorrelationMiddleware,
     ]
-    assert app_config.middleware[-1] is existing
-    assert existing.headers == ("x-app-request-id",)
+    last_middleware = app_config.middleware[-1]
+    assert last_middleware is existing
+    assert isinstance(last_middleware, CorrelationMiddleware)
+    assert last_middleware.headers == ("x-app-request-id",)
 
 
 def test_repeated_on_app_init_keeps_single_correlation_middleware() -> None:

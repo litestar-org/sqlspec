@@ -1050,14 +1050,24 @@ jobs:
 
           uv venv "$tmp_root/venv-litestar-bare" --python 3.11
           uv pip install --python "$tmp_root/venv-litestar-bare/bin/python" . "litestar>=2.25.0"
+          uv pip uninstall --python "$tmp_root/venv-litestar-bare/bin/python" click rich rich-click
           (
             cd "$tmp_root"
             PYTHONSAFEPATH=1 "$tmp_root/venv-litestar-bare/bin/python" - <<'PY'
+          import importlib.metadata
           import importlib.util
           import sys
           import warnings
           from pathlib import Path
 
+          litestar_extra_reqs = [
+              req
+              for req in (importlib.metadata.requires("sqlspec") or [])
+              if 'extra == "litestar"' in req.replace("'", '"')
+          ]
+          assert litestar_extra_reqs, "expected litestar extra requirements"
+          for forbidden in ("click", "rich", "rich-click", "uvicorn"):
+              assert not any(req.lower().startswith(forbidden) for req in litestar_extra_reqs), litestar_extra_reqs
           for pkg in ("click", "rich", "rich_click", "uvicorn"):
               assert importlib.util.find_spec(pkg) is None, f"{pkg} should not be installed in bare Litestar 2 venv"
 
@@ -1120,7 +1130,7 @@ jobs:
           tmp_root="$(mktemp -d)"
           trap 'rm -rf "$tmp_root"' EXIT
           uv venv "$tmp_root/venv-bare" --python 3.12
-          uv pip install --python "$tmp_root/venv-bare/bin/python" --prerelease=allow . "litestar @ git+https://github.com/litestar-org/litestar.git@main"
+          uv pip install --python "$tmp_root/venv-bare/bin/python" --prerelease=if-necessary . "litestar @ git+https://github.com/litestar-org/litestar.git@main"
           (
             cd "$tmp_root"
             PYTHONSAFEPATH=1 "$tmp_root/venv-bare/bin/python" - <<'PY'
@@ -1168,7 +1178,7 @@ jobs:
           )
 
           uv venv "$tmp_root/venv-v3" --python 3.12
-          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=allow -e ".[aiosqlite,asyncpg,duckdb,msgspec,cli]" "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" pytest pytest-timeout pytest-mock
+          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=if-necessary -e ".[aiosqlite,asyncpg,duckdb,msgspec,cli]" "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" "httpx<1" "anyio>=4.10" pytest pytest-timeout pytest-mock
           "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
 
   build-docs:

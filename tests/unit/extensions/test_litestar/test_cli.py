@@ -5,7 +5,7 @@ import copy
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from click.testing import CliRunner
@@ -28,8 +28,10 @@ def _load_litestar_env_cls() -> type[Any]:
     try:
         from litestar.cli import LitestarEnv  # type: ignore[attr-defined]
     except ImportError:
-        from litestar.cli._utils import LitestarEnv
-    return LitestarEnv
+        from litestar.cli._utils import LitestarEnv as PrivateEnv
+
+        return PrivateEnv
+    return cast("type[Any]", LitestarEnv)
 
 
 def _clone_sessions_group() -> Any:
