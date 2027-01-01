@@ -4049,10 +4049,13 @@ def build_connection_config(connection_config: "Mapping[str, Any]") -> "dict[str
             resolved_extra["user"] = extra_user
         has_top_dsn = "dsn" in config
         has_top_discrete_endpoint = any(key in config for key in _ORACLE_DISCRETE_ENDPOINT_KEYS)
+        has_extra_endpoint = any(key in resolved_extra for key in ORACLE_DSN_ENDPOINT_KEYS if key != "topology")
         for extra_key, extra_value in resolved_extra.items():
             if has_top_dsn and extra_key in ORACLE_DSN_ENDPOINT_KEYS:
                 continue
             if has_top_discrete_endpoint and extra_key in {"dsn", "url", "connection_string", "topology"}:
+                continue
+            if has_extra_endpoint and extra_key == "topology":
                 continue
             config.setdefault(extra_key, extra_value)
     if "wallet_zip" in config:
