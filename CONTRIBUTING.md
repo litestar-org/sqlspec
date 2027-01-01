@@ -25,7 +25,7 @@
 ## Guidelines for Writing Code
 
 - **Python Version & Typing**:
-  - Python `3.11+` baseline (`>=3.11, <4.0`).
+  - Python `3.11+` baseline (`>=3.11`).
   - All code must be fully typed (enforced via [mypy](https://mypy.readthedocs.io/en/stable/) and [pyright](https://microsoft.github.io/pyright/)). Avoid `Any` whenever possible.
   - Use PEP 585 built-in collection types (`dict`, `list`, `tuple`, `set`) rather than their `typing` module equivalents.
   - Use PEP 604 union types (`T | None`), never `Optional[T]` or `Union[T, None]`.

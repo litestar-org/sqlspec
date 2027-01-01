@@ -1,14 +1,79 @@
 [project]
+name = "sqlspec"
+version = "0.79.0"
+description = "SQL-first Python query mapper with sync and async adapters, migrations, Arrow streaming, and typed row mapping."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
 authors = [{ name = "Cody Fincher", email = "cody@litestar.dev" }]
+maintainers = [{ name = "Litestar Developers", email = "hello@litestar.dev" }]
+keywords = [
+  "adbc",
+  "apache-arrow",
+  "async",
+  "asyncio",
+  "bigquery",
+  "cockroachdb",
+  "database",
+  "databricks",
+  "db2",
+  "duckdb",
+  "fastapi",
+  "flask",
+  "litestar",
+  "mariadb",
+  "migrations",
+  "msgspec",
+  "mypyc",
+  "mysql",
+  "opentelemetry",
+  "oracle",
+  "pandas",
+  "polars",
+  "postgres",
+  "postgresql",
+  "pydantic",
+  "query-mapper",
+  "sanic",
+  "snowflake",
+  "spanner",
+  "sql",
+  "sqlglot",
+  "sqlite",
+  "sqlserver",
+  "starlette",
+  "teradata",
+]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
+  "Environment :: Web Environment",
+  "Framework :: AsyncIO",
+  "Framework :: FastAPI",
+  "Framework :: Flask",
+  "Framework :: Litestar",
+  "Framework :: Litestar :: 2",
+  "Framework :: Litestar :: 3",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "Intended Audience :: Science/Research",
+  "Natural Language :: English",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3.15",
-  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Topic :: Database",
+  "Topic :: Database :: Database Engines/Servers",
+  "Topic :: Database :: Front-Ends",
+  "Topic :: Software Development",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
 dependencies = [
@@ -16,19 +81,16 @@ dependencies = [
   "sqlglot>=30.38.0",
   "mypy-extensions>=1.0.0",
 ]
-description = "SQL Experiments in Python"
-license = "MIT"
-maintainers = [{ name = "Litestar Developers", email = "hello@litestar.dev" }]
-name = "sqlspec"
-readme = "README.md"
-requires-python = ">=3.11, <4.0"
-version = "0.79.0"
 
 [project.urls]
+Changelog = "https://sqlspec.dev/changelog/"
 Discord = "https://discord.gg/litestar"
-Documentation = "https://sqlspec.dev"
-Issue = "https://github.com/litestar-org/sqlspec/issues/"
-Source = "https://github.com/litestar-org/sqlspec"
+Documentation = "https://sqlspec.dev/"
+Funding = "https://github.com/sponsors/litestar-org"
+Homepage = "https://sqlspec.dev/"
+Issues = "https://github.com/litestar-org/sqlspec/issues"
+Playground = "https://sqlspec.dev/playground/"
+Repository = "https://github.com/litestar-org/sqlspec"
 
 [project.optional-dependencies]
 adbc = ["adbc_driver_manager>=1.5.0", "pyarrow>=14.0.1,!=27.0.0"]
@@ -103,7 +165,7 @@ doc = [
   "mkdocstrings-python>=2.0.1",
   "msgspec",
   "pymdown-extensions>=10.16",
-  "ruff>=0.16.0",
+  "ruff>=0.17.7",
   "zensical>=0.0.71",
 ]
 extras = [
@@ -130,8 +192,8 @@ lint = [
   "prek>=0.4.11",
   "pyright>=1.1.386",
   "rich-click>=1.9.0",
-  "ruff>=0.16.0",
-  "slotscheck>=0.16.5",
+  "ruff>=0.17.7",
+  "slotscheck>=0.21.0",
   "zizmor>=1.28.0",
   "types-Pygments",
   "types-colorama",
@@ -151,7 +213,6 @@ test = [
   "coverage>=7.6.1",
   "covdefaults",
   "pytest>=8.0.0,<9.2",
-
   "pytest-cov>=5.0.0",
   "pytest-databases>=0.22.0",
   "pytest-mock>=3.14.0",
@@ -208,18 +269,38 @@ litestar-vite = false
 mypy = false
 mypy-extensions = false
 polyfactory = false
+prek = false
 pytest-databases = false
 rich-click = false
+ruff = false
 sqlglot = false
 sqlglotc = false
+zensical = false
+zizmor = false
 
 [build-system]
 build-backend = "hatchling.build"
-requires = ["hatchling", "hatch-mypyc"]
+requires = ["hatchling>=1.27.0", "hatch-mypyc"]
 
 [tool.hatch.build.targets.sdist]
 dev-mode-dirs = ["."]
-exclude = ["/.github", "/docs", "/tests", "/tools", "/uv.lock"]
+exclude = [
+  "/.agents",
+  "/.github",
+  "/.gitignore",
+  "/.pre-commit-config.yaml",
+  "/AGENTS.md",
+  "/CONTRIBUTING.md",
+  "/Makefile",
+  "/SECURITY.md",
+  "/codecov.yml",
+  "/docs/**",
+  "/tests/**",
+  "/tools/**",
+  "/uv.lock",
+  "/uv.toml",
+  "/zensical.toml",
+]
 force-include = { "tools/hatch_build.py" = "tools/hatch_build.py" }
 
 [tool.hatch.build.targets.wheel]
@@ -480,7 +561,7 @@ exclude_lines = [
 ]
 
 [tool.pytest.ini_options]
-addopts = ["-q", "-ra", "--capture=sys", "-p", "no:anyio"]
+addopts = ["-q", "-ra", "--capture=sys", "--strict-config", "--strict-markers", "-p", "no:anyio"]
 faulthandler_timeout = 240
 filterwarnings = [
   "error::pytest.PytestUnhandledThreadExceptionWarning",
@@ -671,7 +752,7 @@ venvPath = "."
 strict-imports = false
 
 [tool.ruff]
-exclude = [".venv", "node_modules", "tmp", ".tmp", ".bugs"]
+extend-exclude = [".agents", "node_modules", "tmp", ".tmp", ".bugs"]
 line-length = 120
 src = ["sqlspec", "tests", "docs/examples", "tools"]
 target-version = "py311"
@@ -689,64 +770,53 @@ extend-safe-fixes = ["TC"]
 extend-select = ["ASYNC119", "DOC402"]
 fixable = ["ALL"]
 ignore = [
-  "A003",    # flake8-builtins - class attribute {name} is shadowing a python builtin
-  "B010",    # flake8-bugbear - do not call setattr with a constant attribute value
-  "B904",    # Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None`
-  "D100",    # pydocstyle - missing docstring in public module
-  "D101",    # pydocstyle - missing docstring in public class
-  "D102",    # pydocstyle - missing docstring in public method
-  "D103",    # pydocstyle - missing docstring in public function
-  "D104",    # pydocstyle - missing docstring in public package
-  "D105",    # pydocstyle - missing docstring in magic method
-  "D106",    # pydocstyle - missing docstring in public nested class
-  "D107",    # pydocstyle - missing docstring in __init__
-  "D202",    # pydocstyle - no blank lines allowed after function docstring
-  "D205",    # pydocstyle - 1 blank line required between summary line and description
-  "D415",    # pydocstyle - first line should end with a period, question mark, or exclamation point
-  "DOC501",  # pydocstyle - Missing raise information in docstring
-  "E501",    # pycodestyle line too long, handled by ruff format
-  "PLW2901", # pylint - for loop variable overwritten by assignment target
-  "RUF012",  # Ruff-specific rule - annotated with classvar
-  "ISC001",  # Ruff formatter incompatible
-  "A005",    # flake8 - Module `x` shadows a Python standard-library module
-  "PLC0415", # pylint - `import` should be at the top of the file
-  "FA100",   # Add `from __future__ import annotations` to simplify
-  "ANN401",  # Dynamically typed expressions (typing.Any) are disallowed
-  "FBT001",  # Boolean-typed positional argument in function definition
-  "FBT002",  # Boolean default positional argument in function definition
-  "FBT003",  # Boolean positional value in function call
-  "PLR0913", # pylint - Too many arguments in function definition
-  "ARG002",  # Unused method argument
-  "ARG001",  # Unused function argument
-  "CPY001",  # pycodestyle - Missing Copywrite notice at the top of the file
-  "RUF029",  # Ruff - function is declared as async but has no awaitable calls
-  "COM812",  # flake8-comma - Missing trailing comma
-  "PGH003",  # Use Specific ignore for pyright
-  "PLR0911", # pylint - Too many return statements
-  "PLR0912", # pylint - Too many branches
-  "PLR0914", # pylint - Too many statements
-  "PLR0915", # pylint - Too many lines in module
-  "PLR0916", # pylint - Too many statements in function
-  "PLR0917", # pylint - Too many statements in class
-  "DOC201",  # pydocstyle - Missing return statement
-  "BLE001",  # pylint -  Blind exception
-  "S101",    # S101 - Use of assert
-  "FIX002",  # Ruff - Allow the use of TODO in comments
-  "TD003",   # Ruff - Missing issue link for TODO
-  "TD002",   # Ruff - Missing author for TODO
-  "PYI036",  # pyright - Missing type annotation for `__aexit__`
-  "A002",    # ruff - function argument is shadowing a python builtin
-  "DOC202",  # pydocstyle - Code should not have a return section in the docstring
-  "SLF001",  # ruff - access of private method outside of class
-  "S608",    # ruff - Possible sql injection
-  "PLR0904", # too many public methods
-  "PLR6301", # method could be static or class method
-  "B903",    # class could be a dataclass or named tuple
-  "PLW0603", # Using the global statement to update is discouraged
-  "PLW0108", # Replace lambda expression with a def
-  "RUF067",  # ruff - init should only have import statements
-  "PLW0717", # too many statements in try block
+  "A002",     # ruff - function argument is shadowing a python builtin
+  "A005",     # flake8 - Module `x` shadows a Python standard-library module
+  "ANN401",   # Dynamically typed expressions (typing.Any) are disallowed
+  "ARG001",   # Unused function argument
+  "ARG002",   # Unused method argument
   "ASYNC109", # async function definition with a `timeout` parameter
+  "B010",     # flake8-bugbear - do not call setattr with a constant attribute value
+  "B903",     # class could be a dataclass or named tuple
+  "B904",     # Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None`
+  "BLE001",   # pylint - Blind exception
+  "COM812",   # flake8-comma - Missing trailing comma
+  "CPY001",   # pycodestyle - Missing copyright notice at the top of the file
+  "D101",     # pydocstyle - missing docstring in public class
+  "D102",     # pydocstyle - missing docstring in public method
+  "D103",     # pydocstyle - missing docstring in public function
+  "D105",     # pydocstyle - missing docstring in magic method
+  "D107",     # pydocstyle - missing docstring in __init__
+  "D202",     # pydocstyle - no blank lines allowed after function docstring
+  "D415",     # pydocstyle - first line should end with a period, question mark, or exclamation point
+  "DOC201",   # pydocstyle - Missing return statement
+  "DOC202",   # pydocstyle - Code should not have a return section in the docstring
+  "DOC501",   # pydocstyle - Missing raise information in docstring
+  "E501",     # pycodestyle line too long, handled by ruff format
+  "FBT001",   # Boolean-typed positional argument in function definition
+  "FBT002",   # Boolean default positional argument in function definition
+  "FBT003",   # Boolean positional value in function call
+  "ISC001",   # Ruff formatter incompatible
+  "PLC0415",  # pylint - `import` should be at the top of the file
+  "PLR0904",  # too many public methods
+  "PLR0911",  # pylint - Too many return statements
+  "PLR0912",  # pylint - Too many branches
+  "PLR0913",  # pylint - Too many arguments in function definition
+  "PLR0914",  # pylint - Too many statements
+  "PLR0915",  # pylint - Too many lines in module
+  "PLR0916",  # pylint - Too many statements in function
+  "PLR0917",  # pylint - Too many statements in class
+  "PLR6301",  # method could be static or class method
+  "PLW0603",  # Using the global statement to update is discouraged
+  "PLW0717",  # too many statements in try block
+  "PLW2901",  # pylint - for loop variable overwritten by assignment target
+  "PYI036",   # pyright - Missing type annotation for `__aexit__`
+  "RUF012",   # Ruff-specific rule - annotated with classvar
+  "RUF029",   # Ruff - function is declared as async but has no awaitable calls
+  "RUF067",   # ruff - init should only have import statements
+  "S101",     # S101 - Use of assert
+  "S608",     # ruff - Possible sql injection
+  "SLF001",   # ruff - access of private method outside of class
 ]
 preview = true
 select = ["ALL"]
