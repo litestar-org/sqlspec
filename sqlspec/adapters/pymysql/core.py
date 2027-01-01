@@ -937,6 +937,7 @@ def merge_derive_overrides(
         "unix_socket",
         "charset",
     )
+    stripped_keys = (*dsn_keys, *endpoint_keys)
     has_explicit_dsn = any(overrides.get(key) is not None for key in dsn_keys)
     if has_explicit_dsn:
         for key in dsn_keys:
@@ -953,13 +954,22 @@ def merge_derive_overrides(
         "connect_timeout": ("connection_timeout",),
         "cursorclass": ("cursor_class", "cursor_cls"),
     }
+    raw_extra_override = overrides.get("extra")
+    extra_override_map: Mapping[str, Any] = raw_extra_override if isinstance(raw_extra_override, Mapping) else {}
+    effective_extra_aliases = (
+        {k: v for k, v in extra_override_map.items() if k not in stripped_keys}
+        if has_explicit_dsn
+        else extra_override_map
+    )
     for canonical, alternatives in aliases.items():
-        if canonical not in overrides and any(alias in overrides for alias in alternatives):
+        if canonical not in overrides and (
+            any(alias in overrides for alias in alternatives)
+            or any(alias in effective_extra_aliases for alias in alternatives)
+        ):
             result.pop(canonical, None)
     result.update(overrides)
     current_extra = result.get("extra")
     if has_explicit_dsn and isinstance(current_extra, Mapping):
-        stripped_keys = (*dsn_keys, *endpoint_keys)
         cleaned_extra = {k: v for k, v in current_extra.items() if k not in stripped_keys}
         if cleaned_extra:
             result["extra"] = cleaned_extra

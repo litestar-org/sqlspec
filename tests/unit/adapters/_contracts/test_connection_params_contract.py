@@ -1027,3 +1027,35 @@ def test_contract_mysqlconnector_extra_aliases_override_parent(
     resolved = build_fn(derived.connection_config)
     assert resolved[canonical_key] == alias_val
     assert alias_key not in resolved
+
+
+@pytest.mark.parametrize(
+    ("adapter", "pkg", "config_name", "canonical_key", "parent_val", "alias_key", "alias_val"),
+    [
+        ("aiomysql", "aiomysql", "AiomysqlConfig", "db", "old_db", "database", "new_db"),
+        ("aiomysql", "aiomysql", "AiomysqlConfig", "user", "old_u", "username", "new_u"),
+        ("aiomysql", "aiomysql", "AiomysqlConfig", "password", "old_pw", "passwd", "new_pw"),
+        ("aiomysql", "aiomysql", "AiomysqlConfig", "local_infile", False, "allow_local_infile", True),
+        ("asyncmy", "asyncmy", "AsyncmyConfig", "database", "old_db", "db", "new_db"),
+        ("asyncmy", "asyncmy", "AsyncmyConfig", "user", "old_u", "username", "new_u"),
+        ("asyncmy", "asyncmy", "AsyncmyConfig", "password", "old_pw", "passwd", "new_pw"),
+        ("asyncmy", "asyncmy", "AsyncmyConfig", "local_infile", False, "allow_local_infile", True),
+        ("pymysql", "pymysql", "PyMysqlConfig", "database", "old_db", "db", "new_db"),
+        ("pymysql", "pymysql", "PyMysqlConfig", "user", "old_u", "username", "new_u"),
+        ("pymysql", "pymysql", "PyMysqlConfig", "password", "old_pw", "passwd", "new_pw"),
+        ("pymysql", "pymysql", "PyMysqlConfig", "local_infile", False, "allow_local_infile", True),
+    ],
+)
+def test_contract_mysql_sibling_extra_aliases_override_parent(
+    adapter: str, pkg: str, config_name: str, canonical_key: str, parent_val: Any, alias_key: str, alias_val: Any
+) -> None:
+    """MySQL sibling derive_pool extra alias overrides clear the inherited parent canonical key."""
+    pytest.importorskip(pkg)
+    config_cls = load_adapter_attr(adapter, "config", config_name)
+    build_fn = load_adapter_attr(adapter, "config", "build_connection_config")
+    derived = config_cls(connection_config={"host": "db.internal", canonical_key: parent_val}).derive_pool(
+        connection_config_overrides={"extra": {alias_key: alias_val}}
+    )
+    resolved = build_fn(derived.connection_config)
+    assert resolved[canonical_key] == alias_val
+    assert alias_key not in resolved

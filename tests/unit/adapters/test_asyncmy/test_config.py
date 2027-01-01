@@ -8,7 +8,7 @@ import asyncmy
 import pytest
 
 import sqlspec.adapters.asyncmy.config as asyncmy_config_module
-from sqlspec.adapters.asyncmy._typing import AsyncmyDictCursor
+from sqlspec.adapters.asyncmy._typing import AsyncmyDictCursor, AsyncmyRawCursor
 from sqlspec.adapters.asyncmy.config import (
     AsyncmyConfig,
     AsyncmyDriverFeatures,
@@ -815,3 +815,29 @@ def test_asyncmy_derive_pool_explicit_dsn_ignores_extra_endpoint_keys() -> None:
     assert resolved["user"] == "reader_u"
     assert resolved["port"] == 3306
     assert resolved["connect_timeout"] == 15
+
+    alias_extra = parent.derive_pool(dsn="mysql://reader_u@reader/ro", extra={"db": "stale_db", "username": "stale_u"})
+    alias_resolved = build_connection_config(alias_extra.connection_config)
+    assert alias_resolved["database"] == "ro"
+    assert alias_resolved["user"] == "reader_u"
+
+
+@pytest.mark.parametrize(
+    ("canonical_key", "parent_val", "alias_key", "alias_val"),
+    [
+        ("database", "old_db", "db", "new_db"),
+        ("user", "old_u", "username", "new_u"),
+        ("password", "old_pw", "passwd", "new_pw"),
+        ("local_infile", False, "allow_local_infile", True),
+        ("cursor_cls", AsyncmyRawCursor, "cursor_class", AsyncmyDictCursor),
+    ],
+)
+def test_asyncmy_derive_pool_extra_aliases_override_parent_canonical_key(
+    canonical_key: str, parent_val: Any, alias_key: str, alias_val: Any
+) -> None:
+    """derive_pool extra alias overrides clear the inherited parent canonical key."""
+    parent = AsyncmyConfig(connection_config={"host": "db.internal", canonical_key: parent_val})
+    derived = parent.derive_pool(connection_config_overrides={"extra": {alias_key: alias_val}})
+    resolved = build_connection_config(derived.connection_config)
+    assert resolved[canonical_key] == alias_val
+    assert alias_key not in resolved
