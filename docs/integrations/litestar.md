@@ -260,17 +260,25 @@ litestar db upgrade
 litestar sessions delete-expired --verbose
 ```
 
-## Production Litestar and Dishka Architecture
+## Using an External DI Container
 
-In enterprise microservices, teams often combine Litestar's HTTP routing, OpenAPI documentation, and lifecycle management with Dishka's unified dependency container. To prevent conflicting dependency injection providers while allowing Litestar to manage database pool startup and teardown, configure `SQLSpecPlugin` with `disable_di=True` and `manage_lifespan=True`:
+When an application manages dependencies with an external IoC container across HTTP routes, background workers, and CLI entrypoints, combine `disable_di` and `manage_lifespan` in `extension_config["litestar"]` so the plugin and container do not duplicate connection pools or request sessions:
+
+| `disable_di` | `manage_lifespan` | Pool lifespan | Litestar DI and `before_send` | Intended setup |
+| --- | --- | --- | --- | --- |
+| `False` | `True` (default) | `SQLSpecPlugin` | `SQLSpecPlugin` | Standard Litestar application |
+| `True` | `False` (default) | External | External | External container owns pools and sessions; keep CLI, serialization, and exception handlers |
+| `True` | `True` | `SQLSpecPlugin` | External | `SQLSpecPlugin` owns one pool in `app.state`; external container opens sessions from it |
+| `False` | `False` | External | `SQLSpecPlugin` | Application populates `app.state[pool_key]`; Litestar DI injects sessions |
+
+Create the database config once and share that instance between `SQLSpecPlugin` and the external container so request sessions draw from the single pool managed by Litestar's lifespan:
 
 ```python
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import msgspec
-from dishka import Provider, Scope, make_async_container, provide
-from dishka.integrations.litestar import FromDishka, inject, setup_dishka
-from litestar import Controller, Litestar, get
+from litestar import Controller, Litestar, Request, get
 
 from sqlspec.adapters.asyncpg import AsyncpgConfig, AsyncpgDriver
 from sqlspec.extensions.litestar import SQLSpecPlugin
@@ -281,32 +289,30 @@ class Account(msgspec.Struct):
     name: str
 
 
-class DatabaseProvider(Provider):
-    """Provide request-scoped drivers from the shared database configuration."""
+class Container:
+    """Example external container opening request sessions from a shared config."""
 
     def __init__(self, config: AsyncpgConfig) -> None:
-        super().__init__()
         self._config = config
 
-    @provide(scope=Scope.REQUEST)
-    async def provide_driver(self) -> AsyncIterator[AsyncpgDriver]:
-        async with self._config.provide_session() as session:
-            yield session
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncpgDriver]:
+        async with self._config.provide_session() as driver:
+            yield driver
 
 
 class AccountController(Controller):
     path = "/accounts"
 
     @get("/{account_id:int}")
-    @inject
-    async def get_account(
-        self, account_id: int, driver: FromDishka[AsyncpgDriver]
-    ) -> Account:
-        return await driver.select_one(
-            "SELECT id, name FROM accounts WHERE id = :id",
-            id=account_id,
-            schema_type=Account,
-        )
+    async def get_account(self, account_id: int, request: Request) -> Account:
+        container: Container = request.app.state.container
+        async with container.session() as driver:
+            return await driver.select_one(
+                "SELECT id, name FROM accounts WHERE id = :id",
+                id=account_id,
+                schema_type=Account,
+            )
 
 
 def create_app() -> Litestar:
@@ -316,20 +322,17 @@ def create_app() -> Litestar:
             "litestar": {"disable_di": True, "manage_lifespan": True}
         },
     )
-    container = make_async_container(DatabaseProvider(config))
     app = Litestar(
         route_handlers=[AccountController],
         plugins=[SQLSpecPlugin(config)],
     )
-    setup_dishka(container, app)
+    app.state.container = Container(config)
     return app
 ```
-
-Create the `AsyncpgConfig` once and pass that same instance to both `SQLSpecPlugin(config)` and `DatabaseProvider(config)` so Dishka sessions draw from the pool managed by Litestar's lifespan.
 
 ## Recap
 
 - `SQLSpecPlugin` manages pool lifecycles, injects `db_session` / `db_connection` / `db_pool`, maps `NotFoundError` (`404`) and `IntegrityError` (`409`), and registers `litestar db` and `litestar sessions delete-expired` CLI commands automatically.
 - Set `commit_mode`, `session_key`, `enable_correlation_middleware`, and `enable_sqlcommenter_middleware` in `extension_config["litestar"]` (`LitestarConfig`).
-- When integrating with Dishka, set `disable_di=True` and `manage_lifespan=True` on `extension_config["litestar"]`.
+- When pairing Litestar with an external DI container, set `disable_di=True` and `manage_lifespan=True` (or `manage_lifespan=False` if the container owns the pool) in `extension_config["litestar"]`.
 - See the [Litestar Extension Reference](/reference/extensions/litestar/) for `SQLSpecPlugin`, `SQLSpecChannelsBackend`, `LitestarConfig`, and `FilterConfig` signatures.

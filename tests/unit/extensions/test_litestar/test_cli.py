@@ -20,8 +20,10 @@ from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.adapters.sqlite.litestar import SqliteStore
 from sqlspec.exceptions import ImproperConfigurationError
 from sqlspec.extensions.litestar import SQLSpecPlugin
-from sqlspec.extensions.litestar._compat import load_litestar_console, load_litestar_group
+from sqlspec.extensions.litestar import cli as litestar_cli
+from sqlspec.extensions.litestar._compat import load_litestar_group
 from sqlspec.extensions.litestar.cli import add_sessions_delete_expired_command, get_database_migration_plugin
+from sqlspec.utils._console import LazyConsole
 
 
 def _load_litestar_env_cls() -> type[Any]:
@@ -275,7 +277,7 @@ def test_sessions_delete_expired_with_real_sqlite_store(
 ) -> None:
     """delete-expired deletes expired rows from a real SQLite session store and prints summary."""
     printed: list[str] = []
-    monkeypatch.setattr(load_litestar_console(), "print", lambda msg: printed.append(str(msg)))
+    monkeypatch.setattr(litestar_cli.console, "print", lambda msg: printed.append(str(msg)))
 
     db_path = str(tmp_path / "cli_sessions.db")
     config = SqliteConfig(connection_config={"database": db_path})
@@ -308,3 +310,8 @@ def test_sessions_delete_expired_with_real_sqlite_store(
             assert asyncio.run(store.exists(key)) is False
     finally:
         config.close_pool()
+
+
+def test_litestar_cli_uses_sqlspec_lazy_console() -> None:
+    """Litestar CLI uses SQLSpec's LazyConsole rather than private litestar.cli._utils.console."""
+    assert isinstance(litestar_cli.console, LazyConsole)

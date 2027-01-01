@@ -4,11 +4,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Final
 
 from sqlspec.exceptions import ImproperConfigurationError, MissingDependencyError
-from sqlspec.extensions.litestar._compat import (
-    LitestarMissingDependencyError,
-    load_litestar_console,
-    load_litestar_group,
-)
+from sqlspec.extensions.litestar._compat import LitestarMissingDependencyError, load_litestar_group
+from sqlspec.utils._console import LazyConsole
 from sqlspec.utils.logging import get_logger
 
 try:
@@ -29,6 +26,7 @@ if TYPE_CHECKING:
 __all__ = ("add_sessions_delete_expired_command", "database_group", "get_database_migration_plugin")
 
 logger: Final = get_logger("sqlspec.extensions.litestar.cli")
+console: Final = LazyConsole()
 
 
 def get_database_migration_plugin(app: "Litestar") -> "SQLSpecPlugin":
@@ -75,7 +73,6 @@ def add_sessions_delete_expired_command(cli: "Group | None" = None) -> None:
             Litestar's module-level ``sessions_group``.
     """
     try:
-        console = load_litestar_console()
         from litestar.cli.commands.sessions import get_session_backend, sessions_group
     except ImportError:
         logger.debug(

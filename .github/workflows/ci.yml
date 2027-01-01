@@ -1178,8 +1178,10 @@ jobs:
           )
 
           uv venv "$tmp_root/venv-v3" --python 3.12
-          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=if-necessary -e ".[aiosqlite,asyncpg,duckdb,msgspec,cli]" "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" "httpx<1" "anyio>=4.10" pytest pytest-timeout pytest-mock
-          "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
+          uv pip install --python "$tmp_root/venv-v3/bin/python" --prerelease=if-necessary -e ".[aiosqlite,asyncpg,duckdb,msgspec,cli]" "litestar[cli,testing] @ git+https://github.com/litestar-org/litestar.git@main" "httpx<1" "anyio>=4.10" pytest pytest-timeout pytest-mock slotscheck
+          "$tmp_root/venv-v3/bin/slotscheck" sqlspec/extensions/litestar
+          SQLSPEC_EAGER_TASKS=0 "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
+          SQLSPEC_EAGER_TASKS=0 "$tmp_root/venv-v3/bin/pytest" tests/unit/extensions/test_sqlcommenter/test_middleware.py -k litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
 
   build-docs:
     needs:

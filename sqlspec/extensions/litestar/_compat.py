@@ -34,7 +34,6 @@ __all__ = (
     "build_di_provider",
     "build_filter_provider",
     "is_sync_provider_callable",
-    "load_litestar_console",
     "load_litestar_group",
     "make_middleware_constraints",
     "named_dependency_marker",
@@ -179,19 +178,6 @@ def load_litestar_group() -> type[Any]:
         package_name = "click"
         raise LitestarMissingDependencyError(package_name, extra="cli") from exc
     return PrivateGroup
-
-
-def load_litestar_console() -> Any:
-    """Load Litestar's shared CLI console, preferring public ``litestar.cli``."""
-    try:
-        from litestar.cli import console as public_console  # type: ignore[attr-defined]
-    except ImportError:
-        public_console = None
-    if public_console is not None:
-        return public_console
-    from litestar.cli._utils import console as private_console  # pyright: ignore[reportPrivateImportUsage]
-
-    return private_console
 
 
 def _build_copyable_provider_cls() -> Any:

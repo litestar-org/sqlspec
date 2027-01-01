@@ -8,16 +8,17 @@ from typing import Any, Union, cast
 from unittest.mock import MagicMock
 
 import pytest
+from litestar import Litestar, Request, get
 from litestar import di as _litestar_di
-from litestar import get
 from litestar.config.app import AppConfig
 from litestar.di import NamedDependency
-from litestar.testing import create_test_client
+from litestar.testing import TestClient, create_test_client
 
 from sqlspec.adapters.aiosqlite import AiosqliteDriver
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
 from sqlspec.adapters.aiosqlite.litestar import AiosqliteStore
 from sqlspec.adapters.aiosqlite.pool import AiosqliteConnectionPool
+from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.base import SQLSpec
 from sqlspec.config import SyncDatabaseConfig
 from sqlspec.exceptions import MissingDependencyError
@@ -39,6 +40,7 @@ from sqlspec.extensions.litestar.plugin import (
     _is_injectable_concrete_type,
     _resolve_config_pool_type,
     _resolve_v3_app_scope,
+    _resolve_v3_handler_scope,
 )
 
 
@@ -397,13 +399,169 @@ def test_compat_litestar_missing_dependency_error_mro() -> None:
         (True, None, "app"),
         (True, (), "app"),
         (True, ("global", "request"), "global"),
+        (True, ("global", "app", "request", "handler"), "app"),
         (True, ("app", "handler"), "app"),
     ],
-    ids=["v2_fallback", "v3_none", "v3_empty", "v3_custom_outermost", "v3_default_app"],
+    ids=["v2_fallback", "v3_none", "v3_empty", "v3_custom_no_app", "v3_custom_prefers_app", "v3_default_app"],
 )
-def test_resolve_v3_app_scope_uses_outermost_configured_scope(
+def test_resolve_v3_app_scope_prefers_app_before_outermost(
     monkeypatch: pytest.MonkeyPatch, has_v3: bool, dependency_scopes: tuple[str, ...] | None, expected: str
 ) -> None:
     monkeypatch.setattr("sqlspec.extensions.litestar.plugin.HAS_V3_DI", has_v3)
     app_config = cast("AppConfig", SimpleNamespace(dependency_scopes=dependency_scopes))
     assert _resolve_v3_app_scope(app_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("has_v3", "dependency_scopes", "expected"),
+    [
+        (False, ("app", "request"), "handler"),
+        (True, None, "handler"),
+        (True, (), "handler"),
+        (True, ("app", "request"), "request"),
+        (True, ("global", "app", "request", "handler"), "handler"),
+    ],
+    ids=["v2_fallback", "v3_none", "v3_empty", "v3_custom_innermost", "v3_prefers_handler"],
+)
+def test_resolve_v3_handler_scope_prefers_handler_before_innermost(
+    monkeypatch: pytest.MonkeyPatch, has_v3: bool, dependency_scopes: tuple[str, ...] | None, expected: str
+) -> None:
+    monkeypatch.setattr("sqlspec.extensions.litestar.plugin.HAS_V3_DI", has_v3)
+    app_config = cast("AppConfig", SimpleNamespace(dependency_scopes=dependency_scopes))
+    assert _resolve_v3_handler_scope(app_config) == expected
+
+
+def test_disable_di_manage_lifespan_with_external_container_shares_single_pool() -> None:
+    """An external request-scoped container sharing a SQLSpecConfig uses the single plugin-managed pool."""
+    pool_creations = 0
+
+    class CountingAiosqliteConfig(AiosqliteConfig):
+        async def create_pool(self) -> AiosqliteConnectionPool:
+            nonlocal pool_creations
+            pool_creations += 1
+            return await super().create_pool()
+
+    config = CountingAiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={"litestar": {"disable_di": True, "manage_lifespan": True}},
+    )
+
+    class SimpleExternalContainer:
+        def __init__(self, db_config: AiosqliteConfig) -> None:
+            self._config = db_config
+
+        def session(self) -> Any:
+            return self._config.provide_session()
+
+    container = SimpleExternalContainer(config)
+
+    @get("/external")
+    async def read_external(request: Request[Any, Any, Any]) -> dict[str, Any]:
+        assert "db_session" not in request.app.dependencies
+        assert "db_pool" not in request.app.dependencies
+        async with container.session() as session:
+            value = await session.select_value("SELECT 7")
+        return {"value": value, "pool_in_state": request.app.state.get("db_pool") is not None}
+
+    with create_test_client(route_handlers=[read_external], plugins=[SQLSpecPlugin(config)]) as client:
+        first = client.get("/external")
+        second = client.get("/external")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"value": 7, "pool_in_state": True}
+    assert pool_creations == 1
+
+
+@pytest.mark.skipif(not HAS_V3_DI, reason="Litestar 3 dependency_scopes and typed DI only")
+def test_v3_custom_dependency_scopes_with_outer_scope_and_app() -> None:
+    """Custom dependency_scopes bind pool providers to 'app' without CaptiveDependencyError."""
+    outer_app = Litestar(
+        route_handlers=[],
+        plugins=[SQLSpecPlugin(AiosqliteConfig(connection_config={"database": ":memory:"}))],
+        dependency_scopes=("global", "app", "request", "handler"),  # type: ignore[call-arg]
+    )
+    outer_pool_provider = cast("Any", outer_app.dependencies["db_pool"])
+    assert outer_pool_provider.scope == "app"
+
+    @get("/scoped")
+    async def read_scoped(db_session: NamedDependency[AiosqliteDriver]) -> dict[str, int]:
+        return {"value": await db_session.select_value("SELECT 42")}
+
+    app = Litestar(
+        route_handlers=[read_scoped],
+        plugins=[SQLSpecPlugin(AiosqliteConfig(connection_config={"database": ":memory:"}))],
+        dependency_scopes=("app", "request", "handler", "subhandler"),  # type: ignore[call-arg]
+    )
+    with TestClient(app=app) as client:
+        response = client.get("/scoped")
+
+    assert response.status_code == 200
+    assert response.json() == {"value": 42}
+
+
+@pytest.mark.skipif(not HAS_V3_DI, reason="Litestar 3 typed DI only")
+def test_v3_handler_scoped_pool_override_avoids_captive_dependency() -> None:
+    """Overriding db_pool on handler scope works with TypeDependency[Pool] without CaptiveDependencyError."""
+    provider_cls = getattr(_litestar_di, "Provider")
+    type_dependency = getattr(_litestar_di, "TypeDependency")
+    sentinel_pool = object()
+
+    def provide_custom_pool() -> Any:
+        return sentinel_pool
+
+    @get("/override-pool")
+    async def read_pool(
+        typed_pool: type_dependency[AiosqliteConnectionPool],  # type: ignore[valid-type]  # pyright: ignore[reportInvalidTypeForm]
+    ) -> dict[str, bool]:
+        return {"is_custom": typed_pool is sentinel_pool}
+
+    with create_test_client(
+        route_handlers=[read_pool],
+        plugins=[SQLSpecPlugin(AiosqliteConfig(connection_config={"database": ":memory:"}))],
+        dependencies={
+            "db_pool": provider_cls(provide_custom_pool, key="db_pool", scope="handler", sync_to_thread=False)
+        },
+    ) as client:
+        response = client.get("/override-pool")
+
+    assert response.status_code == 200
+    assert response.json() == {"is_custom": True}
+
+
+@pytest.mark.skipif(not HAS_V3_DI, reason="Litestar 3 typed DI only")
+def test_v3_separate_plugins_suppress_ambiguous_and_keep_distinct_type_aliases() -> None:
+    """Separate SQLSpecPlugins drop ambiguous same-type aliases while preserving distinct types and user overrides."""
+    provider_cls = getattr(_litestar_di, "Provider")
+    cfg_one = AiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={"litestar": {"session_key": "db_one", "connection_key": "conn_one", "pool_key": "pool_one"}},
+    )
+    cfg_two = AiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={"litestar": {"session_key": "db_two", "connection_key": "conn_two", "pool_key": "pool_two"}},
+    )
+    ambiguous_app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(cfg_one), SQLSpecPlugin(cfg_two)])
+    ambiguous_deps = cast("dict[Any, Any]", ambiguous_app.dependencies)
+    assert AiosqliteDriver not in ambiguous_deps
+    assert AiosqliteConnectionPool not in ambiguous_deps
+
+    user_driver_provider = provider_cls(lambda: "user", key=AiosqliteDriver, kind="type", sync_to_thread=False)
+    override_app = Litestar(
+        route_handlers=[],
+        plugins=[SQLSpecPlugin(cfg_one), SQLSpecPlugin(cfg_two)],
+        dependencies={AiosqliteDriver: user_driver_provider},  # type: ignore[dict-item]
+    )
+    override_deps = cast("dict[Any, Any]", override_app.dependencies)
+    assert override_deps[AiosqliteDriver] is user_driver_provider
+
+    sync_cfg = SqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={
+            "litestar": {"session_key": "sync_db", "connection_key": "sync_conn", "pool_key": "sync_pool"}
+        },
+    )
+    distinct_app = Litestar(route_handlers=[], plugins=[SQLSpecPlugin(cfg_one), SQLSpecPlugin(sync_cfg)])
+    distinct_deps = cast("dict[Any, Any]", distinct_app.dependencies)
+    assert AiosqliteDriver in distinct_deps
+    assert SqliteDriver in distinct_deps

@@ -207,9 +207,18 @@ def test_existing_correlation_middleware_not_duplicated() -> None:
 
 def test_repeated_on_app_init_keeps_single_correlation_middleware() -> None:
     app_config = AppConfig()
-    _build_plugin(correlation=True).on_app_init(app_config)
-    _build_plugin(correlation=True).on_app_init(app_config)
+    plugin = _build_plugin(correlation=True)
+    plugin.on_app_init(app_config)
+    plugin.on_app_init(app_config)
     assert _middleware_types(app_config) == [CorrelationMiddleware, ConnectionCleanupMiddleware]
+
+
+def test_separate_sqlspec_plugins_with_colliding_keys_raise_on_app_init() -> None:
+    """Separate SQLSpecPlugin instances sharing default dependency keys fail loudly during on_app_init."""
+    app_config = AppConfig()
+    _build_plugin(correlation=True).on_app_init(app_config)
+    with pytest.raises(ImproperConfigurationError, match="collides with another SQLSpecPlugin"):
+        _build_plugin(correlation=True).on_app_init(app_config)
 
 
 def test_second_sqlspec_plugin_merges_cleanup_without_mutating_first_and_deduplicates_sqlcommenter() -> None:
@@ -233,6 +242,19 @@ def test_second_sqlspec_plugin_merges_cleanup_without_mutating_first_and_dedupli
     assert second_cleanup is not first_cleanup
     assert first_cleanup.targets == first_targets
     assert {t.connection_key for t in second_cleanup.targets} >= {"conn_one", "conn_two"}
+
+
+def test_connection_cleanup_middleware_declares_compression_constraint_on_v3() -> None:
+    """ConnectionCleanupMiddleware orders before CompressionMiddleware when Litestar 3 constraints exist."""
+    from sqlspec.extensions.litestar._compat import HAS_MIDDLEWARE_CONSTRAINTS
+
+    constraints = ConnectionCleanupMiddleware.constraints
+    if not HAS_MIDDLEWARE_CONSTRAINTS:
+        assert constraints is None
+        return
+    assert constraints is not None
+    before_targets = getattr(constraints, "before", ())
+    assert any("CompressionMiddleware" in str(target) for target in before_targets)
 
 
 def test_reversed_cleanup_and_tenant_middleware_raises_on_app_init() -> None:

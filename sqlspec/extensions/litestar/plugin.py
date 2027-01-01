@@ -411,7 +411,10 @@ class ConnectionCleanupMiddleware(ASGIMiddleware):
     """
 
     scopes = (ScopeType.HTTP, ScopeType.WEBSOCKET)
-    constraints = make_middleware_constraints(before=(SQLSpecTenantRequestMiddleware,), unique=True)
+    constraints = make_middleware_constraints(
+        before=(("litestar.middleware.compression.CompressionMiddleware", True), SQLSpecTenantRequestMiddleware),
+        unique=True,
+    )
 
     def __init__(self, *, targets: "tuple[_ConnectionCleanupTarget, ...]") -> None:
         self._targets = targets
@@ -731,16 +734,6 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         to the include_extensions list in your migration configuration.
     """
 
-    __slots__ = (
-        "_correlation_headers",
-        "_enable_sqlcommenter_middleware",
-        "_pagination_cursor_encrypted",
-        "_pagination_cursor_secret",
-        "_pagination_cursor_ttl",
-        "_plugin_configs",
-        "_sqlspec",
-    )
-
     def __init__(
         self,
         sqlspec: "SQLSpec | AnyDatabaseConfig | Sequence[DatabaseConfigProtocol[Any, Any, Any]]",
@@ -859,12 +852,14 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             The updated application configuration instance.
         """
         self._ensure_dependency_keys()
-        app_config.state.sqlspec = self
         existing_plugins = cast("tuple[SQLSpecPlugin, ...]", getattr(app_config.state, "_sqlspec_plugins", ()))
+        self._ensure_cross_plugin_dependency_keys(existing_plugins)
+        app_config.state.sqlspec = self
         if self not in existing_plugins:
             app_config.state._sqlspec_plugins = (*existing_plugins, self)
         signature_namespace = {"ConnectionT": ConnectionT, "PoolT": PoolT, "DriverT": DriverT, "SchemaT": SchemaT}
         app_scope = _resolve_v3_app_scope(app_config)
+        handler_scope = _resolve_v3_handler_scope(app_config)
 
         for state in self._plugin_configs:
             state.annotation = type(state.config)
@@ -884,9 +879,9 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 ):
                     self._raise_di_handlers_not_initialized(state.session_key)
                 app_config.before_send.append(state.before_send_handler)
-                self._register_state_dependencies(app_config, state, app_scope)
+                self._register_state_dependencies(app_config, state, app_scope, handler_scope)
 
-        self._register_v3_type_dependencies(app_config, app_scope)
+        self._register_v3_type_dependencies(app_config, handler_scope)
         self._configure_signatures(app_config, signature_namespace)
 
         if self._plugin_configs:
@@ -1775,7 +1770,9 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         return state
 
     @staticmethod
-    def _register_state_dependencies(app_config: "AppConfig", state: PluginConfigState, app_scope: str) -> None:
+    def _register_state_dependencies(
+        app_config: "AppConfig", state: PluginConfigState, app_scope: str, handler_scope: str
+    ) -> None:
         """Register named Litestar dependency providers for one configuration state."""
         connection_provider = state.connection_provider
         pool_provider = state.pool_provider
@@ -1793,7 +1790,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     _wrap_scope_agen_for_v3(connection_provider, state.config.connection_type),
                     key=state.connection_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
                 state.pool_key: build_di_provider(
                     _build_sync_pool_provider(state.pool_key, pool_return_type),
@@ -1808,13 +1805,13 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     ),
                     key=state.session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
                 state.replica_connection_key: build_di_provider(
                     _wrap_scope_agen_for_v3(replica_conn_provider, state.config.connection_type),
                     key=state.replica_connection_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
                 state.replica_pool_key: build_di_provider(
                     _build_sync_replica_pool_provider(state.pool_key, state.replica_pool_key),
@@ -1827,7 +1824,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     _wrap_scope_agen_for_v3(replica_session_provider, state.config.driver_type),
                     key=state.replica_session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 ),
             }
             if state.routing_session_key is not None:
@@ -1837,7 +1834,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     _wrap_scope_agen_for_v3(routing_provider, routing_return_type),
                     key=state.routing_session_key,
                     kind="named",
-                    scope="handler",
+                    scope=handler_scope,
                 )
             for dep_key, provider in v3_providers.items():
                 dependencies.setdefault(dep_key, provider)
@@ -1860,28 +1857,54 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         for dep_key, provider in v2_providers.items():
             app_config.dependencies.setdefault(dep_key, provider)
 
-    def _register_v3_type_dependencies(self, app_config: "AppConfig", app_scope: str) -> None:
-        """Auto-register typed Litestar 3 providers for unique concrete pool, connection, and driver types."""
+    def _register_v3_type_dependencies(self, app_config: "AppConfig", handler_scope: str) -> None:
+        """Auto-register typed Litestar 3 providers for unique concrete pool, connection, and driver types.
+
+        Counts enabled configurations across every registered :class:`SQLSpecPlugin` on the
+        application and removes earlier auto-registered aliases when a second plugin makes a
+        concrete type ambiguous, without ever overwriting user-supplied typed providers.
+        Forwarding aliases register on ``handler_scope`` so app- or route-level handler-scoped
+        overrides of named pool keys never trigger ``CaptiveDependencyError``.
+        """
         if not HAS_V3_DI:
             return
-        candidates: list[tuple[type[Any], str, str]] = []
-        for state in self._plugin_configs:
-            if state.disable_di:
-                continue
-            pool_type = _resolve_config_pool_type(state.config)
-            if pool_type is not None:
-                candidates.append((pool_type, state.pool_key, app_scope))
-            connection_type = getattr(state.config, "connection_type", None)
-            if _is_injectable_concrete_type(connection_type):
-                candidates.append((connection_type, state.connection_key, "handler"))
-            driver_type = getattr(state.config, "driver_type", None)
-            if _is_injectable_concrete_type(driver_type):
-                candidates.append((driver_type, state.session_key, "handler"))
-        counts = Counter(target_type for target_type, _, _ in candidates)
+        registered_plugins = cast("tuple[SQLSpecPlugin, ...]", getattr(app_config.state, "_sqlspec_plugins", (self,)))
+        all_candidates: list[tuple[type[Any], str]] = []
+        own_candidates: list[tuple[type[Any], str]] = []
+        for plugin in registered_plugins:
+            for state in plugin._plugin_configs:
+                if state.disable_di:
+                    continue
+                entries: list[tuple[type[Any], str]] = []
+                pool_type = _resolve_config_pool_type(state.config)
+                if pool_type is not None:
+                    entries.append((pool_type, state.pool_key))
+                connection_type = getattr(state.config, "connection_type", None)
+                if _is_injectable_concrete_type(connection_type):
+                    entries.append((connection_type, state.connection_key))
+                driver_type = getattr(state.config, "driver_type", None)
+                if _is_injectable_concrete_type(driver_type):
+                    entries.append((driver_type, state.session_key))
+                all_candidates.extend(entries)
+                if plugin is self:
+                    own_candidates.extend(entries)
+
+        counts = Counter(target_type for target_type, _ in all_candidates)
         dependencies = cast("MutableMapping[Any, Any]", app_config.dependencies)
-        for target_type, named_key, scope in candidates:
-            if counts[target_type] == 1:
-                dependencies.setdefault(target_type, _build_type_alias_provider(named_key, target_type, scope=scope))
+        auto_type_keys = cast("set[type[Any]] | None", getattr(app_config.state, "_sqlspec_auto_type_keys", None))
+        if auto_type_keys is None:
+            auto_type_keys = set()
+            app_config.state._sqlspec_auto_type_keys = auto_type_keys
+
+        for target_type, count in counts.items():
+            if count > 1 and target_type in auto_type_keys:
+                dependencies.pop(target_type, None)
+                auto_type_keys.discard(target_type)
+
+        for target_type, named_key in own_candidates:
+            if counts[target_type] == 1 and target_type not in dependencies:
+                dependencies[target_type] = _build_type_alias_provider(named_key, target_type, scope=handler_scope)
+                auto_type_keys.add(target_type)
 
     def _setup_di_handlers(self, state: PluginConfigState) -> None:
         """Build the dependency providers and before-send handler for the plugin state."""
@@ -2146,6 +2169,36 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                     raise ImproperConfigurationError(msg)
                 seen.add(key)
 
+    def _ensure_cross_plugin_dependency_keys(self, existing_plugins: "tuple[SQLSpecPlugin, ...]") -> None:
+        """Validate that separate SQLSpecPlugin instances do not collide on active DI or lifespan keys."""
+        existing_keys: set[str] = set()
+        for plugin in existing_plugins:
+            if plugin is self:
+                continue
+            for state in plugin._plugin_configs:
+                if not state.disable_di:
+                    existing_keys.update(key for key in state.dependency_keys if key is not None)
+                elif state.manage_lifespan:
+                    existing_keys.add(state.pool_key)
+                    existing_keys.add(state.replica_pool_key)
+        if not existing_keys:
+            return
+        for state in self._plugin_configs:
+            candidate_keys: Iterable[str | None] = (
+                state.dependency_keys
+                if not state.disable_di
+                else (state.pool_key, state.replica_pool_key)
+                if state.manage_lifespan
+                else ()
+            )
+            for key in candidate_keys:
+                if key is not None and key in existing_keys:
+                    msg = (
+                        f"Database dependency key {key!r} collides with another SQLSpecPlugin registered on "
+                        "the same Litestar application. Configure unique session_key, connection_key, and pool_key values."
+                    )
+                    raise ImproperConfigurationError(msg)
+
     def _raise_missing_connection(self, connection_key: str) -> NoReturn:
         """Raise error when connection is not found in scope."""
         msg = f"No database connection found in scope for key '{connection_key}'. "
@@ -2304,11 +2357,23 @@ def _is_injectable_concrete_type(value: Any) -> TypeGuard[type[Any]]:
 
 
 def _resolve_v3_app_scope(app_config: "AppConfig") -> str:
-    """Return the outermost configured DI scope on Litestar 3, or ``"handler"`` on Litestar 2."""
+    """Return the Litestar 3 app-lifetime DI scope, preferring ``"app"`` when present."""
     if not HAS_V3_DI:
         return "handler"
     configured_scopes = getattr(app_config, "dependency_scopes", None)
-    return configured_scopes[0] if configured_scopes else "app"
+    if not configured_scopes:
+        return "app"
+    return "app" if "app" in configured_scopes else configured_scopes[0]
+
+
+def _resolve_v3_handler_scope(app_config: "AppConfig") -> str:
+    """Return the Litestar 3 per-handler DI scope, preferring ``"handler"`` when present."""
+    if not HAS_V3_DI:
+        return "handler"
+    configured_scopes = getattr(app_config, "dependency_scopes", None)
+    if not configured_scopes:
+        return "handler"
+    return "handler" if "handler" in configured_scopes else configured_scopes[-1]
 
 
 def _resolve_config_pool_type(config: "DatabaseConfigProtocol[Any, Any, Any]") -> type[Any] | None:
