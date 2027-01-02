@@ -9,13 +9,14 @@ import copy
 import functools
 import importlib
 import inspect
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 from litestar import di as _litestar_di
 from litestar.params import SkipValidation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
     from typing import TypeAlias
 
     from litestar import Request
@@ -31,6 +32,7 @@ __all__ = (
     "app_from_scope",
     "build_di_provider",
     "build_filter_provider",
+    "get_registered_store",
     "is_sync_provider_callable",
     "load_litestar_group",
     "make_middleware_constraints",
@@ -171,6 +173,26 @@ def build_filter_provider(
 def app_from_scope(scope: "Mapping[str, Any]") -> Any:
     """Return the owning ``Litestar`` application for ``scope``, safe under mounts."""
     return scope.get("litestar_app") or scope.get("app")
+
+
+def get_registered_store(app: Any, name: str) -> Any:
+    """Return a store already registered on ``app.stores`` without invoking ``default_factory``.
+
+    Litestar's ``StoreRegistry.get`` materializes and caches a store via
+    ``default_factory`` when ``name`` is absent, causing later
+    ``app.stores.register`` calls without ``allow_override=True`` to fail.
+    """
+    stores = getattr(app, "stores", None)
+    if stores is None:
+        return None
+    registered = getattr(stores, "_stores", None)
+    if isinstance(registered, Mapping):
+        return registered.get(name)
+    contains = getattr(stores, "__contains__", None)
+    get_fn = getattr(stores, "get", None)
+    if callable(contains) and callable(get_fn):
+        return get_fn(name) if name in stores else None
+    return None
 
 
 def load_litestar_group() -> type[Any]:

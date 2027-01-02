@@ -11,6 +11,7 @@ These tests pin SQLSpecPlugin to the in-place mutation contract.
 """
 
 import logging
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +22,8 @@ from litestar.constants import HTTP_RESPONSE_START
 from litestar.middleware import ASGIMiddleware, DefineMiddleware
 from litestar.middleware.session.server_side import ServerSideSessionConfig
 from litestar.plugins import InitPlugin
+from litestar.stores.memory import MemoryStore
+from litestar.stores.registry import StoreRegistry
 from litestar.testing import TestClient
 
 from sqlspec.adapters.aiosqlite.config import AiosqliteConfig
@@ -29,7 +32,7 @@ from sqlspec.adapters.asyncpg.config import AsyncpgConfig
 from sqlspec.base import SQLSpec
 from sqlspec.core import StatementConfig
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.extensions.litestar._compat import HAS_V3_DI
+from sqlspec.extensions.litestar._compat import HAS_V3_DI, get_registered_store
 from sqlspec.extensions.litestar._utils import get_sqlspec_scope_state, set_sqlspec_scope_state
 from sqlspec.extensions.litestar.handlers import autocommit_handler_maker, build_db_session
 from sqlspec.extensions.litestar.plugin import (
@@ -277,6 +280,36 @@ class _PrependSessionMiddlewarePlugin(InitPlugin):
         return app_config
 
 
+class _RegisterSessionStoreOnStartupPlugin(InitPlugin):
+    """Plugin that registers a session store via an appended ``on_startup`` hook."""
+
+    def __init__(self, store_name: str, store: Any) -> None:
+        self._store_name = store_name
+        self._store = store
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        def _register_store(app: Litestar) -> None:
+            app.stores.register(self._store_name, self._store)
+
+        app_config.on_startup.append(_register_store)
+        return app_config
+
+
+class _ContainsOnlyRegistry:
+    """Minimal store registry exposing ``__contains__`` and ``get`` without ``_stores``."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        self._entries = entries
+        self.get_calls: list[str] = []
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._entries
+
+    def get(self, name: str) -> Any:
+        self.get_calls.append(name)
+        return self._entries[name]
+
+
 def test_startup_warns_when_sqlspec_session_middleware_precedes_cleanup(caplog: pytest.LogCaptureFixture) -> None:
     """Startup check logs a warning when SessionMiddleware backed by BaseSQLSpecStore runs outside ConnectionCleanupMiddleware."""
     config = AiosqliteConfig(connection_config={"database": ":memory:"})
@@ -298,6 +331,155 @@ def test_startup_warns_when_sqlspec_session_middleware_precedes_cleanup(caplog: 
         if record.levelno == logging.WARNING
     ]
     assert "middleware_order_warning" in warning_stages
+
+
+def test_startup_warns_when_user_on_startup_registers_sqlspec_session_store(caplog: pytest.LogCaptureFixture) -> None:
+    """Startup check still warns when user ``on_startup`` registers a BaseSQLSpecStore before SQLSpecPlugin's hook."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    store = AiosqliteStore(config)
+    session_config = ServerSideSessionConfig(store="sessions")
+    factory_calls: list[str] = []
+
+    def _spy_factory(name: str) -> MemoryStore:
+        factory_calls.append(name)
+        return MemoryStore()
+
+    app_kwargs: dict[str, Any] = {} if HAS_V3_DI else {"logging_config": None}
+    app = Litestar(
+        route_handlers=[],
+        on_startup=[lambda app: app.stores.register("sessions", store)],
+        plugins=[SQLSpecPlugin(config), _PrependSessionMiddlewarePlugin(session_config)],
+        stores=StoreRegistry(default_factory=_spy_factory),
+        **app_kwargs,
+    )
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        with TestClient(app):
+            pass
+    warning_stages = [
+        getattr(record, "extra_fields", {}).get("stage")
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert "middleware_order_warning" in warning_stages
+    assert factory_calls == []
+
+
+def test_startup_does_not_mutate_unregistered_session_store_or_block_later_register(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Startup validation skips unregistered stores so downstream plugins can call ``app.stores.register`` without ValueError."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    store = AiosqliteStore(config)
+    session_config = ServerSideSessionConfig(store="sessions")
+    factory_calls: list[str] = []
+
+    def _spy_factory(name: str) -> MemoryStore:
+        factory_calls.append(name)
+        return MemoryStore()
+
+    app_kwargs: dict[str, Any] = {} if HAS_V3_DI else {"logging_config": None}
+    app = Litestar(
+        route_handlers=[],
+        plugins=[
+            SQLSpecPlugin(config),
+            _PrependSessionMiddlewarePlugin(session_config),
+            _RegisterSessionStoreOnStartupPlugin("sessions", store),
+        ],
+        stores=StoreRegistry(default_factory=_spy_factory),
+        **app_kwargs,
+    )
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        with TestClient(app):
+            pass
+    warning_stages = [
+        getattr(record, "extra_fields", {}).get("stage")
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert factory_calls == []
+    assert app.stores._stores["sessions"] is store
+    assert "middleware_order_warning" not in warning_stages
+
+
+def test_startup_skips_unregistered_session_store_without_invoking_default_factory(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Startup validation does not eagerly materialize ``default_factory`` when the session store is absent."""
+    config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    session_config = ServerSideSessionConfig(store="sessions")
+    factory_calls: list[str] = []
+
+    def _spy_factory(name: str) -> MemoryStore:
+        factory_calls.append(name)
+        return MemoryStore()
+
+    app_kwargs: dict[str, Any] = {} if HAS_V3_DI else {"logging_config": None}
+    app = Litestar(
+        route_handlers=[],
+        plugins=[SQLSpecPlugin(config), _PrependSessionMiddlewarePlugin(session_config)],
+        stores=StoreRegistry(default_factory=_spy_factory),
+        **app_kwargs,
+    )
+    with caplog.at_level(logging.WARNING, logger="sqlspec.extensions.litestar"):
+        with TestClient(app):
+            pass
+    warning_stages = [
+        getattr(record, "extra_fields", {}).get("stage")
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert factory_calls == []
+    assert "sessions" not in app.stores._stores
+    assert "middleware_order_warning" not in warning_stages
+
+
+@pytest.mark.parametrize(
+    ("stores_kind", "key", "expect_found"),
+    [
+        ("registry_present", "sessions", True),
+        ("registry_missing", "sessions", False),
+        ("dict_present", "sessions", True),
+        ("dict_missing", "sessions", False),
+        ("contains_present", "sessions", True),
+        ("contains_missing", "sessions", False),
+        ("none", "sessions", False),
+        ("opaque", "sessions", False),
+    ],
+)
+def test_get_registered_store_is_read_only(stores_kind: str, key: str, expect_found: bool) -> None:
+    """``get_registered_store`` resolves registered stores without mutating registries or calling factories."""
+    sentinel = MemoryStore()
+    factory_calls: list[str] = []
+
+    def _spy_factory(name: str) -> MemoryStore:
+        factory_calls.append(name)
+        return MemoryStore()
+
+    stores: Any
+    if stores_kind == "registry_present":
+        stores = StoreRegistry(stores={"sessions": sentinel}, default_factory=_spy_factory)
+    elif stores_kind == "registry_missing":
+        stores = StoreRegistry(default_factory=_spy_factory)
+    elif stores_kind == "dict_present":
+        stores = {"sessions": sentinel}
+    elif stores_kind == "dict_missing":
+        stores = {}
+    elif stores_kind == "contains_present":
+        stores = _ContainsOnlyRegistry({"sessions": sentinel})
+    elif stores_kind == "contains_missing":
+        stores = _ContainsOnlyRegistry({})
+    elif stores_kind == "none":
+        stores = None
+    else:
+        stores = object()
+
+    result = get_registered_store(SimpleNamespace(stores=stores), key)
+    assert result is (sentinel if expect_found else None)
+    assert factory_calls == []
+    if isinstance(stores, StoreRegistry):
+        assert ("sessions" in stores._stores) is expect_found
+    if isinstance(stores, _ContainsOnlyRegistry):
+        assert stores.get_calls == (["sessions"] if expect_found else [])
 
 
 def test_startup_no_warning_when_cleanup_wraps_sqlspec_session_middleware(caplog: pytest.LogCaptureFixture) -> None:

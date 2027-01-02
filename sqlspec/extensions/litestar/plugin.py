@@ -62,6 +62,7 @@ from sqlspec.extensions.litestar._compat import (
     HAS_V3_DI,
     app_from_scope,
     build_di_provider,
+    get_registered_store,
     make_middleware_constraints,
     resolve_exception_handlers,
     resolve_handler_controller,
@@ -2490,7 +2491,12 @@ def _validate_middleware_order(middleware: "Sequence[Middleware]") -> None:
 
 
 def _validate_session_middleware_order(app: "Litestar") -> None:
-    """Warn at startup if SessionMiddleware backed by BaseSQLSpecStore runs outside ConnectionCleanupMiddleware."""
+    """Warn at startup if SessionMiddleware backed by BaseSQLSpecStore runs outside ConnectionCleanupMiddleware.
+
+    Only inspects stores already registered on ``app.stores`` so startup
+    validation never triggers ``StoreRegistry.default_factory`` or blocks
+    downstream ``on_startup`` hooks from registering session stores.
+    """
     middleware = getattr(app, "middleware", None)
     if not middleware:
         return
@@ -2524,7 +2530,8 @@ def _validate_session_middleware_order(app: "Litestar") -> None:
         get_store_from_app = getattr(backend_config, "get_store_from_app", None)
         if not callable(get_store_from_app):
             continue
-        store = get_store_from_app(app)
+        store_name = getattr(backend_config, "store", None)
+        store = get_registered_store(app, store_name) if isinstance(store_name, str) else get_store_from_app(app)
         if isinstance(store, BaseSQLSpecStore):
             log_with_context(
                 logger,
@@ -2535,5 +2542,5 @@ def _validate_session_middleware_order(app: "Litestar") -> None:
                 reason="session_middleware_before_connection_cleanup",
                 session_middleware_index=index,
                 cleanup_middleware_index=cleanup_index,
-                store_name=getattr(backend_config, "store", None),
+                store_name=store_name,
             )
