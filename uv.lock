@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.11, <4.0"
+requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
@@ -48,10 +48,14 @@ litestar-vite = false
 mypy = false
 mypy-extensions = false
 polyfactory = false
+prek = false
 pytest-databases = false
 rich-click = false
+ruff = false
 sqlglot = false
 sqlglotc = false
+zensical = false
+zizmor = false
 
 [manifest]
 constraints = [{ name = "opentelemetry-sdk", specifier = ">=1.45.2" }]
@@ -6656,9 +6660,9 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.6.1" },
     { name = "requests" },
     { name = "rich-click", specifier = ">=1.9.0" },
-    { name = "ruff", specifier = ">=0.16.0" },
+    { name = "ruff", specifier = ">=0.17.7" },
     { name = "sanic-testing" },
-    { name = "slotscheck", specifier = ">=0.16.5" },
+    { name = "slotscheck", specifier = ">=0.21.0" },
     { name = "sqlalchemy", extras = ["asyncio"] },
     { name = "sqlanydb", specifier = ">=1.0.14" },
     { name = "types-cffi" },
@@ -6675,7 +6679,7 @@ doc = [
     { name = "mkdocstrings-python", specifier = ">=2.0.1" },
     { name = "msgspec" },
     { name = "pymdown-extensions", specifier = ">=10.16" },
-    { name = "ruff", specifier = ">=0.16.0" },
+    { name = "ruff", specifier = ">=0.17.7" },
     { name = "zensical", specifier = ">=0.0.71" },
 ]
 extras = [
@@ -6705,8 +6709,8 @@ lint = [
     { name = "pyarrow-stubs" },
     { name = "pyright", specifier = ">=1.1.386" },
     { name = "rich-click", specifier = ">=1.9.0" },
-    { name = "ruff", specifier = ">=0.16.0" },
-    { name = "slotscheck", specifier = ">=0.16.5" },
+    { name = "ruff", specifier = ">=0.17.7" },
+    { name = "slotscheck", specifier = ">=0.21.0" },
     { name = "types-cffi" },
     { name = "types-colorama" },
     { name = "types-protobuf" },

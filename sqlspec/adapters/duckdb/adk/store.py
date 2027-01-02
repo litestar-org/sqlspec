@@ -10,7 +10,7 @@ DuckDB is an OLAP database optimized for analytical queries. This adapter provid
 import contextlib
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, NotRequired, TypedDict, cast
 
 from sqlspec.config import ADKConfig
 from sqlspec.exceptions import SerializationConflictError
@@ -494,7 +494,6 @@ class DuckDBADKStore(BaseSyncADKStore["DuckDBConfig"]):
                     row = conn.execute(select_sql, (app_name, user_id, session_id)).fetchone()
                     if row is None:
                         _raise_session_not_found(session_id)
-                    assert row is not None
                     conn.execute(
                         insert_sql,
                         (
@@ -1360,7 +1359,7 @@ class DuckDBADKMemoryStore(BaseSyncADKMemoryStore["DuckDBConfig"]):
         return [f"DROP TABLE IF EXISTS {self._memory_table}"]
 
 
-def _raise_session_not_found(session_id: str) -> None:
+def _raise_session_not_found(session_id: str) -> NoReturn:
     msg = f"Session {session_id} not found during append_event_and_update_state."
     raise ValueError(msg)
 

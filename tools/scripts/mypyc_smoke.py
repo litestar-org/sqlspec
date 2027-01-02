@@ -924,9 +924,8 @@ async def _verify_preflight_async_batch_cleanup(
     events: list[str] = []
 
     class _SmokeAsyncRows:
-        column_types: dict[str, str] = {"id": "int64"}
-
         def __init__(self) -> None:
+            self.column_types: dict[str, str] = {"id": "int64"}
             self._items = [{"id": 1}, {"id": 2}]
             self._idx = 0
 
