@@ -30,6 +30,7 @@ important operational fixes.
 * Preserved user-supplied dependencies and `signature_namespace` entries during `SQLSpecPlugin.on_app_init()` and deduplicated `signature_types`.
 * Preferred `"app"` whenever present in `app_config.dependency_scopes` (falling back to the outermost scope when absent) for Litestar 3 pool providers, registered `TypeDependency` forwarding aliases on the handler scope so handler-scoped `db_pool` overrides do not raise `CaptiveDependencyError`, and removed `__slots__` from `SQLSpecPlugin` to stay compatible with Litestar 3's unslotted `CLIPlugin`.
 * Fixed `SQLCommenterMiddleware` on Litestar 3 when `route_handler.owner` is absent, resolved mounted ASGI scopes via `scope["litestar_app"]`, kept sync replica and routing checkouts thread- and task-affine via `with_ensure_async_`, and logged previously suppressed teardown, rollback, pool-close (when `app.logger` is `None`), cursor-close, and CLI import errors.
+* Stopped `SQLSpecPlugin` startup validation from calling `StoreRegistry.default_factory` or caching unregistered session stores in `app.stores`.
 
 ### v0.79.0 - Optional CLI, automated extension schemas, adapter alignment, and core fixes
 
